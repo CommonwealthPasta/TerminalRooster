@@ -212,11 +212,15 @@ impl App {
         if !folded {
             let digits = file_digits(file);
             let font_size = self.prefs.font_size;
+            let dark = self.theme().extended_palette().is_dark;
+            let colors = self.sources.colors(file, dark);
             // An ignored change is looked at, not staged bit by bit.
             let splittable = file.splittable() && section != Section::Ignored;
             let chosen = |i: usize| c.chosen.as_ref().filter(|ch| ch.is(section, &file.path, i)).map(|ch| &ch.lines);
             let lines = |i: usize, hunk: &'a termroost_core::git::Hunk| {
-                let lines = DiffLines::new(&hunk.lines, digits, font_size);
+                let lines = DiffLines::new(&hunk.lines, digits, font_size)
+                    .highlight(&file.path, file.old_path.as_deref(), dark)
+                    .file_colors(colors.clone());
                 if !splittable {
                     return lines;
                 }

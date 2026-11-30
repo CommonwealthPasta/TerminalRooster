@@ -10,7 +10,7 @@
 //! applying it in reverse. Either way the patch fits the index as it stands,
 //! whatever happens to the other hunks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
@@ -283,6 +283,53 @@ impl Repo {
         let mut changes = WorkingChanges { staged, unstaged, untracked, unborn, ..WorkingChanges::default() };
         set_aside(&mut changes, &self.ignored()?);
         Ok(changes)
+    }
+
+    /// The contents of these blobs (by whole id, as [`FileDiff::blobs`]
+    /// has them), as git keeps them. Those git doesn't have (a working
+    /// tree's side of a change is often only hashed) and those bigger than
+    /// `max_bytes` are left out. Two runs of git, however many there are.
+    pub fn blobs(&self, ids: &[&str], max_bytes: u64) -> Result<HashMap<String, Vec<u8>>, String> {
+        let mut blobs = HashMap::new();
+        // Ids only: `cat-file` would take `HEAD:path` and the like too.
+        let ids: Vec<&str> =
+            ids.iter().copied().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        if ids.is_empty() {
+            return Ok(blobs);
+        }
+        let list =
+            |ids: &[&str]| ids.iter().flat_map(|id| [id.as_bytes(), b"\n"]).flatten().copied().collect::<Vec<u8>>();
+        // Their sizes first, a line each: "<id> blob <size>", or "<id> missing".
+        let sizes = git_bytes_with_input(&self.worktree, &["cat-file", "--batch-check"], &list(&ids))?;
+        let sizes = String::from_utf8_lossy(&sizes);
+        let wanted: Vec<&str> = sizes
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split(' ');
+                let (id, kind, size) = (f.next()?, f.next()?, f.next()?.parse::<u64>().ok()?);
+                (kind == "blob" && size <= max_bytes).then_some(id)
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(blobs);
+        }
+        // Each one: "<id> blob <size>", that many bytes, and a line break.
+        let out = git_bytes_with_input(&self.worktree, &["cat-file", "--batch"], &list(&wanted))?;
+        let mut rest = &out[..];
+        while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+            let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+            let mut f = header.split(' ');
+            let (Some(id), Some(_), Some(size)) = (f.next(), f.next(), f.next().and_then(|s| s.parse::<usize>().ok()))
+            else {
+                // Gone since it was measured: "<id> missing".
+                rest = &rest[end + 1..];
+                continue;
+            };
+            let body = rest.get(end + 1..end + 1 + size).ok_or("git cat-file stopped short")?;
+            blobs.insert(id.to_owned(), body.to_vec());
+            rest = rest.get(end + 2 + size..).unwrap_or_default();
+        }
+        Ok(blobs)
     }
 
     /// Stages these files whole, as they are in the working tree: changed,
@@ -747,8 +794,18 @@ fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, Str
     run_with_input(command(dir, args), args, input)
 }
 
+/// Like [`git_with_input`], its output as it is.
+fn git_bytes_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    run_bytes_with_input(command(dir, args), args, input)
+}
+
 /// Runs `cmd` (git with `args`) with `input` on its standard input.
-fn run_with_input(mut cmd: std::process::Command, args: &[&str], input: &[u8]) -> Result<String, String> {
+fn run_with_input(cmd: std::process::Command, args: &[&str], input: &[u8]) -> Result<String, String> {
+    run_bytes_with_input(cmd, args, input).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Like [`run_with_input`], its output as it is.
+fn run_bytes_with_input(mut cmd: std::process::Command, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     let mut child =
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(spawn_error)?;
     let mut stdin = child.stdin.take().ok_or("could not write to git")?;
@@ -761,7 +818,7 @@ fn run_with_input(mut cmd: std::process::Command, args: &[&str], input: &[u8]) -
     let out = child.wait_with_output().map_err(|e| format!("could not run git: {e}"))?;
     let _ = writer.join();
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        return Ok(out.stdout);
     }
     Err(failure(args, out.status, &out.stdout, &out.stderr))
 }

@@ -5,17 +5,21 @@
 
 mod changes;
 mod changes_view;
+mod sources;
 mod view;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use iced::Task;
 use iced::widget::operation::{self, RelativeOffset};
 use termroost_core::git::{CommitDetails, FileDiff, Repo, WorkingChanges};
 
 pub use changes::{ChangesDoc, Pick, Section};
+pub use sources::Sources;
 
 use crate::app::{App, Message};
+use crate::diff_lines::Source;
 use crate::editor::{DocId, DocKind, OpenFile};
 
 /// Widget id of the scrollable a commit is shown in, so a commit picked
@@ -109,6 +113,9 @@ pub enum GitViewMsg {
     Committed(DocId, u64, Result<String, String>, Box<Result<WorkingChanges, String>>),
     /// Hide the note about the last stage, unstage or commit.
     DismissNote(DocId),
+    /// Whole versions of changed files were read, by blob id (see
+    /// `sources`).
+    SourcesRead(Vec<(String, Option<Arc<Source>>)>),
 }
 
 impl GitViewMsg {
@@ -122,6 +129,7 @@ impl GitViewMsg {
                 | GitViewMsg::MessageEdit(..)
                 | GitViewMsg::LastMessage(..)
                 | GitViewMsg::Committed(..)
+                | GitViewMsg::SourcesRead(..)
         )
     }
 }
@@ -196,8 +204,22 @@ impl App {
     }
 
     pub(crate) fn update_git_view(&mut self, msg: GitViewMsg) -> Task<Message> {
+        // A diff came in: its files' whole versions are read for coloring.
+        let read = matches!(
+            msg,
+            GitViewMsg::CommitRead(..)
+                | GitViewMsg::ChangesRead(..)
+                | GitViewMsg::Moved(..)
+                | GitViewMsg::Committed(..)
+        );
+        let task = self.handle_git_view(msg);
+        if read { Task::batch([task, self.read_sources()]) } else { task }
+    }
+
+    fn handle_git_view(&mut self, msg: GitViewMsg) -> Task<Message> {
         match msg {
             GitViewMsg::OpenCommit(id) => return self.open_commit(id),
+            GitViewMsg::SourcesRead(read) => self.take_sources(read),
             GitViewMsg::CommitRead(doc, id, result) => {
                 if let Err(e) = result.as_ref() {
                     tracing::warn!(commit = %id, error = %e, "reading a commit failed");

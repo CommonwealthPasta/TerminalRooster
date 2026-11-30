@@ -542,6 +542,8 @@ pub struct App {
     pub(crate) removals: Vec<Removal>,
     /// The log in the side panel's Git tab.
     pub(crate) git_log: Option<GitLog>,
+    /// Whole versions of the files whose changes are open, for coloring.
+    pub(crate) sources: crate::git_view::Sources,
     /// The Git tab's last pull, push or change of remote.
     pub(crate) git_sync: Option<GitSync>,
     /// The log is being read.
@@ -662,6 +664,7 @@ impl App {
             gone: HashSet::new(),
             removals: Vec::new(),
             git_log: None,
+            sources: Default::default(),
             git_sync: None,
             log_reading: false,
             themes,
