@@ -8,10 +8,13 @@
 
 use std::path::Path;
 
+use iced::Font;
 use iced::advanced::text::Highlighter;
+use iced::advanced::text::highlighter::Format;
 use iced::highlighter;
 
 use super::DocId;
+use crate::theme::MONO;
 
 /// iced's highlighter, started over for each file.
 pub struct DocHighlighter(highlighter::Highlighter);
@@ -67,12 +70,13 @@ impl Highlighter for DocHighlighter {
     }
 }
 
-/// The text format of a highlight.
-pub fn format(
-    highlight: &highlighter::Highlight,
-    _theme: &iced::Theme,
-) -> iced::advanced::text::highlighter::Format<iced::Font> {
-    highlight.to_format()
+/// The text format of a highlight: its color, and for bold or italic code
+/// the bundled monospaced font in that weight and style. (iced's own format
+/// names the generic monospaced family instead, which isn't the bundled
+/// font: such code came out in another font, narrower, out of line.)
+pub fn format(highlight: &highlighter::Highlight, _theme: &iced::Theme) -> Format<Font> {
+    let font = highlight.font().map(|f| Font { weight: f.weight, style: f.style, ..MONO });
+    Format { color: highlight.color(), font }
 }
 
 #[cfg(test)]
@@ -93,5 +97,18 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, Settings::new(DocId(1), Path::new("a.rs"), true));
         assert_ne!(a, Settings::new(DocId(1), Path::new("a.rs"), false), "the theme changed");
+    }
+
+    #[test]
+    fn bold_and_italic_code_is_in_the_bundled_font() {
+        // The light theme has bold keywords and italic comments.
+        let settings = highlighter::Settings { theme: theme(false), token: "py".into() };
+        let mut h = highlighter::Highlighter::new(&settings);
+        let theme = iced::Theme::Light;
+        let fonts: Vec<Font> =
+            h.highlight_line("def f(): pass  # done").filter_map(|(_, x)| format(&x, &theme).font).collect();
+        assert!(fonts.iter().any(|f| f.weight == iced::font::Weight::Bold), "{fonts:?}");
+        assert!(fonts.iter().any(|f| f.style == iced::font::Style::Italic), "{fonts:?}");
+        assert!(fonts.iter().all(|f| f.family == MONO.family), "{fonts:?}");
     }
 }
