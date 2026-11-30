@@ -84,7 +84,7 @@ When git or ssh needs something to log in (an SSH key's passphrase, a password, 
 
 ### Commits and changes
 
-Click a commit in the log to see what it changed, in place of the terminals: its message, author, date and id, then each file it changed with its hunks.
+Click a commit in the log to see what it changed, in place of the terminals: its message, author, date and id, then each file it changed with its hunks. Code in hunks, here and among the uncommitted changes, is colored for its language as in the editor.
 
 **Uncommitted changes** at the top of the log opens what isn't committed yet, as git sees it: merge conflicts, staged changes, unstaged changes and untracked files. Staged files start folded, so they read as a list of what the next commit takes, right under its message. Click a file's or a section's title to fold or unfold it; **Collapse all** folds every file (those that change later too) and **Expand all** unfolds them. Stage or unstage a whole file, a hunk, or chosen lines of a hunk (click or drag over them, Shift for a range, Ctrl to add or take out one). Then write the message above the changes and **Commit** (or Ctrl+Enter). **Amend last commit** puts the last commit's message in the box, and the button then amends.
 

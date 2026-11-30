@@ -6,7 +6,7 @@
 
 mod disk;
 mod external;
-mod highlight;
+pub(crate) mod highlight;
 pub(crate) mod history;
 mod keys;
 pub(crate) mod picture;

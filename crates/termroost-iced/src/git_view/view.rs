@@ -32,6 +32,7 @@ impl App {
             .and_then(|l| l.commits.as_ref()?.as_ref().ok()?.iter().find(|x| x.id == d.id))
             .map_or(&[][..], |x| &x.refs[..]);
         let mut page = column![commit_card(d, refs), summary(&d.files)].spacing(12);
+        let dark = self.theme().extended_palette().is_dark;
         for file in &d.files {
             let open = (file.status != FileStatus::Deleted).then(|| {
                 let path = c.repo.worktree.join(&file.path);
@@ -41,7 +42,7 @@ impl App {
             let folded = c.folded(file);
             let mut block = column![file_header(file, folded, toggle, row(open))];
             if !folded {
-                block = block.push(file_body(file, self.prefs.font_size));
+                block = block.push(file_body(file, self.prefs.font_size, dark));
             }
             page = page.push(container(block).width(Length::Fill).style(theme::diff_file));
         }
@@ -226,10 +227,14 @@ pub(super) fn file_body_with<'a>(
     container(body.push(space::vertical().height(4))).width(Length::Fill).into()
 }
 
-/// A file's hunks, to look at.
-fn file_body<'a>(file: &'a FileDiff, font_size: f32) -> Element<'a, Message> {
+/// A file's hunks, to look at, its code in colors for a dark interface or
+/// a light one.
+fn file_body<'a>(file: &'a FileDiff, font_size: f32, dark: bool) -> Element<'a, Message> {
     let digits = file_digits(file);
-    file_body_with(file, |_, hunk| DiffLines::new(&hunk.lines, digits, font_size), |_| Row::new())
+    let lines = |_, hunk: &'a Hunk| {
+        DiffLines::new(&hunk.lines, digits, font_size).highlight(&file.path, file.old_path.as_deref(), dark)
+    };
+    file_body_with(file, lines, |_| Row::new())
 }
 
 /// How many digits the line numbers of a file take.

@@ -1,4 +1,6 @@
-//! Syntax highlighting in the file editor, by the file's extension.
+//! Syntax highlighting in the file editor, by the file's extension. Diffs
+//! (`diff_lines`) take their language and colors from here too, so a
+//! change looks like the file.
 //!
 //! iced's highlighter starts over only when its settings change, and one
 //! editor shows every file in turn: switching between two `.rs` files would
@@ -23,14 +25,18 @@ pub struct Settings {
 impl Settings {
     /// For file `path` (shown as `doc`), in colors for a dark or light interface.
     pub fn new(doc: DocId, path: &Path, dark: bool) -> Settings {
-        let theme = if dark { highlighter::Theme::Base16Ocean } else { highlighter::Theme::InspiredGitHub };
-        Settings { doc, inner: highlighter::Settings { theme, token: token(path) } }
+        Settings { doc, inner: highlighter::Settings { theme: theme(dark), token: token(path) } }
     }
+}
+
+/// The colors code gets in a dark or a light interface.
+pub(crate) fn theme(dark: bool) -> highlighter::Theme {
+    if dark { highlighter::Theme::Base16Ocean } else { highlighter::Theme::InspiredGitHub }
 }
 
 /// What the highlighter knows a language by: the file's extension, or its
 /// name when it has none (`Makefile`, `Dockerfile`).
-fn token(path: &Path) -> String {
+pub(crate) fn token(path: &Path) -> String {
     path.extension().or_else(|| path.file_name()).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
