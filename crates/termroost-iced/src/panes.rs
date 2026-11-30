@@ -105,7 +105,10 @@ impl App {
             .height(HEADER_HEIGHT)
             .center_y(HEADER_HEIGHT);
 
-        let mut banners = column![].spacing(6).padding(Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 8.0 });
+        // An empty column still takes up its padding, which would leave a gap
+        // over the terminals, so it only has padding around a banner.
+        let pad = if self.error.is_some() || self.notice.is_some() { 8.0 } else { 0.0 };
+        let mut banners = column![].spacing(6).padding(Padding { top: pad, right: pad, bottom: 0.0, left: pad });
         let messages =
             [(&self.error, Message::DismissError, Tone::Danger), (&self.notice, Message::DismissNotice, Tone::Accent)];
         for (message, dismiss, tone) in messages {
