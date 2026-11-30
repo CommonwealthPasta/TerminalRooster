@@ -15,7 +15,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
@@ -27,7 +30,7 @@ use iced::alignment::Vertical;
 use iced::highlighter::{self, Highlighter};
 use iced::time::{Duration, Instant};
 use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, font, keyboard, window};
-use termroost_core::git::{DiffLine, LineKind};
+use termroost_core::git::{DiffLine, FileDiff, LineKind};
 
 use crate::editor::highlight;
 use crate::theme::{self, MONO};
@@ -62,6 +65,7 @@ pub struct DiffLines<'a, M> {
     digits: usize,
     font_size: f32,
     syntax: Option<Syntax<'a>>,
+    file: Option<Rc<RefCell<FileColors>>>,
     chosen: Option<&'a BTreeSet<usize>>,
     on_press: Option<Box<dyn Fn(usize, keyboard::Modifiers) -> M + 'a>>,
     on_drag: Option<Box<dyn Fn(usize) -> M + 'a>>,
@@ -80,7 +84,7 @@ struct Syntax<'a> {
 
 impl<'a, M> DiffLines<'a, M> {
     pub fn new(lines: &'a [DiffLine], digits: usize, font_size: f32) -> Self {
-        DiffLines { lines, digits, font_size, syntax: None, chosen: None, on_press: None, on_drag: None }
+        DiffLines { lines, digits, font_size, syntax: None, file: None, chosen: None, on_press: None, on_drag: None }
     }
 
     /// Colors the text as code in the language of file `path` (the removed
@@ -88,6 +92,14 @@ impl<'a, M> DiffLines<'a, M> {
     /// dark interface or a light one.
     pub fn highlight(mut self, path: &'a str, old_path: Option<&'a str>, dark: bool) -> Self {
         self.syntax = Some(Syntax { path, old_path, dark });
+        self
+    }
+
+    /// With [`highlight`](Self::highlight): colors read from the whole
+    /// file, once read as far as these lines. Their colors read on their
+    /// own stand in until then.
+    pub fn file_colors(mut self, colors: Option<Rc<RefCell<FileColors>>>) -> Self {
+        self.file = colors;
         self
     }
 
@@ -263,9 +275,7 @@ impl Highlights {
 
     /// The spans of the next line.
     fn read(&mut self, line: &DiffLine) -> Vec<Span> {
-        let text = line.text.strip_suffix('\r').unwrap_or(&line.text);
-        // Shown plain, and read as an empty line.
-        let text = if text.len() > HIGHLIGHT_MAX { "" } else { text };
+        let text = code(&line.text);
         match line.kind {
             LineKind::Removed => spans(&mut self.old, text),
             LineKind::Added => spans(&mut self.new, text),
@@ -294,6 +304,156 @@ fn spans(highlighter: &mut Highlighter, text: &str) -> Vec<Span> {
         return Vec::new();
     }
     out
+}
+
+/// What a line is read as: without the `\r` of a CRLF ending, and empty
+/// when too long to color (it then shows plain).
+fn code(text: &str) -> &str {
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    if text.len() > HIGHLIGHT_MAX { "" } else { text }
+}
+
+/// A whole version of a file, which the lines of its hunks are from.
+pub struct Source {
+    text: String,
+    /// Where each line is in the text, without its line break (or a `\r`
+    /// before it).
+    lines: Vec<Range<usize>>,
+}
+
+impl Source {
+    pub fn new(text: String) -> Source {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                lines.push(start..i);
+                start = i + 1;
+            }
+        }
+        if start < text.len() {
+            lines.push(start..text.len());
+        }
+        for line in &mut lines {
+            if text[line.clone()].ends_with('\r') {
+                line.end -= 1;
+            }
+        }
+        Source { text, lines }
+    }
+
+    /// Line `n` (counted from 1), if it has one.
+    fn line(&self, n: u32) -> Option<&str> {
+        let range = self.lines.get((n as usize).checked_sub(1)?)?;
+        Some(&self.text[range.clone()])
+    }
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the text: logs must not show what is in people's files.
+        f.debug_struct("Source").field("lines", &self.lines.len()).finish()
+    }
+}
+
+/// How a file's hunks look as code, read from the top of both versions of
+/// the file: a hunk then goes on with what its file opened before it (a
+/// comment, a docstring), where read on its own it would start afresh, and
+/// take a docstring's end for a start. Shared by the file's hunks, and kept
+/// while the file stays the same.
+pub struct FileColors {
+    old: Side,
+    new: Side,
+}
+
+/// A version of the file, read as far down as needed.
+struct Side {
+    source: Arc<Source>,
+    highlighter: Highlighter,
+    /// The spans of its first lines.
+    done: Vec<Vec<Span>>,
+}
+
+impl Side {
+    fn new(source: Arc<Source>, path: &str, dark: bool) -> Side {
+        let settings =
+            highlighter::Settings { theme: highlight::theme(dark), token: highlight::token(Path::new(path)) };
+        Side { source, highlighter: Highlighter::new(&settings), done: Vec::new() }
+    }
+
+    /// Whether its first `upto` lines (all it has, if fewer) are read.
+    fn has(&self, upto: usize) -> bool {
+        self.done.len() >= upto.min(self.source.lines.len())
+    }
+
+    /// Reads its first `upto` lines until `deadline` (but at least
+    /// [`HIGHLIGHT_MIN`] lines, counted in `n`). Whether it got there.
+    fn work(&mut self, upto: usize, deadline: Instant, n: &mut usize) -> bool {
+        while !self.has(upto) {
+            if *n >= HIGHLIGHT_MIN && Instant::now() >= deadline {
+                return false;
+            }
+            let range = self.source.lines[self.done.len()].clone();
+            let spans = spans(&mut self.highlighter, code(&self.source.text[range]));
+            self.done.push(spans);
+            *n += 1;
+        }
+        true
+    }
+}
+
+impl FileColors {
+    /// For `file`, from its versions before and after the change, in colors
+    /// for a dark interface or a light one. `None` unless its hunks are
+    /// what those versions say (another version was read): their colors
+    /// would then go with the wrong text.
+    pub fn new(file: &FileDiff, old: Arc<Source>, new: Arc<Source>, dark: bool) -> Option<FileColors> {
+        let fits = |source: &Source, n: Option<u32>, text: &str| {
+            n.and_then(|n| source.line(n)) == Some(text.strip_suffix('\r').unwrap_or(text))
+        };
+        let fit = file.hunks.iter().flat_map(|h| &h.lines).all(|l| match l.kind {
+            LineKind::Removed => fits(&old, l.old, &l.text),
+            LineKind::Added => fits(&new, l.new, &l.text),
+            LineKind::Context => fits(&old, l.old, &l.text) && fits(&new, l.new, &l.text),
+        });
+        fit.then(|| FileColors {
+            old: Side::new(old, file.old_path.as_deref().unwrap_or(&file.path), dark),
+            new: Side::new(new, &file.path, dark),
+        })
+    }
+
+    /// The spans of `line`, a line of one of the file's hunks, once read.
+    fn spans(&self, line: &DiffLine) -> Option<&[Span]> {
+        let (side, n) = match line.kind {
+            LineKind::Removed => (&self.old, line.old?),
+            LineKind::Added | LineKind::Context => (&self.new, line.new?),
+        };
+        side.done.get((n as usize).checked_sub(1)?).map(Vec::as_slice)
+    }
+
+    /// Whether `lines` (of a hunk) are read.
+    fn has(&self, lines: &[DiffLine]) -> bool {
+        let (old, new) = reach(lines);
+        self.old.has(old) && self.new.has(new)
+    }
+
+    /// Reads both versions as far as `lines` (of a hunk) need, until
+    /// `deadline`. Whether it got there.
+    fn work(&mut self, lines: &[DiffLine], deadline: Instant) -> bool {
+        let (old, new) = reach(lines);
+        let mut n = 0;
+        self.old.work(old, deadline, &mut n) && self.new.work(new, deadline, &mut n)
+    }
+}
+
+/// How far down each version of the file `lines` reach: the last removed
+/// line (only those are colored from the old version), and the last line
+/// of the new version.
+fn reach(lines: &[DiffLine]) -> (usize, usize) {
+    lines.iter().fold((0, 0), |(old, new), l| match l.kind {
+        LineKind::Removed => (old.max(l.old.unwrap_or(0) as usize), new),
+        LineKind::Added | LineKind::Context => (old, new.max(l.new.unwrap_or(0) as usize)),
+    })
 }
 
 impl<M> DiffLines<'_, M> {
@@ -438,16 +598,29 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
             Event::Window(window::Event::RedrawRequested(now)) => {
                 let (Some(syntax), Some(visible)) = (self.syntax, bounds.intersection(viewport)) else { return };
                 let starts = &state.rows.starts;
-                if starts.len() != self.lines.len() + 1 {
+                if self.lines.is_empty() || starts.len() != self.lines.len() + 1 {
                     return;
                 }
+                let first_row = ((visible.y - bounds.y) / m.row_h).floor().max(0.0) as usize;
                 let last_row = ((visible.y + visible.height - bounds.y) / m.row_h).ceil() as usize;
-                let last = starts.partition_point(|s| *s < last_row).saturating_sub(1);
+                let first = starts.partition_point(|s| *s <= first_row).saturating_sub(1);
+                let last = starts.partition_point(|s| *s < last_row).saturating_sub(1).max(first);
+                let in_view = &self.lines[first..=last.min(self.lines.len() - 1)];
+                if self.file.as_ref().is_some_and(|f| f.borrow().has(in_view)) {
+                    return;
+                }
+                let deadline = *now + HIGHLIGHT_BUDGET;
+                // The lines' own colors first: quick, they stand in for the
+                // whole file's while it is read.
                 if !state.highlights.as_ref().is_some_and(|h| h.is_for(self.lines, syntax)) {
                     state.highlights = Some(Highlights::new(self.lines, syntax));
                 }
                 let Some(h) = state.highlights.as_mut() else { return };
-                if !h.work(self.lines, last, *now + HIGHLIGHT_BUDGET) {
+                let mut done = h.work(self.lines, last, deadline);
+                if let Some(file) = &self.file {
+                    done &= file.borrow_mut().work(in_view, deadline);
+                }
+                if !done {
                     shell.request_redraw();
                 }
             }
@@ -518,7 +691,9 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
         let colors = theme::diff_colors(theme);
         let mut laid_out = state.laid_out.borrow_mut();
         laid_out.clear();
-        // Lines not colored yet show plain until they are.
+        // Colors from the whole file, else the lines' own while it is read,
+        // else none yet.
+        let file = self.file.as_ref().map(|f| f.borrow());
         let highlights = state.highlights.as_ref().filter(|h| self.syntax.is_some_and(|s| h.is_for(self.lines, s)));
         let text_x = bounds.x + self.text_x(&m);
         let cols = ((bounds.x + bounds.width - PADDING - text_x) / m.cell_w).floor().max(8.0) as usize;
@@ -565,7 +740,11 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
             renderer.fill_text(run(gutter, text_x - x, MONO), Point::new(x, y), colors.number, visible);
             let sign_x = text_x - 2.0 * m.cell_w;
             renderer.fill_text(run(sign.to_owned(), m.cell_w, MONO), Point::new(sign_x, y), sign_color, visible);
-            let spans = highlights.and_then(|h| h.done.get(i)).map_or(&[][..], Vec::as_slice);
+            let spans = file
+                .as_ref()
+                .and_then(|f| f.spans(line))
+                .or_else(|| highlights.and_then(|h| h.done.get(i)).map(Vec::as_slice))
+                .unwrap_or_default();
             let shown = styled(&line.text, spans);
             for (row, piece) in shown.chunks(cols).enumerate() {
                 let row_y = y + row as f32 * m.row_h;
@@ -610,6 +789,8 @@ impl<'a, M: Clone + 'a> From<DiffLines<'a, M>> for Element<'a, M> {
 
 #[cfg(test)]
 mod tests {
+    use termroost_core::git::{FileStatus, Hunk};
+
     use super::*;
 
     fn line(text: &str) -> DiffLine {
@@ -715,6 +896,88 @@ mod tests {
         assert_eq!(h.done.len(), 100, "only as far as asked");
         assert!(h.work(&lines, usize::MAX, Instant::now() + Duration::from_secs(60)));
         assert_eq!(h.done.len(), 1000);
+    }
+
+    #[test]
+    fn a_version_is_split_into_lines_without_their_breaks() {
+        let source = Source::new("a\r\nb\n\nc".into());
+        let lines: Vec<_> = (0..=5).map(|n| source.line(n)).collect();
+        assert_eq!(lines, [None, Some("a"), Some("b"), Some(""), Some("c"), None]);
+        assert_eq!(Source::new("x\n".into()).lines.len(), 1, "no line after the last break");
+        assert_eq!(Source::new(String::new()).lines.len(), 0);
+    }
+
+    fn at(kind: LineKind, text: &str, old: Option<u32>, new: Option<u32>) -> DiffLine {
+        DiffLine { kind, text: text.into(), old, new, no_newline: false }
+    }
+
+    /// A Python file's change to the line after a docstring: its hunk
+    /// starts inside the docstring.
+    fn docstring_change() -> (FileDiff, String, String) {
+        let old = "\"\"\"Totals.\"\"\"\n\ndef total(rows):\n    \"\"\"Sums.\n\n    Rows left out.\n    \"\"\"\n    \
+                   kept = rows\n    return sum(kept)\n";
+        let new = old.replace("return sum(kept)", "return round(sum(kept), 2)");
+        let lines = vec![
+            at(LineKind::Context, "    Rows left out.", Some(6), Some(6)),
+            at(LineKind::Context, "    \"\"\"", Some(7), Some(7)),
+            at(LineKind::Context, "    kept = rows", Some(8), Some(8)),
+            at(LineKind::Removed, "    return sum(kept)", Some(9), None),
+            at(LineKind::Added, "    return round(sum(kept), 2)", None, Some(9)),
+        ];
+        let hunk = Hunk { old_start: 6, old_lines: 4, new_start: 6, new_lines: 4, context: String::new(), lines };
+        let file = FileDiff {
+            path: "totals.py".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            binary: false,
+            large: false,
+            mode: None,
+            blobs: Some(("1".repeat(40), "2".repeat(40))),
+            hunks: vec![hunk],
+            lossy: false,
+        };
+        (file, old.to_owned(), new)
+    }
+
+    /// How the character at `col` of `text` looks.
+    fn look(text: &str, spans: &[Span], col: usize) -> Look {
+        styled(text, spans)[col].1
+    }
+
+    #[test]
+    fn a_hunk_inside_a_docstring_reads_on_from_the_file() {
+        let (file, old, new) = docstring_change();
+        let lines = &file.hunks[0].lines;
+        let source = |text: String| Arc::new(Source::new(text));
+        let mut colors = FileColors::new(&file, source(old), source(new), true).expect("the versions fit");
+        assert!(colors.work(lines, Instant::now() + Duration::from_secs(60)));
+        assert!(colors.has(lines));
+        let keyword = look("return x", &highlighted(&[line("return x")], "a.py", None)[0], 0);
+        assert!(keyword.color.is_some());
+        // `return`, after the indent, on the removed and the added line.
+        let returns = |spans: &dyn Fn(usize) -> Vec<Span>| [3, 4].map(|i| look(&lines[i].text, &spans(i), 4));
+        assert_eq!(returns(&|i| colors.spans(&lines[i]).unwrap().to_vec()), [keyword; 2], "code after the docstring");
+        let alone = highlighted(lines, "a.py", None);
+        assert_ne!(returns(&|i| alone[i].clone()), [keyword; 2], "on its own, the docstring's end opens one");
+    }
+
+    #[test]
+    fn versions_that_dont_fit_the_hunks_are_not_used() {
+        let (file, old, new) = docstring_change();
+        let source = |text: &str| Arc::new(Source::new(text.to_owned()));
+        assert!(FileColors::new(&file, source(&old), source(&new), true).is_some());
+        assert!(FileColors::new(&file, source(&new), source(&new), true).is_none(), "the removed line isn't there");
+        let shifted = format!("\n{new}");
+        assert!(FileColors::new(&file, source(&old), source(&shifted), true).is_none(), "lines moved down");
+        let crlf = |text: &str| source(&text.replace('\n', "\r\n"));
+        assert!(FileColors::new(&file, crlf(&old), crlf(&new), true).is_some(), "CRLF on disk, LF in git");
+    }
+
+    #[test]
+    fn how_far_a_hunk_reaches_into_each_version() {
+        let (file, ..) = docstring_change();
+        assert_eq!(reach(&file.hunks[0].lines), (9, 9));
+        assert_eq!(reach(&file.hunks[0].lines[..3]), (0, 8), "context lines are colored from the new version");
     }
 
     #[test]

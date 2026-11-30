@@ -1,13 +1,16 @@
 //! How commits and their changes look: a card with the message and who
 //! made it, then each file in a frame, its hunks under it.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use iced::widget::{Column, Row, button, center, column, container, row, space, text};
 use iced::{Alignment, Element, Length};
 use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature};
 
 use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg};
 use crate::app::{App, Message};
-use crate::diff_lines::{self, DiffLines};
+use crate::diff_lines::{self, DiffLines, FileColors};
 use crate::editor::DocId;
 use crate::files::FilesMsg;
 use crate::icons::{Icon, icon};
@@ -42,7 +45,8 @@ impl App {
             let folded = c.folded(file);
             let mut block = column![file_header(file, folded, toggle, row(open))];
             if !folded {
-                block = block.push(file_body(file, self.prefs.font_size, dark));
+                let colors = self.sources.colors(file, dark);
+                block = block.push(file_body(file, self.prefs.font_size, dark, colors));
             }
             page = page.push(container(block).width(Length::Fill).style(theme::diff_file));
         }
@@ -228,11 +232,18 @@ pub(super) fn file_body_with<'a>(
 }
 
 /// A file's hunks, to look at, its code in colors for a dark interface or
-/// a light one.
-fn file_body<'a>(file: &'a FileDiff, font_size: f32, dark: bool) -> Element<'a, Message> {
+/// a light one (`colors` once the whole file is read).
+fn file_body<'a>(
+    file: &'a FileDiff,
+    font_size: f32,
+    dark: bool,
+    colors: Option<Rc<RefCell<FileColors>>>,
+) -> Element<'a, Message> {
     let digits = file_digits(file);
     let lines = |_, hunk: &'a Hunk| {
-        DiffLines::new(&hunk.lines, digits, font_size).highlight(&file.path, file.old_path.as_deref(), dark)
+        DiffLines::new(&hunk.lines, digits, font_size)
+            .highlight(&file.path, file.old_path.as_deref(), dark)
+            .file_colors(colors.clone())
     };
     file_body_with(file, lines, |_| Row::new())
 }
