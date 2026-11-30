@@ -313,6 +313,30 @@ fn stages_and_unstages_hunks_with_git() {
 }
 
 #[test]
+fn reads_blobs_by_id_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    write(&repo, "a.txt", "one\ntwo\n");
+    write(&repo, "big.txt", &"x".repeat(100));
+    repo.stage_paths(["a.txt", "big.txt"]).unwrap();
+    let id = |spec: &str| run(&repo, &["rev-parse", spec]).trim().to_owned();
+    let (a, big) = (id(":a.txt"), id(":big.txt"));
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let blobs = repo.blobs(&[&a, &big, absent, "HEAD", ""], 50).unwrap();
+    assert_eq!(blobs.get(&a).map(Vec::as_slice), Some(&b"one\ntwo\n"[..]));
+    assert_eq!(blobs.len(), 1, "not one over the limit, one git doesn't have, or what isn't an id");
+    assert!(repo.blobs(&[], 50).unwrap().is_empty());
+
+    // A change not staged: git has its old side (the index), and its new
+    // side only as a hash.
+    write(&repo, "a.txt", "one\nTWO\n");
+    let changes = repo.working_changes().unwrap();
+    let (old, new) = changes.unstaged[0].blobs.clone().unwrap();
+    assert_eq!(old, a);
+    let blobs = repo.blobs(&[&old, &new], 1 << 20).unwrap();
+    assert!(blobs.contains_key(&old) && !blobs.contains_key(&new));
+}
+
+#[test]
 fn stages_and_unstages_chosen_lines_with_git() {
     let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
     write(&repo, "f.txt", &numbered(10));
