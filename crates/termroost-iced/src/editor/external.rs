@@ -61,13 +61,36 @@ fn file_arg(file: &Path, root: &Path) -> String {
     }
 }
 
+impl Launch {
+    /// The editor opens the file at `line` (from 1), when it is Neovim or
+    /// Vim (`+N` before the file); others open it as they do.
+    pub fn at_line(mut self, line: u32) -> Launch {
+        if is_vim(&self.name) {
+            let file = self.command.args.len().saturating_sub(1);
+            self.command.args.insert(file, format!("+{line}"));
+        }
+        self
+    }
+}
+
+/// Whether the editor named `name` is Neovim or Vim.
+fn is_vim(name: &str) -> bool {
+    ["nvim", "vim"].iter().any(|v| name.eq_ignore_ascii_case(v))
+}
+
 /// What to type into the running editor `name` to have it quit as `:qa`
 /// does, from whatever mode it is in (Ctrl+\ Ctrl+N leaves Insert and any
 /// other mode). Neovim and Vim refuse while changes are not saved, and say
 /// so. `None` for other editors.
 pub fn quit_keys(name: &str) -> Option<&'static [u8]> {
-    let vim = ["nvim", "vim"].iter().any(|v| name.eq_ignore_ascii_case(v));
-    vim.then_some(b"\x1c\x0e:qa\r".as_slice())
+    is_vim(name).then_some(b"\x1c\x0e:qa\r".as_slice())
+}
+
+/// What to type into the running editor `name` to go to `line` (from 1),
+/// from whatever mode it is in, with the line in the middle of the screen.
+/// `None` for editors other than Neovim and Vim.
+pub fn line_keys(name: &str, line: u32) -> Option<Vec<u8>> {
+    is_vim(name).then(|| format!("\x1c\x0e{line}Gzz").into_bytes())
 }
 
 /// [`launch`] with the editor and `PATH` of this machine.
@@ -137,6 +160,19 @@ mod tests {
         assert_eq!(quit_keys("nvim"), Some(&b"\x1c\x0e:qa\r"[..]));
         assert!(quit_keys("vim").is_some() && quit_keys("NVIM").is_some());
         assert!(quit_keys("hx").is_none() && quit_keys("nano").is_none());
+    }
+
+    #[test]
+    fn vim_and_neovim_open_and_go_to_a_line() {
+        let root = Path::new("/w");
+        let init = || Some(PathBuf::from("/data/nvim-setup/init.lua"));
+        let l = launch("", &root.join("main.rs"), root, nvim, lookup, init).unwrap().at_line(42);
+        let init_arg = Path::new("/data/nvim-setup/init.lua").display().to_string();
+        assert_eq!(l.command.args, ["-u", init_arg.as_str(), "+42", "main.rs"]);
+        let hx = launch("hx --vsplit", &root.join("a.txt"), root, || None, lookup, no_setup).unwrap();
+        assert_eq!(hx.at_line(7).command.args, ["--vsplit", "a.txt"], "unknown to other editors");
+        assert_eq!(line_keys("nvim", 42).as_deref(), Some(&b"\x1c\x0e42Gzz"[..]));
+        assert!(line_keys("Vim", 1).is_some() && line_keys("hx", 1).is_none());
     }
 
     #[cfg(windows)]

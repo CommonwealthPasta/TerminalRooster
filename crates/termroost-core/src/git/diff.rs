@@ -148,6 +148,62 @@ impl Hunk {
     pub fn header(&self) -> String {
         format!("@@ -{},{} +{},{} @@", self.old_start, self.old_lines, self.new_start, self.new_lines)
     }
+
+    /// Where line `i` of the hunk is in the new version: its own number,
+    /// or for a removed line, the number of the line that now follows where
+    /// it was.
+    pub fn new_line(&self, i: usize) -> Option<u32> {
+        let line = self.lines.get(i)?;
+        if line.new.is_some() {
+            return line.new;
+        }
+        if self.new_lines == 0 {
+            // Nothing is left: `new_start` is the line before the gap.
+            return Some(self.new_start + 1);
+        }
+        let before = self.lines[..i].iter().filter(|l| l.new.is_some()).count();
+        Some(self.new_start + before as u32)
+    }
+}
+
+/// The files of a repository as some version has them, which line numbers
+/// count in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Version {
+    /// As a commit (by id) has them.
+    Commit(String),
+    /// As staged.
+    Index,
+    /// As they are in the working tree.
+    WorkTree,
+}
+
+/// Where line `line` of the old side of a diff is on its new side, by the
+/// diff's hunks (made without lines around the changes). A line that was
+/// changed goes to what took its place, or where it was when removed.
+fn follow(hunks: &[Hunk], line: u32) -> u32 {
+    let mut shift = 0i64;
+    for h in hunks {
+        if h.old_lines == 0 {
+            // Lines added after old line `old_start`.
+            if h.old_start >= line {
+                break;
+            }
+            shift += i64::from(h.new_lines);
+            continue;
+        }
+        if line < h.old_start {
+            break;
+        }
+        if line < h.old_start + h.old_lines {
+            if h.new_lines == 0 {
+                return h.new_start + 1;
+            }
+            return h.new_start + (line - h.old_start).min(h.new_lines - 1);
+        }
+        shift += i64::from(h.new_lines) - i64::from(h.old_lines);
+    }
+    u32::try_from((i64::from(line) + shift).max(1)).unwrap_or(line)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +339,27 @@ impl Repo {
         let mut changes = WorkingChanges { staged, unstaged, untracked, unborn, ..WorkingChanges::default() };
         set_aside(&mut changes, &self.ignored()?);
         Ok(changes)
+    }
+
+    /// Where line `line` (from 1) of file `path` (relative to the top of
+    /// the working tree) in `version` is in the working tree: changes made
+    /// since move it up or down. A line changed since goes to what took its
+    /// place.
+    pub fn line_now(&self, version: &Version, path: &str, line: u32) -> Result<u32, String> {
+        let since = match version {
+            Version::WorkTree => return Ok(line),
+            Version::Index => None,
+            Version::Commit(id) => Some(id.as_str()),
+        };
+        let spec = format!(":(literal){path}");
+        let mut args = vec!["diff"];
+        args.extend(DIFF_ARGS.iter().filter(|a| **a != "-U3"));
+        args.extend(["-U0", "--no-renames", "--end-of-options"]);
+        args.extend(since);
+        args.extend(["--", &spec]);
+        let out = git_bytes(&self.worktree, &args)?;
+        let hunks = parse_diff(&out).into_iter().next().map(|f| f.hunks).unwrap_or_default();
+        Ok(follow(&hunks, line))
     }
 
     /// The contents of these blobs (by whole id, as [`FileDiff::blobs`]

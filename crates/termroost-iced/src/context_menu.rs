@@ -1,12 +1,13 @@
-//! A menu that floats under the widget it belongs to, over whatever is below
-//! it, instead of taking room in the layout and pushing that down.
+//! A menu that floats under the widget it belongs to (or under the pointer,
+//! where the widget was right-clicked), over whatever is below it, instead
+//! of taking room in the layout and pushing that down.
 //!
 //! Pressing a mouse button anywhere else, or turning the wheel, closes it;
 //! the press still does what it does there.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
-use iced::advanced::widget::{self, Tree, Widget};
+use iced::advanced::widget::{self, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Theme, Vector, mouse};
 
@@ -17,7 +18,14 @@ pub struct ContextMenu<'a, Message> {
     content: Element<'a, Message, Theme, iced::Renderer>,
     menu: Option<Element<'a, Message, Theme, iced::Renderer>>,
     indent: f32,
+    at_pointer: bool,
     on_close: Message,
+}
+
+#[derive(Default)]
+struct State {
+    /// Where the content was last right-clicked, from its top left corner.
+    right_click: Option<Vector>,
 }
 
 /// `content`, with `menu` floating under it while there is one. `on_close`
@@ -27,7 +35,7 @@ pub fn context_menu<'a, Message>(
     menu: Option<Element<'a, Message>>,
     on_close: Message,
 ) -> ContextMenu<'a, Message> {
-    ContextMenu { content: content.into(), menu, indent: 0.0, on_close }
+    ContextMenu { content: content.into(), menu, indent: 0.0, at_pointer: false, on_close }
 }
 
 impl<Message> ContextMenu<'_, Message> {
@@ -36,9 +44,24 @@ impl<Message> ContextMenu<'_, Message> {
         self.indent = indent;
         self
     }
+
+    /// The menu opens where the content was last right-clicked, rather
+    /// than under it: for content much bigger than a menu.
+    pub fn at_pointer(mut self) -> Self {
+        self.at_pointer = true;
+        self
+    }
 }
 
 impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         std::iter::once(&self.content).chain(&self.menu).map(Tree::new).collect()
     }
@@ -85,6 +108,13 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, 
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Noted before the content sees it: what was right-clicked may
+        // take the press for itself, to open the menu.
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && let Some(at) = cursor.position_over(layout.bounds())
+        {
+            tree.state.downcast_mut::<State>().right_click = Some(at - layout.bounds().position());
+        }
         let content = layout.children().next().unwrap();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -132,12 +162,16 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, 
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let bounds = layout.bounds();
+        // A point the size of nothing, for the menu to go under.
+        let pointer = tree.state.downcast_ref::<State>().right_click.filter(|_| self.at_pointer);
+        let anchor = pointer.map_or(bounds, |at| Rectangle::new(bounds.position() + at, Size::ZERO));
         let (content_tree, menu_tree) = tree.children.split_first_mut()?;
         match (&mut self.menu, menu_tree.first_mut()) {
             (Some(menu), Some(tree)) => Some(overlay::Element::new(Box::new(MenuOverlay {
                 menu,
                 tree,
-                anchor: layout.bounds() + translation,
+                anchor: anchor + translation,
                 indent: self.indent,
                 on_close: self.on_close.clone(),
             }))),
