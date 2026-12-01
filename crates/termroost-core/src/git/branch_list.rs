@@ -88,6 +88,21 @@ pub struct BranchInfo {
     pub unmerged: usize,
 }
 
+/// How a local branch stands, for deleting it with the worktree that has it
+/// checked out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchStanding {
+    /// The commit it points at (full id). It is deleted only while there.
+    pub commit: String,
+    /// Marked main, or never to delete.
+    pub kept: bool,
+    /// How many of its commits are in no main branch; `None` when there is
+    /// no main branch to measure it against.
+    pub unmerged: Option<usize>,
+    /// The main branches it was measured against.
+    pub mains: Vec<String>,
+}
+
 /// A repository's branches, for the Branches dialog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BranchList {
@@ -115,10 +130,7 @@ impl Repo {
     /// Uncommitted changes are counted in all working trees at once.
     pub fn branch_list(&self, mains: Option<&[String]>) -> Result<BranchList, String> {
         let dir = &self.worktree;
-        let remotes: Vec<String> =
-            git(dir, &["remote"])?.lines().map(str::trim).filter(|r| !r.is_empty()).map(Into::into).collect();
-        let (refs, defaults) =
-            parse_refs(&git(dir, &["for-each-ref", REF_FORMAT, "refs/heads", "refs/remotes"])?, &remotes);
+        let (refs, defaults) = read_refs(dir)?;
         let worktrees = Branches::parse("", &git(dir, &["worktree", "list", "--porcelain"])?).worktrees;
         let mains = match mains {
             Some(m) => m.to_vec(),
@@ -189,6 +201,32 @@ impl Repo {
             (&a.branch.remote, b.time, &a.branch.name).cmp(&(&b.branch.remote, a.time, &b.branch.name))
         });
         Ok(BranchList { branches, mains })
+    }
+
+    /// How the local branch `name` stands against the main branches (the
+    /// marked ones, else the default), measured as [`Repo::branch_list`]
+    /// does. Fails when the marks can't be read: a branch never to delete
+    /// would not be known.
+    pub fn branch_standing(&self, name: &str) -> Result<BranchStanding, String> {
+        let marks = self.branch_marks()?;
+        let dir = &self.worktree;
+        let (refs, defaults) = read_refs(dir)?;
+        let branch = Branch { remote: None, name: name.to_owned() };
+        let Some(tip) = refs.iter().find(|r| r.branch == branch) else {
+            return Err(format!("There is no branch {name}."));
+        };
+        let mains = marks.main.unwrap_or_else(|| default_mains(&defaults, &refs));
+        let kept = mains.iter().chain(&marks.keep).any(|m| m == name);
+        let main_refs = main_refs(&mains, &refs);
+        let unmerged = if main_refs.is_empty() {
+            None
+        } else {
+            let mut args = vec!["rev-list", "--count", tip.commit.as_str(), "--not"];
+            args.extend(main_refs.iter().map(|(_, refname)| refname.as_str()));
+            let count = git(dir, &args)?;
+            Some(count.trim().parse().map_err(|_| format!("git counted the commits of {name} as {count:?}"))?)
+        };
+        Ok(BranchStanding { commit: tip.commit.clone(), kept, unmerged, mains })
     }
 
     fn marks_file(&self) -> PathBuf {
@@ -281,6 +319,17 @@ impl Repo {
 /// The ref format [`parse_refs`] reads.
 const REF_FORMAT: &str =
     "--format=%(refname)%1f%(symref)%1f%(objectname)%1f%(committerdate:unix)%1f%(upstream)%1f%(subject)";
+
+/// The branches, local and the remotes', and each remote's default branch
+/// as `(remote, branch name)`.
+type Refs = (Vec<RefLine>, Vec<(String, String)>);
+
+/// Reads the [`Refs`] of the repository `dir` is in.
+fn read_refs(dir: &Path) -> Result<Refs, String> {
+    let remotes: Vec<String> =
+        git(dir, &["remote"])?.lines().map(str::trim).filter(|r| !r.is_empty()).map(Into::into).collect();
+    Ok(parse_refs(&git(dir, &["for-each-ref", REF_FORMAT, "refs/heads", "refs/remotes"])?, &remotes))
+}
 
 /// Where each ref under `prefix` (such as `refs/heads/`) points, by full name.
 fn tips(dir: &Path, prefix: &str) -> Result<HashMap<String, String>, String> {
@@ -392,7 +441,7 @@ fn main_refs(mains: &[String], refs: &[RefLine]) -> Vec<(String, String)> {
 
 /// Parses `for-each-ref` output in the format [`REF_FORMAT`] asks for: the
 /// branches, and each remote's default branch (its `HEAD`).
-fn parse_refs(out: &str, remotes: &[String]) -> (Vec<RefLine>, Vec<(String, String)>) {
+fn parse_refs(out: &str, remotes: &[String]) -> Refs {
     let mut refs = Vec::new();
     let mut defaults = Vec::new();
     for line in out.lines() {
@@ -648,6 +697,42 @@ mod tests {
             repo.branch_list(None).unwrap().branches.iter().map(|b| b.branch.name.clone()).collect();
         assert_eq!(names.len(), 3, "{names:?}");
         assert!(!names.contains(&"done".to_owned()));
+    }
+
+    /// How a worktree's branch stands, and deleting it once the worktree,
+    /// the one the `Repo` was found in, is gone.
+    #[test]
+    fn deletes_the_branch_of_a_removed_worktree_with_git() {
+        let Some((dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let path = |name: &str| dir.path().join(format!("app-{name}"));
+        for name in ["done", "wip", "old"] {
+            run(&repo, &["worktree", "add", "-q", "-b", name, &path(name).to_string_lossy()]);
+        }
+        let wip = Repo::discover(&path("wip")).unwrap();
+        run(&wip, &["commit", "-q", "--allow-empty", "-m", "wip 1"]);
+        run(&wip, &["commit", "-q", "--allow-empty", "-m", "wip 2"]);
+        repo.set_branch_marks(&BranchMarks { main: None, keep: vec!["old".into()] }).unwrap();
+
+        let done = Repo::discover(&path("done")).unwrap();
+        let standing = done.branch_standing("done").unwrap();
+        assert_eq!((standing.kept, standing.unmerged), (false, Some(0)), "no commits of its own");
+        assert_eq!(standing.mains, ["main"]);
+        assert_eq!(wip.branch_standing("wip").unwrap().unmerged, Some(2));
+        assert!(repo.branch_standing("old").unwrap().kept);
+        assert!(repo.branch_standing("main").unwrap().kept, "the default main branch is kept");
+        assert!(repo.branch_standing("nope").is_err());
+
+        done.remove_worktree(&path("done"), false).unwrap();
+        done.at_main_worktree().delete_branches(&[(local("done"), standing.commit)]).unwrap();
+        assert_eq!(run(&repo, &["branch", "--list", "done"]).trim(), "");
+
+        // No main branch to measure against.
+        repo.set_branch_marks(&BranchMarks { main: Some(Vec::new()), keep: Vec::new() }).unwrap();
+        assert_eq!(wip.branch_standing("wip").unwrap().unmerged, None);
+        // Marks that can't be read.
+        std::fs::write(repo.marks_file(), "{").unwrap();
+        assert!(wip.branch_standing("wip").is_err());
     }
 
     /// A branch merged only into a fork's main branch is not merged.
