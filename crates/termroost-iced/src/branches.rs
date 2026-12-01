@@ -23,6 +23,9 @@ use crate::sidebar::{muted_text, short_dir};
 use crate::theme::{self, TEXT_SM, Tone};
 use crate::ui;
 
+/// The width of the Select all / Select none button.
+const SELECT_ALL_WIDTH: f32 = 92.0;
+
 /// State of the Branches dialog.
 #[derive(Clone, Debug)]
 pub struct BranchesForm {
@@ -73,6 +76,8 @@ pub enum BranchesMsg {
     Pick(Branch, bool),
     /// Pick every branch shown whose commits are all in main branches.
     PickMerged,
+    /// Pick every branch shown that can be picked, or (`false`) none of them.
+    PickAll(bool),
     /// Make branches of this name main ones, or not.
     Main(String, bool),
     /// Never delete branches of this name, or let them be.
@@ -116,6 +121,25 @@ impl BranchesForm {
     fn shown(&self, b: &BranchInfo) -> bool {
         let filter = self.filter.trim().to_lowercase();
         filter.is_empty() || b.branch.to_string().to_lowercase().contains(&filter)
+    }
+
+    /// The branches shown that can be picked now: neither main, kept nor
+    /// checked out, and not being deleted (`deletes`).
+    fn pickable_shown(&self, deletes: &[BranchDelete]) -> Vec<&BranchInfo> {
+        let deleting = |b: &BranchInfo| {
+            deletes
+                .iter()
+                .any(|d| git::same_path(&d.common_dir, &self.repo.common_dir) && d.branches.contains(&b.branch))
+        };
+        self.list()
+            .map(|l| l.branches.iter().filter(|b| self.shown(b) && self.can_pick(b) && !deleting(b)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether every branch shown that can be picked is (and there is one).
+    fn all_picked(&self, deletes: &[BranchDelete]) -> bool {
+        let pickable = self.pickable_shown(deletes);
+        !pickable.is_empty() && pickable.iter().all(|b| self.picked.contains(&b.branch))
     }
 
     /// The picked branches, as the list has them.
@@ -259,21 +283,25 @@ impl App {
             }
             BranchesMsg::PickMerged => {
                 let deletes = self.branch_deletes.clone();
-                if let Some(f) = self.branches_form().filter(|f| f.current())
-                    && let Some(list) = f.list().filter(|l| measured(l))
-                {
-                    let merged: Vec<Branch> = list
-                        .branches
-                        .iter()
-                        .filter(|b| b.unmerged == 0 && f.shown(b) && f.can_pick(b))
-                        .filter(|b| {
-                            !deletes.iter().any(|d| {
-                                git::same_path(&d.common_dir, &f.repo.common_dir) && d.branches.contains(&b.branch)
-                            })
-                        })
+                if let Some(f) = self.branches_form().filter(|f| f.current() && f.list().is_some_and(measured)) {
+                    let merged: Vec<Branch> = f
+                        .pickable_shown(&deletes)
+                        .into_iter()
+                        .filter(|b| b.unmerged == 0)
                         .map(|b| b.branch.clone())
                         .collect();
                     f.picked.extend(merged);
+                }
+            }
+            BranchesMsg::PickAll(on) => {
+                let deletes = self.branch_deletes.clone();
+                if let Some(f) = self.branches_form() {
+                    let shown: Vec<Branch> = f.pickable_shown(&deletes).into_iter().map(|b| b.branch.clone()).collect();
+                    if on {
+                        f.picked.extend(shown);
+                    } else {
+                        f.picked.retain(|b| !shown.contains(b));
+                    }
                 }
             }
             BranchesMsg::Main(name, on) => return self.mark_branch(name, on, true),
@@ -558,11 +586,25 @@ impl App {
                 .push(ui::note_text(Tone::Danger, format!("{e}\nNothing can be marked or deleted until it is fixed.")));
         }
         let merged = f.list().filter(|l| measured(l)).is_some();
+        let all = f.all_picked(&self.branch_deletes);
+        let any = !f.pickable_shown(&self.branch_deletes).is_empty();
         col = col.push(
             row![
                 ui::input("Filter", &f.filter).id(DIALOG_FIRST_INPUT).on_input(|v| msg(BranchesMsg::Filter(v))),
                 ui::small("Select merged", theme::button_secondary)
                     .on_press_maybe((merged && current && f.marks.is_ok()).then_some(msg(BranchesMsg::PickMerged))),
+                // As wide either way, so the filter doesn't jump.
+                button(
+                    text(if all { "Select none" } else { "Select all" })
+                        .size(TEXT_SM)
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([4, 10])
+                .width(SELECT_ALL_WIDTH)
+                .style(theme::button_secondary)
+                .on_press_maybe(any.then_some(msg(BranchesMsg::PickAll(!all)))),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -731,6 +773,37 @@ mod tests {
             mains: f.mains().to_vec(),
         }));
         assert!(f.current() && f.can_confirm());
+    }
+
+    #[test]
+    fn select_all_skips_what_cannot_be_deleted() {
+        let marks = BranchMarks { main: None, keep: vec!["old".into()] };
+        let mut checked_out = info("wip", 1, &[]);
+        checked_out.worktree = Some("/w-wip".into());
+        let mut f = form(
+            marks,
+            vec![info("master", 0, &[]), info("old", 0, &[]), checked_out, info("a", 2, &[]), info("b", 0, &[])],
+            &["master"],
+        );
+        let names = |f: &BranchesForm, deletes: &[BranchDelete]| -> Vec<String> {
+            f.pickable_shown(deletes).iter().map(|b| b.branch.name.clone()).collect()
+        };
+        assert_eq!(names(&f, &[]), ["a", "b"], "not main, kept or checked out; merged or not");
+        let deleting =
+            BranchDelete { common_dir: "/w/.git".into(), branches: vec![Branch { remote: None, name: "b".into() }] };
+        assert_eq!(names(&f, std::slice::from_ref(&deleting)), ["a"]);
+        f.filter = "b".into();
+        assert_eq!(names(&f, &[]), ["b"], "only those shown");
+
+        f.filter.clear();
+        assert!(!f.all_picked(&[]));
+        pick(&mut f, "a");
+        assert!(!f.all_picked(&[]));
+        pick(&mut f, "b");
+        assert!(f.all_picked(&[]));
+        f.picked.clear();
+        pick(&mut f, "a");
+        assert!(f.all_picked(&[deleting]), "one being deleted needn't be picked");
     }
 
     #[test]
