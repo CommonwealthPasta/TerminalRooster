@@ -184,17 +184,22 @@ fn branches_count(n: usize) -> String {
     if n == 1 { "1 branch".to_owned() } else { format!("{n} branches") }
 }
 
+/// "1 commit not in master", "3 commits not in master or testing", or with
+/// more main branches "2 commits in no main branch".
+pub(crate) fn unmerged_label(n: usize, mains: &[String]) -> String {
+    let commits = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
+    match mains {
+        [one] => format!("{commits} not in {one}"),
+        [one, two] => format!("{commits} not in {one} or {two}"),
+        _ => format!("{commits} in no main branch"),
+    }
+}
+
 /// Where a branch's commits stand: the main branches that have them all,
 /// or how many are in none.
 fn merge_badges<'a>(b: &BranchInfo, mains: &[String]) -> Vec<Element<'a, Message>> {
     if b.unmerged > 0 {
-        let commits = if b.unmerged == 1 { "1 commit".to_owned() } else { format!("{} commits", b.unmerged) };
-        let label = match mains {
-            [one] => format!("{commits} not in {one}"),
-            [one, two] => format!("{commits} not in {one} or {two}"),
-            _ => format!("{commits} in no main branch"),
-        };
-        return vec![ui::badge(label, Tone::Warning)];
+        return vec![ui::badge(unmerged_label(b.unmerged, mains), Tone::Warning)];
     }
     if b.merged_into.is_empty() {
         // Its commits are spread over several main branches.

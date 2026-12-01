@@ -3,6 +3,10 @@
 //! there have exited (Windows cannot delete a folder a process works in).
 //! That goes on in the background: the dialog goes back to the list, which
 //! marks the worktree until git is done.
+//!
+//! The branch it has checked out goes with it, unless it is marked main or
+//! Keep. When it has commits in no main branch (or there is no main branch
+//! to tell), it only goes when asked to.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,9 +15,10 @@ use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length, Task};
 use termroost_core::TabId;
 use termroost_core::detect::{self, FolderProcess};
-use termroost_core::git::{self, Head, Repo};
+use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
+use crate::branches::unmerged_label;
 use crate::dialogs::DialogParts;
 use crate::sidebar::{branch_label, display_dir, muted_text};
 use crate::theme::{self, Tone};
@@ -47,6 +52,11 @@ pub struct RemoveForm {
     pub changes: Option<Result<usize, String>>,
     /// Delete uncommitted changes too.
     pub discard: bool,
+    /// How the branch it has checked out stands, looked up in the
+    /// background; `None` until then, or when it has no branch.
+    pub branch: Option<Result<BranchStanding, String>>,
+    /// Delete that branch too, once the worktree is gone.
+    pub delete_branch: bool,
     /// An earlier attempt removed the worktree from git but left part of
     /// its folder.
     pub leftover: bool,
@@ -77,19 +87,49 @@ pub enum RemoveMsg {
     Ask(PathBuf),
     Changes(PathBuf, Result<usize, String>),
     Others(PathBuf, Vec<FolderProcess>),
+    Branch(PathBuf, Result<BranchStanding, String>),
     Discard(bool),
     EndOthers(bool),
+    DeleteBranch(bool),
     Confirm,
     Removed {
         path: PathBuf,
         result: Result<(), String>,
         /// Part of the folder is left, and git no longer knows the worktree.
         leftover: bool,
+        /// The branch that was to go too, and how deleting it went.
+        branch: Option<(String, Result<(), String>)>,
     },
 }
 
 impl RemoveForm {
+    /// The name of the branch the worktree has checked out, when what is
+    /// left of it is still a worktree.
+    fn branch_name(&self) -> Option<&str> {
+        match &self.head {
+            Some(Head::Branch(name)) if !self.leftover => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Takes in how the branch stands. A merged one goes by default; one
+    /// that may hold work found nowhere else only when asked to.
+    fn took_branch(&mut self, standing: Result<BranchStanding, String>) {
+        self.delete_branch = standing.as_ref().is_ok_and(|s| !s.kept && s.unmerged == Some(0));
+        self.branch = Some(standing);
+    }
+
+    /// The branch to delete with the worktree, at the commit it was looked up at.
+    fn branch_to_delete(&self) -> Option<(Branch, String)> {
+        let name = self.branch_name()?;
+        let standing = self.branch.as_ref()?.as_ref().ok()?;
+        (self.delete_branch && !standing.kept)
+            .then(|| (Branch { remote: None, name: name.to_owned() }, standing.commit.clone()))
+    }
+
     fn can_remove(&self) -> bool {
+        // Whether the branch goes too is known before anything goes.
+        let branch = self.branch_name().is_none() || self.branch.is_some();
         let changes = self.leftover
             || match &self.changes {
                 None => false,
@@ -99,7 +139,7 @@ impl RemoveForm {
             };
         // Deleting around a program would leave part of the folder.
         let others = self.others.as_ref().is_some_and(|o| o.is_empty() || self.end_others);
-        changes && others
+        branch && changes && others
     }
 }
 
@@ -121,6 +161,14 @@ impl App {
                     f.others = Some(found);
                 }
             }
+            RemoveMsg::Branch(path, standing) => {
+                if let Err(e) = &standing {
+                    tracing::warn!(path = %path.display(), error = %e, "looking up a worktree's branch failed");
+                }
+                if let Some(f) = self.remove_form().filter(|f| f.path == path) {
+                    f.took_branch(standing);
+                }
+            }
             RemoveMsg::Discard(on) => {
                 if let Some(f) = self.remove_form() {
                     f.discard = on;
@@ -131,8 +179,15 @@ impl App {
                     f.end_others = on;
                 }
             }
+            RemoveMsg::DeleteBranch(on) => {
+                if let Some(f) = self.remove_form() {
+                    f.delete_branch = on;
+                }
+            }
             RemoveMsg::Confirm => return self.confirm_remove(),
-            RemoveMsg::Removed { path, result, leftover } => return self.removed(path, result, leftover),
+            RemoveMsg::Removed { path, result, leftover, branch } => {
+                return self.removed(path, result, leftover, branch);
+            }
         }
         Task::none()
     }
@@ -192,11 +247,14 @@ impl App {
             end_others: false,
             changes: None,
             discard: false,
+            branch: None,
+            delete_branch: false,
             leftover,
             error: earlier.and_then(|r| r.failed),
         })));
         let others = self.look_for_others(path.clone());
-        // What is left of a worktree git forgot has no changes to count.
+        // What is left of a worktree git forgot has no changes to count, and
+        // no branch checked out.
         if leftover {
             return others;
         }
@@ -205,10 +263,23 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send_blocking(Repo::changes(&dir));
         });
+        let at = path.clone();
         let changes = Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |c| {
-            msg(RemoveMsg::Changes(path.clone(), c))
+            msg(RemoveMsg::Changes(at.clone(), c))
         });
-        Task::batch([changes, others])
+        let branch = match self.remove_form().and_then(|f| Some((f.branch_name()?.to_owned(), f.back.repo.clone()))) {
+            Some((name, repo)) => {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(repo.branch_standing(&name));
+                });
+                Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |s| {
+                    msg(RemoveMsg::Branch(path.clone(), s))
+                })
+            }
+            None => Task::none(),
+        };
+        Task::batch([changes, others, branch])
     }
 
     /// Looks for programs working in the folder other than the terminals'.
@@ -242,6 +313,7 @@ impl App {
             return Task::none();
         }
         let Some(Dialog::RemoveWorktree(f)) = self.dialog.take() else { return Task::none() };
+        let branch = f.branch_to_delete();
         let RemoveForm { back, path, head, others, end_others, discard: force, leftover: was_leftover, .. } = *f;
         let others = if end_others { others.unwrap_or_default() } else { Vec::new() };
         let repo = back.repo.clone();
@@ -281,20 +353,35 @@ impl App {
             let result =
                 if was_leftover { repo.remove_leftover(&target) } else { repo.remove_worktree(&target, force) };
             let leftover = result.is_err() && target.exists() && repo.has_worktree(&target) == Ok(false);
-            let _ = tx.send_blocking((result, leftover));
+            // Once git no longer has it checked out. The worktree `repo` was
+            // found in may be the one just removed.
+            let branch = branch.filter(|_| result.is_ok() || leftover).map(|(branch, commit)| {
+                let deleted = repo.at_main_worktree().delete_branches(&[(branch.clone(), commit)]);
+                (branch.name, deleted)
+            });
+            let _ = tx.send_blocking((result, leftover, branch));
         });
         let removed = Task::perform(
-            async move { rx.recv().await.unwrap_or_else(|e| (Err(e.to_string()), false)) },
-            move |(result, leftover)| msg(RemoveMsg::Removed { path: path.clone(), result, leftover }),
+            async move { rx.recv().await.unwrap_or_else(|e| (Err(e.to_string()), false, None)) },
+            move |(result, leftover, branch)| msg(RemoveMsg::Removed { path: path.clone(), result, leftover, branch }),
         );
         Task::batch([removed, self.after_select()])
     }
 
     /// git is done with the worktree at `path`: it is gone, or the Worktrees
     /// dialog says why not on its row (a banner does when the dialog is closed).
-    fn removed(&mut self, path: PathBuf, result: Result<(), String>, leftover: bool) -> Task<Message> {
+    /// Its branch was deleted too, or the dialog (or a banner) says why not.
+    fn removed(
+        &mut self,
+        path: PathBuf,
+        result: Result<(), String>,
+        leftover: bool,
+        branch: Option<(String, Result<(), String>)>,
+    ) -> Task<Message> {
         let Some(i) = self.removals.iter().position(|r| r.path == path) else { return Task::none() };
         let common_dir = self.removals[i].common_dir.clone();
+        // The banner put up about the worktree.
+        let mut banner_up = None;
         match result {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "worktree removed");
@@ -313,12 +400,31 @@ impl App {
                 });
                 if banner.is_some() {
                     self.error.clone_from(&banner);
+                    banner_up.clone_from(&banner);
                 }
                 let r = &mut self.removals[i];
                 r.failed = Some(e);
                 r.leftover = leftover;
                 r.banner = banner;
             }
+        }
+        match branch {
+            Some((name, Ok(()))) => tracing::info!(branch = %name, "deleted the branch of a removed worktree"),
+            Some((name, Err(e))) => {
+                tracing::warn!(branch = %name, error = %e, "deleting the branch of a removed worktree failed");
+                let line = format!("Did not delete the branch {name}: {e}");
+                match self.worktrees_of(&common_dir) {
+                    Some(f) => f.error = Some(line),
+                    // Under the one about the worktree, if it put one up.
+                    None => {
+                        self.error = Some(match banner_up {
+                            Some(b) => format!("{b}\n{line}"),
+                            None => line,
+                        });
+                    }
+                }
+            }
+            None => {}
         }
         Task::batch([self.reload_worktrees(&common_dir), self.read_git()])
     }
@@ -355,8 +461,8 @@ impl App {
                 .style(theme::list_box),
         );
         col = col.push(
-            text(match &f.head {
-                Some(Head::Branch(b)) => {
+            text(match (f.branch_name(), &f.branch) {
+                (Some(b), Some(Ok(s))) if s.kept => {
                     format!("This deletes the folder and everything in it. The branch {b} is kept.")
                 }
                 _ => "This deletes the folder and everything in it.".to_owned(),
@@ -432,6 +538,11 @@ impl App {
         if !f.leftover {
             col = col.push(changes);
         }
+        if let Some(b) = f.branch_name()
+            && let Some(branch) = view_branch(f, b)
+        {
+            col = col.push(branch);
+        }
         if let Some(e) = &f.error {
             col = col.push(ui::note_text(
                 Tone::Danger,
@@ -448,6 +559,31 @@ impl App {
             .button(ui::secondary("Back").on_press(Message::DialogCancel))
             .button(ui::danger(label).on_press_maybe(f.can_remove().then(|| msg(RemoveMsg::Confirm))))
     }
+}
+
+/// Whether the worktree's branch `b` goes too: ticked for a merged one, a
+/// warning to tick through for one that may hold work found nowhere else.
+/// Nothing for one that is kept, which the dialog says.
+fn view_branch<'a>(f: &RemoveForm, b: &str) -> Option<Element<'a, Message>> {
+    let toggle =
+        |label: String| ui::check(f.delete_branch).label(label).on_toggle(|on| msg(RemoveMsg::DeleteBranch(on)));
+    let standing = match &f.branch {
+        None => return Some(muted_text(format!("Checking the branch {b}…")).size(12).into()),
+        Some(Err(e)) => {
+            return Some(ui::note_text(Tone::Danger, format!("Could not check the branch {b}, so it is kept: {e}")));
+        }
+        Some(Ok(s)) if s.kept => return None,
+        Some(Ok(s)) => s,
+    };
+    let warning = match standing.unmerged {
+        Some(0) => return Some(toggle(format!("Delete the branch {b} too")).into()),
+        Some(n) => format!("{b} has {}.", unmerged_label(n, &standing.mains)),
+        None => format!("There is no main branch to tell whether {b} is merged."),
+    };
+    Some(ui::note(
+        Tone::Warning,
+        column![text(warning).size(13), toggle("Delete the branch too".to_owned())].spacing(8),
+    ))
 }
 
 /// Program names with how many of each run, most first:
@@ -475,5 +611,81 @@ mod tests {
         let names = ["cmd.exe", "conhost.exe", "more.com", "conhost.exe", "cmd.exe", "conhost.exe"];
         assert_eq!(program_list(names.into_iter()), "conhost.exe ×3, cmd.exe ×2, more.com");
         assert_eq!(program_list(["node.exe"].into_iter()), "node.exe");
+    }
+
+    fn form(head: Option<Head>) -> RemoveForm {
+        let repo = Repo { worktree: "/app".into(), git_dir: "/app/.git".into(), common_dir: "/app/.git".into() };
+        let back = WorktreeForm {
+            tab: TabId(1),
+            project: termroost_core::ProjectId(1),
+            from: "/app".into(),
+            repo,
+            head: None,
+            branch: String::new(),
+            base: None,
+            path: String::new(),
+            path_edited: false,
+            move_session: false,
+            branches: None,
+            creating: false,
+            error: None,
+        };
+        RemoveForm {
+            back: Box::new(back),
+            path: "/app-feature".into(),
+            head,
+            sessions: Vec::new(),
+            running: Vec::new(),
+            blocking: Vec::new(),
+            others: Some(Vec::new()),
+            end_others: false,
+            changes: Some(Ok(0)),
+            discard: false,
+            branch: None,
+            delete_branch: false,
+            leftover: false,
+            error: None,
+        }
+    }
+
+    fn standing(kept: bool, unmerged: Option<usize>) -> Result<BranchStanding, String> {
+        Ok(BranchStanding { commit: "abc".into(), kept, unmerged, mains: vec!["master".into()] })
+    }
+
+    #[test]
+    fn a_merged_branch_goes_with_its_worktree() {
+        let mut f = form(Some(Head::Branch("feature".into())));
+        assert!(!f.can_remove(), "not until it is known whether the branch goes");
+        f.took_branch(standing(false, Some(0)));
+        assert!(f.can_remove());
+        let feature = Branch { remote: None, name: "feature".into() };
+        assert_eq!(f.branch_to_delete(), Some((feature, "abc".to_owned())));
+        f.delete_branch = false;
+        assert_eq!(f.branch_to_delete(), None, "unticked");
+    }
+
+    #[test]
+    fn other_branches_stay_unless_asked() {
+        let mut f = form(Some(Head::Branch("feature".into())));
+        f.took_branch(standing(false, Some(2)));
+        assert_eq!(f.branch_to_delete(), None, "commits in no main branch");
+        f.delete_branch = true;
+        assert!(f.branch_to_delete().is_some());
+
+        f.took_branch(standing(false, None));
+        assert_eq!(f.branch_to_delete(), None, "no main branch to tell");
+
+        f.took_branch(standing(true, Some(0)));
+        f.delete_branch = true;
+        assert_eq!(f.branch_to_delete(), None, "marked main or Keep");
+
+        f.took_branch(Err("broken marks".into()));
+        assert!(f.can_remove() && f.branch_to_delete().is_none());
+
+        // Detached, or what is left of a worktree git forgot: no branch to wait for.
+        assert!(form(Some(Head::Detached("abc1234".into()))).can_remove());
+        let mut left = form(Some(Head::Branch("feature".into())));
+        left.leftover = true;
+        assert!(left.can_remove() && left.branch_name().is_none());
     }
 }
