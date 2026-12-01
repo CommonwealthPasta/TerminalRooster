@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use iced::widget::{column, container, operation, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 use termroost_core::git::{self, Branches, Head, Plan, Repo, Worktree};
-use termroost_core::{Command, Outcome, TabId};
+use termroost_core::{Command, Outcome, ProjectId, TabId};
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, expand_home};
 use crate::dialogs::DialogParts;
@@ -23,13 +23,15 @@ use crate::worktree_remove::{Removal, RemoveMsg};
 #[derive(Clone, Debug)]
 pub struct WorktreeForm {
     pub tab: TabId,
+    /// The session's project, which remembers where new branches start.
+    pub project: ProjectId,
     /// The session's directory when the dialog opened.
     pub from: PathBuf,
     pub repo: Repo,
     pub head: Option<Head>,
     pub branch: String,
     /// The branch a new branch starts from; `None`: the session's current
-    /// commit.
+    /// commit. Starts as the project's last one.
     pub base: Option<String>,
     pub path: String,
     /// The location was typed in, so it no longer follows the branch name.
@@ -61,6 +63,8 @@ pub enum WorktreeMsg {
         tab: TabId,
         branch: String,
         path: PathBuf,
+        plan: Plan,
+        base: Option<String>,
         result: Result<(), String>,
     },
 }
@@ -103,6 +107,16 @@ impl WorktreeForm {
             Some(Head::Branch(b)) => Some(b.clone()),
             _ => None,
         })
+    }
+
+    /// Forgets a remembered base branch the repository no longer has.
+    fn drop_missing_base(&mut self) {
+        if let (Some(base), Some(Ok(b))) = (&self.base, &self.branches)
+            && !b.local.contains(base)
+            && !b.remote.contains(base)
+        {
+            self.base = None;
+        }
     }
 
     fn can_submit(&self) -> bool {
@@ -182,6 +196,7 @@ impl App {
                 let listed: Option<Vec<PathBuf>> =
                     result.as_ref().ok().map(|b| b.worktrees.iter().map(|w| w.path.clone()).collect());
                 f.branches = Some(result);
+                f.drop_missing_base();
                 if let Some(listed) = listed {
                     self.settle_removals(&common_dir, &listed);
                 }
@@ -235,14 +250,18 @@ impl App {
                 }
             }
             WorktreeMsg::Submit => return self.submit_worktree(),
-            WorktreeMsg::Created { tab, branch, path, result } => {
+            WorktreeMsg::Created { tab, branch, path, plan, base, result } => {
                 let Some(f) = self.worktree_form().filter(|f| f.tab == tab) else { return Task::none() };
                 f.creating = false;
                 match result {
                     Ok(()) => {
                         let dir = f.repo.same_place_in(&f.from, &path);
+                        let (project, move_session) = (f.project, f.move_session);
                         tracing::info!(%tab, path = %path.display(), "worktree created");
-                        return if f.move_session {
+                        if plan == Plan::NewBranch {
+                            self.remember_base(project, base);
+                        }
+                        return if move_session {
                             self.move_session(tab, dir)
                         } else {
                             self.open_session(Some(branch), dir)
@@ -301,15 +320,16 @@ impl App {
             self.error = Some(format!("{} is not in a git repository.", display_dir(&from)));
             return Task::none();
         };
-        let tab = tab.id;
+        let (tab, project) = (tab.id, tab.project);
         let loaded = load_worktrees(tab, status.repo.clone());
         self.dialog = Some(Dialog::Worktree(Box::new(WorktreeForm {
             tab,
+            project,
             from,
             repo: status.repo,
             head: status.head,
             branch: String::new(),
-            base: None,
+            base: self.prefs.worktree_base.get(&project).cloned(),
             path: String::new(),
             path_edited: false,
             move_session: false,
@@ -334,13 +354,27 @@ impl App {
         f.error = None;
         let repo = f.repo.clone();
         let (tx, rx) = async_channel::bounded(1);
-        let (target, name) = (path.clone(), branch.clone());
+        let (target, name, how, from) = (path.clone(), branch.clone(), plan.clone(), base.clone());
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(repo.add_worktree(&target, &name, &plan, base.as_deref()));
+            let _ = tx.send_blocking(repo.add_worktree(&target, &name, &how, from.as_deref()));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |result| {
-            msg(WorktreeMsg::Created { tab, branch: branch.clone(), path: path.clone(), result })
+            let (branch, path, plan, base) = (branch.clone(), path.clone(), plan.clone(), base.clone());
+            msg(WorktreeMsg::Created { tab, branch, path, plan, base, result })
         })
+    }
+
+    /// Makes `base` where the project's next new branch starts (`None`: the
+    /// session's current commit).
+    fn remember_base(&mut self, project: ProjectId, base: Option<String>) {
+        let bases = &mut self.prefs.worktree_base;
+        let changed = match base {
+            Some(b) => bases.insert(project, b.clone()).as_ref() != Some(&b),
+            None => bases.remove(&project).is_some(),
+        };
+        if changed {
+            self.mark_prefs();
+        }
     }
 
     /// Opens a new session of this project in `dir`, closing the dialog.
