@@ -227,8 +227,9 @@ impl App {
             Dialog::ConfirmQuit { running, unsaved, dont_ask } => {
                 let mut col = column![].spacing(14);
                 let removing = self.removing_worktrees();
-                if running.is_empty() && unsaved.is_empty() && removing.is_empty() {
-                    // It was asked only for worktrees, and git is done with them.
+                let deleting = self.deleting_branches();
+                if running.is_empty() && unsaved.is_empty() && removing.is_empty() && deleting.is_empty() {
+                    // It was asked only for worktrees or branches, and git is done with them.
                     col = col.push(para("Nothing is being removed any more."));
                 }
                 if !unsaved.is_empty() {
@@ -254,6 +255,17 @@ impl App {
                                 "{n} worktrees are still being removed. Quitting now can leave them, or parts of \
                                  their folders."
                             )
+                        }))
+                        .push(container(ui::scroll(list)).max_height(120));
+                }
+                if !deleting.is_empty() {
+                    let n = deleting.len();
+                    let list = bullets(deleting.into_iter().map(|b| para(b).into()));
+                    col = col
+                        .push(para(if n == 1 {
+                            "A branch is still being deleted. Quitting now can leave it.".to_owned()
+                        } else {
+                            format!("{n} branches are still being deleted. Quitting now can leave some of them.")
                         }))
                         .push(container(ui::scroll(list)).max_height(120));
                 }
@@ -337,6 +349,7 @@ impl App {
             Dialog::Worktree(form) => self.view_worktree(form),
             Dialog::RemoveWorktree(form) => self.view_remove(form),
             Dialog::Remotes(form) => self.view_remotes(form),
+            Dialog::Branches(form) => self.view_branches(form),
             Dialog::CodexHook => DialogParts::new(
                 "Track Codex sessions?",
                 column![
@@ -432,8 +445,13 @@ impl App {
                 DialogParts::new("Terminal settings", body).confirm("Save", false)
             }
         };
-        // The worktree and remote lists need room for a path or URL and its buttons.
-        let width = if matches!(dialog, Dialog::Worktree(_) | Dialog::Remotes(_)) { 620.0 } else { 500.0 };
+        // The worktree, remote and branch lists need room for a path, URL or
+        // branch and its buttons.
+        let width = match dialog {
+            Dialog::Worktree(_) | Dialog::Remotes(_) => 620.0,
+            Dialog::Branches(_) => 680.0,
+            _ => 500.0,
+        };
         modal(parts, width, true)
     }
 }

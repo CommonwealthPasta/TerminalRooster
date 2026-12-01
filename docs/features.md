@@ -74,6 +74,14 @@ The deleting goes on in the background: the dialog goes back to the list, where 
 
 Its **New worktree** part runs `git worktree add` beside the repository, so on the same drive (`app` → `app-feature-x`), and opens the worktree in a new session named after the branch, or moves this session there when **Move … into it** is checked. When a session moves, idle terminals restart in the worktree with their scrollback kept. Terminals running a program or an agent are left alone.
 
+### Branches
+
+**Branches** (in the bar over a session's terminals) lists the repository's branches, its own and each remote's (as of the last fetch), with each one's newest commit. A branch checked out in a worktree says where, and how many changes are uncommitted there.
+
+Branches marked **Main**, such as `master` and `testing`, are what the others are measured against: each branch shows which main branches have all of its commits (**in master**), or how many commits are in none of them (**3 commits not in master or testing**). A main branch counts as it is here and on the remote it tracks, not on every remote, since a fork's `master` may hold work that never went into yours. Until you mark one, the remote's default branch is the main branch. **Keep** marks a branch never to delete; main branches are kept too. Marks go by name, so `master` covers `origin/master` as well, and are shared by all worktrees of the repository (they are kept in a file in its `.git` folder).
+
+Tick branches, local or remote, then **Delete**; **Select merged** ticks every branch shown whose commits are all in main branches. Main, kept and checked-out branches can't be ticked. Deleting asks first, and branches with commits in no main branch (or any branch, when there is no main branch to tell) are only deleted once you tick **Delete anyway**. Remote branches are deleted on their remote, unless someone pushed to one since your last fetch: that one is kept. A remote branch the remote no longer has, or of a remote that is gone, is only removed here. The deleting goes on in the background, like removing a worktree: the rows say **Deleting…**, and quitting meanwhile asks first.
+
 ### Log
 
 For a session in a repository, the right panel has a **Git** tab between **Tasks** and **Files**. It lists the latest 200 commits of the session's branch, or of every branch with **All branches**: subject, id, author, age, and the branches and tags on each. New commits show up on their own within about two seconds. Between commits it only reads the files under `.git` that say where branches and tags point; it runs git only when one of them moved.
