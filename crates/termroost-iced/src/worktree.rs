@@ -515,23 +515,23 @@ impl App {
         ]
         .spacing(16);
 
-        if plan == Some(Plan::NewBranch)
-            && let Some(Ok(b)) = &f.branches
-        {
-            // Local branches, then the remotes'.
-            let names: Vec<String> = b.local.iter().chain(&b.remote).cloned().collect();
-            let detached = f.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "HEAD".into());
-            col = col.push(field(
-                "Start from",
-                pick_list(names, f.base_picked(), |v| msg(WorktreeMsg::Base(v)))
-                    .placeholder(detached)
-                    .text_size(TEXT)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(theme::dropdown)
-                    .menu_style(theme::dropdown_menu),
-            ));
-        }
+        // Always there, so the start can be picked before the name is typed;
+        // only a new branch uses it. Local branches, then the remotes'.
+        let names: Vec<String> = match &f.branches {
+            Some(Ok(b)) => b.local.iter().chain(&b.remote).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let detached = f.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "HEAD".into());
+        col = col.push(field(
+            "Start from",
+            pick_list(names, f.base_picked(), |v| msg(WorktreeMsg::Base(v)))
+                .placeholder(detached)
+                .text_size(TEXT)
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::dropdown)
+                .menu_style(theme::dropdown_menu),
+        ));
         if !matches!(plan, Some(Plan::CheckedOut(_))) {
             let beside = f.repo.worktree.parent().map(display_dir).unwrap_or_default();
             col = col.push(
