@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use iced::widget::{column, container, operation, row, space, text};
+use iced::widget::{column, container, operation, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 use termroost_core::git::{self, Branches, Head, Plan, Repo, Worktree};
 use termroost_core::{Command, Outcome, TabId};
@@ -15,7 +15,7 @@ use termroost_core::{Command, Outcome, TabId};
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, expand_home};
 use crate::dialogs::DialogParts;
 use crate::sidebar::{branch_label, display_dir, muted_text, short_dir};
-use crate::theme::{self, SEMIBOLD, Tone};
+use crate::theme::{self, SEMIBOLD, TEXT, Tone};
 use crate::ui::{self, field};
 use crate::worktree_remove::{Removal, RemoveMsg};
 
@@ -28,8 +28,9 @@ pub struct WorktreeForm {
     pub repo: Repo,
     pub head: Option<Head>,
     pub branch: String,
-    /// Where a new branch starts; empty: the session's current commit.
-    pub base: String,
+    /// The branch a new branch starts from; `None`: the session's current
+    /// commit.
+    pub base: Option<String>,
     pub path: String,
     /// The location was typed in, so it no longer follows the branch name.
     pub path_edited: bool,
@@ -87,12 +88,21 @@ impl WorktreeForm {
 
     /// The commit a new branch starts from, as shown to the user.
     fn base_label(&self) -> String {
-        match (self.base.trim(), &self.head) {
-            ("", Some(Head::Branch(b))) => b.clone(),
-            ("", Some(Head::Detached(c))) => c.clone(),
-            ("", None) => "HEAD".into(),
-            (base, _) => base.to_owned(),
+        match (&self.base, &self.head) {
+            (Some(base), _) => base.clone(),
+            (None, Some(Head::Branch(b))) => b.clone(),
+            (None, Some(Head::Detached(c))) => c.clone(),
+            (None, None) => "HEAD".into(),
         }
+    }
+
+    /// The branch shown picked in the Start from menu: the session's own
+    /// until another is picked. `None` when the session is on no branch.
+    fn base_picked(&self) -> Option<String> {
+        self.base.clone().or_else(|| match &self.head {
+            Some(Head::Branch(b)) => Some(b.clone()),
+            _ => None,
+        })
     }
 
     fn can_submit(&self) -> bool {
@@ -214,7 +224,7 @@ impl App {
             }
             WorktreeMsg::Base(v) => {
                 if let Some(f) = self.worktree_form() {
-                    f.base = v;
+                    f.base = Some(v);
                 }
             }
             WorktreeMsg::Path(v) => {
@@ -299,7 +309,7 @@ impl App {
             repo: status.repo,
             head: status.head,
             branch: String::new(),
-            base: String::new(),
+            base: None,
             path: String::new(),
             path_edited: false,
             move_session: false,
@@ -319,7 +329,7 @@ impl App {
         let branch = f.branch.trim().to_owned();
         let plan = f.plan().expect("checked by can_submit");
         let path = f.target().expect("checked by can_submit");
-        let base = (plan == Plan::NewBranch).then(|| f.base.trim().to_owned()).filter(|b| !b.is_empty());
+        let base = if plan == Plan::NewBranch { f.base.clone() } else { None };
         f.creating = true;
         f.error = None;
         let repo = f.repo.clone();
@@ -471,12 +481,21 @@ impl App {
         ]
         .spacing(16);
 
-        if plan == Some(Plan::NewBranch) {
+        if plan == Some(Plan::NewBranch)
+            && let Some(Ok(b)) = &f.branches
+        {
+            // Local branches, then the remotes'.
+            let names: Vec<String> = b.local.iter().chain(&b.remote).cloned().collect();
+            let detached = f.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "HEAD".into());
             col = col.push(field(
                 "Start from",
-                ui::input(&f.base_label(), &f.base)
-                    .on_input(|v| msg(WorktreeMsg::Base(v)))
-                    .on_submit(msg(WorktreeMsg::Submit)),
+                pick_list(names, f.base_picked(), |v| msg(WorktreeMsg::Base(v)))
+                    .placeholder(detached)
+                    .text_size(TEXT)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::dropdown)
+                    .menu_style(theme::dropdown_menu),
             ));
         }
         if !matches!(plan, Some(Plan::CheckedOut(_))) {
