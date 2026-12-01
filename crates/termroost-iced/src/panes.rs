@@ -6,6 +6,7 @@ use termroost_core::{AgentKind, Axis, PaneId, Tab};
 
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, Message};
+use crate::branches::BranchesMsg;
 use crate::icons::Icon;
 use crate::keymap::Action;
 use crate::leave_room::leave_room;
@@ -94,6 +95,11 @@ impl App {
         header = header.push(place);
         header = header.push(space::horizontal());
         if git.is_some() {
+            header = header.push(tip(
+                ui::small("Branches", theme::button_tonal).on_press(Message::Branches(BranchesMsg::Open)),
+                "See which branches are merged, and delete them",
+                tooltip::Position::Bottom,
+            ));
             header = header.push(tip(
                 ui::small("Worktrees", theme::button_tonal).on_press(Message::Worktree(WorktreeMsg::Open)),
                 "Switch this session to another git worktree, or make a new one",

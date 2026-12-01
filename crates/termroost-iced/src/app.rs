@@ -16,6 +16,7 @@ use termroost_core::{
 };
 
 use crate::askpass::{Asks, Prompts};
+use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
@@ -213,6 +214,9 @@ pub enum Dialog {
     RemoveWorktree(Box<RemoveForm>),
     /// Add remotes to the Git tab's repository, or change their URLs.
     Remotes(Box<RemotesForm>),
+    /// The session's branches: how far they are merged, marking them, and
+    /// deleting them.
+    Branches(Box<BranchesForm>),
     /// Quitting while terminals still run programs, files have unsaved
     /// changes, or git is still removing a worktree (`App::removals`, shown
     /// as they are now).
@@ -487,6 +491,7 @@ pub enum Message {
     PullRebase(bool),
     DismissSync,
     Remotes(RemotesMsg),
+    Branches(BranchesMsg),
     /// Commits shown in place of the terminals.
     GitView(GitViewMsg),
 
@@ -543,6 +548,11 @@ pub struct App {
     pub(crate) gone: HashSet<PathBuf>,
     /// Worktrees git is removing in the background, and ones it failed to.
     pub(crate) removals: Vec<Removal>,
+    /// Branches git is deleting in the background.
+    pub(crate) branch_deletes: Vec<BranchDelete>,
+    /// How many times the Branches dialog's list was read, ever: each read
+    /// is numbered, so only the one the dialog waits for is taken in.
+    pub(crate) branch_reads: u64,
     /// The log in the side panel's Git tab.
     pub(crate) git_log: Option<GitLog>,
     /// Whole versions of the files whose changes are open, for coloring.
@@ -666,6 +676,8 @@ impl App {
             git_polling: false,
             gone: HashSet::new(),
             removals: Vec::new(),
+            branch_deletes: Vec::new(),
+            branch_reads: 0,
             git_log: None,
             sources: Default::default(),
             git_sync: None,
@@ -1116,10 +1128,10 @@ impl App {
                 if matches!(self.dialog, Some(Dialog::ConfirmQuit { .. })) {
                     return Task::none();
                 }
-                // Unsaved files and worktrees being removed are always asked
-                // about; running programs as the user chose.
+                // Unsaved files, and worktrees or branches being removed, are
+                // always asked about; running programs as the user chose.
                 let unsaved = self.unsaved_files();
-                let removing = !self.removing_worktrees().is_empty();
+                let removing = !self.removing_worktrees().is_empty() || !self.branch_deletes.is_empty();
                 let running = if self.prefs.confirm_quit {
                     // Terminals under helpers go on running.
                     let s = self.core.state();
@@ -1644,6 +1656,13 @@ impl App {
             Message::AskPassAnswer(ok) => return self.answer_ask(ok),
             Message::DialogSubmit => return self.submit_dialog(),
             Message::DialogCancel => {
+                // Asking before deleting branches: back to the list.
+                if let Some(f) = self.branches_form()
+                    && f.confirming
+                {
+                    f.confirming = false;
+                    return Task::none();
+                }
                 match &self.dialog {
                     // git is making the worktree; the result moves the session.
                     Some(Dialog::Worktree(f)) if f.creating => return Task::none(),
@@ -1940,6 +1959,7 @@ impl App {
             }
             Message::DismissSync => self.git_sync = None,
             Message::Remotes(msg) => return self.update_remotes(msg),
+            Message::Branches(msg) => return self.update_branches(msg),
             Message::GitView(msg) => return self.update_git_view(msg),
             Message::LogAllBranches(all) => {
                 self.prefs.log_all_branches = all;
@@ -2026,6 +2046,11 @@ impl App {
             Dialog::Remotes(form) => {
                 self.dialog = Some(Dialog::Remotes(form));
                 return self.update_remotes(RemotesMsg::Add);
+            }
+            Dialog::Branches(form) => {
+                let confirming = form.confirming;
+                self.dialog = Some(Dialog::Branches(form));
+                return if confirming { self.update_branches(BranchesMsg::Confirm) } else { Task::none() };
             }
             Dialog::CloseFiles { docs, .. } => {
                 return Task::batch(docs.into_iter().map(|doc| self.save_doc(doc, true, false)).collect::<Vec<_>>());
