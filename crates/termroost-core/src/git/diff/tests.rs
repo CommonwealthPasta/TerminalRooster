@@ -219,6 +219,43 @@ fn a_side_left_empty_names_the_line_before() {
 }
 
 #[test]
+fn a_removed_line_is_where_the_line_after_it_is_now() {
+    let hunk =
+        |diff: &str| parse_diff(format!("diff --git a/x b/x\n--- a/x\n+++ b/x\n{diff}").as_bytes())[0].hunks[0].clone();
+    // "two" became "TWO"; "four" went.
+    let changed = hunk("@@ -1,4 +1,3 @@\n one\n-two\n+TWO\n three\n-four\n");
+    let lines: Vec<_> = (0..6).map(|i| changed.new_line(i)).collect();
+    assert_eq!(lines, [Some(1), Some(2), Some(2), Some(3), Some(4), None]);
+    // A file emptied: nothing is left after line 0.
+    let emptied = hunk("@@ -1,2 +0,0 @@\n-a\n-b\n");
+    assert_eq!((emptied.new_line(0), emptied.new_line(1)), (Some(1), Some(1)));
+}
+
+#[test]
+fn lines_follow_the_changes_made_since() {
+    let h = |old_start, old_lines, new_start, new_lines| Hunk {
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
+        context: String::new(),
+        lines: Vec::new(),
+    };
+    let at = |hunks: &[Hunk], lines: [u32; 4]| lines.map(|l| follow(hunks, l));
+    assert_eq!(at(&[], [1, 2, 3, 4]), [1, 2, 3, 4]);
+    // Two lines put on top.
+    assert_eq!(at(&[h(0, 0, 1, 2)], [1, 2, 5, 9]), [3, 4, 7, 11]);
+    // Two lines added after line 5.
+    assert_eq!(at(&[h(5, 0, 6, 2)], [1, 5, 6, 9]), [1, 5, 8, 11]);
+    // Lines 3 and 4 removed: they go to the line that follows them now.
+    assert_eq!(at(&[h(3, 2, 2, 0)], [2, 3, 4, 5]), [2, 3, 3, 3]);
+    // Line 5 made into three, then line 8 into nothing.
+    assert_eq!(at(&[h(5, 1, 5, 3), h(8, 1, 9, 0)], [4, 5, 6, 9]), [4, 5, 8, 10]);
+    // Lines 2 to 4 made into one.
+    assert_eq!(at(&[h(2, 3, 2, 1)], [1, 3, 4, 5]), [1, 2, 2, 3]);
+}
+
+#[test]
 fn the_no_newline_mark_goes_with_its_line() {
     let mut hunk = hunk_of(&[('-', "a"), ('+', "b")], 1, 1);
     hunk.lines[0].no_newline = true;
@@ -493,6 +530,29 @@ fn commit_details_with_git() {
     assert_eq!(merge.parents.len(), 2);
     assert_eq!(paths(&merge.files), vec!["side.txt"], "against the first parent");
     assert!(repo.commit_details("no-such-thing").is_err());
+}
+
+#[test]
+fn lines_are_followed_to_the_working_tree_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    write(&repo, "a b.txt", &numbered(10));
+    repo.stage_paths(["a b.txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    let head = Version::Commit(run(&repo, &["rev-parse", "HEAD"]).trim().to_owned());
+    // Two lines on top, staged; then line 5 made into two, not staged.
+    write(&repo, "a b.txt", &format!("x\ny\n{}", numbered(10)));
+    repo.stage_paths(["a b.txt"]).unwrap();
+    write(&repo, "a b.txt", &format!("x\ny\n{}", numbered(10).replace("\n5\n", "\nfive\nFIVE\n")));
+    let now = |version: &Version, lines: [u32; 4]| lines.map(|l| repo.line_now(version, "a b.txt", l).unwrap());
+    assert_eq!(now(&head, [1, 4, 5, 6]), [3, 6, 7, 9]);
+    assert_eq!(now(&Version::Index, [1, 6, 7, 8]), [1, 6, 7, 9]);
+    assert_eq!(now(&Version::WorkTree, [1, 6, 7, 8]), [1, 6, 7, 8]);
+    assert!(repo.line_now(&Version::Commit("no-such-thing".into()), "a b.txt", 1).is_err());
+    // Paths are taken as they are, not as patterns.
+    write(&repo, "[ab].txt", &numbered(3));
+    repo.stage_paths(["[ab].txt"]).unwrap();
+    write(&repo, "[ab].txt", &format!("0\n{}", numbered(3)));
+    assert_eq!(repo.line_now(&Version::Index, "[ab].txt", 2).unwrap(), 3);
 }
 
 #[test]
