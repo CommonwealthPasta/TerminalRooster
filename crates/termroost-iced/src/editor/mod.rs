@@ -49,6 +49,24 @@ pub const FILE_EDITOR: &str = "file-editor";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DocId(u64);
 
+/// Lines the built-in editor shows above a line it goes to.
+const LINES_ABOVE: usize = 5;
+/// How far past a line the built-in editor first goes, to go back up to it:
+/// more lines than any window shows.
+const LINES_PAST: usize = 400;
+
+/// How the built-in editor goes to a line. It only scrolls as far as it
+/// must to show the cursor, so going straight down to a line would leave it
+/// at the bottom. Instead the cursor goes past it, then back up to a few
+/// lines above it (which the view then starts at), then onto it; each step
+/// once the editor has laid out the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoStep {
+    Past,
+    Above,
+    On,
+}
+
 /// The tab of the strip of open files whose menu is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuOf {
@@ -225,6 +243,9 @@ pub enum EditorMsg {
     Loaded(DocId, Result<FileText, String>),
     /// Something done in the editor: typing, moving, selecting, scrolling.
     Action(DocId, text_editor::Action),
+    /// Move the cursor of a file in the built-in editor to a line (from
+    /// 0), a step at a time.
+    GoTo(DocId, usize, GoStep),
     /// Tab (`false`) or Shift+Tab (`true`).
     Indent(DocId, bool),
     Undo(DocId),
@@ -360,7 +381,8 @@ impl App {
             }
             return if how == OpenAs::Picture { self.read_picture(id, path) } else { self.read_doc(id, path) };
         }
-        let wanted = match self.launch_editor(tab, &path) {
+        let line = self.go_to.remove(&id);
+        let wanted = match self.launch_editor(tab, &path, line) {
             Some((kind, wanted)) => {
                 if let Some(doc) = self.doc_mut(id) {
                     doc.kind = kind;
@@ -519,6 +541,12 @@ impl App {
     /// Opens a file in the visible session (or shows it, if it is open
     /// already), reading it on a thread.
     pub(crate) fn open_file(&mut self, path: PathBuf) -> Task<Message> {
+        self.open_file_at(path, None)
+    }
+
+    /// [`App::open_file`], at `line` (from 1) if given: the built-in editor,
+    /// Neovim and Vim go there, also when the file is open already.
+    pub(crate) fn open_file_at(&mut self, path: PathBuf, line: Option<u32>) -> Task<Message> {
         let Some(tab) = self.active_tab_id() else {
             self.error = Some("Files open in place of a session's terminals: start a session first.".into());
             return Task::none();
@@ -526,14 +554,16 @@ impl App {
         self.open_files_dirty = true;
         let files = self.editors.entry(tab).or_default();
         if let Some(doc) = files.open.iter().find(|d| d.path == path) {
-            files.shown = Some(doc.id);
-            return self.focus_active();
+            let id = doc.id;
+            files.shown = Some(id);
+            let go = line.map_or_else(Task::none, |line| self.go_to_line(id, line));
+            return Task::batch([self.focus_active(), go]);
         }
         let id = self.new_doc_id();
         // Pictures open in the viewer, whichever editor files open in.
         let picture = picture::kind_of(&path).is_some();
         if self.prefs.file_editor == FileEditor::Terminal && !picture {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path) else { return Task::none() };
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return Task::none() };
             let files = self.editors.entry(tab).or_default();
             files.open.push(OpenFile { id, path, kind });
             files.shown = Some(id);
@@ -542,7 +572,36 @@ impl App {
         let files = self.editors.entry(tab).or_default();
         files.open.push(OpenFile { id, path: path.clone(), kind: DocKind::Loading });
         files.shown = Some(id);
-        if picture { self.read_picture(id, path) } else { self.read_doc(id, path) }
+        if picture {
+            return self.read_picture(id, path);
+        }
+        if let Some(line) = line {
+            self.go_to.insert(id, line);
+        }
+        self.read_doc(id, path)
+    }
+
+    /// Moves an open file to `line` (from 1): its cursor in the built-in
+    /// editor, Neovim and Vim by typing into them. A file not read yet goes
+    /// there once it is.
+    fn go_to_line(&mut self, id: DocId, line: u32) -> Task<Message> {
+        let Some((_, doc)) = self.doc(id) else { return Task::none() };
+        match &doc.kind {
+            DocKind::Text(_) => {
+                let line = (line as usize).saturating_sub(1);
+                return Task::done(Message::Editor(EditorMsg::GoTo(id, line, GoStep::Past)));
+            }
+            DocKind::Terminal { handle, name, .. } => {
+                if let Some(keys) = external::line_keys(name, line) {
+                    handle.write(keys);
+                }
+            }
+            DocKind::Loading | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => {
+                self.go_to.insert(id, line);
+            }
+            DocKind::Restored(OpenAs::Picture) | DocKind::Picture(_) | DocKind::Commit(_) | DocKind::Changes(_) => {}
+        }
+        Task::none()
     }
 
     /// Reads a file for the built-in editor, on a thread.
@@ -591,7 +650,7 @@ impl App {
         let path = doc.path.clone();
         self.open_files_dirty = true;
         if self.prefs.file_editor == FileEditor::Terminal {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path) else { return Task::none() };
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else { return Task::none() };
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = kind;
             }
@@ -621,11 +680,11 @@ impl App {
         self.prefs.nvim_setup.unwrap_or_else(|| lsp::nvim::own_config().is_none())
     }
 
-    /// Starts Neovim or Vim (or the editor command set) on `path`, in a
-    /// terminal in session `tab`'s folder, and looks at whether the file's
-    /// languages have support. `None`, with a banner saying why, when it
-    /// can't.
-    fn launch_editor(&mut self, tab: TabId, path: &Path) -> Option<(DocKind, Task<Message>)> {
+    /// Starts Neovim or Vim (or the editor command set) on `path`, at
+    /// `line` if given, in a terminal in session `tab`'s folder, and looks
+    /// at whether the file's languages have support. `None`, with a banner
+    /// saying why, when it can't.
+    fn launch_editor(&mut self, tab: TabId, path: &Path, line: Option<u32>) -> Option<(DocKind, Task<Message>)> {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
         let use_setup = self.nvim_setup_on();
@@ -646,7 +705,10 @@ impl App {
             }
         };
         let launch = match external::launch_here(&self.prefs.editor_command, path, &root, setup) {
-            Ok(l) => l,
+            Ok(l) => match line {
+                Some(line) => l.at_line(line),
+                None => l,
+            },
             Err(e) => {
                 self.error = Some(format!("Can't open {} in an editor: {e}.", self.file_label(Some(tab), path)));
                 return None;
@@ -725,6 +787,7 @@ impl App {
         if self.strip_menu == Some(MenuOf::Doc(id)) {
             self.strip_menu = None;
         }
+        self.go_to.remove(&id);
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
@@ -884,7 +947,8 @@ impl App {
                         conflict: None,
                     }));
                 }
-                self.focus_active()
+                let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
+                Task::batch([self.focus_active(), go])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
@@ -912,6 +976,26 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            EditorMsg::GoTo(id, line, step) => {
+                let Some(doc) = self.text_mut(id) else { return Task::none() };
+                let last = doc.content.line_count().saturating_sub(1);
+                let line = line.min(last);
+                let (at, next) = match step {
+                    GoStep::Past => ((line + LINES_PAST).min(last), Some(GoStep::Above)),
+                    GoStep::Above => (line.saturating_sub(LINES_ABOVE), Some(GoStep::On)),
+                    GoStep::On => (line, None),
+                };
+                // At the start of its text, past the indent, when on it.
+                let column = match next {
+                    None => doc.content.line(at).map_or(0, |l| l.text.len() - l.text.trim_start().len()),
+                    Some(_) => 0,
+                };
+                doc.history.close_step();
+                doc.content.move_to(Cursor { position: Position { line: at, column }, selection: None });
+                // The next step once this one is laid out, which happens
+                // before the next message.
+                next.map_or_else(Task::none, |next| Task::done(Message::Editor(EditorMsg::GoTo(id, line, next))))
             }
             EditorMsg::Indent(id, back) => {
                 let version = self.next_version();

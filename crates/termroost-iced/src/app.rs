@@ -518,6 +518,9 @@ pub struct App {
     pub(crate) editors: HashMap<TabId, SessionFiles>,
     /// The tab of the strip of open files whose menu is open.
     pub(crate) strip_menu: Option<MenuOf>,
+    /// The line (from 1) a file not read yet (or its editor not started
+    /// yet) goes to once it is.
+    pub(crate) go_to: HashMap<DocId, u32>,
     /// The last id given to an open file.
     pub(crate) next_doc: u64,
     /// The last version number given to the text of an open file.
@@ -653,6 +656,7 @@ impl App {
             files: FilesState::default(),
             editors: HashMap::new(),
             strip_menu: None,
+            go_to: HashMap::new(),
             next_doc: 0,
             next_version: 0,
             open_files_dirty: false,
