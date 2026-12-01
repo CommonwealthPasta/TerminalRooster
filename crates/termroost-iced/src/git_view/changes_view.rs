@@ -10,10 +10,10 @@ use iced::keyboard::key::Named;
 use iced::widget::text_editor::{Binding, KeyPress, Status};
 use iced::widget::{Row, button, center, column, container, row, space, text, text_editor, tooltip};
 use iced::{Alignment, Element, Length, Padding};
-use termroost_core::git::{FileDiff, FileStatus, WorkingChanges};
+use termroost_core::git::{FileDiff, FileStatus, Version, WorkingChanges};
 
 use super::changes::{ChangesDoc, Pick, Section};
-use super::view::{file_body_with, file_digits, file_header};
+use super::view::{file_body_with, file_digits, file_header, with_menu};
 use super::{CHANGES_SCROLL, GitViewMsg};
 use crate::app::{App, Message};
 use crate::diff_lines::DiffLines;
@@ -160,7 +160,7 @@ impl App {
         // Always there, so the list keeps its place (and scroll) in the tree.
         let bar: Element<'a, Message> =
             if empty { space::vertical().height(0).into() } else { fold_bar(doc, c, changes) };
-        column![bar, list].into()
+        column![bar, self.with_line_menu(doc, list)].into()
     }
 
     /// A file of a section: its header with a button for the whole file,
@@ -217,10 +217,13 @@ impl App {
             // An ignored change is looked at, not staged bit by bit.
             let splittable = file.splittable() && section != Section::Ignored;
             let chosen = |i: usize| c.chosen.as_ref().filter(|ch| ch.is(section, &file.path, i)).map(|ch| &ch.lines);
+            // Staged lines are counted in the index, the others are on disk.
+            let version = if section == Section::Staged { Version::Index } else { Version::WorkTree };
             let lines = |i: usize, hunk: &'a termroost_core::git::Hunk| {
                 let lines = DiffLines::new(&hunk.lines, digits, font_size)
                     .highlight(&file.path, file.old_path.as_deref(), dark)
                     .file_colors(colors.clone());
+                let lines = with_menu(lines, doc, file, hunk, version.clone());
                 if !splittable {
                     return lines;
                 }

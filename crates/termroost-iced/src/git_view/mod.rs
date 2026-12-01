@@ -9,11 +9,12 @@ mod sources;
 mod view;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::Task;
 use iced::widget::operation::{self, RelativeOffset};
-use termroost_core::git::{CommitDetails, FileDiff, Repo, WorkingChanges};
+use termroost_core::git::{CommitDetails, FileDiff, Repo, Version, WorkingChanges};
 
 pub use changes::{ChangesDoc, Pick, Section};
 pub use sources::Sources;
@@ -68,6 +69,20 @@ fn starts_folded(file: &FileDiff) -> bool {
     file.hunks.iter().map(|h| h.lines.len()).sum::<usize>() > FOLD_LINES
 }
 
+/// A line of a file in a commit or among the changes, which its menu opens
+/// the file at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineAt {
+    /// The commit or the changes it is shown in.
+    pub doc: DocId,
+    /// The file, relative to the top of the working tree.
+    pub path: String,
+    /// The version of the file the line is counted in.
+    pub version: Version,
+    /// From 1.
+    pub line: u32,
+}
+
 #[derive(Clone, Debug)]
 pub enum GitViewMsg {
     /// Show a commit (by id) of the repository of the session on screen.
@@ -116,6 +131,12 @@ pub enum GitViewMsg {
     /// Whole versions of changed files were read, by blob id (see
     /// `sources`).
     SourcesRead(Vec<(String, Option<Arc<Source>>)>),
+    /// Open the menu of a line of a hunk, or close it (`None`).
+    LineMenu(Option<LineAt>),
+    /// Open the file of a line at that line, where it is now.
+    OpenLine(LineAt),
+    /// Where the line is in the file now; `None` when the file is gone.
+    LineFound(PathBuf, Option<u32>),
 }
 
 impl GitViewMsg {
@@ -236,8 +257,50 @@ impl App {
                     c.toggled.insert(path);
                 }
             }
+            GitViewMsg::LineMenu(at) => self.line_menu = at,
+            GitViewMsg::OpenLine(at) => {
+                self.line_menu = None;
+                return self.open_line(at);
+            }
+            GitViewMsg::LineFound(path, Some(line)) => return self.open_file_at(path, Some(line)),
+            GitViewMsg::LineFound(path, None) => {
+                let name = self.file_label(self.active_tab_id(), &path);
+                self.error = Some(format!("Can't open {name}: it was moved or deleted since."));
+            }
             other => return self.update_changes(other),
         }
         Task::none()
+    }
+
+    /// Closes the menu of a line of a hunk, if one is open.
+    pub(crate) fn close_line_menu(&mut self) -> bool {
+        self.line_menu.take().is_some()
+    }
+
+    /// Opens the file of a line of a commit or of the changes where that
+    /// line is now (changes made since move it), finding out on a thread.
+    fn open_line(&mut self, at: LineAt) -> Task<Message> {
+        let repo = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.doc).and_then(|d| match &d.kind {
+            DocKind::Commit(c) => Some(c.repo.clone()),
+            DocKind::Changes(c) => Some(c.repo.clone()),
+            _ => None,
+        });
+        let Some(repo) = repo else { return Task::none() };
+        let path = repo.worktree.join(&at.path);
+        let (tx, rx) = async_channel::bounded(1);
+        let file = path.clone();
+        std::thread::spawn(move || {
+            let found = file.is_file().then(|| {
+                repo.line_now(&at.version, &at.path, at.line).unwrap_or_else(|e| {
+                    // Near enough, most of the time.
+                    tracing::warn!(error = %e, "following a line to the working tree failed");
+                    at.line
+                })
+            });
+            let _ = tx.send_blocking(found);
+        });
+        Task::perform(async move { rx.recv().await.ok().flatten() }, move |found| {
+            Message::GitView(GitViewMsg::LineFound(path.clone(), found))
+        })
     }
 }

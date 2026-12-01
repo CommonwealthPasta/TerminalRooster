@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use iced::widget::{Column, Row, button, center, column, container, row, space, text};
 use iced::{Alignment, Element, Length};
-use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature};
+use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature, Version};
 
-use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg};
+use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt};
 use crate::app::{App, Message};
+use crate::context_menu::context_menu;
 use crate::diff_lines::{self, DiffLines, FileColors};
 use crate::editor::DocId;
 use crate::files::FilesMsg;
@@ -46,15 +47,57 @@ impl App {
             let mut block = column![file_header(file, folded, toggle, row(open))];
             if !folded {
                 let colors = self.sources.colors(file, dark);
-                block = block.push(file_body(file, self.prefs.font_size, dark, colors));
+                let version = Version::Commit(d.id.clone());
+                block = block.push(file_body(doc, file, version, self.prefs.font_size, dark, colors));
             }
             page = page.push(container(block).width(Length::Fill).style(theme::diff_file));
         }
-        ui::scroll(container(page).padding(iced::Padding { top: 4.0, right: 14.0, bottom: 12.0, left: 4.0 }))
-            .id(COMMIT_SCROLL)
-            .height(Length::Fill)
-            .into()
+        let page =
+            ui::scroll(container(page).padding(iced::Padding { top: 4.0, right: 14.0, bottom: 12.0, left: 4.0 }))
+                .id(COMMIT_SCROLL)
+                .height(Length::Fill);
+        self.with_line_menu(doc, page)
     }
+
+    /// `page` (of commit or changes `doc`), with the menu of a line of its
+    /// hunks where it was right-clicked, while it is open.
+    pub(super) fn with_line_menu<'a>(
+        &'a self,
+        doc: DocId,
+        page: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let menu = self.line_menu.as_ref().filter(|m| m.doc == doc).map(line_menu);
+        context_menu(page, menu, Message::GitView(GitViewMsg::LineMenu(None))).at_pointer().into()
+    }
+}
+
+/// The lines of `hunk` of `file`, as `version` has the file, with a menu
+/// when right-clicked, to open the file there (not a deleted file: there is
+/// none to open).
+pub(super) fn with_menu<'a>(
+    lines: DiffLines<'a, Message>,
+    doc: DocId,
+    file: &'a FileDiff,
+    hunk: &'a Hunk,
+    version: Version,
+) -> DiffLines<'a, Message> {
+    if file.status == FileStatus::Deleted {
+        return lines;
+    }
+    lines.on_menu(move |i| {
+        let at = hunk.new_line(i).map(|line| LineAt { doc, path: file.path.clone(), version: version.clone(), line });
+        Message::GitView(GitViewMsg::LineMenu(at))
+    })
+}
+
+/// The menu of a line of a hunk.
+fn line_menu<'a>(at: &LineAt) -> Element<'a, Message> {
+    let open = button(text("Open at this line").size(13))
+        .width(Length::Fill)
+        .padding([5, 10])
+        .style(theme::row_button)
+        .on_press(Message::GitView(GitViewMsg::OpenLine(at.clone())));
+    container(column![open]).padding(4).width(180).style(theme::menu).into()
 }
 
 /// The message, then who made the commit and when, its id and parents.
@@ -231,19 +274,23 @@ pub(super) fn file_body_with<'a>(
     container(body.push(space::vertical().height(4))).width(Length::Fill).into()
 }
 
-/// A file's hunks, to look at, its code in colors for a dark interface or
-/// a light one (`colors` once the whole file is read).
+/// A file's hunks of commit `doc`, which has the file as `version`, to
+/// look at, its code in colors for a dark interface or a light one
+/// (`colors` once the whole file is read).
 fn file_body<'a>(
+    doc: DocId,
     file: &'a FileDiff,
+    version: Version,
     font_size: f32,
     dark: bool,
     colors: Option<Rc<RefCell<FileColors>>>,
 ) -> Element<'a, Message> {
     let digits = file_digits(file);
     let lines = |_, hunk: &'a Hunk| {
-        DiffLines::new(&hunk.lines, digits, font_size)
+        let lines = DiffLines::new(&hunk.lines, digits, font_size)
             .highlight(&file.path, file.old_path.as_deref(), dark)
-            .file_colors(colors.clone())
+            .file_colors(colors.clone());
+        with_menu(lines, doc, file, hunk, version.clone())
     };
     file_body_with(file, lines, |_| Row::new())
 }

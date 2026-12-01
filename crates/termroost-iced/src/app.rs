@@ -20,7 +20,7 @@ use crate::color_picker::{ColorPicker, Hsl};
 use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{GitLog, GitSync, LogRead, SyncOp};
-use crate::git_view::GitViewMsg;
+use crate::git_view::{GitViewMsg, LineAt};
 use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
@@ -518,6 +518,8 @@ pub struct App {
     pub(crate) editors: HashMap<TabId, SessionFiles>,
     /// The tab of the strip of open files whose menu is open.
     pub(crate) strip_menu: Option<MenuOf>,
+    /// The line of a commit's or the changes' hunks whose menu is open.
+    pub(crate) line_menu: Option<LineAt>,
     /// The line (from 1) a file not read yet (or its editor not started
     /// yet) goes to once it is.
     pub(crate) go_to: HashMap<DocId, u32>,
@@ -656,6 +658,7 @@ impl App {
             files: FilesState::default(),
             editors: HashMap::new(),
             strip_menu: None,
+            line_menu: None,
             go_to: HashMap::new(),
             next_doc: 0,
             next_version: 0,
@@ -1145,7 +1148,11 @@ impl App {
                 if self.asks.open() {
                     return self.answer_ask(false);
                 }
-                if self.task_drag.take().is_some() || self.close_files_menu() || self.close_strip_menu() {
+                if self.task_drag.take().is_some()
+                    || self.close_files_menu()
+                    || self.close_strip_menu()
+                    || self.close_line_menu()
+                {
                     return Task::none();
                 }
                 if matches!(self.dialog, Some(Dialog::CodexTrust(_))) {

@@ -788,6 +788,9 @@ impl App {
             self.strip_menu = None;
         }
         self.go_to.remove(&id);
+        if self.line_menu.as_ref().is_some_and(|m| m.doc == id) {
+            self.line_menu = None;
+        }
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };

@@ -11,7 +11,8 @@
 //! and kept.
 //!
 //! Lines can be pressed, and dragged over, to choose some of them (for
-//! staging a few lines of a hunk); the app keeps which are chosen.
+//! staging a few lines of a hunk); the app keeps which are chosen. And
+//! right-clicked, for a menu.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -69,6 +70,7 @@ pub struct DiffLines<'a, M> {
     chosen: Option<&'a BTreeSet<usize>>,
     on_press: Option<Box<dyn Fn(usize, keyboard::Modifiers) -> M + 'a>>,
     on_drag: Option<Box<dyn Fn(usize) -> M + 'a>>,
+    on_menu: Option<Box<dyn Fn(usize) -> M + 'a>>,
 }
 
 /// How lines are colored as code.
@@ -84,7 +86,17 @@ struct Syntax<'a> {
 
 impl<'a, M> DiffLines<'a, M> {
     pub fn new(lines: &'a [DiffLine], digits: usize, font_size: f32) -> Self {
-        DiffLines { lines, digits, font_size, syntax: None, file: None, chosen: None, on_press: None, on_drag: None }
+        DiffLines {
+            lines,
+            digits,
+            font_size,
+            syntax: None,
+            file: None,
+            chosen: None,
+            on_press: None,
+            on_drag: None,
+            on_menu: None,
+        }
     }
 
     /// Colors the text as code in the language of file `path` (the removed
@@ -118,6 +130,13 @@ impl<'a, M> DiffLines<'a, M> {
     ) -> Self {
         self.on_press = Some(Box::new(press));
         self.on_drag = Some(Box::new(drag));
+        self
+    }
+
+    /// Right-clicking a line sends `menu` of it (its index), to open its
+    /// menu.
+    pub fn on_menu(mut self, menu: impl Fn(usize) -> M + 'a) -> Self {
+        self.on_menu = Some(Box::new(menu));
         self
     }
 }
@@ -643,6 +662,13 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => state.drag = None,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let (Some(menu), Some(at)) = (&self.on_menu, cursor.position_in(bounds)) else { return };
+                if let Some(line) = Self::line_at(state, &m, at.y) {
+                    shell.publish(menu(line));
+                    shell.capture_event();
+                }
+            }
             _ => {}
         }
     }
