@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks};
+pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
 
 /// The working tree a directory belongs to.
@@ -206,7 +206,8 @@ impl Repo {
     }
 
     /// Removes the linked working tree at `path`, deleting its folder; `force`
-    /// deletes uncommitted changes too. Branches are kept. git runs from the
+    /// deletes uncommitted changes too. Branches are kept (see
+    /// [`Repo::branch_standing`] for deleting its own). git runs from the
     /// main working tree, so its own working directory is not in the folder
     /// it deletes (Windows cannot delete a folder a process is working in;
     /// see [`crate::detect::processes_in`] for the others).
@@ -241,6 +242,13 @@ impl Repo {
     /// whose folder is never removed.
     fn main_dir(&self) -> PathBuf {
         self.main_worktree().unwrap_or_else(|| self.common_dir.clone())
+    }
+
+    /// The repository as seen from its main working tree, which is never
+    /// removed: for git about the repository as a whole once a linked
+    /// worktree, maybe this one, is gone.
+    pub fn at_main_worktree(&self) -> Repo {
+        Repo { worktree: self.main_dir(), git_dir: self.common_dir.clone(), common_dir: self.common_dir.clone() }
     }
 
     /// How this working tree's commits stand against the remotes, as of the
