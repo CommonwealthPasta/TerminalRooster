@@ -1,12 +1,15 @@
 //! Git awareness for sessions: the branch a directory is on, and working
 //! trees made beside a repository. The `diff` module reads what changed, in
 //! commits and in the working tree, and stages and commits changes; the
-//! `ignored` module keeps the changes the user ignored out of the way.
+//! `ignored` module keeps the changes the user ignored out of the way; the
+//! `branch_list` module lists branches with how far they are merged, and
+//! deletes them.
 //!
 //! [`Repo::discover`] and [`Repo::head`] only read files under `.git`, so a
 //! front end can poll them for every visible session. Everything else runs
 //! the `git` program.
 
+mod branch_list;
 mod diff;
 mod ignored;
 
@@ -16,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks};
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, WorkingChanges};
 
 /// The working tree a directory belongs to.
@@ -752,24 +756,52 @@ fn spawn_error(e: std::io::Error) -> String {
     }
 }
 
-/// git's output when it succeeded, else what it said went wrong.
-fn outcome(args: &[&str], status: std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> Result<String, String> {
+/// git's output when it succeeded, else what it said went wrong: its last
+/// lines, or with `every_line` all of them (for a command about many
+/// things, such as deleting several branches, which says which failed).
+fn outcome(
+    args: &[&str],
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+    every_line: bool,
+) -> Result<String, String> {
     if status.success() {
         return Ok(String::from_utf8_lossy(stdout).into_owned());
     }
-    let message = error_message(&String::from_utf8_lossy(stderr));
+    let stderr = String::from_utf8_lossy(stderr);
+    let message = if every_line { error_lines(&stderr).join("\n") } else { error_message(&stderr) };
     Err(if message.is_empty() { format!("git {} failed ({status})", args.join(" ")) } else { message })
 }
 
 /// Runs git in `dir`; returns its output, or what it said went wrong.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git(dir, args, false)
+}
+
+/// Like [`git`], but a failure keeps every line git wrote (but hints), for
+/// a command about many things at once.
+fn git_each(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git(dir, args, true)
+}
+
+fn run_git(dir: &Path, args: &[&str], every_line: bool) -> Result<String, String> {
     let out = command(dir, args).output().map_err(spawn_error)?;
-    outcome(args, out.status, &out.stdout, &out.stderr)
+    outcome(args, out.status, &out.stdout, &out.stderr, every_line)
 }
 
 /// Like [`git`], for commands that talk to a remote: they may ask for a
 /// login (see [`let_ask`]), and are stopped after [`REMOTE_TIMEOUT`].
 fn git_remote(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_remote(dir, args, false)
+}
+
+/// Like [`git_remote`], keeping every line of a failure, as [`git_each`] does.
+fn git_remote_each(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_remote(dir, args, true)
+}
+
+fn run_git_remote(dir: &Path, args: &[&str], every_line: bool) -> Result<String, String> {
     let mut child =
         let_ask(command(dir, args)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(spawn_error)?;
     // Both pipes are read on threads, so a full pipe can't stall git.
@@ -804,15 +836,20 @@ fn git_remote(dir: &Path, args: &[&str]) -> Result<String, String> {
         }
     };
     let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
-    outcome(args, status, &stdout, &stderr)
+    outcome(args, status, &stdout, &stderr, every_line)
 }
 
 /// What went wrong, from git's error output: its last lines ("error: …",
 /// "fatal: …"; progress comes before), without the "hint:" advice git
 /// appends, which would push the error itself out of view.
 fn error_message(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("hint:")).collect();
+    let lines = error_lines(stderr);
     lines[lines.len().saturating_sub(3)..].join("\n")
+}
+
+/// The lines of git's error output, but blank ones and "hint:" advice.
+fn error_lines(stderr: &str) -> Vec<&str> {
+    stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("hint:")).collect()
 }
 
 #[cfg(test)]
