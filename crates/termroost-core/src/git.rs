@@ -192,8 +192,13 @@ impl Repo {
     /// The uncommitted changes in the working tree at `path`: changed files,
     /// and new ones git does not ignore. `git worktree remove` keeps a working
     /// tree with any of these unless forced. (A new folder counts once.)
+    /// It runs in the background, often while an agent works in the
+    /// working tree, so it never takes the index lock (`status` otherwise
+    /// may, to save what it learned), which would make the agent's git
+    /// commands fail.
     pub fn changes(path: &Path) -> Result<usize, String> {
-        Ok(git(path, &["status", "--porcelain"])?.lines().filter(|l| !l.trim().is_empty()).count())
+        let out = git(path, &["--no-optional-locks", "status", "--porcelain"])?;
+        Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
     }
 
     /// Removes the linked working tree at `path`, deleting its folder; `force`
