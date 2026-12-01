@@ -100,6 +100,8 @@ pub struct Prefs {
     pub install_languages: InstallMode,
     /// The note the Notes tab shows.
     pub note: Option<NoteId>,
+    /// The branch each project's new worktrees last started from.
+    pub worktree_base: BTreeMap<ProjectId, String>,
 }
 
 impl Default for Prefs {
@@ -129,6 +131,7 @@ impl Default for Prefs {
             nvim_setup: None,
             install_languages: InstallMode::Ask,
             note: None,
+            worktree_base: BTreeMap::new(),
         }
     }
 }
@@ -1984,6 +1987,9 @@ impl App {
             Dialog::ConfirmDeleteProject(project) => {
                 let tabs: Vec<TabId> = self.core.state().tabs_of(project).map(|t| t.id).collect();
                 self.dispatch(Command::DeleteProject(project));
+                if self.prefs.worktree_base.remove(&project).is_some() {
+                    self.mark_prefs();
+                }
                 for t in tabs {
                     self.grids.remove(&t);
                     self.activity.remove(&t);
@@ -2516,5 +2522,17 @@ mod tests {
         assert_eq!(cycle(&items, None, false), Some('c'), "not listed: the last");
         assert_eq!(cycle(&[] as &[char], None, true), None);
         assert_eq!(cycle(&[] as &[char], None, false), None);
+    }
+
+    #[test]
+    fn prefs_keep_worktree_bases_per_project() {
+        let mut prefs = Prefs::default();
+        prefs.worktree_base.insert(ProjectId(7), "origin/main".into());
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""worktree_base":{"7":"origin/main"}"#), "{json}");
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.worktree_base, prefs.worktree_base);
+        let old: Prefs = serde_json::from_str(r#"{"font_size":14.0}"#).unwrap();
+        assert!(old.worktree_base.is_empty(), "prefs saved before it existed");
     }
 }

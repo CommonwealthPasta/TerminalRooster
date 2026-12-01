@@ -167,14 +167,17 @@ impl Repo {
     }
 
     /// Makes a working tree for `branch` at `path`, as `plan` says. `base` is
-    /// where a new branch starts (`None`: this working tree's HEAD).
+    /// where a new branch starts (`None`: this working tree's HEAD). A new
+    /// branch does not track its base, even a remote one (git's default),
+    /// since pushing it then fails over the names differing; its first push
+    /// gives it an upstream of its own.
     pub fn add_worktree(&self, path: &Path, branch: &str, plan: &Plan, base: Option<&str>) -> Result<(), String> {
         let path = path.to_string_lossy();
         let path: &str = &path;
         let mut args: Vec<&str> = vec!["worktree", "add"];
         match plan {
             Plan::NewBranch => {
-                args.extend(["-b", branch, path]);
+                args.extend(["--no-track", "-b", branch, path]);
                 args.extend(base);
             }
             Plan::Existing => args.extend([path, branch]),
@@ -998,6 +1001,35 @@ mod tests {
         assert_eq!(repo.branches().unwrap().plan("two"), Plan::Existing);
         repo.add_worktree(&two, "two", &Plan::Existing, None).unwrap();
         assert_eq!(Status::of(&two).unwrap().head, Some(Head::Branch("two".into())));
+    }
+
+    /// A new branch started from a remote's branch does not track it, so its
+    /// first push gives it its own upstream. With git installed.
+    #[test]
+    fn new_branches_from_a_remote_track_nothing_with_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        if git(dir.path(), &["init", "-q", "--bare", "-b", "main", &remote.to_string_lossy()]).is_err() {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        let root = dir.path().join("app");
+        git(dir.path(), &["clone", "-q", &remote.to_string_lossy(), &root.to_string_lossy()]).unwrap();
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+            git(&root, &["config", key, value]).unwrap();
+        }
+        git(&root, &["switch", "-q", "-C", "main"]).unwrap();
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "first"]).unwrap();
+        git(&root, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        let repo = Repo::discover(&root).unwrap();
+
+        let path = repo.suggest_worktree_path("fix").unwrap();
+        repo.add_worktree(&path, "fix", &Plan::NewBranch, Some("origin/main")).unwrap();
+        let fix = Repo::discover(&path).unwrap();
+        assert_eq!(fix.head_commit(), repo.head_commit());
+        let t = fix.tracking(false, 50).unwrap();
+        assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("origin"), None));
+        assert_eq!(fix.push().unwrap(), "Pushed fix to origin, which it now tracks.");
     }
 
     #[test]
