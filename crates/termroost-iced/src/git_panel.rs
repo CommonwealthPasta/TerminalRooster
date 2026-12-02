@@ -73,6 +73,11 @@ pub struct LogRead {
     pub changes: Option<Result<usize, String>>,
 }
 
+/// What a thread that ran git returned; one that panicked counts as failing.
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+    thread.join().unwrap_or_else(|_| Err("reading from git failed".to_owned()))
+}
+
 /// `s` cut to `max` characters, ending in "…" when cut.
 pub(crate) fn shorten(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -189,11 +194,15 @@ impl App {
             // The stamp first: a commit landing in between is caught next time.
             let stamp = repo.ref_stamp();
             let changed = known != Some(stamp);
-            let commits = changed.then(|| repo.log(all, LOG_LIMIT));
-            let tracking = changed
-                .then(|| repo.tracking(all, LOG_LIMIT))
-                .and_then(|t| t.map_err(|e| tracing::warn!(error = %e, "reading the git remotes failed")).ok());
-            let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
+            // The three run at once: starting git is most of what each costs.
+            let (commits, tracking, changes) = std::thread::scope(|s| {
+                let commits = changed.then(|| s.spawn(|| repo.log(all, LOG_LIMIT)));
+                let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT)));
+                let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
+                (commits.map(joined), tracking.map(joined), changes)
+            });
+            let tracking =
+                tracking.and_then(|t| t.map_err(|e| tracing::warn!(error = %e, "reading the git remotes failed")).ok());
             let _ = tx.send_blocking(LogRead { worktree: repo.worktree, all, stamp, commits, tracking, changes });
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {

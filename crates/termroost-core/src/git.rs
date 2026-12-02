@@ -255,56 +255,78 @@ impl Repo {
     /// last fetch. `unpushed` covers the newest `limit` commits of HEAD, or
     /// of every branch when `all`.
     pub fn tracking(&self, all: bool, limit: usize) -> Result<Tracking, String> {
-        let remotes = self.remotes()?;
-        if remotes.is_empty() {
-            return Ok(Tracking::default());
-        }
-        let mut t = Tracking::default();
-        if let Some(Head::Branch(branch)) = self.head() {
-            let format = "--format=%(upstream:short)%09%(upstream:remotename)";
-            let line = git(&self.worktree, &["for-each-ref", format, &format!("refs/heads/{branch}")])?;
-            let mut parts = line.trim_end().split('\t');
-            let (upstream, remote) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            // The remote the branch is set to use counts even while its branch
-            // there is missing: not pushed yet, or deleted.
-            t.remote = Some(remote.to_owned()).filter(|r| !r.is_empty());
-            // A missing remote branch fails to count, and counts as no upstream.
-            if !upstream.is_empty()
-                && let Ok(counts) = git(&self.worktree, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
-            {
-                let mut n = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
-                (t.ahead, t.behind) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
-                t.upstream = Some(upstream.to_owned());
-            }
-        }
-        if t.remote.is_none() {
-            t.remote = remotes.iter().find(|r| r.name == "origin").or(remotes.first()).map(|r| r.name.clone());
-        }
+        let branch = match self.head() {
+            Some(Head::Branch(branch)) => Some(branch),
+            _ => None,
+        };
         // A new repository has no HEAD commit to list from.
-        if all || self.head_commit().is_some() {
-            let max = format!("--max-count={limit}");
-            let tips = if all { "--branches" } else { "HEAD" };
-            let out = git(&self.worktree, &["rev-list", tips, "--not", "--remotes", &max])?;
-            t.unpushed = out.lines().map(str::trim).filter(|l| !l.is_empty()).map(Into::into).collect();
-        }
-        t.remotes = remotes;
-        Ok(t)
+        let listed = all || self.head_commit().is_some();
+        let max = format!("--max-count={limit}");
+        let tips = if all { "--branches" } else { "HEAD" };
+        // Starting git is most of what each of these costs, so they run at
+        // once, before it is known whether there is a remote at all.
+        std::thread::scope(|s| {
+            let upstream = branch.map(|branch| {
+                s.spawn(move || {
+                    let format = "--format=%(upstream:short)%09%(upstream:remotename)%09%(upstream:track,nobracket)";
+                    git(&self.worktree, &["for-each-ref", format, &format!("refs/heads/{branch}")])
+                })
+            });
+            let unpushed =
+                listed.then(|| s.spawn(|| git(&self.worktree, &["rev-list", tips, "--not", "--remotes", &max])));
+            let remotes = self.remotes()?;
+            if remotes.is_empty() {
+                return Ok(Tracking::default());
+            }
+            let mut t = Tracking::default();
+            if let Some(line) = upstream.map(joined).transpose()? {
+                let mut parts = line.trim_end().split('\t');
+                let mut part = || parts.next().unwrap_or("");
+                let (upstream, remote, track) = (part(), part(), part());
+                // The remote the branch is set to use counts even while its
+                // branch there is missing: not pushed yet, or deleted.
+                t.remote = Some(remote.to_owned()).filter(|r| !r.is_empty());
+                // A missing remote branch counts as no upstream.
+                if !upstream.is_empty() && track != "gone" {
+                    // "ahead 2, behind 1", either alone, or nothing when even.
+                    for count in track.split(", ") {
+                        match count.split_once(' ') {
+                            Some(("ahead", n)) => t.ahead = n.parse().unwrap_or(0),
+                            Some(("behind", n)) => t.behind = n.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    t.upstream = Some(upstream.to_owned());
+                }
+            }
+            if t.remote.is_none() {
+                t.remote = remotes.iter().find(|r| r.name == "origin").or(remotes.first()).map(|r| r.name.clone());
+            }
+            if let Some(out) = unpushed.map(joined).transpose()? {
+                t.unpushed = out.lines().map(str::trim).filter(|l| !l.is_empty()).map(Into::into).collect();
+            }
+            t.remotes = remotes;
+            Ok(t)
+        })
     }
 
     /// The repository's remotes, in the order `git remote` lists them.
     pub fn remotes(&self) -> Result<Vec<Remote>, String> {
-        let mut remotes: Vec<Remote> = git(&self.worktree, &["remote"])?
+        // The URLs are read from the config at the same time, so they show
+        // as they were set rather than rewritten by `insteadOf`. git fails
+        // when no URL is set at all.
+        let (names, urls) = std::thread::scope(|s| {
+            let urls =
+                s.spawn(|| git(&self.worktree, &["config", "-z", "--get-regexp", r"^remote\..*\.(url|pushurl)$"]));
+            (git(&self.worktree, &["remote"]), joined(urls))
+        });
+        let mut remotes: Vec<Remote> = names?
             .lines()
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(|name| Remote { name: name.to_owned(), url: String::new(), push_url: None })
             .collect();
-        if !remotes.is_empty() {
-            // Read from the config, so URLs show as they were set rather than
-            // rewritten by `insteadOf`. git fails when no URL is set at all.
-            let urls = git(&self.worktree, &["config", "-z", "--get-regexp", r"^remote\..*\.(url|pushurl)$"]);
-            fill_remote_urls(&mut remotes, &urls.unwrap_or_default());
-        }
+        fill_remote_urls(&mut remotes, &urls.unwrap_or_default());
         Ok(remotes)
     }
 
@@ -793,6 +815,11 @@ fn git_each(dir: &Path, args: &[&str]) -> Result<String, String> {
     run_git(dir, args, true)
 }
 
+/// What a thread that ran git returned; one that panicked counts as failing.
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+    thread.join().unwrap_or_else(|_| Err("reading from git failed".into()))
+}
+
 fn run_git(dir: &Path, args: &[&str], every_line: bool) -> Result<String, String> {
     let out = command(dir, args).output().map_err(spawn_error)?;
     outcome(args, out.status, &out.stdout, &out.stderr, every_line)
@@ -1279,6 +1306,9 @@ mod tests {
         assert_eq!(t.unpushed, HashSet::from([three]));
         let err = a.push().unwrap_err();
         assert!(err.contains("rejected") && !err.contains("hint:"), "{err}");
+        git(&a.worktree, &["fetch", "-q"]).unwrap();
+        let t = a.tracking(false, 50).unwrap();
+        assert_eq!((t.ahead, t.behind), (1, 1), "once fetched");
 
         // Rebasing keeps the history a line: three now sits on two.
         assert_eq!(a.pull(true).unwrap(), "Pulled origin/main and rebased main on it.");
