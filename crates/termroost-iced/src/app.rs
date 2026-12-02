@@ -236,8 +236,8 @@ pub enum Dialog {
         doc: DocId,
         name: String,
     },
-    /// Closing every note.
-    CloseAllNotes,
+    /// Closing every note of a project.
+    CloseAllNotes(ProjectId),
 }
 
 /// State of the settings page while it is open.
@@ -991,6 +991,19 @@ impl App {
         if let Some(tab) = self.active_tab_id() {
             self.activity.remove(&tab);
         }
+        // A rename whose box left the screen with its project (a new project
+        // was made, or the shown one deleted) would hold on to the keyboard.
+        let s = self.core.state();
+        let shown = |project: Option<ProjectId>| project.is_some() && project == s.selected_project;
+        let rename_shown = self.rename.as_ref().is_none_or(|r| match r.target {
+            RenameTarget::Project(p) => s.project(p).is_some(),
+            RenameTarget::Group(g) => s.group(g).is_some(),
+            RenameTarget::Tab(t) => shown(s.tab(t).map(|t| t.project)),
+            RenameTarget::Note(n) => shown(s.note(n).map(|n| n.project)),
+        });
+        if !rename_shown {
+            self.rename = None;
+        }
         self.ensure_active_grid();
         Task::batch([self.focus_active(), self.read_git(), self.refresh_files()])
     }
@@ -1214,7 +1227,7 @@ impl App {
                             | Dialog::ConfirmDeleteTab(_)
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
-                            | Dialog::CloseAllNotes
+                            | Dialog::CloseAllNotes(_)
                     )
                 ) {
                     return self.submit_dialog();
@@ -2017,7 +2030,10 @@ impl App {
             }
             Dialog::ConfirmDeleteProject(project) => {
                 let tabs: Vec<TabId> = self.core.state().tabs_of(project).map(|t| t.id).collect();
+                let notes: Vec<NoteId> = self.core.state().notes_of(project).map(|n| n.id).collect();
                 self.dispatch(Command::DeleteProject(project));
+                // Their text isn't saved any more.
+                self.notes.forget(&notes);
                 if self.prefs.worktree_base.remove(&project).is_some() {
                     self.mark_prefs();
                 }
@@ -2067,7 +2083,7 @@ impl App {
                 return Task::batch(docs.into_iter().map(|doc| self.save_doc(doc, true, false)).collect::<Vec<_>>());
             }
             Dialog::SaveConflict { doc, .. } => return self.update(Message::Editor(EditorMsg::SaveAnyway(doc))),
-            Dialog::CloseAllNotes => return self.update(Message::Notes(NotesMsg::CloseAll)),
+            Dialog::CloseAllNotes(project) => return self.update(Message::Notes(NotesMsg::CloseAll(project))),
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
                     self.prefs.confirm_quit = false;

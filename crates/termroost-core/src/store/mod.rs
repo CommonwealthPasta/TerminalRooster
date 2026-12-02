@@ -86,6 +86,7 @@ impl Store {
         let mut conn = Connection::open(path)?;
         schema::configure(&conn)?;
         schema::migrate(&mut conn)?;
+        schema::adopt_notes(&conn)?;
         let state = load(&conn)?;
 
         let reader = Connection::open(path)?;
@@ -122,6 +123,12 @@ impl Store {
                 tracing::warn!("loading scrollback of pane {pane}: {e}");
                 None
             })
+    }
+
+    /// The highest note id saved, counting notes of no project, which aren't
+    /// loaded: a new id must not be one of theirs.
+    pub fn max_note_id(&self) -> Result<i64> {
+        Ok(self.reader.query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |r| r.get(0))?)
     }
 }
 
@@ -270,10 +277,10 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         }
         StoreOp::UpsertNote(n) => {
             c.execute(
-                "INSERT INTO notes (id, title, body, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET title = excluded.title, body = excluded.body,
-                   sort_order = excluded.sort_order",
-                params![n.id.0, n.title, n.text, n.sort_order, n.created_at],
+                "INSERT INTO notes (id, project_id, title, body, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title,
+                   body = excluded.body, sort_order = excluded.sort_order",
+                params![n.id.0, n.project.0, n.title, n.text, n.sort_order, n.created_at],
             )?;
         }
         StoreOp::DeleteNote(id) => {
@@ -410,15 +417,19 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut stmt = c.prepare("SELECT id, title, body, sort_order, created_at FROM notes")?;
+    // Notes of no project wait for one (see `schema::adopt_notes`).
+    let mut stmt = c.prepare(
+        "SELECT id, project_id, title, body, sort_order, created_at FROM notes WHERE project_id IS NOT NULL",
+    )?;
     state.notes = stmt
         .query_map([], |r| {
             Ok(Note {
                 id: NoteId(r.get(0)?),
-                title: r.get(1)?,
-                text: r.get(2)?,
-                sort_order: r.get(3)?,
-                created_at: r.get(4)?,
+                project: ProjectId(r.get(1)?),
+                title: r.get(2)?,
+                text: r.get(3)?,
+                sort_order: r.get(4)?,
+                created_at: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -620,6 +631,7 @@ mod tests {
         let (store, _) = sample(dir.path());
         let note = |id, title: &str, text: &str, sort_order| Note {
             id: NoteId(id),
+            project: ProjectId(1),
             title: title.into(),
             text: text.into(),
             sort_order,
@@ -632,8 +644,26 @@ mod tests {
         store.write(vec![StoreOp::UpsertNote(kept.clone()), StoreOp::DeleteNote(NoteId(31))]);
         store.flush();
         drop(store);
-        let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        let (store, state) = Store::open(&dir.path().join("t.db")).unwrap();
         assert_eq!(state.notes, [kept], "the text exactly as it was, and no closed note");
+
+        store.write(vec![StoreOp::DeleteProject(ProjectId(1))]);
+        store.flush();
+        drop(store);
+        let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        assert!(state.notes.is_empty(), "gone with their project");
+    }
+
+    #[test]
+    fn a_note_of_no_project_waits_and_keeps_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        drop(Store::open(&path).unwrap());
+        let old = "INSERT INTO notes (id, title, body, created_at) VALUES (77, 'Note 1', 'x', 0)";
+        Connection::open(&path).unwrap().execute_batch(old).unwrap();
+        let (store, state) = Store::open(&path).unwrap();
+        assert!(state.notes.is_empty(), "no project to show it in");
+        assert_eq!(store.max_note_id().unwrap(), 77, "a new id is not its");
     }
 
     #[test]

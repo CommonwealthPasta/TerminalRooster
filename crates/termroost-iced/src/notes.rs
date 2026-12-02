@@ -1,6 +1,6 @@
 //! The right panel's Notes tab: text kept for a while, like a scratch file.
-//! A note stays, across restarts, until it is closed. Notes belong to no
-//! project, so every project shows the same ones.
+//! A note stays, across restarts, until it is closed. Each project has notes
+//! of its own; the tab shows the selected project's.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,7 @@ use iced::keyboard::key::Named;
 use iced::widget::text_editor::{Action, Binding, KeyPress, Status};
 use iced::widget::{column, container, mouse_area, operation, row, space, text, text_editor, tooltip};
 use iced::{Alignment, Element, Length, Task, mouse};
-use termroost_core::{Command, Note, NoteId, Outcome};
+use termroost_core::{Command, Note, NoteId, Outcome, ProjectId};
 
 use crate::app::{App, Dialog, Message, RENAME_INPUT, RenameTarget};
 use crate::editor::history::{self, History, Snapshot};
@@ -76,6 +76,13 @@ impl Notes {
             .collect()
     }
 
+    /// Drops the text of notes the core no longer has.
+    pub fn forget(&mut self, notes: &[NoteId]) {
+        for id in notes {
+            self.docs.remove(id);
+        }
+    }
+
     /// The text being edited for `note` (`None`: the empty page).
     fn doc_mut(&mut self, note: Option<NoteId>) -> Option<&mut NoteDoc> {
         match note {
@@ -91,9 +98,9 @@ pub enum NotesMsg {
     New,
     /// Close a note; its text is gone.
     Close(NoteId),
-    /// Close every note, after asking.
+    /// Close every note of the selected project, after asking.
     AskCloseAll,
-    CloseAll,
+    CloseAll(ProjectId),
     /// Something done in the editor of a note (`None`: the empty page):
     /// typing, moving, selecting, scrolling.
     Action(Option<NoteId>, Action),
@@ -109,10 +116,13 @@ impl NotesMsg {
 }
 
 impl App {
-    /// The note in the editor: the one picked last, else the first.
+    /// The note in the editor: the one picked last, if it is the selected
+    /// project's, else the project's first.
     pub(crate) fn shown_note(&self) -> Option<NoteId> {
-        let notes = &self.core.state().notes;
-        self.prefs.note.filter(|id| notes.iter().any(|n| n.id == *id)).or_else(|| notes.first().map(|n| n.id))
+        let s = self.core.state();
+        let project = s.selected_project?;
+        let picked = self.prefs.note.filter(|id| s.note(*id).is_some_and(|n| n.project == project));
+        picked.or_else(|| s.notes_of(project).next().map(|n| n.id))
     }
 
     fn show_note(&mut self, note: Option<NoteId>) {
@@ -136,13 +146,15 @@ impl App {
                 self.show_note(Some(id));
             }
             NotesMsg::New => {
-                if let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { title: None }) {
+                let Some(project) = self.core.state().selected_project else { return Task::none() };
+                if let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { project, title: None }) {
                     self.notes.docs.insert(id, NoteDoc::default());
                     self.show_note(Some(id));
                 }
             }
             NotesMsg::Close(id) => {
-                let notes = &self.core.state().notes;
+                let s = self.core.state();
+                let notes: Vec<&Note> = s.note(id).map(|n| s.notes_of(n.project).collect()).unwrap_or_default();
                 let next = match notes.iter().position(|n| n.id == id) {
                     // The note after it, else the one before.
                     Some(i) if self.shown_note() == Some(id) => {
@@ -158,14 +170,16 @@ impl App {
                 self.show_note(next);
             }
             NotesMsg::AskCloseAll => {
+                let Some(project) = self.core.state().selected_project else { return Task::none() };
                 self.rename = None;
-                self.dialog = Some(Dialog::CloseAllNotes);
+                self.dialog = Some(Dialog::CloseAllNotes(project));
                 return Task::none();
             }
-            NotesMsg::CloseAll => {
+            NotesMsg::CloseAll(project) => {
                 self.dialog = None;
-                self.dispatch(Command::CloseAllNotes);
-                self.notes.docs.clear();
+                let closed: Vec<NoteId> = self.core.state().notes_of(project).map(|n| n.id).collect();
+                self.dispatch(Command::CloseAllNotes(project));
+                self.notes.forget(&closed);
                 self.show_note(None);
             }
             NotesMsg::Action(note, action) => return self.note_action(note, action),
@@ -190,7 +204,10 @@ impl App {
         let mut task = Task::none();
         let note = match (note, &action) {
             (None, Action::Edit(_)) => {
-                let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { title: None }) else { return task };
+                let Some(project) = self.core.state().selected_project else { return task };
+                let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { project, title: None }) else {
+                    return task;
+                };
                 let draft = std::mem::take(&mut self.notes.draft);
                 self.notes.docs.insert(id, draft);
                 self.show_note(Some(id));
@@ -220,14 +237,16 @@ impl App {
 
     /// The Notes tab of the right panel.
     pub(crate) fn view_notes(&self) -> Element<'_, Message> {
-        let notes = &self.core.state().notes;
+        let s = self.core.state();
+        let Some(project) = s.selected_project else { return space::horizontal().width(0).into() };
         let shown = self.shown_note();
-        let count = match notes.len() {
+        let n = s.notes_of(project).count();
+        let count = match n {
             0 => "No notes".to_owned(),
             1 => "1 note".to_owned(),
             n => format!("{n} notes"),
         };
-        let close_all: Element<'_, Message> = if notes.is_empty() {
+        let close_all: Element<'_, Message> = if n == 0 {
             space::horizontal().width(0).into()
         } else {
             ui::small("Close all", theme::button_secondary).on_press(Message::Notes(NotesMsg::AskCloseAll)).into()
@@ -240,7 +259,7 @@ impl App {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        let tabs = row(notes.iter().map(|n| self.note_tab(n, shown == Some(n.id)))).spacing(4).wrap();
+        let tabs = row(s.notes_of(project).map(|n| self.note_tab(n, shown == Some(n.id)))).spacing(4).wrap();
 
         let doc = shown.and_then(|id| self.notes.docs.get(&id)).unwrap_or(&self.notes.draft);
         let keymap = self.keymap.clone();

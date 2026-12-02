@@ -264,38 +264,54 @@ fn delete_semantics() {
 fn notes_stay_until_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path());
-    let create = |core: &mut Core, title: Option<&str>| match core
-        .dispatch(Command::CreateNote { title: title.map(Into::into) })
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let project = |core: &mut Core, name: &str| match core
+        .dispatch(Command::CreateProject { name: name.into(), working_dir: dir.path().into(), shell: None })
+        .unwrap()
+    {
+        Outcome::Project(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let (p, other) = (project(&mut core, "p"), project(&mut core, "other"));
+    let create = |core: &mut Core, project, title: Option<&str>| match core
+        .dispatch(Command::CreateNote { project, title: title.map(Into::into) })
         .unwrap()
     {
         Outcome::Note(id) => id,
         other => panic!("{other:?}"),
     };
-    let first = create(&mut core, None);
-    let second = create(&mut core, None);
-    let named = create(&mut core, Some("  links  "));
-    let titles = |core: &Core| core.state().notes.iter().map(|n| n.title.clone()).collect::<Vec<_>>();
-    assert_eq!(titles(&core), ["Note 1", "Note 2", "links"]);
+    let first = create(&mut core, p, None);
+    let elsewhere = create(&mut core, other, None);
+    let second = create(&mut core, p, None);
+    let named = create(&mut core, p, Some("  links  "));
+    let titles = |core: &Core, project| core.state().notes_of(project).map(|n| n.title.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&core, p), ["Note 1", "Note 2", "links"]);
+    assert_eq!(titles(&core, other), ["Note 1"], "each project counts its own");
+    assert!(core.dispatch(Command::CreateNote { project: ProjectId(9999), title: None }).is_err());
 
     core.dispatch(Command::SetNoteText { note: second, text: "token: abc\n  indented\n".into() }).unwrap();
     core.dispatch(Command::RenameNote { note: second, title: "keep".into() }).unwrap();
     assert!(core.dispatch(Command::RenameNote { note: second, title: " ".into() }).is_err());
     core.dispatch(Command::CloseNote(first)).unwrap();
     assert!(core.dispatch(Command::CloseNote(first)).is_err(), "already closed");
-    let third = create(&mut core, None);
+    let third = create(&mut core, p, None);
     assert_eq!(core.state().note(third).unwrap().title, "Note 1", "a closed note's name is free again");
-    assert_eq!(titles(&core), ["keep", "links", "Note 1"], "new notes go last");
+    assert_eq!(titles(&core, p), ["keep", "links", "Note 1"], "new notes go last");
     drop(core);
 
     let mut core = open(dir.path());
-    assert_eq!(titles(&core), ["keep", "links", "Note 1"]);
+    assert_eq!(titles(&core, p), ["keep", "links", "Note 1"]);
+    assert_eq!(titles(&core, other), ["Note 1"]);
     assert_eq!(core.state().note(second).unwrap().text, "token: abc\n  indented\n");
     assert!(core.state().note(named).unwrap().text.is_empty());
-    let after = create(&mut core, None);
+    let after = create(&mut core, p, None);
     assert!(after > third, "ids of notes are not reused");
 
-    core.dispatch(Command::CloseAllNotes).unwrap();
-    assert!(core.state().notes.is_empty());
+    core.dispatch(Command::CloseAllNotes(p)).unwrap();
+    assert_eq!(core.state().notes_of(p).count(), 0);
+    assert!(core.state().note(elsewhere).is_some(), "another project's notes stay");
+    core.dispatch(Command::DeleteProject(other)).unwrap();
+    assert!(core.state().notes.is_empty(), "a project's notes go with it");
     drop(core);
     assert!(open(dir.path()).state().notes.is_empty());
 }
