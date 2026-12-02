@@ -204,10 +204,14 @@ impl App {
                 let tabs = s.tabs_of(*p).count();
                 let terms: usize = s.tabs_of(*p).map(|t| t.layout.panes().len()).sum();
                 let tasks = s.tasks_of(*p).count();
+                let notes = match s.notes_of(*p).count() {
+                    0 => String::new(),
+                    n => format!(", {n} note(s)"),
+                };
                 let unsaved: usize = s.tabs_of(*p).map(|t| self.unsaved_in(t.id)).sum();
                 let body = para(format!(
-                    "This closes {terms} terminal(s) in {tabs} session(s) and deletes {tasks} task(s) and all saved \
-                     scrollback. The directory on disk is not touched. This cannot be undone.{}",
+                    "This closes {terms} terminal(s) in {tabs} session(s) and deletes {tasks} task(s){notes} and all \
+                     saved scrollback. The directory on disk is not touched. This cannot be undone.{}",
                     unsaved_note(unsaved)
                 ));
                 DialogParts::new(format!("Delete project “{name}”?"), body).confirm("Delete project", true)
