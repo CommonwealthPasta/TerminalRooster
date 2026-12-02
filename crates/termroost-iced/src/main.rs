@@ -4,6 +4,7 @@
 mod agent_icon;
 mod app;
 mod askpass;
+mod bell;
 mod branches;
 mod busy;
 mod color_picker;
