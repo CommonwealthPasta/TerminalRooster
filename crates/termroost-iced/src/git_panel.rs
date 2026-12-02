@@ -1,13 +1,14 @@
 //! The Git tab of the side panel: the log of the visible session's
 //! repository, between the Tasks and Files tabs. It follows new commits:
 //! every git poll compares the repository's refs and config, and reads the
-//! log again when they changed. The log read for each working tree is kept,
-//! so switching sessions shows it at once. Commits that are on no remote
-//! are marked, and the branch's distance to its upstream is shown, with Pull
-//! (rebasing by default) and Push. A commit clicked shows what it changed in
-//! place of the terminals (see `git_view`).
+//! log again when they changed. The logs of the project's other sessions
+//! are read ahead and kept, so switching sessions shows the log at once,
+//! as it is now. Commits that are on no remote are marked, and the branch's
+//! distance to its upstream is shown, with Pull (rebasing by default) and
+//! Push. A commit clicked shows what it changed in place of the terminals
+//! (see `git_view`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use iced::widget::{button, column, container, pick_list, row, space, text};
@@ -65,10 +66,11 @@ pub struct LogRead {
     pub worktree: PathBuf,
     pub all: bool,
     pub stamp: u64,
-    /// `None` when the refs have not moved since the log on screen was read.
+    /// `None` when the refs have not moved since the log kept was read.
     pub commits: Option<Result<Vec<Commit>, String>>,
     pub tracking: Option<Tracking>,
-    pub changes: Option<usize>,
+    /// `None` when not counted (see `App::read_log`).
+    pub changes: Option<Result<usize, String>>,
 }
 
 /// `s` cut to `max` characters, ending in "…" when cut.
@@ -125,16 +127,63 @@ impl App {
             return Task::none();
         }
         let Some(repo) = self.active_repo().cloned() else { return Task::none() };
-        self.read_log(repo)
+        self.read_log(repo, false)
+    }
+
+    /// Reads ahead the logs of the selected project's other sessions, one
+    /// after another, so switching to one shows its log as it is now. A
+    /// round checks each once, and starts at a git poll when the last one is
+    /// done; only a log whose refs moved is read again.
+    pub(crate) fn read_ahead(&mut self) -> Task<Message> {
+        if self.reading_ahead.is_some() {
+            return Task::none();
+        }
+        let s = self.core.state();
+        if self.ahead_queue.is_empty()
+            && let Some(project) = s.selected_project
+        {
+            let mut seen = HashSet::new();
+            let round: VecDeque<Repo> = s
+                .tabs_of(project)
+                .filter_map(|t| self.git_of(t))
+                .map(|g| g.repo.clone())
+                .filter(|r| seen.insert(r.worktree.clone()))
+                .collect();
+            self.ahead_queue = round;
+        }
+        self.read_next_ahead()
+    }
+
+    /// Reads the next log of the round of [`App::read_ahead`].
+    fn read_next_ahead(&mut self) -> Task<Message> {
+        if !self.git_tab_shown() {
+            self.ahead_queue.clear();
+            return Task::none();
+        }
+        let active = self.active_repo().map(|r| r.worktree.clone());
+        while let Some(repo) = self.ahead_queue.pop_front() {
+            // The one on screen is checked every poll anyway.
+            if active.as_ref() == Some(&repo.worktree) || self.log_reads.contains(&repo.worktree) {
+                continue;
+            }
+            self.reading_ahead = Some(repo.worktree.clone());
+            return self.read_log(repo, true);
+        }
+        Task::none()
     }
 
     /// Reads the log of `repo` on a thread, unless that is running already.
-    fn read_log(&mut self, repo: Repo) -> Task<Message> {
+    /// The uncommitted changes are counted too; read `ahead`, only when the
+    /// log changed or they never were (the count shown follows the files
+    /// only for the session on screen).
+    fn read_log(&mut self, repo: Repo, ahead: bool) -> Task<Message> {
         if !self.log_reads.insert(repo.worktree.clone()) {
             return Task::none();
         }
         let all = self.prefs.log_all_branches;
-        let known = self.git_logs.get(&repo.worktree).and_then(|l| l.stamp);
+        let kept = self.git_logs.get(&repo.worktree);
+        let known = kept.and_then(|l| l.stamp);
+        let count = !ahead || kept.is_none_or(|l| l.changes.is_none());
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // The stamp first: a commit landing in between is caught next time.
@@ -144,8 +193,7 @@ impl App {
             let tracking = changed
                 .then(|| repo.tracking(all, LOG_LIMIT))
                 .and_then(|t| t.map_err(|e| tracing::warn!(error = %e, "reading the git remotes failed")).ok());
-            // Files change without refs moving: counted every time.
-            let changes = Repo::changes(&repo.worktree).ok();
+            let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
             let _ = tx.send_blocking(LogRead { worktree: repo.worktree, all, stamp, commits, tracking, changes });
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {
@@ -155,17 +203,22 @@ impl App {
     }
 
     /// Keeps a log read in the background, unless it was read with the other
-    /// branch setting; then the one on screen is read again.
+    /// branch setting; then the one on screen is read again. A log read
+    /// ahead goes on to the next.
     pub(crate) fn log_read(&mut self, read: LogRead) -> Task<Message> {
         self.log_reads.remove(&read.worktree);
+        let ahead = self.reading_ahead.take_if(|w| *w == read.worktree).is_some();
+        let next = if ahead { self.read_next_ahead() } else { Task::none() };
         if read.all != self.prefs.log_all_branches {
-            return self.refresh_log();
+            return Task::batch([next, self.refresh_log()]);
         }
+        let on_screen = self.active_repo().is_some_and(|r| r.worktree == read.worktree);
         let log = self.git_logs.entry(read.worktree.clone()).or_default();
-        log.changes = read.changes;
+        let counted = read.changes.is_some();
+        if let Some(changes) = read.changes {
+            log.changes = changes.ok();
+        }
         match read.commits {
-            // The refs had not moved, but the log was dropped meanwhile.
-            None if log.commits.is_none() => return self.refresh_log(),
             None => {}
             Some(Ok(commits)) => {
                 log.commits = Some(Ok(commits));
@@ -179,7 +232,12 @@ impl App {
                 log.stamp = None;
             }
         }
-        Task::none()
+        // Switched to while read ahead, which may not have counted the
+        // changes; or the log was dropped while its refs had not moved.
+        if on_screen && (!counted || log.commits.is_none()) {
+            return Task::batch([next, self.refresh_log()]);
+        }
+        next
     }
 
     /// Forgets the logs of working trees no session is in any more.

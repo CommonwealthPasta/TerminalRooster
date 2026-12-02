@@ -1,6 +1,6 @@
 //! Application state, messages and update logic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -568,6 +568,10 @@ pub struct App {
     pub(crate) git_sync: Option<GitSync>,
     /// Working trees whose log is being read.
     pub(crate) log_reads: HashSet<PathBuf>,
+    /// Logs of other sessions to read ahead (see `read_ahead`).
+    pub(crate) ahead_queue: VecDeque<git::Repo>,
+    /// The working tree whose log is read ahead now.
+    pub(crate) reading_ahead: Option<PathBuf>,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,
     pub(crate) settings: Option<SettingsState>,
@@ -691,6 +695,8 @@ impl App {
             sources: Default::default(),
             git_sync: None,
             log_reads: HashSet::new(),
+            ahead_queue: VecDeque::new(),
+            reading_ahead: None,
             themes,
             themes_dirty: false,
             settings: None,
@@ -1961,7 +1967,7 @@ impl App {
                 self.git.extend(statuses);
                 self.forget_logs();
                 // The session on screen may be in another repository now.
-                return self.refresh_log();
+                return Task::batch([self.refresh_log(), self.read_ahead()]);
             }
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
