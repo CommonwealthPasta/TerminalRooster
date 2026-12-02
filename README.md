@@ -1,45 +1,49 @@
 <p align="center">
-  <img src="packaging/icons/terminalrooster-256.png" alt="Terminal Rooster's icon: a rooster's head in a terminal window" width="128">
+  <img src="packaging/icons/terminalrooster-256.png" alt="Terminal Rooster icon: a rooster's head in a terminal window" width="128">
 </p>
 
 # Terminal Rooster
 
-A project-based terminal manager for running coding agents (Claude Code, Codex, Grok, Antigravity, …) side by side.
+A project-based terminal manager for running coding agents (Claude Code, Codex, Grok, Antigravity, and others) side by side.
 
-*TR, TermRoost or Rooster for short.*
+*Also called TR, TermRoost, or Rooster.*
 
-- **Projects and sessions:** each project has a folder and its own sessions of split terminals.
-- **Picks up where you left off:** after a restart or a crash, terminals come back with their scrollback and folder, and agents resume their exact conversation. A terminal can also keep running while Terminal Rooster is closed.
-- **Notifications** when an agent finishes or needs you, or a command fails, in a terminal you aren't looking at.
-- **A side panel** for the session's files (with an editor, or Neovim with language servers, and a picture viewer), tasks, notes and git: the log, staging, commits and worktrees.
-- **Themes:** light and dark, following the system, or your own.
-- **In a terminal too:** `terminalrooster-tui` shows the same projects inside a terminal you already have open, over SSH too.
+## Highlights
 
-## Running
+- **Projects and sessions:** Organize split terminals into named sessions under each project folder.
+- **Crash and restart recovery:** Restores scrollback, working directories, and exact agent conversations. Individual terminals can also keep running after you quit.
+- **Smart notifications:** Alerts you when an agent finishes, needs input, or a command fails in an unfocused terminal.
+- **Built-in side panel:** Browse and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, and manage Git (log, staging, commits, branches, and worktrees).
+- **Themes:** Built-in light and dark themes that follow your OS, plus a live custom theme editor.
+- **Terminal UI:** Run `terminalrooster-tui` inside an existing terminal or over SSH against the same projects and sessions.
 
-On Linux:
+## Quick start
+
+**Linux:**
 
 ```sh
 cargo run --release -p termroost-iced
 ```
 
-On Windows, run the installer (`TerminalRooster-<version>-x64-setup.exe`), or build it yourself with `cargo build --release`. Windows 10 1809 or newer is required.
+**Windows (Windows 10 1809+):**
 
-See [Installing and running](docs/installing.md) for what a build needs, bash on Windows, and where data and logs live.
+Run `TerminalRooster-<version>-x64-setup.exe`, or build from source with `cargo build --release`.
+
+See [Installing and running](docs/installing.md) for build prerequisites, Bash on Windows, data locations, and logs.
 
 ## Documentation
 
-- [Installing and running](docs/installing.md): building, bash on Windows, data and logs
-- [Features](docs/features.md): projects, sessions, files and the editor, tasks, notes, git
-- [Restoring](docs/restoring.md): what comes back after a restart, terminals that keep running, exact agent sessions
-- [Notifications](docs/notifications.md): what notifies, how agents are detected, shell integration
-- [Themes](docs/themes.md)
-- [Keyboard shortcuts](docs/shortcuts.md)
-- [In a terminal](docs/terminal-ui.md): `terminalrooster-tui`
-- [Development](docs/development.md): architecture, tests, packaging
+- [Installing and running](docs/installing.md) — building, installers, Bash on Windows, data, and logs
+- [Features](docs/features.md) — projects, sessions, files, editors, tasks, notes, and Git
+- [Restoring](docs/restoring.md) — restart recovery, persistent terminals, and exact agent resume
+- [Notifications](docs/notifications.md) — alerts, agent detection, and shell integration
+- [Themes](docs/themes.md) — light/dark modes, terminal palettes, and custom themes
+- [Keyboard shortcuts](docs/shortcuts.md) — default bindings and customization
+- [In a terminal](docs/terminal-ui.md) — using `terminalrooster-tui`
+- [Development](docs/development.md) — workspace architecture, tests, and packaging
 
 ## License
 
-Terminal Rooster is released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
 
-The bundled fonts keep their own license, the SIL Open Font License 1.1: JetBrains Mono and Noto Sans Symbols 2. Their license texts are in `crates/termroost-iced/fonts/`.
+Bundled fonts (**JetBrains Mono** and **Noto Sans Symbols 2**) remain under the SIL Open Font License 1.1; see `crates/termroost-iced/fonts/`.

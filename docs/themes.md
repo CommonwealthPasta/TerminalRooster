@@ -1,13 +1,13 @@
 # Themes
 
-Open **Settings** with the ⚙ in the projects header.
+Open **Settings** via the `⚙` icon in the projects header.
 
-- **Interface theme:** click **Use** on a theme. **Dark** (Tokyo Night) and **Light** (GitHub-light style) are built in.
-- **Match the system's light/dark setting** (on by default): the app switches between the last light theme and the last dark theme you used, following the OS live.
-- **Terminal colors:** match the interface, or always use one theme's terminal colors. For example, you can have dark terminals with a light interface.
-- **Custom themes:** **Duplicate** a theme, then edit it.
-  - You can change its name, its interface colors (background, text, accent, success, warning, danger) and its terminal colors (foreground, background, cursor, selection and the 16 ANSI colors).
-  - Type a `#rrggbb` color, or click a color's square to pick one: a palette of ready-made colors, the colors the theme already uses, and hue/saturation/lightness sliders.
-  - Edits apply live and are saved automatically.
+- **Interface theme:** Click **Use** to activate a theme. **Dark** (Tokyo Night) and **Light** (GitHub Light style) are built in.
+- **Follow system theme:** Enabled by default. Automatically switches between your last used light and dark themes when your OS appearance changes.
+- **Independent terminal colors:** Match the interface theme or lock terminals to a specific theme's palette (for example, dark terminals inside a light UI).
+- **Custom themes:** Click **Duplicate** on any theme to customize it:
+  - Edit its name, interface colors (background, text, accent, success, warning, danger), and terminal colors (foreground, background, cursor, selection, and 16 ANSI colors).
+  - Enter `#rrggbb` hex values directly, or click a color swatch to pick from presets, existing theme colors, or HSL sliders.
+  - Changes apply live and save automatically.
 
-Terminals switch colors instantly, including their scrollback. Programs that ask the terminal for its colors get the new ones. Coding agents usually have their own light/dark setting; for example, set Claude Code's `/theme` to match.
+Terminals and their scrollback update immediately, and programs querying terminal colors receive the new palette. Coding agents manage their own light/dark mode separately (for example, via `/theme` in Claude Code).

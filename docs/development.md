@@ -1,53 +1,54 @@
 # Development
 
+## Running tests and demo data
+
 ```sh
-cargo test --workspace          # unit tests + real-PTY/real-DB integration tests, including an abort() crash test
-cargo run -p termroost-core --example seed -- /some/dir   # demo data (use with TERMINALROOSTER_DATA_DIR)
+cargo test --workspace                                   # unit + real-PTY/real-DB integration tests (including abort() crash recovery)
+cargo run -p termroost-core --example seed -- /some/dir  # populate demo data (combine with TERMINALROOSTER_DATA_DIR)
 ```
 
 ## Architecture
 
-Cargo workspace with three crates:
+The Cargo workspace contains three application crates (plus `xtask` for packaging):
 
-- **`termroost-core`**: the program. No GUI dependencies. It owns the state, the SQLite store (on a writer thread), the terminals (`alacritty_terminal` with PTY / ConPTY), the helper processes that keep terminals running (`host`) and the autosave + Codex detection thread. A front end uses only this API:
-  - `Core::open(Config)`
-  - `core.state()`: projects, tabs, panes, tasks
-  - `core.dispatch(Command)`: every change
-  - `core.terminal(pane)`: returns a `TerminalHandle` for keys, paste, mouse, selection, resize, and `with_content` for a GUI-neutral grid with resolved RGB colors
-  - `core.events()`: an `async_channel` receiver. Pass each event to `core.apply_event`.
-
-  No iced, alacritty or rusqlite types appear in the API, so a different GUI can replace the iced one.
-- **`termroost-iced`**: the iced 0.14 GUI. It contains a custom terminal widget, the pane grid, the sidebars, the task panel, the dialogs and the settings page. It also owns the themes; it hands the terminal colors to the core with `core.set_palette`. JetBrains Mono and Noto Sans Symbols 2 are bundled (both SIL OFL 1.1; licenses in `crates/termroost-iced/fonts`).
-- **`termroost-tui`**: the ratatui front end, `terminalrooster-tui`. It draws each terminal's grid into the ratatui buffer. Its palette's default and ANSI colors map back to the outer terminal's own, so programs keep the user's theme.
+- **`termroost-core`** — Headless core with zero GUI dependencies. Owns application state, SQLite persistence (on a dedicated writer thread), terminals (`alacritty_terminal` over PTY / ConPTY), persistent terminal host processes (`host`), autosave, and agent detection. Front ends interact strictly through a GUI-neutral API (no `iced`, `alacritty`, or `rusqlite` types leak out):
+  - `Core::open(Config)` — open or initialize the store
+  - `core.state()` — read projects, tabs, panes, and tasks
+  - `core.dispatch(Command)` — apply state mutations
+  - `core.terminal(pane)` — get a `TerminalHandle` for input, paste, mouse, selection, resize, and `with_content` (resolved RGB cell grid)
+  - `core.events()` — `async_channel` event stream passed into `core.apply_event`
+- **`termroost-iced`** — Desktop GUI built on `iced` 0.14 (`terminalrooster`). Implements the terminal widget, pane grid, sidebars, file/Git views, dialogs, settings, and themes (passing terminal palettes to core via `core.set_palette`). Bundles **JetBrains Mono** and **Noto Sans Symbols 2** (SIL OFL 1.1; licenses in `crates/termroost-iced/fonts/`).
+- **`termroost-tui`** — Terminal front end built on `ratatui` (`terminalrooster-tui`). Renders each terminal grid into the `ratatui` buffer and maps default/ANSI colors back to the outer terminal's palette.
 
 ## Packaging (Linux)
 
-The `.deb` and `.rpm` packages install the `terminalrooster` binary, a desktop entry, icons and AppStream metadata.
+`.deb` and `.rpm` packages install the `terminalrooster` binary, desktop entry, icons, and AppStream metadata.
 
-**Locally:**
+**Local builds:**
 
 ```sh
-cargo install --locked cargo-deb cargo-generate-rpm   # once
-cargo xtask package                                  # or: cargo xtask package deb / rpm
+cargo install --locked cargo-deb cargo-generate-rpm   # first time only
+cargo xtask package                                   # or: cargo xtask package deb / rpm
 ```
 
-The packages land in `dist/`. A binary only runs on systems whose glibc is at least as new as the one it was built against, so locally built packages suit your own machine. For packages to share, use the CI build.
+Packages are written to `dist/`. Locally built binaries require a glibc version at least as new as the build host—use CI builds for distribution.
 
-**On GitHub:** push a tag that matches the version, e.g. `git tag v0.2.0 && git push origin v0.2.0`. The *Release packages* workflow builds both packages on Ubuntu 22.04, so they also run on older distributions, and attaches them to the release. You can also run it from the Actions tab to get the packages as a download.
+**GitHub Releases:** Push a version tag matching `Cargo.toml` (e.g., `git tag v0.2.0 && git push origin v0.2.0`). The *Release packages* workflow builds on Ubuntu 22.04 for broad compatibility and attaches packages to the release (also runnable manually from the Actions tab).
 
-**New version:**
+**Cutting a new release:**
+
 1. Bump `version` in `Cargo.toml`.
-2. Add a `<release>` entry to `packaging/linux/io.github.Davenport_Physics.TerminalRooster.metainfo.xml` (the build checks for it).
+2. Add a `<release>` entry to `packaging/linux/io.github.Davenport_Physics.TerminalRooster.metainfo.xml` (verified during packaging).
 
-**Icons:** they live in `packaging/icons/`. The `terminalrooster-<size>.png` files are the hicolor icons for the packages, `terminalrooster-64.png` is also the window icon, and `terminalrooster.ico` is embedded in the Windows `.exe`.
+**Icons:** Stored in `packaging/icons/`. `terminalrooster-<size>.png` are hicolor package icons (`terminalrooster-64.png` is also the window icon), and `terminalrooster.ico` is embedded in the Windows executable.
 
 ## Packaging (Windows)
 
-The installer is built with [NSIS](https://nsis.sourceforge.io) from `packaging/windows/terminalrooster.nsi`. It installs `terminalrooster.exe` along with the license files. It also adds Start menu and desktop shortcuts and an *Apps* entry with an uninstaller.
+The Windows installer is built with [NSIS](https://nsis.sourceforge.io) from `packaging/windows/terminalrooster.nsi`. It installs `terminalrooster.exe`, license files, Start menu and desktop shortcuts, and an **Apps** uninstaller entry.
 
 ```powershell
-winget install NSIS.NSIS    # once; or set MAKENSIS to makensis.exe
+winget install NSIS.NSIS    # first time only (or point MAKENSIS to makensis.exe)
 cargo xtask package windows
 ```
 
-The installer lands in `dist/TerminalRooster-<version>-x64-setup.exe`. On Windows, `cargo xtask package` with no format builds the installer. On other platforms it builds the `.deb` and `.rpm`. The installer is not code-signed, so SmartScreen warns the first time it runs.
+Output lands at `dist/TerminalRooster-<version>-x64-setup.exe`. Running `cargo xtask package` without arguments builds the Windows installer on Windows and `.deb`/`.rpm` packages on Linux. Because the installer is unsigned, Windows SmartScreen will show a warning on first run.
