@@ -1,12 +1,12 @@
 //! The Git tab of the side panel: the log of the visible session's
 //! repository, between the Tasks and Files tabs. It follows new commits:
 //! every git poll compares the repository's refs and config, and reads the
-//! log again when they changed. The logs of the project's other sessions
-//! are read ahead and kept, so switching sessions shows the log at once,
-//! as it is now. Commits that are on no remote are marked, and the branch's
-//! distance to its upstream is shown, with Pull (rebasing by default) and
-//! Push. A commit clicked shows what it changed in place of the terminals
-//! (see `git_view`).
+//! log again when they changed. The logs of the project's other sessions,
+//! and of the session each other project shows, are read ahead and kept,
+//! so switching shows the log at once, as it is now. Commits that are on no
+//! remote are marked, and the branch's distance to its upstream is shown,
+//! with Pull (rebasing by default) and Push. A commit clicked shows what it
+//! changed in place of the terminals (see `git_view`).
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -135,21 +135,19 @@ impl App {
         self.read_log(repo, false)
     }
 
-    /// Reads ahead the logs of the selected project's other sessions, one
-    /// after another, so switching to one shows its log as it is now. A
-    /// round checks each once, and starts at a git poll when the last one is
-    /// done; only a log whose refs moved is read again.
+    /// Reads ahead the logs of the other sessions followed (the selected
+    /// project's, then the one each other project shows), one after
+    /// another, so switching to one shows its log as it is now. A round
+    /// checks each once, and starts at a git poll when the last one is done;
+    /// only a log whose refs moved is read again.
     pub(crate) fn read_ahead(&mut self) -> Task<Message> {
         if self.reading_ahead.is_some() {
             return Task::none();
         }
-        let s = self.core.state();
-        if self.ahead_queue.is_empty()
-            && let Some(project) = s.selected_project
-        {
+        if self.ahead_queue.is_empty() {
             let mut seen = HashSet::new();
-            let round: VecDeque<Repo> = s
-                .tabs_of(project)
+            let round: VecDeque<Repo> = self
+                .followed_tabs()
                 .filter_map(|t| self.git_of(t))
                 .map(|g| g.repo.clone())
                 .filter(|r| seen.insert(r.worktree.clone()))

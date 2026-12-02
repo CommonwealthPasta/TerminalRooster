@@ -910,9 +910,19 @@ impl App {
         self.git.get(&self.core.state().tab_working_dir(tab))?.as_ref()
     }
 
-    /// Reads the git status of the selected project's sessions on a thread
-    /// (directories may be on a slow network drive), and looks whether the
-    /// folders of all sessions still exist.
+    /// The sessions whose git is followed: the selected project's, then the
+    /// one each other project shows, which comes on screen with its project.
+    pub(crate) fn followed_tabs(&self) -> impl Iterator<Item = &termroost_core::Tab> {
+        let s = self.core.state();
+        let selected = s.selected_project;
+        let own = s.tabs.iter().filter(move |t| Some(t.project) == selected);
+        let shown = s.projects.iter().filter(move |p| Some(p.id) != selected).filter_map(|p| s.tab(p.active_tab?));
+        own.chain(shown)
+    }
+
+    /// Reads the git status of the sessions followed (see `followed_tabs`) on
+    /// a thread (directories may be on a slow network drive), and looks
+    /// whether the folders of all sessions still exist.
     pub(crate) fn read_git(&self) -> Task<Message> {
         let s = self.core.state();
         let sorted = |mut dirs: Vec<PathBuf>| {
@@ -920,10 +930,7 @@ impl App {
             dirs.dedup();
             dirs
         };
-        let dirs = sorted(match s.selected_project {
-            Some(project) => s.tabs_of(project).map(|t| s.tab_working_dir(t)).collect(),
-            None => Vec::new(),
-        });
+        let dirs = sorted(self.followed_tabs().map(|t| s.tab_working_dir(t)).collect());
         let all = sorted(s.tabs.iter().map(|t| s.tab_working_dir(t)).collect());
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
