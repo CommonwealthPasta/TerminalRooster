@@ -200,12 +200,16 @@ struct MenuOverlay<'a, 'b, Message> {
 
 impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'_, '_, Message> {
     fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> layout::Node {
-        let node = self.menu.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, bounds));
-        let size = node.size();
-        // Under the widget, or over it when there is no room below; in the window either way.
         let below = self.anchor.y + self.anchor.height + GAP;
-        let above = self.anchor.y - GAP - size.height;
-        let y = if below + size.height <= bounds.height || above < 0.0 { below } else { above };
+        let room_below = (bounds.height - below).max(0.0);
+        let room_above = (self.anchor.y - GAP).max(0.0);
+        // No taller than the room on the roomier side, so a menu that scrolls
+        // stays in the window.
+        let max = Size::new(bounds.width, room_below.max(room_above));
+        let node = self.menu.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, max));
+        let size = node.size();
+        // Under the widget, or over it when there is no room below.
+        let y = if size.height <= room_below { below } else { self.anchor.y - GAP - size.height };
         let x = (self.anchor.x + self.indent).min(bounds.width - size.width).max(0.0);
         node.move_to(Point::new(x, y))
     }
