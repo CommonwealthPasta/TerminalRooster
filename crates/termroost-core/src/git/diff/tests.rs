@@ -405,6 +405,71 @@ fn stages_and_unstages_chosen_lines_with_git() {
     assert_eq!(staged_text(&repo, "f.txt"), numbered(10).replace("5\n", "5\nfive\n5.5\n"));
 }
 
+fn on_disk(repo: &Repo, path: &str) -> String {
+    std::fs::read_to_string(repo.worktree.join(path)).unwrap()
+}
+
+#[test]
+fn reverts_hunks_and_chosen_lines_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    write(&repo, "f.txt", &numbered(20));
+    repo.stage_paths(["f.txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    // Staged: 2 is two. Not staged: 5 is five, and 19 nineteen.
+    write(&repo, "f.txt", &numbered(20).replace("\n2\n", "\ntwo\n"));
+    repo.stage_paths(["f.txt"]).unwrap();
+    let edited = numbered(20).replace("\n2\n", "\ntwo\n").replace("\n5\n", "\nfive\n").replace("19\n", "nineteen\n");
+    write(&repo, "f.txt", &edited);
+
+    let file = &repo.working_changes().unwrap().unstaged[0];
+    assert_eq!(file.hunks.len(), 2);
+    // The second hunk: 19 is back, as staged; the rest stays.
+    let patch = repo.revert_hunk(file, 1, None).unwrap();
+    let reverted = edited.replace("nineteen\n", "19\n");
+    assert_eq!(on_disk(&repo, "f.txt"), reverted);
+    assert_eq!(staged_text(&repo, "f.txt"), numbered(20).replace("\n2\n", "\ntwo\n"), "the index is left alone");
+    // And put back.
+    repo.unrevert(&patch).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), edited);
+
+    // Only the removal of 5: it comes back beside five.
+    let file = &repo.working_changes().unwrap().unstaged[0];
+    let removal = file.hunks[0].lines.iter().position(|l| l.kind == LineKind::Removed).unwrap();
+    let patch = repo.revert_hunk(file, 0, Some(&BTreeSet::from([removal]))).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), edited.replace("\nfive\n", "\n5\nfive\n"));
+
+    // Changed around it since: it can't be put back, and nothing changes.
+    let changed = on_disk(&repo, "f.txt").replace("\n4\n", "\nfour\n");
+    write(&repo, "f.txt", &changed);
+    assert!(repo.unrevert(&patch).is_err());
+    assert_eq!(on_disk(&repo, "f.txt"), changed);
+
+    // A hunk that no longer fits the working tree is refused.
+    let mut stale = repo.working_changes().unwrap().unstaged[0].clone();
+    stale.hunks[0].lines[0].text = "not there".into();
+    assert!(repo.revert_hunk(&stale, 0, None).is_err());
+    assert_eq!(on_disk(&repo, "f.txt"), changed);
+}
+
+#[test]
+fn reverts_lines_of_a_crlf_file_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    // Kept with LF, written out with CRLF, as Windows checkouts usually are.
+    run(&repo, &["config", "core.autocrlf", "true"]);
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    write(&repo, "f.txt", &crlf(&numbered(10)));
+    repo.stage_paths(["f.txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    let edited = crlf(&numbered(10).replace("5\n", "five\n"));
+    write(&repo, "f.txt", &edited);
+
+    let file = &repo.working_changes().unwrap().unstaged[0];
+    let patch = repo.revert_hunk(file, 0, None).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), crlf(&numbered(10)));
+    repo.unrevert(&patch).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), edited);
+}
+
 #[test]
 fn a_last_line_without_a_line_break_with_git() {
     let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };

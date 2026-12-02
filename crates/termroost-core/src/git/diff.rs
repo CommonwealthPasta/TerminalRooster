@@ -1,14 +1,16 @@
 //! What changed, file by file and hunk by hunk: in a commit, or in a working
 //! tree (staged, not staged yet, and new files git doesn't track yet). And
 //! the other way round: staging and unstaging whole files, single hunks or
-//! chosen lines of a hunk, and committing what is staged.
+//! chosen lines of a hunk, reverting those in the working tree, and
+//! committing what is staged.
 //!
 //! Hunks are staged by handing `git apply --cached` a patch of just that
 //! hunk. A hunk of the unstaged changes compares the index with the working
 //! tree, so its old side is the index exactly as it is; a staged hunk
 //! compares HEAD with the index, so its new side is, and it is unstaged by
 //! applying it in reverse. Either way the patch fits the index as it stands,
-//! whatever happens to the other hunks.
+//! whatever happens to the other hunks. A hunk not staged is reverted the
+//! same way, applied in reverse to the working tree, its new side.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -444,16 +446,32 @@ impl Repo {
         lines: Option<&BTreeSet<usize>>,
         reverse: bool,
     ) -> Result<(), String> {
-        if !file.splittable() {
-            return Err(format!("{} can only be staged or unstaged whole.", file.path));
-        }
-        let hunk = file.hunks.get(hunk).ok_or("That hunk is gone; the changes were read again.")?;
-        let patch = hunk_patch(&file.path, hunk, lines, reverse).ok_or("No changed lines are chosen.")?;
+        let patch = patch_of(file, hunk, lines, reverse, "staged or unstaged")?;
         let mut args = vec!["apply", "--cached", "--recount", "--whitespace=nowarn"];
         if reverse {
             args.push("--reverse");
         }
         args.push("-");
+        git_with_input(&self.worktree, &args, patch.as_bytes()).map(drop)
+    }
+
+    /// Takes one hunk of `file`, a file of the unstaged changes, out of the
+    /// working tree, leaving those lines as they are staged; with `lines`,
+    /// only those lines of it. Returns the patch taken out, which
+    /// [`Repo::unrevert`] puts back.
+    pub fn revert_hunk(&self, file: &FileDiff, hunk: usize, lines: Option<&BTreeSet<usize>>) -> Result<String, String> {
+        // The working tree is the new side of the hunk, as the index is of
+        // a staged one: the same patch, applied in reverse there.
+        let patch = patch_of(file, hunk, lines, true, "reverted")?;
+        let args = ["apply", "--reverse", "--recount", "--whitespace=nowarn", "-"];
+        git_with_input(&self.worktree, &args, patch.as_bytes())?;
+        Ok(patch)
+    }
+
+    /// Puts back in the working tree what [`Repo::revert_hunk`] took out,
+    /// if the lines around it are still as they were.
+    pub fn unrevert(&self, patch: &str) -> Result<(), String> {
+        let args = ["apply", "--recount", "--whitespace=nowarn", "-"];
         git_with_input(&self.worktree, &args, patch.as_bytes()).map(drop)
     }
 
@@ -542,6 +560,23 @@ fn untracked_file(worktree: &Path, path: &str, read: bool) -> FileDiff {
         _ => {}
     }
     file
+}
+
+/// The patch of hunk `hunk` of `file` (or of `lines` of it), as
+/// [`hunk_patch`] makes it, or why there is none. `what` is done to the
+/// hunks ("staged or unstaged"), for when a file only goes whole.
+fn patch_of(
+    file: &FileDiff,
+    hunk: usize,
+    lines: Option<&BTreeSet<usize>>,
+    reverse: bool,
+    what: &str,
+) -> Result<String, String> {
+    if !file.splittable() {
+        return Err(format!("{} can only be {what} whole.", file.path));
+    }
+    let hunk = file.hunks.get(hunk).ok_or("That hunk is gone; the changes were read again.")?;
+    hunk_patch(&file.path, hunk, lines, reverse).ok_or_else(|| "No changed lines are chosen.".to_owned())
 }
 
 /// A patch of one hunk of `path`, or of the lines of it in `chosen`. The

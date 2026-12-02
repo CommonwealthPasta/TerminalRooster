@@ -3,8 +3,10 @@
 //! and new files. Whole files, single hunks or all of a section are staged
 //! and unstaged from here, and so are lines chosen in a hunk: pressed one
 //! by one, dragged over, or with Shift for a range and Ctrl for one more.
-//! What is staged is then committed with a message written above it (or
-//! added to the last commit, amending it).
+//! A hunk not staged, or lines of it, can be reverted instead: taken out of
+//! the file, which the note that says so can undo. What is staged is then
+//! committed with a message written above it (or added to the last commit,
+//! amending it).
 //!
 //! While it is on screen, it is read again at every git poll, since agents
 //! change files all the time. Each read is numbered: a read that started
@@ -150,8 +152,12 @@ pub struct ChangesDoc {
     pub busy: bool,
     /// Why the last stage, unstage or commit failed, until the next one.
     pub error: Option<String>,
-    /// What the last commit did ("Committed 1a2b3c4."), until the next change.
+    /// What the last commit or revert did ("Committed 1a2b3c4."), until
+    /// the next change.
     pub done: Option<String>,
+    /// The patch the last revert took out of the working tree, to put back
+    /// while its note shows.
+    pub undo: Option<String>,
     /// Lines chosen in one hunk.
     pub chosen: Option<Chosen>,
     /// The message of the next commit.
@@ -179,6 +185,7 @@ impl ChangesDoc {
             busy: false,
             error: None,
             done: None,
+            undo: None,
             chosen: None,
             message: text_editor::Content::new(),
             amend: false,
@@ -239,6 +246,24 @@ impl ChangesDoc {
         if !self.folded_sections.remove(&section) {
             self.folded_sections.insert(section);
         }
+    }
+
+    /// A stage, unstage, revert or commit starts: the lines chosen and the
+    /// last one's note go, and polls wait for it. The number of the read
+    /// that ends it.
+    fn begin(&mut self) -> u64 {
+        self.chosen = None;
+        self.busy = true;
+        self.dismiss_note();
+        self.reads += 1;
+        self.reads
+    }
+
+    /// The note of the last change goes, and with it the chance to undo it.
+    fn dismiss_note(&mut self) {
+        self.error = None;
+        self.done = None;
+        self.undo = None;
     }
 
     /// Takes in a read numbered `n`, unless a later one is shown already.
@@ -414,12 +439,7 @@ impl App {
             Pick::Lines(_, _, i, lines) => (Some(i), Some(lines)),
             Pick::All(_) | Pick::File(..) => (None, None),
         };
-        c.chosen = None;
-        c.busy = true;
-        c.error = None;
-        c.done = None;
-        c.reads += 1;
-        let n = c.reads;
+        let n = c.begin();
         let repo = c.repo.clone();
         let chosen = lines.as_ref().map(BTreeSet::len);
         tracing::info!(repo = %repo.worktree.display(), ?section, files = files.len(), ?hunk, ?chosen, "staging changes");
@@ -443,6 +463,64 @@ impl App {
         )
     }
 
+    /// Takes what is picked out of the working tree (a hunk of the unstaged
+    /// changes, or lines of it), as it was shown, on a thread, then reads
+    /// the changes again there. It can be undone while its note shows.
+    fn revert_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
+        let Some(c) = self.changes_doc_mut(doc) else { return Task::none() };
+        let Some(Ok(changes)) = &c.changes else { return Task::none() };
+        let (path, hunk, lines) = match pick {
+            Pick::Hunk(Section::Unstaged, path, i) => (path, i, None),
+            Pick::Lines(Section::Unstaged, path, i, lines) => (path, i, Some(lines)),
+            _ => return Task::none(),
+        };
+        let file = Section::Unstaged.files(changes).find(|f| f.path == path).cloned();
+        let Some(file) = file.filter(|_| !c.busy) else { return Task::none() };
+        let what = match lines.as_ref().map(BTreeSet::len) {
+            None => "a hunk".to_owned(),
+            Some(1) => "a line".to_owned(),
+            Some(n) => format!("{n} lines"),
+        };
+        let note = format!("Reverted {what} of {path}.");
+        let n = c.begin();
+        let repo = c.repo.clone();
+        tracing::info!(repo = %repo.worktree.display(), hunk, chosen = ?lines.as_ref().map(BTreeSet::len), "reverting changes");
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let done = repo.revert_hunk(&file, hunk, lines.as_ref()).map(|patch| (note, patch));
+            let _ = tx.send_blocking((done, repo.working_changes()));
+        });
+        Task::perform(
+            async move {
+                let stopped = || Err("reverting stopped".to_owned());
+                rx.recv().await.unwrap_or_else(|_| (stopped(), Err("reading the changes stopped".into())))
+            },
+            move |(done, read)| Message::GitView(GitViewMsg::Reverted(doc, n, done, Box::new(read))),
+        )
+    }
+
+    /// Puts back what the last revert took out, on a thread, then reads the
+    /// changes again there.
+    fn undo_revert(&mut self, doc: DocId) -> Task<Message> {
+        let Some(c) = self.changes_doc_mut(doc).filter(|c| !c.busy) else { return Task::none() };
+        let Some(patch) = c.undo.take() else { return Task::none() };
+        let n = c.begin();
+        let repo = c.repo.clone();
+        tracing::info!(repo = %repo.worktree.display(), "undoing a revert");
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let done = repo.unrevert(&patch).map_err(|e| format!("Could not undo the revert: {e}"));
+            let _ = tx.send_blocking((done, repo.working_changes()));
+        });
+        Task::perform(
+            async move {
+                let stopped = || Err("undoing stopped".to_owned());
+                rx.recv().await.unwrap_or_else(|_| (stopped(), Err("reading the changes stopped".into())))
+            },
+            move |(done, read)| Message::GitView(GitViewMsg::Moved(doc, n, done, Box::new(read))),
+        )
+    }
+
     /// Ignores the change of file `path` of the unstaged changes, as it was
     /// shown; or (`ignore` false) stops ignoring it, or marking it as ignored
     /// before. On a thread, then the changes are read again there.
@@ -458,12 +536,7 @@ impl App {
         } else {
             None
         };
-        c.chosen = None;
-        c.busy = true;
-        c.error = None;
-        c.done = None;
-        c.reads += 1;
-        let n = c.reads;
+        let n = c.begin();
         let repo = c.repo.clone();
         tracing::info!(repo = %repo.worktree.display(), ignore, "ignoring a change");
         let (tx, rx) = async_channel::bounded(1);
@@ -522,13 +595,8 @@ impl App {
             Some(Ok(w)) => settled_by_commit(w),
             _ => Vec::new(),
         };
-        c.busy = true;
         c.committing = true;
-        c.error = None;
-        c.done = None;
-        c.chosen = None;
-        c.reads += 1;
-        let n = c.reads;
+        let n = c.begin();
         let repo = c.repo.clone();
         tracing::info!(repo = %repo.worktree.display(), amend, "committing");
         let (tx, rx) = async_channel::bounded(1);
@@ -576,6 +644,7 @@ impl App {
                 return operation::snap_to(CHANGES_SCROLL, RelativeOffset::START);
             }
             GitViewMsg::Move(doc, pick) => return self.move_pick(doc, pick),
+            GitViewMsg::Revert(doc, pick) => return self.revert_pick(doc, pick),
             GitViewMsg::Ignore(doc, path) => return self.set_ignored(doc, path, true),
             GitViewMsg::Unignore(doc, path) => return self.set_ignored(doc, path, false),
             GitViewMsg::Moved(doc, n, done, read) => {
@@ -588,6 +657,23 @@ impl App {
                     c.take(n, *read);
                 }
             }
+            GitViewMsg::Reverted(doc, n, done, read) => {
+                if let Some(c) = self.changes_doc_mut(doc) {
+                    c.busy = false;
+                    match done {
+                        Ok((note, patch)) => {
+                            c.done = Some(note);
+                            c.undo = Some(patch);
+                        }
+                        Err(e) => {
+                            tracing::warn!(repo = %c.repo.worktree.display(), error = %e, "reverting failed");
+                            c.error = Some(e);
+                        }
+                    }
+                    c.take(n, *read);
+                }
+            }
+            GitViewMsg::UndoRevert(doc) => return self.undo_revert(doc),
             GitViewMsg::ChooseLine(doc, section, path, hunk, line, mods) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
                     c.choose(section, path, hunk, line, mods);
@@ -605,8 +691,7 @@ impl App {
             }
             GitViewMsg::DismissNote(doc) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
-                    c.error = None;
-                    c.done = None;
+                    c.dismiss_note();
                 }
             }
             GitViewMsg::MessageEdit(doc, action) => {
@@ -811,5 +896,18 @@ mod tests {
         assert!(!d.any_unfolded(&changes, 200));
         d.toggle_section(Section::Unstaged);
         assert!(d.any_unfolded(&changes, 200));
+    }
+
+    #[test]
+    fn a_revert_can_be_undone_until_its_note_goes() {
+        let mut d = doc();
+        d.done = Some("Reverted a hunk of f.txt.".into());
+        d.undo = Some("patch".into());
+        // The next change starts: its note and undo go.
+        d.begin();
+        assert_eq!((d.done.as_deref(), d.undo.as_deref(), d.busy), (None, None, true));
+        d.undo = Some("patch".into());
+        d.dismiss_note();
+        assert_eq!(d.undo, None);
     }
 }

@@ -1,9 +1,12 @@
 //! How the uncommitted changes look: a section for each kind of change,
 //! its title folding it, with a button to stage (or unstage) all of it,
 //! then its files, each with a button for the whole file and one for each
-//! hunk. Lines chosen in a hunk are marked, and its button then stages just
-//! those. Above it all (not scrolled away) is the message of the next
-//! commit with its button, and one that folds or unfolds every file.
+//! hunk (and one to revert it, not staged). Lines chosen in a hunk are
+//! marked, and its buttons then act on just those. Above it all (not
+//! scrolled away) is the message of the next commit with its button, and
+//! one that folds or unfolds every file.
+
+use std::collections::BTreeSet;
 
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
@@ -48,12 +51,13 @@ impl App {
             (Some(message), _) | (None, Some(message)) => {
                 let tone = if c.error.is_some() { Tone::Danger } else { Tone::Success };
                 let dismiss = Message::GitView(GitViewMsg::DismissNote(doc));
-                let line = row![
-                    text(message).size(theme::TEXT).width(Length::Fill),
-                    icon_button(Icon::Close, dismiss, "Dismiss")
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
+                let mut line = row![text(message).size(theme::TEXT).width(Length::Fill)];
+                if c.error.is_none() && c.undo.is_some() {
+                    let undo = (!c.busy).then_some(Message::GitView(GitViewMsg::UndoRevert(doc)));
+                    line = line.push(ui::small("Undo", theme::button_ghost).on_press_maybe(undo));
+                }
+                let line =
+                    line.push(icon_button(Icon::Close, dismiss, "Dismiss")).spacing(8).align_y(Alignment::Center);
                 container(ui::note(tone, line))
                     .padding(Padding { top: 0.0, right: 14.0, bottom: 10.0, left: 4.0 })
                     .into()
@@ -239,24 +243,25 @@ impl App {
                 if !splittable {
                     return Row::new();
                 }
-                let Some(lines) = chosen(i) else {
-                    let press = pick(Pick::Hunk(section, file.path.clone(), i));
+                let lines = chosen(i);
+                let what = amount(lines);
+                let picked = picked(section, &file.path, i, lines);
+                let mut actions = Row::new();
+                if section == Section::Unstaged {
+                    let revert = unless_busy(GitViewMsg::Revert(doc, picked.clone()));
+                    actions = actions.push(hunk_button(format!("Revert {what}"), revert));
+                }
+                let button = hunk_button(format!("{} {what}", verb(section)), pick(picked));
+                if lines.is_none() {
                     let hint = format!(
                         "Or press lines to {} only those: drag over them, or hold Shift for a range and Ctrl for \
                          one more",
                         verb(section).to_lowercase()
                     );
-                    return row![tip(
-                        hunk_button(format!("{} hunk", verb(section)), press),
-                        hint,
-                        tooltip::Position::Top
-                    )];
-                };
-                let n = lines.len();
-                let label = format!("{} {n} line{}", verb(section), if n == 1 { "" } else { "s" });
-                let press = pick(Pick::Lines(section, file.path.clone(), i, lines.clone()));
+                    return actions.push(tip(button, hint, tooltip::Position::Top));
+                }
                 let clear = Message::GitView(GitViewMsg::ClearChosen(doc));
-                row![hunk_button(label, press), icon_button(Icon::Close, clear, "Choose no lines")]
+                actions.push(button).push(icon_button(Icon::Close, clear, "Choose no lines"))
             };
             block = block.push(file_body_with(file, lines, actions));
         }
@@ -278,6 +283,23 @@ fn message_keys(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<
         return None;
     }
     Binding::from_key_press(press)
+}
+
+/// What a hunk's buttons act on: the lines chosen in it, else all of it.
+fn picked(section: Section, path: &str, hunk: usize, chosen: Option<&BTreeSet<usize>>) -> Pick {
+    match chosen {
+        Some(lines) => Pick::Lines(section, path.to_owned(), hunk, lines.clone()),
+        None => Pick::Hunk(section, path.to_owned(), hunk),
+    }
+}
+
+/// What a hunk's buttons say they act on: "hunk", or "3 lines" chosen.
+fn amount(chosen: Option<&BTreeSet<usize>>) -> String {
+    match chosen.map(BTreeSet::len) {
+        None => "hunk".to_owned(),
+        Some(1) => "1 line".to_owned(),
+        Some(n) => format!("{n} lines"),
+    }
 }
 
 /// A small button on a hunk's header line.

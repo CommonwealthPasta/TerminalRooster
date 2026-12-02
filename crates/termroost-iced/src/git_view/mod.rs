@@ -143,6 +143,14 @@ pub enum GitViewMsg {
     FoldAll(DocId, bool),
     /// Stage what is picked, or unstage it when it is staged.
     Move(DocId, Pick),
+    /// Take what is picked (a hunk of the unstaged changes, or lines of
+    /// it) out of the working tree.
+    Revert(DocId, Pick),
+    /// It was reverted (what the note says, and the patch taken out), or why
+    /// not, and the changes read again.
+    Reverted(DocId, u64, Result<(String, String), String>, Box<Result<WorkingChanges, String>>),
+    /// Put back what was reverted last.
+    UndoRevert(DocId),
     /// Ignore the unstaged change of a file (by path), as shown.
     Ignore(DocId, String),
     /// Stop ignoring a file's change, or marking it as ignored before.
@@ -187,6 +195,7 @@ impl GitViewMsg {
             GitViewMsg::CommitRead(..)
                 | GitViewMsg::ChangesRead(..)
                 | GitViewMsg::Moved(..)
+                | GitViewMsg::Reverted(..)
                 | GitViewMsg::MessageEdit(..)
                 | GitViewMsg::LastMessage(..)
                 | GitViewMsg::Committed(..)
@@ -272,6 +281,7 @@ impl App {
             GitViewMsg::CommitRead(..)
                 | GitViewMsg::ChangesRead(..)
                 | GitViewMsg::Moved(..)
+                | GitViewMsg::Reverted(..)
                 | GitViewMsg::Committed(..)
         );
         let task = self.handle_git_view(msg);
