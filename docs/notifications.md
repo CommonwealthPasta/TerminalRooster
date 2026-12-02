@@ -16,6 +16,12 @@ Configure agents and failed commands independently in **Settings → Notificatio
 
 The currently focused terminal never notifies. Use **Send a test notification** in Settings to verify desktop notifications. On Windows, Terminal Rooster registers its app name and icon under `HKCU\Software\Classes\AppUserModelId` (removed on uninstall).
 
+## Notification list
+
+The bell beside **Projects** keeps every alert (Subtle or Prominent), so you can catch up after being away. Its count shows the alerts that arrived since you last opened it, minus any you have already seen—by focusing the terminal or dismissing the toast.
+
+Click the bell to open the list (newest first); seen alerts are dimmed. Click an entry to show its terminal, or **Clear** to empty the list. The list keeps the latest 100 alerts, drops those of closed terminals and of a kind set to **Off**, and is not kept across restarts.
+
 ## How detection works
 
 No agent configuration is required.

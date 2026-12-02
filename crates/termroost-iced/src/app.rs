@@ -27,7 +27,7 @@ use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
-use crate::notify::{self, Category, Level, Notice, PaneNotices, Toast};
+use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::side_panel::SideTab;
 use crate::terminal_view::{self, KeyboardFocus};
@@ -310,6 +310,11 @@ pub enum Message {
     /// Bring a terminal into view and focus it (from a notification).
     ShowPane(PaneId),
     DismissToast(PaneId),
+    /// Open or close the list of notifications under the bell.
+    ToggleInbox,
+    CloseInbox,
+    /// Empty that list.
+    ClearInbox,
     NotifyLevel(Category, Level),
     ShellIntegration(bool),
     ConfirmQuitPref(bool),
@@ -588,6 +593,8 @@ pub struct App {
     pub(crate) notices: HashMap<PaneId, PaneNotices>,
     /// Pop-ups about terminals that are out of view, oldest first.
     pub(crate) toasts: Vec<Toast>,
+    /// Every alert, for the list under the bell.
+    pub(crate) inbox: Inbox,
     window_focused: bool,
     window_id: Option<window::Id>,
     /// The terminal the user is looking at: the focused one of the visible
@@ -704,6 +711,7 @@ impl App {
             task_drag: None,
             notices: HashMap::new(),
             toasts: Vec::new(),
+            inbox: Inbox::default(),
             window_focused: true,
             window_id: None,
             attended: None,
@@ -1004,6 +1012,11 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         let revived = self.revive_shown();
+        // A shortcut or git can open these with the bell's list open: settings
+        // hide the bell, and the list would float over a dialog or git's question.
+        if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
+            self.close_inbox();
+        }
         self.sync_attention();
         let task = Task::batch([task, revived]);
         // Lets go of the folders when the Files tab is hidden, and watches
@@ -1078,10 +1091,20 @@ impl App {
                     let files = self.refresh_files();
                     return Task::batch([self.update(Message::Editor(EditorMsg::DiskPoll)), changes, files]);
                 }
+                // An open list reads what comes in: not while the user is elsewhere.
+                self.close_inbox();
             }
             Message::WindowFound(id) => self.window_id = self.window_id.or(id),
             Message::ShowPane(pane) => return self.show_pane(pane),
-            Message::DismissToast(pane) => self.toasts.retain(|t| t.pane != pane),
+            Message::DismissToast(pane) => {
+                for t in self.toasts.iter().filter(|t| t.pane == pane) {
+                    self.inbox.seen(t.entry);
+                }
+                self.toasts.retain(|t| t.pane != pane);
+            }
+            Message::ToggleInbox => self.inbox.set_open(!self.inbox.is_open()),
+            Message::CloseInbox => self.inbox.set_open(false),
+            Message::ClearInbox => self.inbox.clear(),
             Message::NotifyLevel(category, level) => {
                 match category {
                     Category::Error => self.prefs.notify_errors = level,
@@ -1095,6 +1118,7 @@ impl App {
                         }
                     }
                     self.toasts.retain(|t| t.notice.category != category);
+                    self.inbox.retain(|e| e.notice.category != category);
                 }
                 self.mark_prefs();
             }
@@ -1161,6 +1185,7 @@ impl App {
                     return self.answer_ask(false);
                 }
                 if self.task_drag.take().is_some()
+                    || self.close_inbox()
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
@@ -2146,10 +2171,12 @@ impl App {
             // Repeats an alert from a moment ago; keep its pop-up's text current.
             let detail = notices.iter().find(|n| n.category == category).and_then(|n| n.detail.clone());
             if let Some(t) = self.toasts.iter_mut().find(|t| t.pane == pane && t.notice.category == category) {
-                t.notice.detail = detail;
+                t.notice.detail = detail.clone();
             }
+            self.inbox.repeat(pane, category, detail);
             return Task::none();
         }
+        let entry = self.inbox.push(pane, notice.clone(), chrono::Local::now().timestamp());
         if level != Level::Prominent {
             return Task::none();
         }
@@ -2161,7 +2188,7 @@ impl App {
             }
         } else if !self.pane_visible(pane) {
             self.toasts.retain(|t| t.pane != pane);
-            self.toasts.push(Toast { pane, notice, place, shown: std::time::Instant::now() });
+            self.toasts.push(Toast { pane, entry, notice, place, shown: std::time::Instant::now() });
             if self.toasts.len() > 4 {
                 self.toasts.remove(0);
             }
@@ -2178,6 +2205,7 @@ impl App {
         }
         self.rename = None;
         self.toasts.retain(|t| t.pane != pane);
+        self.inbox.set_open(false);
         self.dispatch(Command::SelectTab(tab));
         self.dispatch(Command::FocusPane(pane));
         self.show_terminals();
@@ -2211,14 +2239,16 @@ impl App {
             }
             self.attended = attended;
         }
-        if let Some(p) = attended
-            && self.notices.remove(&p).is_some()
-        {
-            self.toasts.retain(|t| t.pane != p);
+        if let Some(p) = attended {
+            if self.notices.remove(&p).is_some() {
+                self.toasts.retain(|t| t.pane != p);
+            }
+            self.inbox.seen_pane(p);
         }
         let s = self.core.state();
         self.notices.retain(|p, n| s.pane(*p).is_some() && n.first().is_some());
         self.toasts.retain(|t| s.pane(t.pane).is_some());
+        self.inbox.retain(|e| s.pane(e.pane).is_some());
     }
 
     fn commit_shell(&mut self) {
@@ -2318,6 +2348,8 @@ impl App {
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
         }
+        // The list keeps keys from the terminals, and a shortcut may move to one.
+        self.close_inbox();
         // With a file in place of the terminals, terminal shortcuts don't act
         // on terminals out of sight: closing closes the file, and splitting or
         // moving between terminals brings them back first.
@@ -2455,10 +2487,11 @@ impl App {
         }
     }
 
-    /// Whether terminals take the keyboard: not while a dialog or one of
-    /// git's questions is open, so nothing typed there reaches a program.
+    /// Whether terminals take the keyboard: not while a dialog, one of git's
+    /// questions or the list of notifications is open, so nothing typed
+    /// there reaches a program (Escape, which closes them, would stop an agent).
     pub(crate) fn terminals_take_keys(&self) -> bool {
-        self.dialog.is_none() && !self.asks.open()
+        self.dialog.is_none() && !self.asks.open() && !self.inbox.is_open()
     }
 }
 

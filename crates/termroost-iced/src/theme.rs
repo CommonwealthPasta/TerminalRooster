@@ -957,3 +957,39 @@ pub fn toast_mark(category: crate::notify::Category) -> impl Fn(&Theme) -> conta
         ..container::Style::default()
     }
 }
+
+/// The mark of a notification in the bell's list: a toast's, or a quiet
+/// one once the user has `seen` it.
+pub fn inbox_mark(category: crate::notify::Category, seen: bool) -> impl Fn(&Theme) -> container::Style {
+    move |t| match seen {
+        false => toast_mark(category)(t),
+        true => container::Style {
+            background: Some(hover_fill(t).into()),
+            text_color: Some(faint(t)),
+            border: border::rounded(PILL),
+            ..container::Style::default()
+        },
+    }
+}
+
+/// The bell's icon, in the color of the [`bell`]'s text.
+pub fn bell_ink(new: bool) -> impl Fn(&Theme) -> Color {
+    move |t| if new { tone_text(t, Tone::Accent) } else { ink(t).scale_alpha(0.78) }
+}
+
+/// The bell over the projects: an icon button, or an accent pill with the
+/// count while there are new notifications.
+pub fn bell(new: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, status| {
+        if !new {
+            return button_ghost(t, status);
+        }
+        let c = accent(t);
+        let fill = match status {
+            button::Status::Hovered => by_tone(t, 0.18, 0.26),
+            button::Status::Pressed => by_tone(t, 0.24, 0.32),
+            _ => by_tone(t, 0.12, 0.18),
+        };
+        button_style(Some(c.scale_alpha(fill)), tone_text(t, Tone::Accent), PILL)
+    }
+}

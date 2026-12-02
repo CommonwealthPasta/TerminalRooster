@@ -6,8 +6,10 @@
 //! mark on the terminal, its session and its project until the user looks at
 //! it ("subtle"). "Prominent" alerts also pop up inside the window when the
 //! terminal is out of view, and become desktop notifications with a flashing
-//! taskbar entry when TerminalRooster is in the background.
+//! taskbar entry when TerminalRooster is in the background. Either way they
+//! go in the list under the bell (an [`Inbox`]), for catching up later.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -153,10 +155,112 @@ impl PaneNotices {
     }
 }
 
+/// How many notifications the list under the bell keeps; older ones drop off.
+const INBOX_MAX: usize = 100;
+
+/// A notification in the list under the bell.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: u64,
+    pub pane: PaneId,
+    pub notice: Notice,
+    /// When it came, in seconds since the Unix epoch.
+    pub time: i64,
+    /// The user has seen it some other way: looked at its terminal since, or
+    /// dismissed its pop-up.
+    pub seen: bool,
+}
+
+/// Every notification until the user clears them, for catching up on what
+/// happened while away. The bell counts the ones that came since it was last
+/// opened, leaving out those the user has seen some other way.
+#[derive(Debug, Default)]
+pub struct Inbox {
+    /// Oldest first.
+    entries: VecDeque<Entry>,
+    last_id: u64,
+    /// The newest entry when the list was last open: later ones are new.
+    read: u64,
+    open: bool,
+}
+
+impl Inbox {
+    /// Adds a notification; returns its id.
+    pub fn push(&mut self, pane: PaneId, notice: Notice, time: i64) -> u64 {
+        self.last_id += 1;
+        if self.open {
+            self.read = self.last_id;
+        }
+        self.entries.push_back(Entry { id: self.last_id, pane, notice, time, seen: false });
+        if self.entries.len() > INBOX_MAX {
+            self.entries.pop_front();
+        }
+        self.last_id
+    }
+
+    /// A notice repeated the terminal's latest of its category (see
+    /// [`PaneNotices::add`]): that one's detail is now `detail`.
+    pub fn repeat(&mut self, pane: PaneId, category: Category, detail: Option<String>) {
+        if let Some(e) = self.entries.iter_mut().rev().find(|e| e.pane == pane && e.notice.category == category) {
+            e.notice.detail = detail;
+        }
+    }
+
+    /// The user looked at the terminal.
+    pub fn seen_pane(&mut self, pane: PaneId) {
+        self.entries.iter_mut().filter(|e| e.pane == pane).for_each(|e| e.seen = true);
+    }
+
+    /// The user dismissed the notification's pop-up.
+    pub fn seen(&mut self, id: u64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.seen = true;
+        }
+    }
+
+    /// How many notifications came since the list was last open, not
+    /// counting those seen some other way.
+    pub fn unread(&self) -> usize {
+        self.entries.iter().filter(|e| e.id > self.read && !e.seen).count()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Opens or closes the list. Opening it, or closing it after it was
+    /// open, reads all there is; closing a closed list reads nothing.
+    pub fn set_open(&mut self, open: bool) {
+        if open || self.open {
+            self.read = self.last_id;
+        }
+        self.open = open;
+    }
+
+    /// Newest first.
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().rev()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&Entry) -> bool) {
+        self.entries.retain(keep);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// A pop-up inside the window about a terminal that is out of view.
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub pane: PaneId,
+    /// Its notification in the [`Inbox`].
+    pub entry: u64,
     pub notice: Notice,
     /// Where the terminal is: "Session 2 · my-service".
     pub place: String,
@@ -302,5 +406,71 @@ mod tests {
         assert!(p.add(fail()));
         assert!(p.add(fail()));
         assert_eq!(p.first().unwrap().category, Category::Error);
+    }
+
+    fn failed() -> Notice {
+        Notice::from_alert(&Alert::CommandFailed { code: 1, command: None })
+    }
+
+    #[test]
+    fn bell_counts_what_came_since_it_was_opened() {
+        let mut inbox = Inbox::default();
+        inbox.push(PaneId(1), failed(), 0);
+        inbox.push(PaneId(2), failed(), 0);
+        assert_eq!(inbox.unread(), 2);
+        inbox.set_open(true);
+        assert_eq!(inbox.unread(), 0);
+        // One that comes while the list is open is read at once.
+        inbox.push(PaneId(1), failed(), 0);
+        assert_eq!(inbox.unread(), 0);
+        inbox.set_open(false);
+        inbox.push(PaneId(3), failed(), 0);
+        assert_eq!(inbox.unread(), 1);
+        // Showing a terminal closes the list even when it isn't open.
+        inbox.set_open(false);
+        assert_eq!(inbox.unread(), 1, "closing a closed list reads nothing");
+        // Read or not, the list keeps them all, newest first.
+        let panes: Vec<PaneId> = inbox.entries().map(|e| e.pane).collect();
+        assert_eq!(panes, [PaneId(3), PaneId(1), PaneId(2), PaneId(1)]);
+    }
+
+    #[test]
+    fn bell_leaves_out_what_was_seen() {
+        let mut inbox = Inbox::default();
+        let first = inbox.push(PaneId(1), failed(), 0);
+        inbox.push(PaneId(1), failed(), 0);
+        inbox.push(PaneId(2), failed(), 0);
+        inbox.seen(first);
+        assert_eq!(inbox.unread(), 2, "its pop-up was dismissed");
+        inbox.seen_pane(PaneId(1));
+        assert_eq!(inbox.unread(), 1, "its terminal was looked at");
+        assert!(inbox.entries().all(|e| e.seen == (e.pane == PaneId(1))));
+        inbox.retain(|e| e.pane != PaneId(2));
+        assert_eq!(inbox.unread(), 0, "its terminal closed");
+    }
+
+    #[test]
+    fn bell_list_keeps_the_newest() {
+        let mut inbox = Inbox::default();
+        for i in 0..INBOX_MAX + 5 {
+            inbox.push(PaneId(i as i64), failed(), 0);
+        }
+        assert_eq!(inbox.entries().count(), INBOX_MAX);
+        assert_eq!(inbox.entries().last().map(|e| e.pane), Some(PaneId(5)));
+        assert_eq!(inbox.unread(), INBOX_MAX);
+    }
+
+    #[test]
+    fn repeats_update_the_latest_entry() {
+        let mut inbox = Inbox::default();
+        let done = || {
+            Notice::from_alert(&Alert::Agent { agent: Some(AgentKind::Codex), event: AgentEvent::Done, message: None })
+        };
+        inbox.push(PaneId(1), done(), 0);
+        inbox.push(PaneId(1), done(), 0);
+        inbox.push(PaneId(1), failed(), 0);
+        inbox.repeat(PaneId(1), Category::Agent, Some("All tests pass".into()));
+        let details: Vec<Option<&str>> = inbox.entries().map(|e| e.notice.detail.as_deref()).collect();
+        assert_eq!(details, [Some("Exit status 1"), Some("All tests pass"), None]);
     }
 }

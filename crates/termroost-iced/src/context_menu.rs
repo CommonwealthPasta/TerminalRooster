@@ -19,6 +19,7 @@ pub struct ContextMenu<'a, Message> {
     menu: Option<Element<'a, Message, Theme, iced::Renderer>>,
     indent: f32,
     at_pointer: bool,
+    content_toggles: bool,
     on_close: Message,
 }
 
@@ -35,7 +36,7 @@ pub fn context_menu<'a, Message>(
     menu: Option<Element<'a, Message>>,
     on_close: Message,
 ) -> ContextMenu<'a, Message> {
-    ContextMenu { content: content.into(), menu, indent: 0.0, at_pointer: false, on_close }
+    ContextMenu { content: content.into(), menu, indent: 0.0, at_pointer: false, content_toggles: false, on_close }
 }
 
 impl<Message> ContextMenu<'_, Message> {
@@ -49,6 +50,13 @@ impl<Message> ContextMenu<'_, Message> {
     /// than under it: for content much bigger than a menu.
     pub fn at_pointer(mut self) -> Self {
         self.at_pointer = true;
+        self
+    }
+
+    /// A press on the content doesn't close the menu: for a button that
+    /// opens and closes it, which would otherwise open it again at once.
+    pub fn content_toggles(mut self) -> Self {
+        self.content_toggles = true;
         self
     }
 }
@@ -173,6 +181,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, 
                 tree,
                 anchor: anchor + translation,
                 indent: self.indent,
+                content_toggles: self.content_toggles,
                 on_close: self.on_close.clone(),
             }))),
             _ => {
@@ -195,6 +204,7 @@ struct MenuOverlay<'a, 'b, Message> {
     /// Where the widget the menu belongs to is in the window.
     anchor: Rectangle,
     indent: f32,
+    content_toggles: bool,
     on_close: Message,
 }
 
@@ -238,7 +248,9 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
         let over = cursor.is_over(layout.bounds());
         if press && !over {
             // Not captured: the press still reaches what it's on.
-            shell.publish(self.on_close.clone());
+            if !(self.content_toggles && cursor.is_over(self.anchor)) {
+                shell.publish(self.on_close.clone());
+            }
             return;
         }
         self.menu.as_widget_mut().update(

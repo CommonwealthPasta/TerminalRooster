@@ -225,6 +225,7 @@ impl App {
         let header = row![
             ui::heading("Projects"),
             space::horizontal(),
+            self.view_bell(),
             icon_button(Icon::Settings, Message::OpenSettings, "Settings"),
             icon_button(Icon::Plus, Message::NewProject, self.keymap.tip("New project", Action::NewProject)),
         ]

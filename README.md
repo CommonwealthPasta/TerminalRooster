@@ -12,7 +12,7 @@ A project-based terminal manager for running coding agents (Claude Code, Codex, 
 
 - **Projects and sessions:** Organize split terminals into named sessions under each project folder.
 - **Crash and restart recovery:** Restores scrollback, working directories, and exact agent conversations. Individual terminals can also keep running after you quit.
-- **Smart notifications:** Alerts you when an agent finishes, needs input, or a command fails in an unfocused terminal.
+- **Smart notifications:** Alerts you when an agent finishes, needs input, or a command fails in an unfocused terminal; a bell keeps the ones you missed.
 - **Built-in side panel:** Browse and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, and manage Git (log, staging, commits, branches, and worktrees).
 - **Themes:** Built-in light and dark themes that follow your OS, plus a live custom theme editor.
 - **Terminal UI:** Run `terminalrooster-tui` inside an existing terminal or over SSH against the same projects and sessions.
