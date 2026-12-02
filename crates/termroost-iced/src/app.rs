@@ -1,6 +1,6 @@
 //! Application state, messages and update logic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -558,14 +558,20 @@ pub struct App {
     /// How many times the Branches dialog's list was read, ever: each read
     /// is numbered, so only the one the dialog waits for is taken in.
     pub(crate) branch_reads: u64,
-    /// The log in the side panel's Git tab.
-    pub(crate) git_log: Option<GitLog>,
+    /// The logs of the side panel's Git tab, by working tree: the one on
+    /// screen, and the ones of other sessions, which show at once when the
+    /// session is switched to.
+    pub(crate) git_logs: HashMap<PathBuf, GitLog>,
     /// Whole versions of the files whose changes are open, for coloring.
     pub(crate) sources: crate::git_view::Sources,
     /// The Git tab's last pull, push or change of remote.
     pub(crate) git_sync: Option<GitSync>,
-    /// The log is being read.
-    pub(crate) log_reading: bool,
+    /// Working trees whose log is being read.
+    pub(crate) log_reads: HashSet<PathBuf>,
+    /// Logs of other sessions to read ahead (see `read_ahead`).
+    pub(crate) ahead_queue: VecDeque<git::Repo>,
+    /// The working tree whose log is read ahead now.
+    pub(crate) reading_ahead: Option<PathBuf>,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,
     pub(crate) settings: Option<SettingsState>,
@@ -685,10 +691,12 @@ impl App {
             removals: Vec::new(),
             branch_deletes: Vec::new(),
             branch_reads: 0,
-            git_log: None,
+            git_logs: HashMap::new(),
             sources: Default::default(),
             git_sync: None,
-            log_reading: false,
+            log_reads: HashSet::new(),
+            ahead_queue: VecDeque::new(),
+            reading_ahead: None,
             themes,
             themes_dirty: false,
             settings: None,
@@ -902,9 +910,19 @@ impl App {
         self.git.get(&self.core.state().tab_working_dir(tab))?.as_ref()
     }
 
-    /// Reads the git status of the selected project's sessions on a thread
-    /// (directories may be on a slow network drive), and looks whether the
-    /// folders of all sessions still exist.
+    /// The sessions whose git is followed: the selected project's, then the
+    /// one each other project shows, which comes on screen with its project.
+    pub(crate) fn followed_tabs(&self) -> impl Iterator<Item = &termroost_core::Tab> {
+        let s = self.core.state();
+        let selected = s.selected_project;
+        let own = s.tabs.iter().filter(move |t| Some(t.project) == selected);
+        let shown = s.projects.iter().filter(move |p| Some(p.id) != selected).filter_map(|p| s.tab(p.active_tab?));
+        own.chain(shown)
+    }
+
+    /// Reads the git status of the sessions followed (see `followed_tabs`) on
+    /// a thread (directories may be on a slow network drive), and looks
+    /// whether the folders of all sessions still exist.
     pub(crate) fn read_git(&self) -> Task<Message> {
         let s = self.core.state();
         let sorted = |mut dirs: Vec<PathBuf>| {
@@ -912,10 +930,7 @@ impl App {
             dirs.dedup();
             dirs
         };
-        let dirs = sorted(match s.selected_project {
-            Some(project) => s.tabs_of(project).map(|t| s.tab_working_dir(t)).collect(),
-            None => Vec::new(),
-        });
+        let dirs = sorted(self.followed_tabs().map(|t| s.tab_working_dir(t)).collect());
         let all = sorted(s.tabs.iter().map(|t| s.tab_working_dir(t)).collect());
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -992,7 +1007,8 @@ impl App {
             self.activity.remove(&tab);
         }
         self.ensure_active_grid();
-        Task::batch([self.focus_active(), self.read_git(), self.refresh_files()])
+        // The log kept for the session shows at once; this checks it.
+        Task::batch([self.focus_active(), self.read_git(), self.refresh_log(), self.refresh_files()])
     }
 
     fn grid_pane(&self, pane: pane_grid::Pane) -> Option<(TabId, PaneId)> {
@@ -1956,8 +1972,9 @@ impl App {
                 // folder by what git said before it went.
                 self.folders_gone(gone);
                 self.git.extend(statuses);
+                self.forget_logs();
                 // The session on screen may be in another repository now.
-                return self.refresh_log();
+                return Task::batch([self.refresh_log(), self.read_ahead()]);
             }
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
@@ -1975,6 +1992,8 @@ impl App {
             Message::LogAllBranches(all) => {
                 self.prefs.log_all_branches = all;
                 self.mark_prefs();
+                // Every log kept was read with the other setting.
+                self.git_logs.clear();
                 return self.refresh_log();
             }
             Message::CopyText(text) => return iced::clipboard::write(text),

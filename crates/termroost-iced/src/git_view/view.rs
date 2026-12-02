@@ -32,7 +32,7 @@ impl App {
             Some(Ok(d)) => d,
         };
         // Its branches and tags, as the log shows them.
-        let log = self.git_log.as_ref().filter(|l| l.worktree == c.repo.worktree);
+        let log = self.git_logs.get(&c.repo.worktree);
         let refs = log
             .and_then(|l| l.commits.as_ref()?.as_ref().ok()?.iter().find(|x| x.id == d.id))
             .map_or(&[][..], |x| &x.refs[..]);
