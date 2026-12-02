@@ -12,7 +12,7 @@
 //!
 //! Lines can be pressed, and dragged over, to choose some of them (for
 //! staging a few lines of a hunk); the app keeps which are chosen. And
-//! right-clicked, for a menu.
+//! right-clicked, for a menu: the line it is for is marked while it is open.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -30,7 +30,9 @@ use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::highlighter::{self, Highlighter};
 use iced::time::{Duration, Instant};
-use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, font, keyboard, window};
+use iced::{
+    Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, font, keyboard, window,
+};
 use termroost_core::git::{DiffLine, FileDiff, LineKind};
 
 use crate::editor::highlight;
@@ -68,6 +70,7 @@ pub struct DiffLines<'a, M> {
     syntax: Option<Syntax<'a>>,
     file: Option<Rc<RefCell<FileColors>>>,
     chosen: Option<&'a BTreeSet<usize>>,
+    marked: Option<usize>,
     on_press: Option<Box<dyn Fn(usize, keyboard::Modifiers) -> M + 'a>>,
     on_drag: Option<Box<dyn Fn(usize) -> M + 'a>>,
     on_menu: Option<Box<dyn Fn(usize) -> M + 'a>>,
@@ -93,6 +96,7 @@ impl<'a, M> DiffLines<'a, M> {
             syntax: None,
             file: None,
             chosen: None,
+            marked: None,
             on_press: None,
             on_drag: None,
             on_menu: None,
@@ -118,6 +122,12 @@ impl<'a, M> DiffLines<'a, M> {
     /// Lines drawn as chosen (indexes into the lines).
     pub fn chosen(mut self, chosen: Option<&'a BTreeSet<usize>>) -> Self {
         self.chosen = chosen;
+        self
+    }
+
+    /// The line (an index into the lines) whose menu is open, marked.
+    pub fn marked(mut self, line: Option<usize>) -> Self {
+        self.marked = line;
         self
     }
 
@@ -760,6 +770,11 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
             if self.chosen.is_some_and(|c| c.contains(&i)) {
                 quad(renderer, bounds.x, y, bounds.width, height, colors.chosen);
                 quad(renderer, bounds.x, y, BAR, height, colors.chosen_bar);
+            }
+            if self.marked == Some(i) {
+                let edge = Border { width: 1.0, color: colors.marked_edge, radius: 0.0.into() };
+                let bounds = Rectangle { x: bounds.x, y, width: bounds.width, height };
+                renderer.fill_quad(Quad { bounds, border: edge, snap: true, ..Quad::default() }, colors.marked);
             }
             let gutter = format!("{} {}", number(line.old), number(line.new));
             let x = bounds.x + PADDING;

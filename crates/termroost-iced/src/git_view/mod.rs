@@ -90,18 +90,35 @@ fn starts_folded(file: &FileDiff) -> bool {
     file.hunks.iter().map(|h| h.lines.len()).sum::<usize>() > FOLD_LINES
 }
 
-/// A line of a file in a commit or among the changes, which its menu opens
-/// the file at.
+/// Where a file's hunks are shown: in commit or changes `doc`, in
+/// `section` of the changes (`None` in a commit), their lines counted in
+/// `version` of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub doc: DocId,
+    pub section: Option<Section>,
+    pub version: Version,
+}
+
+/// A line of a file in a commit or among the changes, right-clicked: its
+/// menu opens the file at it, and it is marked while the menu is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineAt {
-    /// The commit or the changes it is shown in.
-    pub doc: DocId,
+    pub place: Place,
     /// The file, relative to the top of the working tree.
     pub path: String,
-    /// The version of the file the line is counted in.
-    pub version: Version,
-    /// From 1.
+    /// The hunk (by its index in the file), and the line in it.
+    pub hunk: usize,
+    pub index: usize,
+    /// Where the file is opened, in `place.version`, from 1.
     pub line: u32,
+}
+
+impl LineAt {
+    /// Which line of hunk `hunk` of file `path` at `place` it is, if one.
+    fn index_in(&self, place: &Place, path: &str, hunk: usize) -> Option<usize> {
+        (self.place == *place && self.path == path && self.hunk == hunk).then_some(self.index)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -309,18 +326,19 @@ impl App {
     /// Opens the file of a line of a commit or of the changes where that
     /// line is now (changes made since move it), finding out on a thread.
     fn open_line(&mut self, at: LineAt) -> Task<Message> {
-        let repo = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.doc).and_then(|d| match &d.kind {
-            DocKind::Commit(c) => Some(c.repo.clone()),
-            DocKind::Changes(c) => Some(c.repo.clone()),
-            _ => None,
-        });
+        let repo =
+            self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc).and_then(|d| match &d.kind {
+                DocKind::Commit(c) => Some(c.repo.clone()),
+                DocKind::Changes(c) => Some(c.repo.clone()),
+                _ => None,
+            });
         let Some(repo) = repo else { return Task::none() };
         let path = repo.worktree.join(&at.path);
         let (tx, rx) = async_channel::bounded(1);
         let file = path.clone();
         std::thread::spawn(move || {
             let found = file.is_file().then(|| {
-                repo.line_now(&at.version, &at.path, at.line).unwrap_or_else(|e| {
+                repo.line_now(&at.place.version, &at.path, at.line).unwrap_or_else(|e| {
                     // Near enough, most of the time.
                     tracing::warn!(error = %e, "following a line to the working tree failed");
                     at.line
@@ -391,5 +409,21 @@ mod tests {
         // Folded by hand after that, a file stays folded.
         c.toggle_file(big.path.clone());
         assert!(c.folded(&big) && !c.folded(&small));
+    }
+
+    #[test]
+    fn only_the_line_right_clicked_is_marked() {
+        let place = |doc, section, version| Place { doc: DocId::of(doc), section, version };
+        let unstaged = place(1, Some(Section::Unstaged), Version::WorkTree);
+        let at = LineAt { place: unstaged.clone(), path: "a.rs".into(), hunk: 1, index: 4, line: 20 };
+        assert_eq!(at.index_in(&unstaged, "a.rs", 1), Some(4));
+        assert_eq!(at.index_in(&unstaged, "a.rs", 0), None, "another hunk");
+        assert_eq!(at.index_in(&unstaged, "b.rs", 1), None, "another file");
+        // The same file staged, or in another commit shown in its place.
+        assert_eq!(at.index_in(&place(1, Some(Section::Staged), Version::Index), "a.rs", 1), None);
+        let commit = |id: &str| place(2, None, Version::Commit(id.into()));
+        let at = LineAt { place: commit("abc"), ..at };
+        assert_eq!(at.index_in(&commit("abc"), "a.rs", 1), Some(4));
+        assert_eq!(at.index_in(&commit("def"), "a.rs", 1), None);
     }
 }

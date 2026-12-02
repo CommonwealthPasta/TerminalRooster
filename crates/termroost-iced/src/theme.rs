@@ -820,6 +820,9 @@ pub struct DiffColors {
     pub chosen: Color,
     /// The bar at the edge of chosen lines.
     pub chosen_bar: Color,
+    /// Over the line whose menu is open, and its outline.
+    pub marked: Color,
+    pub marked_edge: Color,
     pub number: Color,
     pub text: Color,
 }
@@ -832,6 +835,8 @@ pub fn diff_colors(t: &Theme) -> DiffColors {
         removed_sign: tone_text(t, Tone::Danger),
         chosen: accent(t).scale_alpha(by_tone(t, 0.16, 0.22)),
         chosen_bar: accent(t),
+        marked: ink(t).scale_alpha(by_tone(t, 0.06, 0.08)),
+        marked_edge: accent(t),
         number: faint(t),
         text: ink(t),
     }

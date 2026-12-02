@@ -49,6 +49,14 @@ pub const FILE_EDITOR: &str = "file-editor";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DocId(u64);
 
+#[cfg(test)]
+impl DocId {
+    /// For tests elsewhere: any id.
+    pub fn of(n: u64) -> DocId {
+        DocId(n)
+    }
+}
+
 /// Lines the built-in editor shows above a line it goes to.
 const LINES_ABOVE: usize = 5;
 /// How far past a line the built-in editor first goes, to go back up to it:
@@ -788,7 +796,7 @@ impl App {
             self.strip_menu = None;
         }
         self.go_to.remove(&id);
-        if self.line_menu.as_ref().is_some_and(|m| m.doc == id) {
+        if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
             self.line_menu = None;
         }
         let mut closed = None;

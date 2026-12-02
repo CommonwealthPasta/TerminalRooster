@@ -8,7 +8,7 @@ use iced::widget::{Column, Row, button, center, column, container, row, space, t
 use iced::{Alignment, Element, Length};
 use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature, Version};
 
-use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt};
+use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, Place};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::diff_lines::{self, DiffLines, FileColors};
@@ -47,8 +47,9 @@ impl App {
             let mut block = column![file_header(file, folded, toggle, row(open))];
             if !folded {
                 let colors = self.sources.colors(file, dark);
-                let version = Version::Commit(d.id.clone());
-                block = block.push(file_body(doc, file, version, self.prefs.font_size, dark, colors));
+                let place = Place { doc, section: None, version: Version::Commit(d.id.clone()) };
+                let font_size = self.prefs.font_size;
+                block = block.push(file_body(&place, self.line_menu.as_ref(), file, font_size, dark, colors));
             }
             page = page.push(container(block).width(Length::Fill).style(theme::diff_file));
         }
@@ -66,26 +67,27 @@ impl App {
         doc: DocId,
         page: impl Into<Element<'a, Message>>,
     ) -> Element<'a, Message> {
-        let menu = self.line_menu.as_ref().filter(|m| m.doc == doc).map(line_menu);
+        let menu = self.line_menu.as_ref().filter(|m| m.place.doc == doc).map(line_menu);
         context_menu(page, menu, Message::GitView(GitViewMsg::LineMenu(None))).at_pointer().into()
     }
 }
 
-/// The lines of `hunk` of `file`, as `version` has the file, with a menu
-/// when right-clicked, to open the file there (not a deleted file: there is
-/// none to open).
+/// The lines of hunk `hunk` of `file`, shown at `place`, with a menu when
+/// right-clicked (not a deleted file: there is none to open), its line
+/// marked while `open`.
 pub(super) fn with_menu<'a>(
     lines: DiffLines<'a, Message>,
-    doc: DocId,
+    place: &Place,
+    open: Option<&LineAt>,
     file: &'a FileDiff,
-    hunk: &'a Hunk,
-    version: Version,
+    hunk: usize,
 ) -> DiffLines<'a, Message> {
-    if file.status == FileStatus::Deleted {
-        return lines;
-    }
-    lines.on_menu(move |i| {
-        let at = hunk.new_line(i).map(|line| LineAt { doc, path: file.path.clone(), version: version.clone(), line });
+    let lines = lines.marked(open.and_then(|m| m.index_in(place, &file.path, hunk)));
+    let Some(h) = file.hunks.get(hunk).filter(|_| file.status != FileStatus::Deleted) else { return lines };
+    let place = place.clone();
+    lines.on_menu(move |index| {
+        let at =
+            h.new_line(index).map(|line| LineAt { place: place.clone(), path: file.path.clone(), hunk, index, line });
         Message::GitView(GitViewMsg::LineMenu(at))
     })
 }
@@ -284,23 +286,23 @@ pub(super) fn file_body_with<'a>(
     container(body.push(space::vertical().height(4))).width(Length::Fill).into()
 }
 
-/// A file's hunks of commit `doc`, which has the file as `version`, to
-/// look at, its code in colors for a dark interface or a light one
+/// A file's hunks of a commit, shown at `place`, to look at (a line's
+/// menu `open`), its code in colors for a dark interface or a light one
 /// (`colors` once the whole file is read).
 fn file_body<'a>(
-    doc: DocId,
+    place: &Place,
+    open: Option<&LineAt>,
     file: &'a FileDiff,
-    version: Version,
     font_size: f32,
     dark: bool,
     colors: Option<Rc<RefCell<FileColors>>>,
 ) -> Element<'a, Message> {
     let digits = file_digits(file);
-    let lines = |_, hunk: &'a Hunk| {
+    let lines = |i, hunk: &'a Hunk| {
         let lines = DiffLines::new(&hunk.lines, digits, font_size)
             .highlight(&file.path, file.old_path.as_deref(), dark)
             .file_colors(colors.clone());
-        with_menu(lines, doc, file, hunk, version.clone())
+        with_menu(lines, place, open, file, i)
     };
     file_body_with(file, lines, |_| Row::new())
 }
