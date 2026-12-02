@@ -99,8 +99,8 @@ pub struct Prefs {
     pub nvim_setup: Option<bool>,
     /// Whether to ask before installing a language's support.
     pub install_languages: InstallMode,
-    /// The note the Notes tab shows.
-    pub note: Option<NoteId>,
+    /// The note the Notes tab shows, for each project.
+    pub shown_notes: BTreeMap<ProjectId, NoteId>,
     /// The branch each project's new worktrees last started from.
     pub worktree_base: BTreeMap<ProjectId, String>,
 }
@@ -131,7 +131,7 @@ impl Default for Prefs {
             editor_command: String::new(),
             nvim_setup: None,
             install_languages: InstallMode::Ask,
-            note: None,
+            shown_notes: BTreeMap::new(),
             worktree_base: BTreeMap::new(),
         }
     }
@@ -2034,7 +2034,9 @@ impl App {
                 self.dispatch(Command::DeleteProject(project));
                 // Their text isn't saved any more.
                 self.notes.forget(&notes);
-                if self.prefs.worktree_base.remove(&project).is_some() {
+                let had_base = self.prefs.worktree_base.remove(&project).is_some();
+                let had_note = self.prefs.shown_notes.remove(&project).is_some();
+                if had_base || had_note {
                     self.mark_prefs();
                 }
                 for t in tabs {
@@ -2586,5 +2588,18 @@ mod tests {
         assert_eq!(back.worktree_base, prefs.worktree_base);
         let old: Prefs = serde_json::from_str(r#"{"font_size":14.0}"#).unwrap();
         assert!(old.worktree_base.is_empty(), "prefs saved before it existed");
+    }
+
+    #[test]
+    fn prefs_keep_the_shown_note_per_project() {
+        let mut prefs = Prefs::default();
+        prefs.shown_notes.insert(ProjectId(7), NoteId(40));
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""shown_notes":{"7":40}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Prefs>(&json).unwrap().shown_notes, prefs.shown_notes);
+        // Saved while notes were global: the rest still reads.
+        let old: Prefs = serde_json::from_str(r#"{"font_size":15.0,"note":40}"#).unwrap();
+        assert_eq!(old.font_size, 15.0);
+        assert!(old.shown_notes.is_empty());
     }
 }

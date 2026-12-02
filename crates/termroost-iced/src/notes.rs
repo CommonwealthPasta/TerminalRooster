@@ -116,18 +116,22 @@ impl NotesMsg {
 }
 
 impl App {
-    /// The note in the editor: the one picked last, if it is the selected
-    /// project's, else the project's first.
+    /// The note in the editor: the one picked last in the selected project,
+    /// else its first.
     pub(crate) fn shown_note(&self) -> Option<NoteId> {
         let s = self.core.state();
         let project = s.selected_project?;
-        let picked = self.prefs.note.filter(|id| s.note(*id).is_some_and(|n| n.project == project));
+        let picked = self.prefs.shown_notes.get(&project).copied();
+        let picked = picked.filter(|id| s.note(*id).is_some_and(|n| n.project == project));
         picked.or_else(|| s.notes_of(project).next().map(|n| n.id))
     }
 
-    fn show_note(&mut self, note: Option<NoteId>) {
-        if self.prefs.note != note {
-            self.prefs.note = note;
+    fn show_note(&mut self, project: ProjectId, note: Option<NoteId>) {
+        let changed = match note {
+            Some(id) => self.prefs.shown_notes.insert(project, id) != Some(id),
+            None => self.prefs.shown_notes.remove(&project).is_some(),
+        };
+        if changed {
             self.mark_prefs();
         }
     }
@@ -143,18 +147,20 @@ impl App {
                 if self.shown_note() == Some(id) {
                     return Task::none();
                 }
-                self.show_note(Some(id));
+                let Some(project) = self.core.state().note(id).map(|n| n.project) else { return Task::none() };
+                self.show_note(project, Some(id));
             }
             NotesMsg::New => {
                 let Some(project) = self.core.state().selected_project else { return Task::none() };
                 if let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { project, title: None }) {
                     self.notes.docs.insert(id, NoteDoc::default());
-                    self.show_note(Some(id));
+                    self.show_note(project, Some(id));
                 }
             }
             NotesMsg::Close(id) => {
                 let s = self.core.state();
-                let notes: Vec<&Note> = s.note(id).map(|n| s.notes_of(n.project).collect()).unwrap_or_default();
+                let Some(project) = s.note(id).map(|n| n.project) else { return Task::none() };
+                let notes: Vec<&Note> = s.notes_of(project).collect();
                 let next = match notes.iter().position(|n| n.id == id) {
                     // The note after it, else the one before.
                     Some(i) if self.shown_note() == Some(id) => {
@@ -167,7 +173,7 @@ impl App {
                 if self.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Note(id)) {
                     self.rename = None;
                 }
-                self.show_note(next);
+                self.show_note(project, next);
             }
             NotesMsg::AskCloseAll => {
                 let Some(project) = self.core.state().selected_project else { return Task::none() };
@@ -180,7 +186,7 @@ impl App {
                 let closed: Vec<NoteId> = self.core.state().notes_of(project).map(|n| n.id).collect();
                 self.dispatch(Command::CloseAllNotes(project));
                 self.notes.forget(&closed);
-                self.show_note(None);
+                self.show_note(project, None);
             }
             NotesMsg::Action(note, action) => return self.note_action(note, action),
             NotesMsg::Undo(note) | NotesMsg::Redo(note) => {
@@ -210,7 +216,7 @@ impl App {
                 };
                 let draft = std::mem::take(&mut self.notes.draft);
                 self.notes.docs.insert(id, draft);
-                self.show_note(Some(id));
+                self.show_note(project, Some(id));
                 // Its tab appears above the editor, which then loses the
                 // keyboard (iced 0.14; see `editor::view`).
                 task = operation::focus(NOTE_EDITOR);
