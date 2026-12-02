@@ -415,7 +415,7 @@ impl App {
 
     /// Stages what is picked (or unstages it, from the staged changes) on a
     /// thread, then reads the changes again there.
-    fn move_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
+    pub(super) fn move_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
         let Some(c) = self.changes_doc_mut(doc) else { return Task::none() };
         let Some(Ok(changes)) = &c.changes else { return Task::none() };
         let section = pick.section();
@@ -466,7 +466,7 @@ impl App {
     /// Takes what is picked out of the working tree (a hunk of the unstaged
     /// changes, or lines of it), as it was shown, on a thread, then reads
     /// the changes again there. It can be undone while its note shows.
-    fn revert_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
+    pub(super) fn revert_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
         let Some(c) = self.changes_doc_mut(doc) else { return Task::none() };
         let Some(Ok(changes)) = &c.changes else { return Task::none() };
         let (path, hunk, lines) = match pick {
@@ -643,8 +643,6 @@ impl App {
                 // What was in view has moved: start from the top.
                 return operation::snap_to(CHANGES_SCROLL, RelativeOffset::START);
             }
-            GitViewMsg::Move(doc, pick) => return self.move_pick(doc, pick),
-            GitViewMsg::Revert(doc, pick) => return self.revert_pick(doc, pick),
             GitViewMsg::Ignore(doc, path) => return self.set_ignored(doc, path, true),
             GitViewMsg::Unignore(doc, path) => return self.set_ignored(doc, path, false),
             GitViewMsg::Moved(doc, n, done, read) => {
@@ -896,6 +894,68 @@ mod tests {
         assert!(!d.any_unfolded(&changes, 200));
         d.toggle_section(Section::Unstaged);
         assert!(d.any_unfolded(&changes, 200));
+    }
+
+    #[test]
+    fn a_lines_menu_acts_on_its_hunk_or_the_lines_chosen_in_it() {
+        use termroost_core::git::Version;
+
+        use super::super::changes_view::hunk_items;
+        use super::super::{LineAt, Place};
+
+        let doc_id = DocId::of(1);
+        let at = |section| LineAt {
+            place: Place { doc: doc_id, section, version: Version::WorkTree },
+            path: "f.txt".into(),
+            hunk: 0,
+            index: 1,
+            line: 1,
+        };
+        let items = |d: &ChangesDoc, section| {
+            hunk_items(d, &at(section))
+                .into_iter()
+                .map(|(label, press)| {
+                    let pick = match press {
+                        Some(Message::GitView(GitViewMsg::Move(_, p) | GitViewMsg::Revert(_, p))) => Some(p),
+                        _ => None,
+                    };
+                    (label, pick)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut d = doc();
+        let hunk = Pick::Hunk(Section::Unstaged, "f.txt".into(), 0);
+        assert_eq!(
+            items(&d, Some(Section::Unstaged)),
+            vec![("Stage hunk".into(), Some(hunk.clone())), ("Revert hunk".into(), Some(hunk))]
+        );
+
+        // With lines chosen in it, just those.
+        d.choose(Section::Unstaged, "f.txt".into(), 0, 1, keyboard::Modifiers::empty());
+        d.choose(Section::Unstaged, "f.txt".into(), 0, 2, keyboard::Modifiers::SHIFT);
+        let lines = Pick::Lines(Section::Unstaged, "f.txt".into(), 0, BTreeSet::from([1, 2]));
+        assert_eq!(
+            items(&d, Some(Section::Unstaged)),
+            vec![("Stage 2 lines".into(), Some(lines.clone())), ("Revert 2 lines".into(), Some(lines))]
+        );
+
+        // Busy: there, but not to be pressed.
+        d.busy = true;
+        assert!(items(&d, Some(Section::Unstaged)).iter().all(|(_, pick)| pick.is_none()));
+        d.busy = false;
+
+        // Staged: unstaged, not reverted.
+        let Some(Ok(changes)) = &mut d.changes else { unreachable!() };
+        changes.staged = std::mem::take(&mut changes.unstaged);
+        let staged = Pick::Hunk(Section::Staged, "f.txt".into(), 0);
+        assert_eq!(items(&d, Some(Section::Staged)), vec![("Unstage hunk".into(), Some(staged))]);
+        assert!(items(&d, Some(Section::Unstaged)).is_empty(), "not a file of that section");
+
+        // Not for a commit, nor for a file that goes whole.
+        assert!(items(&d, None).is_empty());
+        let Some(Ok(changes)) = &mut d.changes else { unreachable!() };
+        changes.staged[0].status = FileStatus::Added;
+        assert!(items(&d, Some(Section::Staged)).is_empty());
     }
 
     #[test]

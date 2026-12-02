@@ -8,11 +8,12 @@ use iced::widget::{Column, Row, button, center, column, container, row, space, t
 use iced::{Alignment, Element, Length};
 use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature, Version};
 
+use super::changes_view::hunk_items;
 use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, Place};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::diff_lines::{self, DiffLines, FileColors};
-use crate::editor::DocId;
+use crate::editor::{DocId, DocKind};
 use crate::files::FilesMsg;
 use crate::icons::{Icon, icon};
 use crate::sidebar::muted_text;
@@ -67,8 +68,30 @@ impl App {
         doc: DocId,
         page: impl Into<Element<'a, Message>>,
     ) -> Element<'a, Message> {
-        let menu = self.line_menu.as_ref().filter(|m| m.place.doc == doc).map(line_menu);
+        let menu = self.line_menu.as_ref().filter(|m| m.place.doc == doc).map(|at| self.line_menu(at));
         context_menu(page, menu, Message::GitView(GitViewMsg::LineMenu(None))).at_pointer().into()
+    }
+
+    /// The menu of a line of a hunk: it opens the file there, and among the
+    /// changes stages, unstages or reverts the hunk (or the lines chosen in
+    /// it).
+    fn line_menu<'a>(&'a self, at: &LineAt) -> Element<'a, Message> {
+        let item = |label: String, press: Option<Message>| {
+            button(text(label).size(13))
+                .width(Length::Fill)
+                .padding([5, 10])
+                .style(theme::row_button)
+                .on_press_maybe(press)
+                .into()
+        };
+        let open = item("Open at this line".into(), Some(Message::GitView(GitViewMsg::OpenLine(at.clone()))));
+        let changes = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc);
+        let hunk_items = match changes.map(|d| &d.kind) {
+            Some(DocKind::Changes(c)) => hunk_items(c, at),
+            _ => Vec::new(),
+        };
+        let items = std::iter::once(open).chain(hunk_items.into_iter().map(|(label, press)| item(label, press)));
+        container(column(items)).padding(4).width(180).style(theme::menu).into()
     }
 }
 
@@ -90,16 +113,6 @@ pub(super) fn with_menu<'a>(
             h.new_line(index).map(|line| LineAt { place: place.clone(), path: file.path.clone(), hunk, index, line });
         Message::GitView(GitViewMsg::LineMenu(at))
     })
-}
-
-/// The menu of a line of a hunk.
-fn line_menu<'a>(at: &LineAt) -> Element<'a, Message> {
-    let open = button(text("Open at this line").size(13))
-        .width(Length::Fill)
-        .padding([5, 10])
-        .style(theme::row_button)
-        .on_press(Message::GitView(GitViewMsg::OpenLine(at.clone())));
-    container(column![open]).padding(4).width(180).style(theme::menu).into()
 }
 
 /// The message, then who made the commit and when, its id and parents.

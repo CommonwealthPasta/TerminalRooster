@@ -2,9 +2,9 @@
 //! its title folding it, with a button to stage (or unstage) all of it,
 //! then its files, each with a button for the whole file and one for each
 //! hunk (and one to revert it, not staged). Lines chosen in a hunk are
-//! marked, and its buttons then act on just those. Above it all (not
-//! scrolled away) is the message of the next commit with its button, and
-//! one that folds or unfolds every file.
+//! marked, and its buttons then act on just those; a line's menu has them
+//! too. Above it all (not scrolled away) is the message of the next commit
+//! with its button, and one that folds or unfolds every file.
 
 use std::collections::BTreeSet;
 
@@ -17,7 +17,7 @@ use termroost_core::git::{FileDiff, FileStatus, Version, WorkingChanges};
 
 use super::changes::{ChangesDoc, Pick, Section};
 use super::view::{file_body_with, file_digits, file_header, with_menu};
-use super::{CHANGES_SCROLL, GitViewMsg, Place};
+use super::{CHANGES_SCROLL, GitViewMsg, LineAt, Place};
 use crate::app::{App, Message};
 use crate::diff_lines::DiffLines;
 use crate::editor::DocId;
@@ -283,6 +283,26 @@ fn message_keys(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<
         return None;
     }
     Binding::from_key_press(press)
+}
+
+/// The items of a line's menu for its hunk, among the changes: stage or
+/// unstage it (or the lines chosen in it), and revert it when not staged.
+/// None for a file that only goes whole.
+pub(super) fn hunk_items(c: &ChangesDoc, at: &LineAt) -> Vec<(String, Option<Message>)> {
+    let Some(section @ (Section::Staged | Section::Unstaged)) = at.place.section else { return Vec::new() };
+    let Some(Ok(changes)) = &c.changes else { return Vec::new() };
+    if !section.files(changes).any(|f| f.path == at.path && f.splittable() && at.hunk < f.hunks.len()) {
+        return Vec::new();
+    }
+    let lines = c.chosen.as_ref().filter(|ch| ch.is(section, &at.path, at.hunk)).map(|ch| &ch.lines);
+    let (what, picked) = (amount(lines), picked(section, &at.path, at.hunk, lines));
+    let unless_busy = |m| (!c.busy).then_some(Message::GitView(m));
+    let mut items =
+        vec![(format!("{} {what}", verb(section)), unless_busy(GitViewMsg::Move(at.place.doc, picked.clone())))];
+    if section == Section::Unstaged {
+        items.push((format!("Revert {what}"), unless_busy(GitViewMsg::Revert(at.place.doc, picked))));
+    }
+    items
 }
 
 /// What a hunk's buttons act on: the lines chosen in it, else all of it.

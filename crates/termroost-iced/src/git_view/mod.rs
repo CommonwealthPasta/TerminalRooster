@@ -318,6 +318,15 @@ impl App {
                 self.line_menu = None;
                 return self.open_line(at);
             }
+            // (From a line's menu, too.)
+            GitViewMsg::Move(doc, pick) => {
+                self.line_menu = None;
+                return self.move_pick(doc, pick);
+            }
+            GitViewMsg::Revert(doc, pick) => {
+                self.line_menu = None;
+                return self.revert_pick(doc, pick);
+            }
             GitViewMsg::LineFound(path, Some(line)) => return self.open_file_at(path, Some(line)),
             GitViewMsg::LineFound(path, None) => {
                 let name = self.file_label(self.active_tab_id(), &path);
