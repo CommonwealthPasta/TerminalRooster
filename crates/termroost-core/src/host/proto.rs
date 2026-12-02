@@ -70,6 +70,9 @@ pub(crate) struct Welcome {
     pub version: u32,
     pub shell_pid: u32,
     pub title: Option<String>,
+    /// The program last reported `OSC 7501 state=working`.
+    #[serde(default)]
+    pub status_busy: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -311,5 +314,15 @@ mod tests {
         assert!(token_matches(&t, &t.clone()));
         assert!(!token_matches(&t, &t[..31]));
         assert!(!token_matches("abc", "abd"));
+    }
+
+    #[test]
+    fn welcome_defaults_status_busy_for_older_helpers() {
+        let old: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":"bash"}"#).unwrap();
+        assert!(!old.status_busy);
+        assert_eq!(old.title.as_deref(), Some("bash"));
+
+        let new: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":null,"status_busy":true}"#).unwrap();
+        assert!(new.status_busy);
     }
 }

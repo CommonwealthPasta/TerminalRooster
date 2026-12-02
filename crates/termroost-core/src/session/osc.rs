@@ -50,6 +50,11 @@ const MAX_OSC: usize = 4096;
 /// Longest CSI parameter list kept; the ones of interest are a few bytes.
 const MAX_CSI: usize = 32;
 
+/// Reply to `OSC 7501 ; ?` telling programs which states and blocked kinds
+/// this terminal understands.
+pub(crate) const STATUS_QUERY_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
     #[default]
@@ -486,6 +491,26 @@ mod tests {
                 kind: Some("permission".into()),
                 message: Some("Run tests?".into()),
             }]
+        );
+        // Live Antigravity (`agy`) sequences: BEL-terminated with `app=antigravity`.
+        assert_eq!(
+            scan(&[
+                b"\x1b]7501;state=working:app=antigravity\x07\x1b]7501;state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbiByZXF1aXJlZA==\x07"
+            ]),
+            vec![
+                Signal::Status {
+                    state: "working".into(),
+                    app: Some("antigravity".into()),
+                    kind: None,
+                    message: None,
+                },
+                Signal::Status {
+                    state: "blocked".into(),
+                    app: Some("antigravity".into()),
+                    kind: Some("auth".into()),
+                    message: Some("Sign in required".into()),
+                },
+            ]
         );
     }
 

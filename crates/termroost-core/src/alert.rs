@@ -124,6 +124,11 @@ impl Tracker {
         *self = Tracker { agent: self.agent, ..Tracker::default() };
     }
 
+    /// Restores the OSC 7501 working state reported by a terminal helper on reattach.
+    pub fn set_status_busy(&mut self, busy: bool) {
+        self.status_busy = busy;
+    }
+
     fn agent_alert(&self, agent: Option<AgentKind>, event: AgentEvent) -> Alert {
         Alert::Agent { agent: agent.or(self.agent), event, message: None }
     }
@@ -289,6 +294,22 @@ mod tests {
         t.signal(status("working", None, None));
         assert_eq!(t.signal(status("done", None, None)), agent(AgentKind::Antigravity, AgentEvent::Done));
         assert_eq!(t.signal(Signal::StatusQuery), None);
+
+        // Antigravity emits `app=antigravity` in live sessions.
+        let live = |state: &str, kind: Option<&str>, message: Option<&str>| Signal::Status {
+            state: state.into(),
+            app: Some("antigravity".into()),
+            kind: kind.map(Into::into),
+            message: message.map(Into::into),
+        };
+        assert_eq!(t.signal(live("working", None, None)), None);
+        assert!(t.busy());
+        assert_eq!(t.signal(live("done", None, None)), agent(AgentKind::Antigravity, AgentEvent::Done));
+        assert!(!t.busy());
+        t.set_status_busy(true);
+        assert!(t.busy());
+        t.set_status_busy(false);
+        assert!(!t.busy());
     }
 
     #[test]

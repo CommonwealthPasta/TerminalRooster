@@ -239,9 +239,7 @@ impl Shared {
             Signal::StatusQuery => {
                 // OSC 7501 capability response so agents like Antigravity (`agy`)
                 // know this terminal reads their status sequences.
-                self.write(Cow::Borrowed(
-                    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\",
-                ));
+                self.write(Cow::Borrowed(crate::session::osc::STATUS_QUERY_REPLY));
             }
             signal => {
                 let alert = self.track(|t| t.signal(signal));
@@ -1014,6 +1012,7 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
         let _ = shared.track(|tracker| tracker.title(&title));
         shared.send(Event::TitleChanged { pane: shared.pane, title });
     }
+    shared.track(|tracker| tracker.set_status_busy(welcome.status_busy));
     size
 }
 

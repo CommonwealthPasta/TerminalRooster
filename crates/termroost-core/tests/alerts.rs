@@ -149,8 +149,9 @@ fn check(shell: Shell) {
     );
 
     // Antigravity's lifecycle state (OSC 7501, with base64 detail message).
-    run(&(shell.print)(r"\e]7501;state=working:app=agy\e\"));
-    run(&(shell.print)(r"\e]7501;state=blocked:app=agy:kind=permission:msg=UnVuIHRlc3RzPw==\e\"));
+    run(&(shell.print)(r"\e]7501;state=working:app=antigravity\a"));
+    wait_for_activity(&mut core, pane, "Antigravity working", |a| a.agent_working && !a.is_idle());
+    run(&(shell.print)(r"\e]7501;state=blocked:app=antigravity:kind=permission:msg=UnVuIHRlc3RzPw==\a"));
     assert_eq!(
         next_alert(&mut core, pane, long),
         Alert::Agent {
@@ -159,6 +160,7 @@ fn check(shell: Shell) {
             message: Some("Run tests?".into()),
         }
     );
+    assert!(!h.agent_working());
 
     // Claude Code's title, which it sets while it runs. (Not from two commands:
     // between them, Git Bash's prompt sets a title of its own.)

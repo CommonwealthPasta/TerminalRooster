@@ -1442,11 +1442,22 @@ impl Drop for Core {
 
 /// Environment every terminal gets.
 fn base_env() -> HashMap<String, String> {
+    base_env_with(|k| std::env::var_os(k).is_some())
+}
+
+fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
     let mut env = HashMap::new();
     #[cfg(not(windows))]
     env.insert("TERM".to_owned(), "xterm-256color".to_owned());
     env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
     env.insert("TERM_PROGRAM".to_owned(), "terminalrooster".to_owned());
+    // Antigravity (`agy`) probes OSC 7501 with `OSC 7501;?` before emitting
+    // status updates, and Windows ConPTY drops OSC replies sent back on the
+    // PTY input stream. Tell it this terminal reads OSC 7501 unless the user
+    // already set the variable (e.g. `AGY_CLI_OSC7501=off`).
+    if !is_set("AGY_CLI_OSC7501") {
+        env.insert("AGY_CLI_OSC7501".to_owned(), "on".to_owned());
+    }
     env
 }
 
@@ -1602,4 +1613,18 @@ fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
         }
     }
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_env_enables_agy_osc7501_unless_already_set() {
+        let env = base_env_with(|_| false);
+        assert_eq!(env.get("AGY_CLI_OSC7501").map(String::as_str), Some("on"));
+
+        let env = base_env_with(|k| k == "AGY_CLI_OSC7501");
+        assert!(!env.contains_key("AGY_CLI_OSC7501"));
+    }
 }
