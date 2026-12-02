@@ -30,6 +30,7 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Shift+K` | Toggle Tasks panel |
 | `Ctrl+Shift+F` | Toggle Files panel |
 | `Ctrl+Shift+J` | Toggle Notes panel |
+| `Ctrl+Shift+M` | Show / hide the notes popup |
 | `Ctrl+Shift+=` / `-` / `0` | Increase / decrease / reset font size |
 
 ## Fixed shortcuts

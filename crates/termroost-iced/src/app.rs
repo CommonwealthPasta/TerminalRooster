@@ -237,7 +237,13 @@ pub enum Dialog {
         name: String,
     },
     /// Closing every note of a project.
-    CloseAllNotes(ProjectId),
+    CloseAllNotes {
+        project: ProjectId,
+        /// Asked from the notes popup, which comes back after.
+        popup: bool,
+    },
+    /// The selected project's notes, over everything else.
+    Notes,
 }
 
 /// State of the settings page while it is open.
@@ -1189,6 +1195,10 @@ impl App {
                 {
                     return self.update(Message::Remotes(RemotesMsg::CancelEdit));
                 }
+                // A note being renamed in the notes popup: stop renaming, not the popup.
+                if matches!(self.dialog, Some(Dialog::Notes)) && self.rename.is_some() {
+                    return self.update(Message::RenameCancel);
+                }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
                 }
@@ -1227,7 +1237,7 @@ impl App {
                             | Dialog::ConfirmDeleteTab(_)
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
-                            | Dialog::CloseAllNotes(_)
+                            | Dialog::CloseAllNotes { .. }
                     )
                 ) {
                     return self.submit_dialog();
@@ -1238,7 +1248,8 @@ impl App {
                 if self.asks.open() {
                     return self.focus_ask();
                 }
-                if self.dialog.is_some() && !matches!(self.dialog, Some(Dialog::CodexTrust(_))) {
+                // In the notes popup Tab is typed into the note.
+                if self.dialog.is_some() && !matches!(self.dialog, Some(Dialog::CodexTrust(_) | Dialog::Notes)) {
                     return if shift { operation::focus_previous() } else { operation::focus_next() };
                 }
             }
@@ -1705,6 +1716,17 @@ impl App {
                         self.core.close_scratch_terminal(pane);
                         self.codex_hook = self.core.codex_hook_status();
                     }
+                    // Not closing the notes after all: back to the popup.
+                    Some(Dialog::CloseAllNotes { popup: true, .. }) => {
+                        self.dialog = Some(Dialog::Notes);
+                        return operation::focus(NOTE_EDITOR);
+                    }
+                    // A tab being renamed goes with the popup.
+                    Some(Dialog::Notes)
+                        if self.rename.as_ref().is_some_and(|r| matches!(r.target, RenameTarget::Note(_))) =>
+                    {
+                        self.rename = None;
+                    }
                     _ => {}
                 }
                 self.dialog = None;
@@ -2085,7 +2107,13 @@ impl App {
                 return Task::batch(docs.into_iter().map(|doc| self.save_doc(doc, true, false)).collect::<Vec<_>>());
             }
             Dialog::SaveConflict { doc, .. } => return self.update(Message::Editor(EditorMsg::SaveAnyway(doc))),
-            Dialog::CloseAllNotes(project) => return self.update(Message::Notes(NotesMsg::CloseAll(project))),
+            Dialog::CloseAllNotes { project, popup } => {
+                if popup {
+                    self.dialog = Some(Dialog::Notes);
+                }
+                return self.update(Message::Notes(NotesMsg::CloseAll(project)));
+            }
+            Dialog::Notes => {}
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
                     self.prefs.confirm_quit = false;
@@ -2333,6 +2361,10 @@ impl App {
     }
 
     fn shortcut(&mut self, action: Action) -> Task<Message> {
+        // The notes popup's shortcut closes it again.
+        if action == Action::NotesPopup && matches!(self.dialog, Some(Dialog::Notes)) && !self.asks.open() {
+            return self.update(Message::DialogCancel);
+        }
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
         }
@@ -2428,6 +2460,7 @@ impl App {
             Action::ToggleTasks => return self.update(Message::TogglePanel(SideTab::Tasks)),
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
+            Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {
                 self.prefs.font_size = match action {
                     Action::FontBigger => (self.prefs.font_size + 1.0).min(32.0),

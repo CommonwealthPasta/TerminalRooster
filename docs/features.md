@@ -73,6 +73,7 @@ The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for 
 - Double-click a tab to rename it, click **✕** to close it, or use **Close all** (asks first; closes only this project's notes).
 - Notes persist across restarts until closed, and support undo/redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`).
 - Deleting a project deletes its notes.
+- `Ctrl+Shift+M` shows the same notes in a large popup over everything else; press it again, `Esc` or click outside to close it.
 
 ## Git
 
