@@ -35,7 +35,7 @@ impl App {
         let refs = log
             .and_then(|l| l.commits.as_ref()?.as_ref().ok()?.iter().find(|x| x.id == d.id))
             .map_or(&[][..], |x| &x.refs[..]);
-        let mut page = column![commit_card(d, refs), summary(&d.files)].spacing(12);
+        let mut page = column![commit_card(d, refs), summary(doc, c, &d.files)].spacing(12);
         let dark = self.theme().extended_palette().is_dark;
         for file in &d.files {
             let open = (file.status != FileStatus::Deleted).then(|| {
@@ -161,12 +161,22 @@ fn signature<'a>(s: &Signature, now: i64) -> Element<'a, Message> {
     .into()
 }
 
-/// "3 files changed  +120 −33".
-fn summary<'a>(files: &[FileDiff]) -> Element<'a, Message> {
+/// "3 files changed  +120 −33", then Collapse all while a file shows its
+/// changes, else Expand all.
+fn summary<'a>(doc: DocId, c: &CommitDoc, files: &[FileDiff]) -> Element<'a, Message> {
     let (added, removed) = files.iter().map(FileDiff::counts).fold((0, 0), |(a, r), (fa, fr)| (a + fa, r + fr));
     let n = files.len();
-    let files = if n == 1 { "1 file changed".to_owned() } else { format!("{n} files changed") };
-    container(counts_row(row![text(files).size(theme::TEXT_SM).font(SEMIBOLD)], added, removed)).padding([0, 4]).into()
+    let count = if n == 1 { "1 file changed".to_owned() } else { format!("{n} files changed") };
+    let mut line = counts_row(row![text(count).size(theme::TEXT_SM).font(SEMIBOLD)], added, removed);
+    if !files.is_empty() {
+        let unfolded = c.any_unfolded(files);
+        let label = if unfolded { "Collapse all" } else { "Expand all" };
+        let fold =
+            ui::small(label, theme::button_ghost).on_press(Message::GitView(GitViewMsg::FoldCommit(doc, unfolded)));
+        line = line.push(space::horizontal()).push(fold);
+    }
+    // Its label lines up with the buttons in the files' bars.
+    container(line).padding(iced::Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 }).into()
 }
 
 /// `content`, then the lines added and removed in green and red (unless

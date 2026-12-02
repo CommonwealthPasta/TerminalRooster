@@ -44,6 +44,9 @@ pub struct CommitDoc {
     pub details: Option<Result<CommitDetails, String>>,
     /// Files the user folded or unfolded, by path (big ones start folded).
     pub toggled: HashSet<String>,
+    /// Every file folded (by Collapse all) or unfolded (by Expand all),
+    /// instead of as they start. Files toggled since are the exceptions.
+    pub all_folded: Option<bool>,
 }
 
 impl CommitDoc {
@@ -53,7 +56,25 @@ impl CommitDoc {
     }
 
     fn folded(&self, file: &FileDiff) -> bool {
-        starts_folded(file) != self.toggled.contains(&file.path)
+        self.all_folded.unwrap_or_else(|| starts_folded(file)) != self.toggled.contains(&file.path)
+    }
+
+    /// Folds a file, or unfolds it.
+    fn toggle_file(&mut self, path: String) {
+        if !self.toggled.remove(&path) {
+            self.toggled.insert(path);
+        }
+    }
+
+    /// Folds every file, or unfolds every file.
+    fn fold_all(&mut self, fold: bool) {
+        self.all_folded = Some(fold);
+        self.toggled.clear();
+    }
+
+    /// Whether one of `files` shows its changes: Collapse all would fold it.
+    fn any_unfolded(&self, files: &[FileDiff]) -> bool {
+        files.iter().any(|f| !self.folded(f))
     }
 }
 
@@ -91,6 +112,8 @@ pub enum GitViewMsg {
     CommitRead(DocId, String, Box<Result<CommitDetails, String>>),
     /// Fold or unfold a file of the commit shown.
     ToggleFile(DocId, String),
+    /// Fold (`true`) or unfold every file of the commit shown.
+    FoldCommit(DocId, bool),
     /// Show the uncommitted changes of the session's repository.
     OpenChanges,
     /// The changes were read (the read's number, for the changes view of `DocId`).
@@ -192,6 +215,7 @@ impl App {
             id: id.clone(),
             details: None,
             toggled: HashSet::new(),
+            all_folded: None,
         }));
         let doc = match (existing, fresh) {
             (Some((doc, true)), _) => {
@@ -251,11 +275,16 @@ impl App {
                 }
             }
             GitViewMsg::ToggleFile(doc, path) => {
-                if let Some(c) = self.commit_doc_mut(doc)
-                    && !c.toggled.remove(&path)
-                {
-                    c.toggled.insert(path);
+                if let Some(c) = self.commit_doc_mut(doc) {
+                    c.toggle_file(path);
                 }
+            }
+            GitViewMsg::FoldCommit(doc, fold) => {
+                if let Some(c) = self.commit_doc_mut(doc) {
+                    c.fold_all(fold);
+                }
+                // What was in view has moved: start from the top.
+                return operation::snap_to(COMMIT_SCROLL, RelativeOffset::START);
             }
             GitViewMsg::LineMenu(at) => self.line_menu = at,
             GitViewMsg::OpenLine(at) => {
@@ -302,5 +331,65 @@ impl App {
         Task::perform(async move { rx.recv().await.ok().flatten() }, move |found| {
             Message::GitView(GitViewMsg::LineFound(path.clone(), found))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use termroost_core::git::{FileStatus, Hunk};
+
+    use super::*;
+
+    fn file(path: &str, lines: usize) -> FileDiff {
+        let line = termroost_core::git::DiffLine {
+            kind: termroost_core::git::LineKind::Added,
+            text: "x".into(),
+            old: None,
+            new: None,
+            no_newline: false,
+        };
+        let hunk = Hunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: lines as u32,
+            context: String::new(),
+            lines: vec![line; lines],
+        };
+        FileDiff {
+            path: path.into(),
+            old_path: None,
+            status: FileStatus::Added,
+            binary: false,
+            large: false,
+            mode: None,
+            blobs: None,
+            hunks: vec![hunk],
+            lossy: false,
+        }
+    }
+
+    #[test]
+    fn every_file_of_a_commit_folds_and_unfolds_at_once() {
+        let repo = Repo { worktree: "/w".into(), git_dir: "/w/.git".into(), common_dir: "/w/.git".into() };
+        let mut c = CommitDoc { repo, id: "abc".into(), details: None, toggled: HashSet::new(), all_folded: None };
+        let (small, big) = (file("small.rs", 3), file("big.rs", FOLD_LINES + 1));
+        let files = [small.clone(), big.clone()];
+        assert!(!c.folded(&small) && c.folded(&big), "only big files start folded");
+        assert!(c.any_unfolded(&files));
+
+        c.fold_all(true);
+        assert!(c.folded(&small) && c.folded(&big));
+        assert!(!c.any_unfolded(&files));
+        // One unfolded by hand is the exception, until all fold or unfold.
+        c.toggle_file(small.path.clone());
+        assert!(!c.folded(&small));
+        assert!(c.any_unfolded(&files));
+
+        c.fold_all(false);
+        assert!(!c.folded(&small) && !c.folded(&big), "big files unfold too");
+        // Folded by hand after that, a file stays folded.
+        c.toggle_file(big.path.clone());
+        assert!(c.folded(&big) && !c.folded(&small));
     }
 }
