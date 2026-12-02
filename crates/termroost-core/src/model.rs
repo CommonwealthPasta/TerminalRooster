@@ -129,10 +129,11 @@ pub struct Task {
 }
 
 /// Text kept for a while, like a scratch file: it stays, across restarts,
-/// until it is closed. Notes belong to no project.
+/// until it is closed. Each project has notes of its own.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: NoteId,
+    pub project: ProjectId,
     pub title: String,
     pub text: String,
     pub sort_order: i64,
@@ -144,6 +145,7 @@ impl std::fmt::Debug for Note {
         // Not the text: logs must not show what people paste (passwords, keys).
         f.debug_struct("Note")
             .field("id", &self.id)
+            .field("project", &self.project)
             .field("title", &self.title)
             .field("bytes", &self.text.len())
             .field("sort_order", &self.sort_order)
@@ -184,7 +186,7 @@ pub struct AppState {
     pub panes: HashMap<PaneId, Pane>,
     /// Sorted by project, then `sort_order`.
     pub tasks: Vec<Task>,
-    /// Sorted by `sort_order`.
+    /// Sorted by project, then `sort_order`.
     pub notes: Vec<Note>,
     pub selected_project: Option<ProjectId>,
     pub settings: Settings,
@@ -252,6 +254,11 @@ impl AppState {
         self.tasks.iter().filter(move |t| t.project == project)
     }
 
+    /// Notes of a project in display order.
+    pub fn notes_of(&self, project: ProjectId) -> impl Iterator<Item = &Note> {
+        self.notes.iter().filter(move |n| n.project == project)
+    }
+
     /// Number of unfinished tasks linked to a tab.
     pub fn open_task_count(&self, tab: TabId) -> usize {
         self.tasks.iter().filter(|t| t.tab == Some(tab) && !t.done).count()
@@ -293,7 +300,7 @@ impl AppState {
         let rank = |p: &ProjectId| order.get(p).copied().unwrap_or(usize::MAX);
         self.tabs.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));
         self.tasks.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));
-        self.notes.sort_by_key(|n| (n.sort_order, n.id));
+        self.notes.sort_by_key(|n| (rank(&n.project), n.sort_order, n.id));
     }
 }
 

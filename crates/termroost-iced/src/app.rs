@@ -99,8 +99,8 @@ pub struct Prefs {
     pub nvim_setup: Option<bool>,
     /// Whether to ask before installing a language's support.
     pub install_languages: InstallMode,
-    /// The note the Notes tab shows.
-    pub note: Option<NoteId>,
+    /// The note the Notes tab shows, for each project.
+    pub shown_notes: BTreeMap<ProjectId, NoteId>,
     /// The branch each project's new worktrees last started from.
     pub worktree_base: BTreeMap<ProjectId, String>,
 }
@@ -131,7 +131,7 @@ impl Default for Prefs {
             editor_command: String::new(),
             nvim_setup: None,
             install_languages: InstallMode::Ask,
-            note: None,
+            shown_notes: BTreeMap::new(),
             worktree_base: BTreeMap::new(),
         }
     }
@@ -236,8 +236,14 @@ pub enum Dialog {
         doc: DocId,
         name: String,
     },
-    /// Closing every note.
-    CloseAllNotes,
+    /// Closing every note of a project.
+    CloseAllNotes {
+        project: ProjectId,
+        /// Asked from the notes popup, which comes back after.
+        popup: bool,
+    },
+    /// The selected project's notes, over everything else.
+    Notes,
 }
 
 /// State of the settings page while it is open.
@@ -1014,6 +1020,19 @@ impl App {
         if let Some(tab) = self.active_tab_id() {
             self.activity.remove(&tab);
         }
+        // A rename whose box left the screen with its project (a new project
+        // was made, or the shown one deleted) would hold on to the keyboard.
+        let s = self.core.state();
+        let shown = |project: Option<ProjectId>| project.is_some() && project == s.selected_project;
+        let rename_shown = self.rename.as_ref().is_none_or(|r| match r.target {
+            RenameTarget::Project(p) => s.project(p).is_some(),
+            RenameTarget::Group(g) => s.group(g).is_some(),
+            RenameTarget::Tab(t) => shown(s.tab(t).map(|t| t.project)),
+            RenameTarget::Note(n) => shown(s.note(n).map(|n| n.project)),
+        });
+        if !rename_shown {
+            self.rename = None;
+        }
         self.ensure_active_grid();
         // The log kept for the session shows at once; this checks it.
         Task::batch([self.focus_active(), self.read_git(), self.refresh_log(), self.refresh_files()])
@@ -1217,6 +1236,10 @@ impl App {
                 {
                     return self.update(Message::Remotes(RemotesMsg::CancelEdit));
                 }
+                // A note being renamed in the notes popup: stop renaming, not the popup.
+                if matches!(self.dialog, Some(Dialog::Notes)) && self.rename.is_some() {
+                    return self.update(Message::RenameCancel);
+                }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
                 }
@@ -1255,7 +1278,7 @@ impl App {
                             | Dialog::ConfirmDeleteTab(_)
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
-                            | Dialog::CloseAllNotes
+                            | Dialog::CloseAllNotes { .. }
                     )
                 ) {
                     return self.submit_dialog();
@@ -1266,7 +1289,8 @@ impl App {
                 if self.asks.open() {
                     return self.focus_ask();
                 }
-                if self.dialog.is_some() && !matches!(self.dialog, Some(Dialog::CodexTrust(_))) {
+                // In the notes popup Tab is typed into the note.
+                if self.dialog.is_some() && !matches!(self.dialog, Some(Dialog::CodexTrust(_) | Dialog::Notes)) {
                     return if shift { operation::focus_previous() } else { operation::focus_next() };
                 }
             }
@@ -1733,6 +1757,17 @@ impl App {
                         self.core.close_scratch_terminal(pane);
                         self.codex_hook = self.core.codex_hook_status();
                     }
+                    // Not closing the notes after all: back to the popup.
+                    Some(Dialog::CloseAllNotes { popup: true, .. }) => {
+                        self.dialog = Some(Dialog::Notes);
+                        return operation::focus(NOTE_EDITOR);
+                    }
+                    // A tab being renamed goes with the popup.
+                    Some(Dialog::Notes)
+                        if self.rename.as_ref().is_some_and(|r| matches!(r.target, RenameTarget::Note(_))) =>
+                    {
+                        self.rename = None;
+                    }
                     _ => {}
                 }
                 self.dialog = None;
@@ -2061,8 +2096,13 @@ impl App {
             }
             Dialog::ConfirmDeleteProject(project) => {
                 let tabs: Vec<TabId> = self.core.state().tabs_of(project).map(|t| t.id).collect();
+                let notes: Vec<NoteId> = self.core.state().notes_of(project).map(|n| n.id).collect();
                 self.dispatch(Command::DeleteProject(project));
-                if self.prefs.worktree_base.remove(&project).is_some() {
+                // Their text isn't saved any more.
+                self.notes.forget(&notes);
+                let had_base = self.prefs.worktree_base.remove(&project).is_some();
+                let had_note = self.prefs.shown_notes.remove(&project).is_some();
+                if had_base || had_note {
                     self.mark_prefs();
                 }
                 for t in tabs {
@@ -2111,7 +2151,13 @@ impl App {
                 return Task::batch(docs.into_iter().map(|doc| self.save_doc(doc, true, false)).collect::<Vec<_>>());
             }
             Dialog::SaveConflict { doc, .. } => return self.update(Message::Editor(EditorMsg::SaveAnyway(doc))),
-            Dialog::CloseAllNotes => return self.update(Message::Notes(NotesMsg::CloseAll)),
+            Dialog::CloseAllNotes { project, popup } => {
+                if popup {
+                    self.dialog = Some(Dialog::Notes);
+                }
+                return self.update(Message::Notes(NotesMsg::CloseAll(project)));
+            }
+            Dialog::Notes => {}
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
                     self.prefs.confirm_quit = false;
@@ -2364,6 +2410,10 @@ impl App {
     }
 
     fn shortcut(&mut self, action: Action) -> Task<Message> {
+        // The notes popup's shortcut closes it again.
+        if action == Action::NotesPopup && matches!(self.dialog, Some(Dialog::Notes)) && !self.asks.open() {
+            return self.update(Message::DialogCancel);
+        }
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
         }
@@ -2461,6 +2511,7 @@ impl App {
             Action::ToggleTasks => return self.update(Message::TogglePanel(SideTab::Tasks)),
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
+            Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {
                 self.prefs.font_size = match action {
                     Action::FontBigger => (self.prefs.font_size + 1.0).min(32.0),
@@ -2622,5 +2673,18 @@ mod tests {
         assert_eq!(back.worktree_base, prefs.worktree_base);
         let old: Prefs = serde_json::from_str(r#"{"font_size":14.0}"#).unwrap();
         assert!(old.worktree_base.is_empty(), "prefs saved before it existed");
+    }
+
+    #[test]
+    fn prefs_keep_the_shown_note_per_project() {
+        let mut prefs = Prefs::default();
+        prefs.shown_notes.insert(ProjectId(7), NoteId(40));
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""shown_notes":{"7":40}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Prefs>(&json).unwrap().shown_notes, prefs.shown_notes);
+        // Saved while notes were global: the rest still reads.
+        let old: Prefs = serde_json::from_str(r#"{"font_size":15.0,"note":40}"#).unwrap();
+        assert_eq!(old.font_size, 15.0);
+        assert!(old.shown_notes.is_empty());
     }
 }

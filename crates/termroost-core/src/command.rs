@@ -158,9 +158,10 @@ pub enum Command {
     },
     DeleteTask(TaskId),
 
-    /// Adds a note after the others. Without a title, it is "Note N" with
-    /// the lowest N no other note is named.
+    /// Adds a note after the project's others. Without a title, it is
+    /// "Note N" with the lowest N no other note of the project is named.
     CreateNote {
+        project: ProjectId,
         title: Option<String>,
     },
     RenameNote {
@@ -174,8 +175,8 @@ pub enum Command {
     },
     /// Closes a note; its text is gone.
     CloseNote(NoteId),
-    /// Closes every note.
-    CloseAllNotes,
+    /// Closes every note of a project.
+    CloseAllNotes(ProjectId),
 
     SetDefaultShell(Option<String>),
     /// Turns the bash and PowerShell integration that reports failed commands

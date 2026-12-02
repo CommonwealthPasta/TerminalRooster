@@ -67,11 +67,13 @@ Manage per-project tasks in the right panel's **Tasks** tab (`Ctrl+Shift+K`). Ma
 
 ## Notes
 
-The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad shared across all projects.
+The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for each project: it shows the selected project's notes.
 
 - Click **+** to add a note (or simply type/paste into the empty view to create the first one).
-- Double-click a tab to rename it, click **✕** to close it, or use **Close all** (asks first).
+- Double-click a tab to rename it, click **✕** to close it, or use **Close all** (asks first; closes only this project's notes).
 - Notes persist across restarts until closed, and support undo/redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`).
+- Deleting a project deletes its notes.
+- `Ctrl+Shift+M` shows the same notes in a large popup over everything else; press it again, `Esc` or click outside to close it.
 
 ## Git
 

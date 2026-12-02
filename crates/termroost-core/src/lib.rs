@@ -168,7 +168,7 @@ impl Core {
             .map_err(|e| tracing::warn!(error = %e, "could not write the shell integration scripts"))
             .ok();
 
-        let mut next_id = max_id(&state) + 1;
+        let mut next_id = max_id(&state).max(store.max_note_id()?) + 1;
         let repairs = repair(&mut state, &mut next_id);
         if !repairs.is_empty() {
             tracing::warn!("repaired {} inconsistencies in saved state", repairs.len());
@@ -484,6 +484,7 @@ impl Core {
                 self.state.panes.retain(|_, p| !tabs.contains(&p.tab));
                 self.state.tabs.retain(|t| t.project != project);
                 self.state.tasks.retain(|t| t.project != project);
+                self.state.notes.retain(|n| n.project != project);
                 self.state.projects.remove(index);
                 ops.push(StoreOp::DeleteProject(project));
                 self.drop_empty_groups(ops);
@@ -889,14 +890,15 @@ impl Core {
                 Ok(Outcome::None)
             }
 
-            C::CreateNote { title } => {
+            C::CreateNote { project, title } => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
                 let title = title
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| new_note_title(&self.state.notes));
+                    .unwrap_or_else(|| new_note_title(self.state.notes_of(project)));
                 let id = NoteId(self.alloc());
-                let sort_order = self.state.notes.iter().map(|n| n.sort_order + 1).max().unwrap_or(0);
-                let note = Note { id, title, text: String::new(), sort_order, created_at: model::now() };
+                let sort_order = self.state.notes_of(project).map(|n| n.sort_order + 1).max().unwrap_or(0);
+                let note = Note { id, project, title, text: String::new(), sort_order, created_at: model::now() };
                 ops.push(StoreOp::UpsertNote(note.clone()));
                 self.state.notes.push(note);
                 self.state.sort();
@@ -926,8 +928,12 @@ impl Core {
                 ops.push(StoreOp::DeleteNote(note));
                 Ok(Outcome::None)
             }
-            C::CloseAllNotes => {
-                ops.extend(self.state.notes.drain(..).map(|n| StoreOp::DeleteNote(n.id)));
+            C::CloseAllNotes(project) => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                let (closed, kept): (Vec<Note>, _) =
+                    std::mem::take(&mut self.state.notes).into_iter().partition(|n| n.project == project);
+                self.state.notes = kept;
+                ops.extend(closed.into_iter().map(|n| StoreOp::DeleteNote(n.id)));
                 Ok(Outcome::None)
             }
 
@@ -1510,8 +1516,8 @@ fn max_id(s: &AppState) -> i64 {
 }
 
 /// "Note N", with the lowest N none of `notes` is named.
-fn new_note_title(notes: &[Note]) -> String {
-    let taken: HashSet<&str> = notes.iter().map(|n| n.title.as_str()).collect();
+fn new_note_title<'a>(notes: impl Iterator<Item = &'a Note>) -> String {
+    let taken: HashSet<&str> = notes.map(|n| n.title.as_str()).collect();
     (1..).map(|n| format!("Note {n}")).find(|t| !taken.contains(t.as_str())).expect("a free number")
 }
 

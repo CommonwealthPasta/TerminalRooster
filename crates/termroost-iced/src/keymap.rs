@@ -28,6 +28,7 @@ pub enum Action {
     ToggleTasks,
     ToggleFiles,
     ToggleNotes,
+    NotesPopup,
     SplitRight,
     SplitDown,
     CloseTerminal,
@@ -57,7 +58,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 30] = [
+    pub const ALL: [Action; 31] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -72,6 +73,7 @@ impl Action {
         Action::ToggleTasks,
         Action::ToggleFiles,
         Action::ToggleNotes,
+        Action::NotesPopup,
         Action::SplitRight,
         Action::SplitDown,
         Action::CloseTerminal,
@@ -113,6 +115,7 @@ impl Action {
             Action::ToggleTasks => ("toggle_tasks", "Show / hide tasks", GENERAL, &["Ctrl+Shift+K"]),
             Action::ToggleFiles => ("toggle_files", "Show / hide files", GENERAL, &["Ctrl+Shift+F"]),
             Action::ToggleNotes => ("toggle_notes", "Show / hide notes", GENERAL, &["Ctrl+Shift+J"]),
+            Action::NotesPopup => ("notes_popup", "Show / hide notes popup", GENERAL, &["Ctrl+Shift+M"]),
             Action::SplitRight => ("split_right", "Split right", TERMINALS, &["Ctrl+Shift+E"]),
             Action::SplitDown => ("split_down", "Split down", TERMINALS, &["Ctrl+Shift+O"]),
             Action::CloseTerminal => ("close_terminal", "Close terminal", TERMINALS, &["Ctrl+Shift+W"]),
