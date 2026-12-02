@@ -1,11 +1,13 @@
 //! The Git tab of the side panel: the log of the visible session's
 //! repository, between the Tasks and Files tabs. It follows new commits:
 //! every git poll compares the repository's refs and config, and reads the
-//! log again when they changed. Commits that are on no remote are marked,
-//! and the branch's distance to its upstream is shown, with Pull (rebasing
-//! by default) and Push. A commit clicked shows what it changed in place of
-//! the terminals (see `git_view`).
+//! log again when they changed. The log read for each working tree is kept,
+//! so switching sessions shows it at once. Commits that are on no remote
+//! are marked, and the branch's distance to its upstream is shown, with Pull
+//! (rebasing by default) and Push. A commit clicked shows what it changed in
+//! place of the terminals (see `git_view`).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use iced::widget::{button, column, container, pick_list, row, space, text};
@@ -42,13 +44,10 @@ pub struct GitSync {
     pub result: Option<Result<String, String>>,
 }
 
-/// The log on screen, and the working tree it comes from.
-#[derive(Clone, Debug)]
+/// The log of a working tree, as last read (see `App::git_logs`).
+#[derive(Clone, Debug, Default)]
 pub struct GitLog {
-    pub worktree: PathBuf,
-    /// Every branch, not just the one checked out.
-    pub all: bool,
-    /// `None` while it is read.
+    /// `None` until read.
     pub commits: Option<Result<Vec<Commit>, String>>,
     /// [`Repo::ref_stamp`] when `commits` were read.
     pub stamp: Option<u64>,
@@ -114,34 +113,28 @@ impl App {
         self.prefs.panel_open && self.shown_side_tab() == SideTab::Git
     }
 
-    /// Reads the log when the Git tab shows a repository it has not read yet
-    /// (such as after switching sessions), or when its refs moved since.
+    /// The log of the session on screen, as last read.
+    pub(crate) fn git_log(&self) -> Option<&GitLog> {
+        self.git_logs.get(&self.active_repo()?.worktree)
+    }
+
+    /// Checks the log the Git tab shows: reads it when it was never read or
+    /// its refs moved since, and counts the uncommitted changes again.
     pub(crate) fn refresh_log(&mut self) -> Task<Message> {
         if !self.git_tab_shown() {
             return Task::none();
         }
         let Some(repo) = self.active_repo().cloned() else { return Task::none() };
-        let all = self.prefs.log_all_branches;
-        let known = match &self.git_log {
-            Some(log) if log.worktree == repo.worktree && log.all == all => log.stamp,
-            _ => {
-                // A read still running is for the old log: dropped when it
-                // arrives, which starts this one.
-                self.git_log = Some(GitLog {
-                    worktree: repo.worktree.clone(),
-                    all,
-                    commits: None,
-                    stamp: None,
-                    tracking: None,
-                    changes: None,
-                });
-                None
-            }
-        };
-        if self.log_reading {
+        self.read_log(repo)
+    }
+
+    /// Reads the log of `repo` on a thread, unless that is running already.
+    fn read_log(&mut self, repo: Repo) -> Task<Message> {
+        if !self.log_reads.insert(repo.worktree.clone()) {
             return Task::none();
         }
-        self.log_reading = true;
+        let all = self.prefs.log_all_branches;
+        let known = self.git_logs.get(&repo.worktree).and_then(|l| l.stamp);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // The stamp first: a commit landing in between is caught next time.
@@ -161,31 +154,40 @@ impl App {
         })
     }
 
-    /// Takes in a log read in the background, unless the panel moved on to
-    /// another repository (or the other branch setting) meanwhile.
+    /// Keeps a log read in the background, unless it was read with the other
+    /// branch setting; then the one on screen is read again.
     pub(crate) fn log_read(&mut self, read: LogRead) -> Task<Message> {
-        self.log_reading = false;
-        match &mut self.git_log {
-            Some(log) if log.worktree == read.worktree && log.all == read.all => {
-                log.changes = read.changes;
-                match read.commits {
-                    None => {}
-                    Some(Ok(commits)) => {
-                        log.commits = Some(Ok(commits));
-                        log.stamp = Some(read.stamp);
-                        log.tracking = read.tracking;
-                    }
-                    // Without a stamp, the next poll tries again.
-                    Some(Err(e)) => {
-                        tracing::warn!(repo = %read.worktree.display(), error = %e, "reading the git log failed");
-                        log.commits = Some(Err(e));
-                        log.stamp = None;
-                    }
-                }
-                Task::none()
-            }
-            _ => self.refresh_log(),
+        self.log_reads.remove(&read.worktree);
+        if read.all != self.prefs.log_all_branches {
+            return self.refresh_log();
         }
+        let log = self.git_logs.entry(read.worktree.clone()).or_default();
+        log.changes = read.changes;
+        match read.commits {
+            // The refs had not moved, but the log was dropped meanwhile.
+            None if log.commits.is_none() => return self.refresh_log(),
+            None => {}
+            Some(Ok(commits)) => {
+                log.commits = Some(Ok(commits));
+                log.stamp = Some(read.stamp);
+                log.tracking = read.tracking;
+            }
+            // Without a stamp, the next poll tries again.
+            Some(Err(e)) => {
+                tracing::warn!(repo = %read.worktree.display(), error = %e, "reading the git log failed");
+                log.commits = Some(Err(e));
+                log.stamp = None;
+            }
+        }
+        Task::none()
+    }
+
+    /// Forgets the logs of working trees no session is in any more.
+    pub(crate) fn forget_logs(&mut self) {
+        let s = self.core.state();
+        let kept: HashSet<PathBuf> =
+            s.tabs.iter().filter_map(|t| self.git_of(t)).map(|g| g.repo.worktree.clone()).collect();
+        self.git_logs.retain(|worktree, _| kept.contains(worktree));
     }
 
     /// The Git tab: the branch on screen and its latest commits.
@@ -210,7 +212,7 @@ impl App {
             ),
         );
 
-        let tracking = self.git_log.as_ref().and_then(|l| l.tracking.as_ref());
+        let tracking = self.git_log().and_then(|l| l.tracking.as_ref());
         let mut title = title;
         if let Some(t) = tracking {
             title = title.push(self.remote_row(t, head));
@@ -225,8 +227,8 @@ impl App {
             title = title.push(note);
         }
 
-        let changes = changes_item(self.git_log.as_ref().and_then(|l| l.changes), self.changes_shown());
-        let body: Element<'_, Message> = match self.git_log.as_ref().and_then(|l| l.commits.as_ref()) {
+        let changes = changes_item(self.git_log().and_then(|l| l.changes), self.changes_shown());
+        let body: Element<'_, Message> = match self.git_log().and_then(|l| l.commits.as_ref()) {
             None => muted_text("Reading the log…").size(12).into(),
             Some(Err(e)) => ui::note_text(Tone::Danger, e),
             Some(Ok(commits)) if commits.is_empty() => {
@@ -330,7 +332,7 @@ impl App {
     /// its remote failed, until dismissed.
     fn sync_note(&self) -> Option<Element<'_, Message>> {
         let sync = self.git_sync.as_ref()?;
-        let shown = self.git_log.as_ref().is_some_and(|l| l.worktree == sync.worktree);
+        let shown = self.active_repo().is_some_and(|r| r.worktree == sync.worktree);
         let result = sync.result.as_ref().filter(|_| shown)?;
         let (message, tone) = match result {
             Ok(done) => (done, Tone::Neutral),
@@ -383,7 +385,7 @@ impl App {
             self.git_sync = None;
         }
         // A pull that brought nothing leaves the refs as they were; read anyway.
-        if let Some(log) = self.git_log.as_mut().filter(|l| l.worktree == worktree) {
+        if let Some(log) = self.git_logs.get_mut(&worktree) {
             log.stamp = None;
         }
         Task::batch([self.refresh_log(), self.read_git()])

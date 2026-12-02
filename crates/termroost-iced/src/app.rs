@@ -558,14 +558,16 @@ pub struct App {
     /// How many times the Branches dialog's list was read, ever: each read
     /// is numbered, so only the one the dialog waits for is taken in.
     pub(crate) branch_reads: u64,
-    /// The log in the side panel's Git tab.
-    pub(crate) git_log: Option<GitLog>,
+    /// The logs of the side panel's Git tab, by working tree: the one on
+    /// screen, and the ones of other sessions, which show at once when the
+    /// session is switched to.
+    pub(crate) git_logs: HashMap<PathBuf, GitLog>,
     /// Whole versions of the files whose changes are open, for coloring.
     pub(crate) sources: crate::git_view::Sources,
     /// The Git tab's last pull, push or change of remote.
     pub(crate) git_sync: Option<GitSync>,
-    /// The log is being read.
-    pub(crate) log_reading: bool,
+    /// Working trees whose log is being read.
+    pub(crate) log_reads: HashSet<PathBuf>,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,
     pub(crate) settings: Option<SettingsState>,
@@ -685,10 +687,10 @@ impl App {
             removals: Vec::new(),
             branch_deletes: Vec::new(),
             branch_reads: 0,
-            git_log: None,
+            git_logs: HashMap::new(),
             sources: Default::default(),
             git_sync: None,
-            log_reading: false,
+            log_reads: HashSet::new(),
             themes,
             themes_dirty: false,
             settings: None,
@@ -992,7 +994,8 @@ impl App {
             self.activity.remove(&tab);
         }
         self.ensure_active_grid();
-        Task::batch([self.focus_active(), self.read_git(), self.refresh_files()])
+        // The log kept for the session shows at once; this checks it.
+        Task::batch([self.focus_active(), self.read_git(), self.refresh_log(), self.refresh_files()])
     }
 
     fn grid_pane(&self, pane: pane_grid::Pane) -> Option<(TabId, PaneId)> {
@@ -1956,6 +1959,7 @@ impl App {
                 // folder by what git said before it went.
                 self.folders_gone(gone);
                 self.git.extend(statuses);
+                self.forget_logs();
                 // The session on screen may be in another repository now.
                 return self.refresh_log();
             }
@@ -1975,6 +1979,8 @@ impl App {
             Message::LogAllBranches(all) => {
                 self.prefs.log_all_branches = all;
                 self.mark_prefs();
+                // Every log kept was read with the other setting.
+                self.git_logs.clear();
                 return self.refresh_log();
             }
             Message::CopyText(text) => return iced::clipboard::write(text),
