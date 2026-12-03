@@ -233,18 +233,6 @@ fn mark_toggles<'a>(name: &str, main: bool, kept: bool, enabled: bool) -> Elemen
     container(row![main_toggle, keep_toggle].spacing(2)).padding(2).style(theme::segment_tray).into()
 }
 
-/// A list in a frame, a hairline between each item and the next.
-fn framed<'a>(items: impl Iterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
-    let mut list = column![];
-    for (i, item) in items.enumerate() {
-        if i > 0 {
-            list = list.push(ui::divider());
-        }
-        list = list.push(item);
-    }
-    container(list).width(Length::Fill).style(theme::list_box).into()
-}
-
 impl App {
     pub(crate) fn update_branches(&mut self, m: BranchesMsg) -> Task<Message> {
         match m {
@@ -560,7 +548,7 @@ impl App {
             let heading = remote.map_or_else(|| "Local".to_owned(), |r| format!("On {r}"));
             sections = sections
                 .push(container(text(heading).size(TEXT_SM).font(theme::SEMIBOLD).style(ui::muted)).padding([4, 2]))
-                .push(framed(items.into_iter().map(|b| self.branch_row(f, list, b, now))));
+                .push(ui::framed(items.into_iter().map(|b| self.branch_row(f, list, b, now))));
         }
         container(
             ui::scroll(container(sections).padding(iced::Padding { right: 10.0, ..iced::Padding::ZERO }))
@@ -645,7 +633,8 @@ impl App {
             }
             container(line).padding([8, 12]).into()
         });
-        let mut col = column![container(ui::scroll(framed(rows)).height(Length::Shrink)).max_height(260)].spacing(12);
+        let mut col =
+            column![container(ui::scroll(ui::framed(rows)).height(Length::Shrink)).max_height(260)].spacing(12);
         if picked.iter().any(|b| b.branch.remote.is_some()) {
             col = col.push(para("Remote branches are deleted on their remote."));
         }

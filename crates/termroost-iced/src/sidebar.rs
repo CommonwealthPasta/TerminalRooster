@@ -3,14 +3,16 @@
 
 use std::path::Path;
 
-use iced::widget::{MouseArea, button, column, container, hover, mouse_area, row, space, stack, text, tooltip};
+use iced::widget::{Column, MouseArea, button, column, container, hover, mouse_area, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::git::Head;
 use termroost_core::{AgentKind, PaneId, Project, ProjectGroup, Tab, TabId};
 
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, DropTarget, Message, PROJECT_SEARCH, RENAME_INPUT, RenameTarget};
+use crate::archive::ArchiveMsg;
 use crate::busy::busy_mark;
+use crate::context_menu::context_menu;
 use crate::groups::{self, Row};
 use crate::icons::{Icon, icon};
 use crate::keymap::Action;
@@ -103,6 +105,42 @@ pub fn matches_search(name: &str, group: Option<&str>, dir: &Path, query: &str) 
     // Not the whole path: its first folders are often shared by every project.
     let folder = dir.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
     words.all(|w| name.contains(&w) || group.contains(&w) || folder.contains(&w))
+}
+
+/// The menu of a row of the projects list, while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListMenu {
+    pub row: Row,
+    /// Opened by a right-click, where it was; else under the row's ⋯ button.
+    pub at_pointer: bool,
+}
+
+/// Width of the menu of a row of the projects list.
+const MENU_WIDTH: f32 = 170.0;
+
+/// A menu of actions, each a label and what it sends.
+fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
+    let items = items.into_iter().map(|(label, msg)| {
+        button(text(label).size(13)).width(Length::Fill).padding([5, 10]).style(theme::row_button).on_press(msg).into()
+    });
+    container(Column::with_children(items)).padding(4).width(MENU_WIDTH).style(theme::menu).into()
+}
+
+/// The entry under the projects list that opens the archive.
+fn archive_entry<'a>(count: usize) -> Element<'a, Message> {
+    let content = row![
+        icon(Icon::Archive, 13.0, theme::muted),
+        text("Archived").size(theme::TEXT).width(Length::Fill),
+        ui::badge(count.to_string(), Tone::Neutral),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    button(content)
+        .width(Length::Fill)
+        .padding([6, 11])
+        .style(theme::add_item_button)
+        .on_press(Message::Archive(ArchiveMsg::Open))
+        .into()
 }
 
 /// Text size of a list item's name.
@@ -258,7 +296,10 @@ impl App {
         if shown.is_empty() && !s.projects.is_empty() {
             items = items.push(container(muted_text("No projects match")).padding([6, 10]));
         }
-        let items = items.push(add_item(Message::NewProject, "New project"));
+        let mut items = items.push(add_item(Message::NewProject, "New project"));
+        if !s.archived.is_empty() {
+            items = items.push(archive_entry(s.archived.len()));
+        }
         container(column![header, self.project_search_box(), ui::scroll(items).height(Length::Fill)])
             .width(190)
             .height(Length::Fill)
@@ -324,14 +365,32 @@ impl App {
             label = label.push(marker(notice, tabs().any(|t| self.activity.contains(&t.id))));
         }
         let label = label.push(ui::badge(projects.len().to_string(), Tone::Neutral));
+        let item = Row::Group(group.id);
         let mut body = mouse_area(container(label).padding(ITEM_PADDING).width(Length::Fill))
-            .on_double_click(Message::GroupDoubleClicked(group.id));
+            .on_double_click(Message::GroupDoubleClicked(group.id))
+            .on_right_press(Message::ListMenu(Some(ListMenu { row: item, at_pointer: true })));
         if !searching {
             // On release, so pressing it to drag it doesn't open or close it.
             body = body.on_release(Message::ToggleGroup(group.id));
         }
-        let rename = icon_button(Icon::Edit, Message::StartRename(RenameTarget::Group(group.id)), "Rename group");
-        list_item(body, rename, selected, false)
+        // The same menu under the ⋯ button, or where the row was right-clicked.
+        let menu_at = |at_pointer| {
+            (self.list_menu == Some(ListMenu { row: item, at_pointer })).then(|| {
+                menu([
+                    ("Rename", Message::StartRename(RenameTarget::Group(group.id))),
+                    ("Archive group", Message::Archive(ArchiveMsg::Archive(item))),
+                    ("Delete group…", Message::AskDeleteGroup(group.id)),
+                ])
+            })
+        };
+        let more = icon_button(Icon::More, Message::ListMenu(Some(ListMenu { row: item, at_pointer: false })), "More");
+        // Its right edge under the button's.
+        let more = context_menu(more, menu_at(false), Message::ListMenu(None))
+            .indent(ICON_BUTTON_WIDTH - MENU_WIDTH)
+            .content_toggles();
+        context_menu(list_item(body, more.into(), selected, false), menu_at(true), Message::ListMenu(None))
+            .at_pointer()
+            .into()
     }
 
     /// A project's row; `nested` in a group, it is drawn further right.
@@ -365,15 +424,24 @@ impl App {
         // The folder can be copied without opening the project, from a button
         // that shows while the pointer is over it.
         let label = container(label).padding(ITEM_PADDING).width(Length::Fill);
+        let item = Row::Project(p.id);
         let body = mouse_area(hover(label, copy_dir_button(&p.working_dir, selected)))
             .on_press(Message::SelectProject(p.id))
-            .on_double_click(Message::StartRename(RenameTarget::Project(p.id)));
+            .on_double_click(Message::StartRename(RenameTarget::Project(p.id)))
+            .on_right_press(Message::ListMenu(Some(ListMenu { row: item, at_pointer: true })));
         let actions = item_actions(
             selected,
             (Message::EditProject(p.id), "Edit project"),
             (Message::AskDeleteProject(p.id), "Delete project"),
         );
-        list_item(body, actions, selected, false)
+        let menu = (self.list_menu.map(|m| m.row) == Some(item)).then(|| {
+            menu([
+                ("Edit…", Message::EditProject(p.id)),
+                ("Archive", Message::Archive(ArchiveMsg::Archive(item))),
+                ("Delete…", Message::AskDeleteProject(p.id)),
+            ])
+        });
+        context_menu(list_item(body, actions, selected, false), menu, Message::ListMenu(None)).at_pointer().into()
     }
 
     pub(crate) fn view_tabs(&self) -> Element<'_, Message> {

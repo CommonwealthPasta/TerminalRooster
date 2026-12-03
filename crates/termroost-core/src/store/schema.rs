@@ -88,6 +88,9 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE notes ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE;
     CREATE INDEX notes_project ON notes(project_id);
     "#,
+    // 7: archived projects. NULL for the others; older versions, which don't
+    // know of it, list archived projects like the others.
+    "ALTER TABLE projects ADD COLUMN archived_at INTEGER;",
 ];
 
 /// Gives notes of no project to the selected project, else the first. They

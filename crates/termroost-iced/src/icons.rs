@@ -26,10 +26,12 @@ pub enum Icon {
     Terminal,
     Branch,
     Bell,
+    Archive,
+    More,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 18] = [
+const SOURCES: [&[u8]; 20] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -48,6 +50,8 @@ const SOURCES: [&[u8]; 18] = [
     include_bytes!("../icons/ui/terminal.svg"),
     include_bytes!("../icons/ui/branch.svg"),
     include_bytes!("../icons/ui/bell.svg"),
+    include_bytes!("../icons/ui/archive.svg"),
+    include_bytes!("../icons/ui/more.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized

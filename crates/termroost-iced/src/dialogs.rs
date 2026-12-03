@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use iced::widget::{Column, button, center, column, container, mouse_area, opaque, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
-use termroost_core::AgentKind;
 use termroost_core::session::shell;
+use termroost_core::{AgentKind, ProjectId};
 
-use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message};
+use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, RunningTerminal};
+use crate::archive::ArchiveMsg;
 use crate::editor::EditorMsg;
 use crate::file_moves::Op;
 use crate::files::FilesMsg;
+use crate::groups::Row;
 use crate::icons::{Icon, icon};
 use crate::keymap::Keymap;
 use crate::sidebar::muted_text;
@@ -54,7 +56,7 @@ impl<'a> DialogParts<'a> {
     }
 
     /// Cancel, then `confirm` (in the danger color if it deletes or ends something).
-    fn confirm(self, confirm: &'a str, danger: bool) -> Self {
+    pub fn confirm(self, confirm: &'a str, danger: bool) -> Self {
         let confirm = if danger { ui::danger(confirm) } else { ui::primary(confirm) };
         self.button(ui::secondary("Cancel").on_press(Message::DialogCancel))
             .button(confirm.on_press(Message::DialogSubmit))
@@ -62,7 +64,7 @@ impl<'a> DialogParts<'a> {
 }
 
 /// Said when deleting a session or project closes files with unsaved changes.
-fn unsaved_note(n: usize) -> String {
+pub(crate) fn unsaved_note(n: usize) -> String {
     match n {
         0 => String::new(),
         1 => " A file with unsaved changes is closed without saving.".into(),
@@ -103,6 +105,14 @@ fn bullets<'a>(items: impl Iterator<Item = Element<'a, Message>>) -> Element<'a,
             .center_y(Length::Shrink)
     };
     Column::with_children(items.map(|item| row![dot(), item].spacing(8).into())).spacing(6).into()
+}
+
+/// Terminals running programs, each with where it is, scrolling past a few.
+pub(crate) fn running_list(running: &[RunningTerminal]) -> Element<'_, Message> {
+    let list = bullets(
+        running.iter().map(|r| column![para(&r.programs), muted_text(&r.place)].spacing(1).width(Length::Fill).into()),
+    );
+    container(ui::scroll(list)).max_height(320).into()
 }
 
 /// A dialog's card: the title and ✕, the content, then the buttons on a
@@ -159,6 +169,25 @@ fn codex_window<'a>(
 }
 
 impl App {
+    /// What deleting listed `projects` loses, said before it is done.
+    fn deleting(&self, projects: &[ProjectId]) -> String {
+        let s = self.core.state();
+        let tabs = || projects.iter().flat_map(|p| s.tabs_of(*p));
+        let terms: usize = tabs().map(|t| t.layout.panes().len()).sum();
+        let tasks: usize = projects.iter().map(|p| s.tasks_of(*p).count()).sum();
+        let notes = match projects.iter().map(|p| s.notes_of(*p).count()).sum() {
+            0 => String::new(),
+            n => format!(", {n} note(s)"),
+        };
+        let dirs = if projects.len() == 1 { "The directory on disk is" } else { "The directories on disk are" };
+        format!(
+            "This closes {terms} terminal(s) in {} session(s) and deletes {tasks} task(s){notes} and all saved \
+             scrollback. {dirs} not touched. This cannot be undone.{}",
+            tabs().count(),
+            unsaved_note(self.unsaved_of(projects))
+        )
+    }
+
     pub(crate) fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let s = self.core.state();
         let platform_shell = {
@@ -209,21 +238,35 @@ impl App {
             }
             Dialog::ConfirmDeleteProject(p) => {
                 let name = s.project(*p).map(|p| p.name.as_str()).unwrap_or("project");
-                let tabs = s.tabs_of(*p).count();
-                let terms: usize = s.tabs_of(*p).map(|t| t.layout.panes().len()).sum();
-                let tasks = s.tasks_of(*p).count();
-                let notes = match s.notes_of(*p).count() {
-                    0 => String::new(),
-                    n => format!(", {n} note(s)"),
-                };
-                let unsaved: usize = s.tabs_of(*p).map(|t| self.unsaved_in(t.id)).sum();
-                let body = para(format!(
-                    "This closes {terms} terminal(s) in {tabs} session(s) and deletes {tasks} task(s){notes} and all \
-                     saved scrollback. The directory on disk is not touched. This cannot be undone.{}",
-                    unsaved_note(unsaved)
-                ));
-                DialogParts::new(format!("Delete project “{name}”?"), body).confirm("Delete project", true)
+                // Archiving keeps it all, for later.
+                let archive = Message::Archive(ArchiveMsg::Archive(Row::Project(*p)));
+                DialogParts::new(format!("Delete project “{name}”?"), para(self.deleting(&[*p])))
+                    .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
+                    .button(ui::secondary("Archive").on_press(archive))
+                    .button(ui::danger("Delete project").on_press(Message::DialogSubmit))
             }
+            Dialog::ConfirmDeleteGroup(g) => {
+                let name = s.group(*g).map(|g| g.name.as_str()).unwrap_or("group");
+                let projects = self.listed_of(Row::Group(*g));
+                let mut body = column![para(self.deleting(&projects))].spacing(10);
+                match s.archived_in(*g).count() {
+                    0 => {}
+                    1 => body = body.push(para("Its archived project stays in the archive.")),
+                    n => body = body.push(para(format!("Its {n} archived projects stay in the archive."))),
+                }
+                let title = match projects.len() {
+                    1 => format!("Delete group “{name}” and its project?"),
+                    n => format!("Delete group “{name}” and its {n} projects?"),
+                };
+                let archive = Message::Archive(ArchiveMsg::Archive(Row::Group(*g)));
+                DialogParts::new(title, body)
+                    .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
+                    .button(ui::secondary("Archive").on_press(archive))
+                    .button(ui::danger("Delete group").on_press(Message::DialogSubmit))
+            }
+            Dialog::ConfirmArchive { item, running } => self.view_confirm_archive(*item, running),
+            Dialog::Archive { missing } => self.view_archive(missing),
+            Dialog::ConfirmDeleteArchived(item) => self.view_delete_archived(*item),
             Dialog::ConfirmDeleteTab(t) => {
                 let tab = s.tab(*t);
                 let name = tab.map(|t| t.title.as_str()).unwrap_or("session");
@@ -283,16 +326,13 @@ impl App {
                 }
                 if !running.is_empty() {
                     let n = running.len();
-                    let list = bullets(running.iter().map(|r| {
-                        column![para(&r.programs), muted_text(&r.place)].spacing(1).width(Length::Fill).into()
-                    }));
                     col = col
                         .push(para(if n == 1 {
                             "A terminal is still running a program. Quitting stops it.".to_owned()
                         } else {
                             format!("{n} terminals are still running programs. Quitting stops them.")
                         }))
-                        .push(container(ui::scroll(list)).max_height(320));
+                        .push(running_list(running));
                     if running.iter().any(|r| r.agent) {
                         col = col.push(ui::note_text(
                             Tone::Neutral,
@@ -488,6 +528,7 @@ impl App {
         // branch and its buttons.
         let width = match dialog {
             Dialog::Worktree(_) | Dialog::Remotes(_) => 620.0,
+            Dialog::Archive { .. } => 560.0,
             Dialog::Branches(_) => 680.0,
             _ => 500.0,
         };

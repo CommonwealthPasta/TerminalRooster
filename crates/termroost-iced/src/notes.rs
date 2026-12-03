@@ -77,6 +77,14 @@ impl Notes {
             .collect()
     }
 
+    /// Takes in the text of notes it doesn't have yet, such as those of a
+    /// project back from the archive.
+    pub fn adopt(&mut self, notes: &[Note]) {
+        for n in notes {
+            self.docs.entry(n.id).or_insert_with(|| NoteDoc::new(&n.text));
+        }
+    }
+
     /// Drops the text of notes the core no longer has.
     pub fn forget(&mut self, notes: &[NoteId]) {
         for id in notes {

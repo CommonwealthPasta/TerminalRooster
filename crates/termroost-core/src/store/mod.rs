@@ -28,6 +28,8 @@ const KV_GUI_PREFIX: &str = "gui:";
 pub enum StoreOp {
     UpsertProject(Project),
     DeleteProject(ProjectId),
+    /// Archives a project (`Some`: when), or restores it.
+    ArchiveProject(ProjectId, Option<i64>),
     UpsertGroup(ProjectGroup),
     DeleteGroup(GroupId),
     UpsertTab(Tab),
@@ -41,7 +43,11 @@ pub enum StoreOp {
     SelectedProject(Option<ProjectId>),
     Settings(Settings),
     Gui(String, String),
-    Scrollback { pane: PaneId, data: Vec<u8>, saved_at: i64 },
+    Scrollback {
+        pane: PaneId,
+        data: Vec<u8>,
+        saved_at: i64,
+    },
 }
 
 enum Msg {
@@ -195,6 +201,9 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         StoreOp::DeleteProject(id) => {
             c.execute("DELETE FROM projects WHERE id = ?1", [id.0])?;
         }
+        StoreOp::ArchiveProject(id, at) => {
+            c.execute("UPDATE projects SET archived_at = ?2 WHERE id = ?1", params![id.0, at])?;
+        }
         StoreOp::UpsertGroup(g) => {
             c.execute(
                 "INSERT INTO project_groups (id, name, collapsed, created_at) VALUES (?1, ?2, ?3, ?4)
@@ -320,11 +329,12 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
     let mut state = AppState::default();
 
     let mut stmt = c.prepare(
-        "SELECT id, name, working_dir, shell, sort_order, active_tab_id, group_id, created_at FROM projects",
+        "SELECT id, name, working_dir, shell, sort_order, active_tab_id, group_id, created_at, archived_at FROM projects",
     )?;
+    let mut archived: Vec<(ProjectId, i64)> = Vec::new();
     state.projects = stmt
         .query_map([], |r| {
-            Ok(Project {
+            let project = Project {
                 id: ProjectId(r.get(0)?),
                 name: r.get(1)?,
                 working_dir: PathBuf::from(r.get::<_, String>(2)?),
@@ -333,8 +343,15 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 active_tab: r.get::<_, Option<i64>>(5)?.map(TabId),
                 group: r.get::<_, Option<i64>>(6)?.map(GroupId),
                 created_at: r.get(7)?,
-            })
+            };
+            Ok((project, r.get::<_, Option<i64>>(8)?))
         })?
+        .map(|row| {
+            row.map(|(project, at)| {
+                archived.extend(at.map(|at| (project.id, at)));
+                project
+            })
+        })
         .collect::<rusqlite::Result<_>>()?;
 
     let mut stmt = c.prepare("SELECT id, name, collapsed, created_at FROM project_groups")?;
@@ -448,6 +465,10 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
     }
 
     state.sort();
+    archived.sort_by_key(|&(project, at)| (at, project));
+    for (project, at) in archived {
+        state.take_into_archive(project, at);
+    }
     Ok(state)
 }
 
@@ -623,6 +644,41 @@ mod tests {
         assert!(state.groups.is_empty());
         p.group = None;
         assert_eq!(state.projects, [p], "the project stays, outside any group");
+    }
+
+    #[test]
+    fn archived_projects_keep_everything_out_of_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = sample(dir.path());
+        let note = Note {
+            id: NoteId(30),
+            project: ProjectId(1),
+            title: "Note 1".into(),
+            text: "kept".into(),
+            sort_order: 0,
+            created_at: 3,
+        };
+        store.write(vec![StoreOp::UpsertNote(note.clone()), StoreOp::ArchiveProject(ProjectId(1), Some(42))]);
+        store.flush();
+        drop(store);
+        let (store, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        assert!(state.projects.is_empty() && state.tabs.is_empty() && state.panes.is_empty());
+        assert!(state.tasks.is_empty() && state.notes.is_empty());
+        let [a] = state.archived.as_slice() else { panic!("{:?}", state.archived) };
+        assert_eq!((a.project.name.as_str(), a.archived_at), ("api", 42));
+        assert_eq!(a.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [TabId(10)]);
+        assert_eq!(a.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [PaneId(100)]);
+        assert_eq!(a.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [TaskId(5)]);
+        assert_eq!(a.notes, [note]);
+        assert_eq!(store.load_scrollback(PaneId(100)), Some((b"hello".to_vec(), 7)));
+
+        store.write(vec![StoreOp::ArchiveProject(ProjectId(1), None)]);
+        store.flush();
+        drop(store);
+        let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        assert!(state.archived.is_empty());
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!((state.tabs.len(), state.panes.len(), state.tasks.len(), state.notes.len()), (1, 1, 1, 1));
     }
 
     #[test]

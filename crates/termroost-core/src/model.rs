@@ -153,6 +153,21 @@ impl std::fmt::Debug for Note {
     }
 }
 
+/// A project taken out of the list ([`crate::Command::ArchiveProject`]) with
+/// everything it had. Its sessions, tasks and notes wait here, its terminals
+/// stopped, until it is restored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchivedProject {
+    /// Its `sort_order` is where it was in the list when it was archived.
+    pub project: Project,
+    /// When it was archived.
+    pub archived_at: i64,
+    pub tabs: Vec<Tab>,
+    pub panes: Vec<Pane>,
+    pub tasks: Vec<Task>,
+    pub notes: Vec<Note>,
+}
+
 /// Global settings stored in the database.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,7 +195,12 @@ pub struct AppState {
     /// Sorted by `sort_order`, except that a group's projects stay together.
     pub projects: Vec<Project>,
     /// Sorted by id; a group's place in the list is that of its projects.
+    /// Groups of archived projects are here too, also those with no project
+    /// in the list, which the list doesn't show.
     pub groups: Vec<ProjectGroup>,
+    /// Projects out of the list, the last archived first. Nothing of theirs
+    /// is in the other fields.
+    pub archived: Vec<ArchivedProject>,
     /// Sorted by project, then `sort_order`.
     pub tabs: Vec<Tab>,
     pub panes: HashMap<PaneId, Pane>,
@@ -214,6 +234,52 @@ impl AppState {
     /// Projects of a group in display order.
     pub fn projects_in(&self, group: GroupId) -> impl Iterator<Item = &Project> {
         self.projects.iter().filter(move |p| p.group == Some(group))
+    }
+
+    pub fn archived(&self, id: ProjectId) -> Option<&ArchivedProject> {
+        self.archived.iter().find(|a| a.project.id == id)
+    }
+
+    /// The archived projects of a group, the last archived first.
+    pub fn archived_in(&self, group: GroupId) -> impl Iterator<Item = &ArchivedProject> {
+        self.archived.iter().filter(move |a| a.project.group == Some(group))
+    }
+
+    /// Moves a listed project, with its tabs, panes, tasks and notes, into
+    /// the archive. `false` if it isn't listed.
+    pub(crate) fn take_into_archive(&mut self, project: ProjectId, archived_at: i64) -> bool {
+        let Some(index) = self.projects.iter().position(|p| p.id == project) else { return false };
+        let project = self.projects.remove(index);
+        let id = project.id;
+        let (tabs, kept): (Vec<Tab>, Vec<Tab>) =
+            std::mem::take(&mut self.tabs).into_iter().partition(|t| t.project == id);
+        self.tabs = kept;
+        let ids: Vec<PaneId> =
+            self.panes.values().filter(|p| tabs.iter().any(|t| t.id == p.tab)).map(|p| p.id).collect();
+        let mut panes: Vec<Pane> = ids.iter().filter_map(|p| self.panes.remove(p)).collect();
+        panes.sort_by_key(|p| p.id);
+        let (tasks, kept) = std::mem::take(&mut self.tasks).into_iter().partition(|t| t.project == id);
+        self.tasks = kept;
+        let (notes, kept) = std::mem::take(&mut self.notes).into_iter().partition(|n| n.project == id);
+        self.notes = kept;
+        // First: the last archived of those archived in the same second.
+        self.archived.insert(0, ArchivedProject { project, archived_at, tabs, panes, tasks, notes });
+        self.sort();
+        true
+    }
+
+    /// Moves an archived project and all it had back among the listed
+    /// ones, where its `sort_order` puts it. `None` if it isn't archived.
+    pub(crate) fn take_from_archive(&mut self, project: ProjectId) -> Option<i64> {
+        let index = self.archived.iter().position(|a| a.project.id == project)?;
+        let a = self.archived.remove(index);
+        self.projects.push(a.project);
+        self.tabs.extend(a.tabs);
+        self.panes.extend(a.panes.into_iter().map(|p| (p.id, p)));
+        self.tasks.extend(a.tasks);
+        self.notes.extend(a.notes);
+        self.sort();
+        Some(a.archived_at)
     }
 
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
@@ -301,6 +367,13 @@ impl AppState {
         self.tabs.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));
         self.tasks.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));
         self.notes.sort_by_key(|n| (rank(&n.project), n.sort_order, n.id));
+        // Stable: those archived in the same second stay as they are.
+        self.archived.sort_by_key(|a| std::cmp::Reverse(a.archived_at));
+        for a in &mut self.archived {
+            a.tabs.sort_by_key(|t| (t.sort_order, t.id));
+            a.tasks.sort_by_key(|t| (t.sort_order, t.id));
+            a.notes.sort_by_key(|n| (n.sort_order, n.id));
+        }
     }
 }
 

@@ -31,8 +31,18 @@ pub enum Command {
         project: ProjectId,
         shell: Option<String>,
     },
-    /// Deletes a project, and its group if it was the group's last.
+    /// Deletes a project, listed or archived, and its group if it was the
+    /// group's last.
     DeleteProject(ProjectId),
+    /// Takes a project out of the list, keeping its sessions, tasks and
+    /// notes until [`Command::RestoreProject`]. Its terminals stop: their
+    /// scrollback is saved, and they start again as after a restart once it
+    /// is restored (agents resume their conversations).
+    ArchiveProject(ProjectId),
+    /// Puts an archived project back in the list, about where it was (in its
+    /// group, which comes back with it if it had gone), and selects it.
+    /// Refused if its directory no longer exists.
+    RestoreProject(ProjectId),
     /// Moves a project to `to_index` of the list without it, into `group`
     /// (`None`: outside any group). A group's projects stay together, so the
     /// place has to be next to or among `group`'s projects and not among
@@ -65,6 +75,17 @@ pub enum Command {
     SetGroupCollapsed {
         group: GroupId,
         collapsed: bool,
+    },
+    /// Archives every project of a group that the list shows.
+    ArchiveGroup(GroupId),
+    /// Restores a group's archived projects whose directories still exist,
+    /// together, and selects the first. Refused if none does.
+    RestoreGroup(GroupId),
+    /// Deletes a group's projects that the list shows, or (`archived`) its
+    /// archived ones, as [`Command::DeleteProject`] does each.
+    DeleteGroup {
+        group: GroupId,
+        archived: bool,
     },
 
     /// Creates a tab (with one terminal) and selects it. Its terminals start
