@@ -11,7 +11,13 @@
 //!
 //! Right-clicking an entry (or the folder at the top) opens a small menu that
 //! floats under it, for a new file there or to show the entry in the system's
-//! file manager.
+//! file manager. Right-clicking empty space opens the menu of the folder it
+//! is in, at the pointer.
+//!
+//! Entries are moved by dragging them into another folder (see
+//! [`crate::file_drag`]). Folders open inside a moved folder stay open, and
+//! files open from it stay open. Files dropped on a folder from another app
+//! (a file manager) are moved or copied there, as the user picks.
 //!
 //! What git leaves out (`.gitignore`, `.git/info/exclude`, the global
 //! excludes file) is dimmed, along with everything inside it.
@@ -25,9 +31,12 @@ use std::time::Duration;
 use iced::widget::{button, column, container, mouse_area, operation, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 
-use crate::app::{App, Message};
+use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
+use crate::drag_pointer::follow;
+use crate::file_drag::{Slot, file_tree};
 use crate::file_icons::{self, Hues};
+use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
 use crate::icons::{Icon, icon};
 use crate::reveal;
@@ -75,12 +84,21 @@ pub struct FilesState {
     reading: HashSet<PathBuf>,
     /// Folders that changed while being read: read again once that's done.
     again: HashSet<PathBuf>,
-    /// The entry whose menu is open (it was right-clicked).
-    menu: Option<PathBuf>,
+    /// The menu that is open.
+    menu: Option<Menu>,
     /// A file being named, shown at the top of its folder.
     new_file: Option<NewFile>,
     /// Hears of changes in the folders shown.
     pub(crate) watch: FolderWatch,
+}
+
+/// Whose menu is open, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Menu {
+    /// An entry's (or the folder's, at the top), under it.
+    Entry(PathBuf),
+    /// A folder's, at the pointer: empty space in it was right-clicked.
+    Space(PathBuf),
 }
 
 /// A new file, until it has a name.
@@ -109,6 +127,8 @@ pub enum FilesMsg {
     Poll,
     /// An entry was right-clicked: open its menu.
     Menu(PathBuf),
+    /// Empty space in a folder was right-clicked: open the folder's menu there.
+    SpaceMenu(PathBuf),
     /// Something else was clicked, or the wheel turned, while the menu was open.
     CloseMenu,
     /// Show a file, or open a folder, in the system's file manager.
@@ -128,6 +148,30 @@ pub enum FilesMsg {
         dir: PathBuf,
         path: PathBuf,
         result: Result<(), String>,
+    },
+    /// An entry was dragged into a folder.
+    Move {
+        from: PathBuf,
+        into: PathBuf,
+    },
+    /// Entries were moved into `into` (`(from, to)`), and why others weren't.
+    Moved {
+        into: PathBuf,
+        moved: Vec<(PathBuf, PathBuf)>,
+        errors: Vec<String>,
+    },
+    /// Another app dropped a file on a folder: ask whether to move or copy it.
+    Dropped {
+        file: PathBuf,
+        into: PathBuf,
+    },
+    /// The answer: move or copy the dropped files.
+    Take(Op),
+    /// Copies were made in `into`, and why others weren't.
+    Copied {
+        into: PathBuf,
+        copies: Vec<PathBuf>,
+        errors: Vec<String>,
     },
 }
 
@@ -210,8 +254,8 @@ pub enum Row<'a> {
         /// Its menu is open.
         menu: bool,
     },
-    /// "Loading…", an error, or how many entries are not shown.
-    Note { text: String, depth: usize },
+    /// "Loading…", an error, or how many entries are not shown, in `dir`.
+    Note { text: String, depth: usize, dir: PathBuf },
     /// The name of a new file, at the top of its folder.
     NewFile { new: &'a NewFile, depth: usize },
 }
@@ -221,6 +265,36 @@ pub fn rows<'a>(root: &Path, state: &'a FilesState) -> Vec<Row<'a>> {
     let mut out = Vec::new();
     push_rows(root, 0, false, state, &mut out);
     out
+}
+
+/// What `work` returns, from a thread: folders may be on a slow network
+/// drive, and copies (moves to another drive copy too) take a while.
+fn on_thread<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(work());
+    });
+    Task::future(async move { rx.recv().await.unwrap_or_default() })
+}
+
+/// Moves `paths` into the folder `into`.
+fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
+    let dir = into.clone();
+    on_thread(move || file_moves::move_all(&paths, &dir))
+        .map(move |(moved, errors)| Message::Files(FilesMsg::Moved { into: into.clone(), moved, errors }))
+}
+
+/// What a line is for dragging: the entry it shows, and the folder an entry
+/// let go over it goes into.
+fn slot(row: &Row<'_>) -> Slot {
+    match row {
+        Row::Entry { entry, .. } => {
+            let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
+            Slot { entry: Some(entry.path.clone()), folder: folder.unwrap_or(&entry.path).to_path_buf() }
+        }
+        Row::Note { dir, .. } => Slot { entry: None, folder: dir.clone() },
+        Row::NewFile { new, .. } => Slot { entry: None, folder: new.dir.clone() },
+    }
 }
 
 /// `dir` and the open folders shown below it, which are what a refresh reads.
@@ -261,24 +335,25 @@ fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out
     if let Some(new) = new {
         out.push(Row::NewFile { new, depth });
     }
+    let note = |text: String| Row::Note { text, depth, dir: dir.to_path_buf() };
     match state.listings.get(dir) {
-        None => out.push(Row::Note { text: "Loading…".into(), depth }),
-        Some(Listing::Failed(e)) => out.push(Row::Note { text: format!("Can't read this folder: {e}"), depth }),
+        None => out.push(note("Loading…".into())),
+        Some(Listing::Failed(e)) => out.push(note(format!("Can't read this folder: {e}"))),
         Some(Listing::Ready(entries)) => {
             if entries.is_empty() && depth == 0 && new.is_none() {
-                out.push(Row::Note { text: "This folder is empty.".into(), depth });
+                out.push(note("This folder is empty.".into()));
             }
             for entry in entries.iter().take(MAX_ENTRIES) {
                 let open = entry.is_dir && state.expanded.contains(&entry.path);
                 let dim = dim || entry.ignored;
-                let menu = state.menu.as_ref() == Some(&entry.path);
+                let menu = matches!(&state.menu, Some(Menu::Entry(p)) if *p == entry.path);
                 out.push(Row::Entry { entry, depth, open, dim, menu });
                 if open {
                     push_rows(&entry.path, depth + 1, dim, state, out);
                 }
             }
             if entries.len() > MAX_ENTRIES {
-                out.push(Row::Note { text: format!("… {} more", entries.len() - MAX_ENTRIES), depth });
+                out.push(note(format!("… {} more", entries.len() - MAX_ENTRIES)));
             }
         }
     }
@@ -405,7 +480,11 @@ impl App {
             }
             FilesMsg::Poll => self.refresh_files(),
             FilesMsg::Menu(path) => {
-                self.files.menu = Some(path);
+                self.files.menu = Some(Menu::Entry(path));
+                Task::none()
+            }
+            FilesMsg::SpaceMenu(dir) => {
+                self.files.menu = Some(Menu::Space(dir));
                 Task::none()
             }
             FilesMsg::CloseMenu => {
@@ -485,7 +564,94 @@ impl App {
                 }
                 Task::none()
             }
+            FilesMsg::Move { from, into } => {
+                self.files.menu = None;
+                // The press took the keyboard from the terminal.
+                Task::batch([move_files(vec![from], into), self.focus_active()])
+            }
+            FilesMsg::Moved { into, moved, errors } => {
+                self.show_errors(errors);
+                if moved.is_empty() {
+                    return Task::none();
+                }
+                let mut dirs = Vec::new();
+                for (from, to) in &moved {
+                    self.follow_move(from, to);
+                    dirs.extend(from.parent().map(Path::to_path_buf));
+                }
+                self.show_arrivals(&into, dirs)
+            }
+            FilesMsg::Dropped { file, into } => {
+                match &mut self.dialog {
+                    // Each dropped file comes on its own: they gather in one question.
+                    Some(Dialog::DropFiles { files, into: asked }) if *asked == into => {
+                        if !files.contains(&file) {
+                            files.push(file);
+                        }
+                    }
+                    // Not over another question.
+                    Some(_) => {}
+                    None => {
+                        self.files.menu = None;
+                        self.dialog = Some(Dialog::DropFiles { files: vec![file], into });
+                    }
+                }
+                Task::none()
+            }
+            FilesMsg::Take(op) => {
+                let Some(Dialog::DropFiles { files, into }) = self.dialog.take() else { return Task::none() };
+                let taken = match op {
+                    Op::Move => move_files(files, into),
+                    Op::Copy => {
+                        let dir = into.clone();
+                        on_thread(move || file_moves::copy_all(&files, &dir)).map(move |(copies, errors)| {
+                            Message::Files(FilesMsg::Copied { into: into.clone(), copies, errors })
+                        })
+                    }
+                };
+                Task::batch([taken, self.focus_active()])
+            }
+            FilesMsg::Copied { into, copies, errors } => {
+                self.show_errors(errors);
+                if copies.is_empty() {
+                    return Task::none();
+                }
+                self.show_arrivals(&into, Vec::new())
+            }
         }
+    }
+
+    /// Says why files didn't move or copy, if any didn't.
+    fn show_errors(&mut self, errors: Vec<String>) {
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+    }
+
+    /// Shows what went into `into`, which opens: reads it, the folders open
+    /// in it, and `dirs`.
+    fn show_arrivals(&mut self, into: &Path, mut dirs: Vec<PathBuf>) -> Task<Message> {
+        if self.files_root().is_some_and(|root| root != into) {
+            self.files.expanded.insert(into.to_path_buf());
+        }
+        dirs.extend(shown_dirs(into, &self.files));
+        dirs.sort();
+        dirs.dedup();
+        self.read_dirs(dirs)
+    }
+
+    /// Follows a file or folder that moved from `from` to `to`: the folders
+    /// open inside it stay open, and the files open from it stay open.
+    fn follow_move(&mut self, from: &Path, to: &Path) {
+        let expanded = std::mem::take(&mut self.files.expanded);
+        self.files.expanded =
+            expanded.into_iter().map(|dir| file_moves::moved_path(&dir, from, to).unwrap_or(dir)).collect();
+        if let Some(new) = &mut self.files.new_file
+            && let Some(dir) = file_moves::moved_path(&new.dir, from, to)
+        {
+            new.dir = dir;
+        }
+        self.follow_moved_docs(from, to);
     }
 
     /// Stops naming a new file, if one is being named.
@@ -497,15 +663,30 @@ impl App {
     pub(crate) fn view_files(&self) -> Element<'_, Message> {
         let Some(root) = self.files_root() else { return space::horizontal().width(0).into() };
         let hues = Hues::of(&self.active_theme());
-        let lines = rows(&root, &self.files).into_iter().map(|r| file_row(r, hues));
+        let lines = rows(&root, &self.files).into_iter().map(|r| {
+            let slot = slot(&r);
+            (file_row(r, hues), slot)
+        });
+        let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }))
+            .on_drop(|file, into| Message::Files(FilesMsg::Dropped { file, into }));
         let path = mouse_area(muted_text(short_dir(&root, 40)).wrapping(text::Wrapping::None).width(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
-        let menu = (self.files.menu.as_ref() == Some(&root)).then(|| file_menu(root.clone(), true));
+        let menu =
+            matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root).then(|| file_menu(root.clone(), true));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
         let top = row![path, icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file")]
             .align_y(Alignment::Center);
-        column![top, ui::scroll(column(lines).width(Length::Fill)).height(Length::Fill)].spacing(8).into()
+        // Empty space below the entries is the folder's own: its menu opens
+        // where it was right-clicked. Entries take their right-clicks first.
+        let tree = mouse_area(follow(ui::scroll(lines).height(Length::Fill)))
+            .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
+        let menu = match &self.files.menu {
+            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true)),
+            _ => None,
+        };
+        let tree = context_menu(tree, menu, Message::Files(FilesMsg::CloseMenu)).at_pointer();
+        column![top, tree].spacing(8).into()
     }
 }
 
@@ -541,12 +722,13 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .indent(6.0 + depth as f32 * INDENT + CHEVRON + GAP)
                 .into()
         }
-        // Lined up with the icons of the entries around it.
-        Row::Note { text: note, depth } => {
-            row![space::horizontal().width(depth as f32 * INDENT + CHEVRON + GAP), muted_text(note)]
-                .padding([3, 6])
-                .into()
-        }
+        // Lined up with the icons of the entries around it. It is empty
+        // space of its folder, for that folder's menu.
+        Row::Note { text: note, depth, dir } => mouse_area(
+            row![space::horizontal().width(depth as f32 * INDENT + CHEVRON + GAP), muted_text(note)].padding([3, 6]),
+        )
+        .on_right_press(Message::Files(FilesMsg::SpaceMenu(dir)))
+        .into(),
         Row::NewFile { new, depth } => {
             let indent = depth as f32 * INDENT;
             let name = ui::input("File name", &new.name)
@@ -686,7 +868,7 @@ mod tests {
                     let menu = if menu { "[menu]" } else { "" };
                     format!("{depth}:{mark}{}{dim}{menu}", entry.name)
                 }
-                Row::Note { text, depth } => format!("{depth}:({text})"),
+                Row::Note { text, depth, .. } => format!("{depth}:({text})"),
                 Row::NewFile { new, depth } => format!("{depth}:[new file {:?}]", new.name),
             })
             .collect()
@@ -789,12 +971,31 @@ mod tests {
         state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true), entry("/r/x.md", false)]));
         state.listings.insert("/r/src".into(), Listing::Ready(vec![entry("/r/src/lib.rs", false)]));
         state.expanded.insert("/r/src".into());
-        state.menu = Some("/r/src".into());
+        state.menu = Some(Menu::Entry("/r/src".into()));
         assert_eq!(lines("/r", &state), ["0:▾src[menu]", "1:lib.rs", "0:x.md"]);
-        state.menu = Some("/r/src/lib.rs".into());
+        state.menu = Some(Menu::Entry("/r/src/lib.rs".into()));
         assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs[menu]", "0:x.md"]);
-        state.menu = Some("/r".into());
+        state.menu = Some(Menu::Entry("/r".into()));
         assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs", "0:x.md"], "the folder's own is at the top");
+        state.menu = Some(Menu::Space("/r/src".into()));
+        assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs", "0:x.md"], "at the pointer, not under src");
+    }
+
+    #[test]
+    fn notes_know_their_folder() {
+        let mut state = FilesState::default();
+        state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true)]));
+        state.expanded.insert("/r/src".into());
+        let dirs: Vec<PathBuf> = rows(Path::new("/r"), &state)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Note { dir, .. } => Some(dir),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dirs, [PathBuf::from("/r/src")], "src's Loading…");
+        state.listings.insert("/r".into(), Listing::Ready(Vec::new()));
+        assert!(matches!(&rows(Path::new("/r"), &state)[..], [Row::Note { dir, .. }] if dir == Path::new("/r")));
     }
 
     #[test]

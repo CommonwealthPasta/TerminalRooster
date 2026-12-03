@@ -282,6 +282,11 @@ pub fn desktop(title: String, body: String, pane: PaneId, clicked: async_channel
 
 /// Prepares desktop notifications (on Windows: registers the app's name and icon).
 pub fn init(data_dir: &std::path::Path) {
+    // Tests make apps in folders that are gone afterwards; the registration
+    // is the user's, and would show no icon.
+    if cfg!(test) {
+        return;
+    }
     let data_dir = data_dir.to_path_buf();
     std::thread::spawn(move || {
         if let Err(e) = platform::init(&data_dir) {

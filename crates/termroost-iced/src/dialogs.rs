@@ -1,5 +1,6 @@
 //! Modal dialogs: a title with a ✕, the content, and the buttons along the bottom.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use iced::widget::{Column, button, center, column, container, mouse_area, opaque, row, space, text};
@@ -9,6 +10,8 @@ use termroost_core::session::shell;
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message};
 use crate::editor::EditorMsg;
+use crate::file_moves::Op;
+use crate::files::FilesMsg;
 use crate::icons::{Icon, icon};
 use crate::keymap::Keymap;
 use crate::sidebar::muted_text;
@@ -85,6 +88,11 @@ fn keep_running<'a>(keep: bool, was: bool) -> Element<'a, Message> {
 
 pub(crate) fn para<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(s).size(TEXT)
+}
+
+/// The last part of `path`, or all of it for a drive.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// A list with a dot before each item.
@@ -335,6 +343,23 @@ impl App {
                     .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
                     .button(ui::danger("Don't save").on_press(Message::Editor(EditorMsg::Discard(docs.clone()))))
                     .button(ui::primary(save).on_press(Message::DialogSubmit))
+            }
+            Dialog::DropFiles { files, into } => {
+                // The session's folder by its name, a folder in it by its path there.
+                let place = match self.files_root() {
+                    Some(root) if *into == root => file_name(into),
+                    _ => self.doc_label(into),
+                };
+                let body: Element<'_, Message> = match files.as_slice() {
+                    [file] => para(file_name(file)).into(),
+                    _ => container(ui::scroll(bullets(files.iter().map(|f| para(file_name(f)).into()))))
+                        .max_height(200)
+                        .into(),
+                };
+                DialogParts::new(format!("Move or copy into {place}?"), body)
+                    .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
+                    .button(ui::secondary("Move").on_press(Message::Files(FilesMsg::Take(Op::Move))))
+                    .button(ui::primary("Copy").on_press(Message::Files(FilesMsg::Take(Op::Copy))))
             }
             Dialog::CloseAllNotes { project, .. } => {
                 let n = s.notes_of(*project).count();
