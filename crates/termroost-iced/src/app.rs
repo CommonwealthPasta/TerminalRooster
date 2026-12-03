@@ -196,9 +196,11 @@ pub enum Dialog {
         error: Option<String>,
     },
     ConfirmDeleteProject(ProjectId),
+    /// Deleting a group's listed projects.
+    ConfirmDeleteGroup(GroupId),
     ConfirmDeleteTab(TabId),
-    /// Archiving a listed project stops programs running in its terminals,
-    /// or closes files with unsaved changes.
+    /// Archiving a listed project, or a group's, stops programs running in
+    /// its terminals, or closes files with unsaved changes.
     ConfirmArchive {
         item: groups::Row,
         running: Vec<RunningTerminal>,
@@ -208,7 +210,8 @@ pub enum Dialog {
         /// Those whose folders are gone, as they were when it opened.
         missing: HashSet<ProjectId>,
     },
-    /// Deleting an archived project; the archive comes back after.
+    /// Deleting an archived project, or a group's archived projects; the
+    /// archive comes back after.
     ConfirmDeleteArchived(groups::Row),
     Pane {
         pane: PaneId,
@@ -439,6 +442,8 @@ pub enum Message {
 
     PaneSettings(PaneId),
     AskDeleteProject(ProjectId),
+    /// Ask before deleting a group's listed projects.
+    AskDeleteGroup(GroupId),
     AskDeleteTab(TabId),
     DialogName(String),
     DialogDir(String),
@@ -1321,6 +1326,7 @@ impl App {
                     self.dialog,
                     Some(
                         Dialog::ConfirmDeleteProject(_)
+                            | Dialog::ConfirmDeleteGroup(_)
                             | Dialog::ConfirmDeleteTab(_)
                             | Dialog::ConfirmArchive { .. }
                             | Dialog::ConfirmDeleteArchived(_)
@@ -1728,6 +1734,7 @@ impl App {
                 }
             }
             Message::AskDeleteProject(p) => self.dialog = Some(Dialog::ConfirmDeleteProject(p)),
+            Message::AskDeleteGroup(g) => self.dialog = Some(Dialog::ConfirmDeleteGroup(g)),
             Message::AskDeleteTab(t) => self.dialog = Some(Dialog::ConfirmDeleteTab(t)),
             Message::DialogName(v) => {
                 if let Some(Dialog::Project { name, .. }) = &mut self.dialog {
@@ -1850,6 +1857,7 @@ impl App {
             }
 
             Message::StartRename(target) => {
+                self.list_menu = None;
                 let s = self.core.state();
                 let value = match target {
                     RenameTarget::Project(p) => s.project(p).map(|p| p.name.clone()),
@@ -2156,6 +2164,15 @@ impl App {
                 if self.dispatch(Command::DeleteProject(project)).is_some() {
                     self.let_go(kept);
                     self.forget_prefs_of(&[project]);
+                }
+                return self.after_select();
+            }
+            Dialog::ConfirmDeleteGroup(group) => {
+                let listed = self.listed_of(groups::Row::Group(group));
+                let kept = self.kept_for(&listed);
+                if self.dispatch(Command::DeleteGroup { group, archived: false }).is_some() {
+                    self.let_go(kept);
+                    self.forget_prefs_of(&listed);
                 }
                 return self.after_select();
             }

@@ -115,12 +115,15 @@ pub struct ListMenu {
     pub at_pointer: bool,
 }
 
+/// Width of the menu of a row of the projects list.
+const MENU_WIDTH: f32 = 170.0;
+
 /// A menu of actions, each a label and what it sends.
 fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
     let items = items.into_iter().map(|(label, msg)| {
         button(text(label).size(13)).width(Length::Fill).padding([5, 10]).style(theme::row_button).on_press(msg).into()
     });
-    container(Column::with_children(items)).padding(4).width(170).style(theme::menu).into()
+    container(Column::with_children(items)).padding(4).width(MENU_WIDTH).style(theme::menu).into()
 }
 
 /// The entry under the projects list that opens the archive.
@@ -362,14 +365,32 @@ impl App {
             label = label.push(marker(notice, tabs().any(|t| self.activity.contains(&t.id))));
         }
         let label = label.push(ui::badge(projects.len().to_string(), Tone::Neutral));
+        let item = Row::Group(group.id);
         let mut body = mouse_area(container(label).padding(ITEM_PADDING).width(Length::Fill))
-            .on_double_click(Message::GroupDoubleClicked(group.id));
+            .on_double_click(Message::GroupDoubleClicked(group.id))
+            .on_right_press(Message::ListMenu(Some(ListMenu { row: item, at_pointer: true })));
         if !searching {
             // On release, so pressing it to drag it doesn't open or close it.
             body = body.on_release(Message::ToggleGroup(group.id));
         }
-        let rename = icon_button(Icon::Edit, Message::StartRename(RenameTarget::Group(group.id)), "Rename group");
-        list_item(body, rename, selected, false)
+        // The same menu under the ⋯ button, or where the row was right-clicked.
+        let menu_at = |at_pointer| {
+            (self.list_menu == Some(ListMenu { row: item, at_pointer })).then(|| {
+                menu([
+                    ("Rename", Message::StartRename(RenameTarget::Group(group.id))),
+                    ("Archive group", Message::Archive(ArchiveMsg::Archive(item))),
+                    ("Delete group…", Message::AskDeleteGroup(group.id)),
+                ])
+            })
+        };
+        let more = icon_button(Icon::More, Message::ListMenu(Some(ListMenu { row: item, at_pointer: false })), "More");
+        // Its right edge under the button's.
+        let more = context_menu(more, menu_at(false), Message::ListMenu(None))
+            .indent(ICON_BUTTON_WIDTH - MENU_WIDTH)
+            .content_toggles();
+        context_menu(list_item(body, more.into(), selected, false), menu_at(true), Message::ListMenu(None))
+            .at_pointer()
+            .into()
     }
 
     /// A project's row; `nested` in a group, it is drawn further right.

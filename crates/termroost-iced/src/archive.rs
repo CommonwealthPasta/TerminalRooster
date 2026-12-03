@@ -1,11 +1,11 @@
-//! Archiving: a project leaves the list with all it had, its terminals
-//! stopped, and comes back from the archive as it was.
+//! Archiving: a project, or a group's projects, leaves the list with all it
+//! had, its terminals stopped, and comes back from the archive as it was.
 
 use std::collections::HashSet;
 
 use iced::widget::{column, container, row, text};
-use iced::{Alignment, Element, Length, Task};
-use termroost_core::{ArchivedProject, Command, NoteId, ProjectId, TabId};
+use iced::{Alignment, Element, Length, Padding, Task};
+use termroost_core::{ArchivedProject, Command, NoteId, ProjectGroup, ProjectId, TabId};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::dialogs::{DialogParts, para, running_list, unsaved_note};
@@ -13,19 +13,19 @@ use crate::git_panel::ago;
 use crate::groups::Row;
 use crate::icons::Icon;
 use crate::sidebar::{muted_text, short_dir};
-use crate::theme::{self, Tone};
+use crate::theme::{self, SEMIBOLD, Tone};
 use crate::ui::{self, icon_button};
 
 #[derive(Clone, Debug)]
 pub enum ArchiveMsg {
-    /// Archive a listed project, asking first when that stops programs or
-    /// closes files with unsaved changes.
+    /// Archive a listed project, or a group's listed projects, asking first
+    /// when that stops programs or closes files with unsaved changes.
     Archive(Row),
     /// Show what is archived.
     Open,
-    /// Put an archived project back in the list.
+    /// Put an archived project, or a group's, back in the list.
     Restore(Row),
-    /// Delete an archived project, after asking.
+    /// Delete an archived project, or a group's, after asking.
     AskDelete(Row),
 }
 
@@ -41,7 +41,7 @@ impl App {
             ArchiveMsg::Archive(item) => {
                 self.list_menu = None;
                 // Archived instead of deleted.
-                if matches!(self.dialog, Some(Dialog::ConfirmDeleteProject(_))) {
+                if matches!(self.dialog, Some(Dialog::ConfirmDeleteProject(_) | Dialog::ConfirmDeleteGroup(_))) {
                     self.dialog = None;
                 }
                 let projects = self.listed_of(item);
@@ -190,12 +190,32 @@ impl App {
     }
 
     /// The archive: each project with when it was archived, to restore or
-    /// delete, the last archived first.
+    /// delete, the last archived first. A group's projects are together
+    /// under its name, where its last archived one is.
     pub(crate) fn view_archive<'a>(&'a self, missing: &'a HashSet<ProjectId>) -> DialogParts<'a> {
         let s = self.core.state();
         let now = chrono::Utc::now().timestamp();
-        let rows = s.archived.iter().map(|a| archived_row(a, missing.contains(&a.project.id), now));
-        let list = container(ui::scroll(ui::framed(rows)).height(Length::Shrink)).max_height(420);
+        let mut shown = HashSet::new();
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for a in &s.archived {
+            match a.project.group.and_then(|g| s.group(g)) {
+                Some(g) if shown.insert(g.id) => {
+                    // In the order the list had them.
+                    let mut projects: Vec<&ArchivedProject> = s.archived_in(g.id).collect();
+                    projects.sort_by_key(|a| a.project.sort_order);
+                    let any = projects.iter().any(|a| !missing.contains(&a.project.id));
+                    let mut section = column![archived_group(g, projects.len(), any)];
+                    for a in projects {
+                        let row = archived_row(a, missing.contains(&a.project.id), now);
+                        section = section.push(container(row).padding(Padding { left: GROUP_INDENT, ..Padding::ZERO }));
+                    }
+                    rows.push(section.into());
+                }
+                Some(_) => {}
+                None => rows.push(archived_row(a, missing.contains(&a.project.id), now)),
+            }
+        }
+        let list = container(ui::scroll(ui::framed(rows.into_iter())).height(Length::Shrink)).max_height(420);
         DialogParts::new("Archived projects", list)
     }
 
@@ -262,6 +282,23 @@ impl App {
         };
         DialogParts::new(title, body).confirm(confirm, true)
     }
+}
+
+/// How far right a group's archived projects are.
+const GROUP_INDENT: f32 = 16.0;
+
+/// The name of a group with archived projects, with Restore (not while all
+/// of their folders are gone) and Delete for all of them.
+fn archived_group(g: &ProjectGroup, count: usize, restorable: bool) -> Element<'_, Message> {
+    let name = row![text(&g.name).size(13).font(SEMIBOLD), ui::badge(count.to_string(), Tone::Neutral)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    let item = Row::Group(g.id);
+    let restore = ui::small("Restore", theme::button_secondary)
+        .on_press_maybe(restorable.then_some(Message::Archive(ArchiveMsg::Restore(item))));
+    let delete = icon_button(Icon::Trash, Message::Archive(ArchiveMsg::AskDelete(item)), "Delete all");
+    row![name, restore, delete].spacing(8).align_y(Alignment::Center).padding([8, 12]).into()
 }
 
 /// An archived project: its name, folder and when it was archived, with
@@ -378,5 +415,54 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(archived(&app), projects);
         assert!(app.core.state().projects.is_empty());
+    }
+
+    #[test]
+    fn groups_go_to_the_archive_together_and_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c", "d"]);
+        let [a, b, c, d] = projects[..] else { unreachable!() };
+        let listed = |app: &App| app.core.state().projects.iter().map(|p| p.id).collect::<Vec<_>>();
+        let Some(Outcome::Group(g)) = app.dispatch(Command::GroupProjects { project: c, with: b }) else { panic!() };
+
+        let more = ListMenu { row: Row::Group(g), at_pointer: false };
+        let _ = app.update(Message::ListMenu(Some(more)));
+        assert_eq!(app.list_menu, Some(more));
+        let _ = app.update(Message::ListMenu(Some(more)));
+        assert_eq!(app.list_menu, None, "its button closes it again");
+        let _ = app.update(Message::ListMenu(Some(more)));
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(Row::Group(g))));
+        assert!(app.dialog.is_none() && app.list_menu.is_none());
+        assert_eq!(listed(&app), [a, d]);
+        let mut gone = archived(&app);
+        gone.sort();
+        assert_eq!(gone, [b, c]);
+
+        let _ = app.update(Message::Archive(ArchiveMsg::Open));
+        let _ = app.update(Message::Archive(ArchiveMsg::Restore(Row::Group(g))));
+        assert_eq!(listed(&app), [a, b, c, d]);
+        assert!(app.dialog.is_none());
+
+        let _ = app.update(Message::AskDeleteGroup(g));
+        assert!(matches!(app.dialog, Some(Dialog::ConfirmDeleteGroup(_))));
+        let _ = app.update(Message::Escape);
+        assert!(app.dialog.is_none());
+        assert_eq!(listed(&app), [a, b, c, d], "not deleted");
+        let _ = app.update(Message::AskDeleteGroup(g));
+        let _ = app.update(Message::Enter);
+        assert_eq!(listed(&app), [a, d]);
+        assert!(app.core.state().group(g).is_none());
+
+        // Archived instead, then deleted from the archive.
+        let Some(Outcome::Group(h)) = app.dispatch(Command::GroupProjects { project: d, with: a }) else { panic!() };
+        let _ = app.update(Message::AskDeleteGroup(h));
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(Row::Group(h))));
+        assert!(app.dialog.is_none());
+        assert!(listed(&app).is_empty());
+        let _ = app.update(Message::Archive(ArchiveMsg::Open));
+        let _ = app.update(Message::Archive(ArchiveMsg::AskDelete(Row::Group(h))));
+        let _ = app.update(Message::Enter);
+        assert!(app.core.state().archived.is_empty() && app.core.state().groups.is_empty());
+        assert!(app.dialog.is_none(), "nothing left to show");
     }
 }
