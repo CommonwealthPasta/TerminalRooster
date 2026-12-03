@@ -3,6 +3,7 @@
 
 mod agent_icon;
 mod app;
+mod archive;
 mod askpass;
 mod bell;
 mod branches;

@@ -473,11 +473,13 @@ impl App {
         }
     }
 
-    /// Running terminal editors, for asking before quitting: "nvim (src/main.rs)".
-    pub(crate) fn running_editors(&self) -> Vec<RunningTerminal> {
+    /// Running terminal editors of the sessions `of` picks, for asking
+    /// before quitting: "nvim (src/main.rs)".
+    pub(crate) fn running_editors(&self, of: impl Fn(TabId) -> bool) -> Vec<RunningTerminal> {
         let s = self.core.state();
         s.tabs
             .iter()
+            .filter(|t| of(t.id))
             .filter_map(|t| Some((t, self.editors.get(&t.id)?)))
             .flat_map(|(t, files)| {
                 files.open.iter().filter_map(move |d| match &d.kind {

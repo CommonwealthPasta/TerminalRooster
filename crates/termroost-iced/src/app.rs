@@ -15,6 +15,7 @@ use termroost_core::{
     Activity, AgentKind, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId, TabId, TaskId, git,
 };
 
+use crate::archive::ArchiveMsg;
 use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
@@ -30,6 +31,7 @@ use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::side_panel::SideTab;
+use crate::sidebar::ListMenu;
 use crate::terminal_view::{self, KeyboardFocus};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
@@ -195,6 +197,19 @@ pub enum Dialog {
     },
     ConfirmDeleteProject(ProjectId),
     ConfirmDeleteTab(TabId),
+    /// Archiving a listed project stops programs running in its terminals,
+    /// or closes files with unsaved changes.
+    ConfirmArchive {
+        item: groups::Row,
+        running: Vec<RunningTerminal>,
+    },
+    /// The archived projects, to restore or delete.
+    Archive {
+        /// Those whose folders are gone, as they were when it opened.
+        missing: HashSet<ProjectId>,
+    },
+    /// Deleting an archived project; the archive comes back after.
+    ConfirmDeleteArchived(groups::Row),
     Pane {
         pane: PaneId,
         resume: String,
@@ -365,6 +380,9 @@ pub enum Message {
     /// A double click on a group: rename it. Its first click opened or
     /// closed the group, so that is undone.
     GroupDoubleClicked(GroupId),
+    /// Open (or close) the menu of a row of the projects list.
+    ListMenu(Option<ListMenu>),
+    Archive(ArchiveMsg),
     /// Move a session to this index of its project's list without it.
     MoveTab(TabId, usize),
     /// The text in the projects search box changed.
@@ -537,6 +555,8 @@ pub struct App {
     pub(crate) rename: Option<Rename>,
     /// The projects list shows only projects matching this.
     pub(crate) project_search: String,
+    /// The menu of a row of the projects list, while it is open.
+    pub(crate) list_menu: Option<ListMenu>,
     pub(crate) dialog: Option<Dialog>,
     /// Questions from git and ssh, shown above any dialog.
     pub(crate) asks: Asks,
@@ -695,6 +715,7 @@ impl App {
             layout_dirty: HashSet::new(),
             rename: None,
             project_search: String::new(),
+            list_menu: None,
             dialog: None,
             asks: Asks::default(),
             askpass,
@@ -999,7 +1020,7 @@ impl App {
         self.prefs_dirty = true;
     }
 
-    fn flush_pending(&mut self) {
+    pub(crate) fn flush_pending(&mut self) {
         for tab in std::mem::take(&mut self.layout_dirty) {
             if let Some(layout) = self.grids.get(&tab).and_then(layout_conv::layout_of) {
                 self.dispatch(Command::SetLayout { tab, layout });
@@ -1067,6 +1088,7 @@ impl App {
         // hide the bell, and the list would float over a dialog or git's question.
         if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
             self.close_inbox();
+            self.list_menu = None;
         }
         self.sync_attention();
         let task = Task::batch([task, revived]);
@@ -1227,7 +1249,7 @@ impl App {
                     let stops = |t: &RunningTerminal| {
                         self.core.host_command().is_none() || !s.pane(t.pane).is_some_and(|p| p.keep_running)
                     };
-                    self.running_terminals().into_iter().filter(stops).chain(self.running_editors()).collect()
+                    self.running_terminals().into_iter().filter(stops).chain(self.running_editors(|_| true)).collect()
                 } else {
                     Vec::new()
                 };
@@ -1244,6 +1266,7 @@ impl App {
                 }
                 if self.task_drag.take().is_some()
                     || self.close_inbox()
+                    || self.list_menu.take().is_some()
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
@@ -1299,6 +1322,8 @@ impl App {
                     Some(
                         Dialog::ConfirmDeleteProject(_)
                             | Dialog::ConfirmDeleteTab(_)
+                            | Dialog::ConfirmArchive { .. }
+                            | Dialog::ConfirmDeleteArchived(_)
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
                             | Dialog::CloseAllNotes { .. }
@@ -1371,6 +1396,12 @@ impl App {
                 }
                 return self.update(Message::StartRename(RenameTarget::Group(group)));
             }
+            Message::ListMenu(menu) => {
+                // The ⋯ button that opened it closes it.
+                let again = menu.is_some_and(|m| !m.at_pointer) && menu == self.list_menu;
+                self.list_menu = if again { None } else { menu };
+            }
+            Message::Archive(msg) => return self.update_archive(msg),
             Message::MoveTab(tab, to_index) => {
                 self.dispatch(Command::MoveTab { tab, to_index });
             }
@@ -1785,6 +1816,11 @@ impl App {
                         self.dialog = Some(Dialog::Notes);
                         return operation::focus(NOTE_EDITOR);
                     }
+                    // Not deleting after all: back to the archive.
+                    Some(Dialog::ConfirmDeleteArchived(_)) => {
+                        self.reopen_archive();
+                        return Task::none();
+                    }
                     // A tab being renamed goes with the popup.
                     Some(Dialog::Notes)
                         if self.rename.as_ref().is_some_and(|r| matches!(r.target, RenameTarget::Note(_))) =>
@@ -2116,23 +2152,16 @@ impl App {
                 }
             }
             Dialog::ConfirmDeleteProject(project) => {
-                let tabs: Vec<TabId> = self.core.state().tabs_of(project).map(|t| t.id).collect();
-                let notes: Vec<NoteId> = self.core.state().notes_of(project).map(|n| n.id).collect();
-                self.dispatch(Command::DeleteProject(project));
-                // Their text isn't saved any more.
-                self.notes.forget(&notes);
-                let had_base = self.prefs.worktree_base.remove(&project).is_some();
-                let had_note = self.prefs.shown_notes.remove(&project).is_some();
-                if had_base || had_note {
-                    self.mark_prefs();
-                }
-                for t in tabs {
-                    self.grids.remove(&t);
-                    self.activity.remove(&t);
-                    self.drop_session_files(t);
+                let kept = self.kept_for(&[project]);
+                if self.dispatch(Command::DeleteProject(project)).is_some() {
+                    self.let_go(kept);
+                    self.forget_prefs_of(&[project]);
                 }
                 return self.after_select();
             }
+            Dialog::ConfirmArchive { item, .. } => return self.archive_now(item),
+            Dialog::Archive { .. } => {}
+            Dialog::ConfirmDeleteArchived(item) => return self.delete_archived(item),
             Dialog::ConfirmDeleteTab(tab) => {
                 self.dispatch(Command::DeleteTab(tab));
                 self.grids.remove(&tab);

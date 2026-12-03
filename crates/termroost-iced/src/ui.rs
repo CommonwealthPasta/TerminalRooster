@@ -111,6 +111,18 @@ pub fn divider<'a>() -> Element<'a, Message> {
     container(space()).width(Length::Fill).height(1).style(theme::divider).into()
 }
 
+/// A list in a frame, a hairline between each item and the next.
+pub fn framed<'a>(items: impl Iterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
+    let mut list = column![];
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            list = list.push(divider());
+        }
+        list = list.push(item);
+    }
+    container(list).width(Length::Fill).style(theme::list_box).into()
+}
+
 /// A hairline down the height it is given.
 pub fn vertical_divider<'a>() -> Element<'a, Message> {
     container(space()).width(1).height(Length::Fill).style(theme::divider).into()
