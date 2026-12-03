@@ -353,6 +353,12 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::CREATE_NO_WINDOW;
 
+/// Where Git for Windows is installed, if it is.
+#[cfg(all(windows, test))]
+pub(crate) fn git_for_windows() -> Option<PathBuf> {
+    windows::git_root()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,8 @@
 //!   [`crate::detect`], which also tracks agents started by hand and new
 //!   sessions started from inside an agent (`/clear`, `/new`).
 
+pub mod install;
+
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

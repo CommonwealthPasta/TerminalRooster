@@ -206,6 +206,31 @@ fn agents_resume_their_exact_session() {
 }
 
 #[test]
+fn agents_are_installed_before_they_start() {
+    use termroost_core::agent::install::{InstallShell, Syntax, install_line};
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    // The shell only shows what is typed; nothing is installed.
+    core.dispatch(Command::SetDefaultShell(Some(printer("ready", None)))).unwrap();
+    core.dispatch(Command::CreateProject { name: "a".into(), working_dir: dir.path().into(), shell: None }).unwrap();
+    let pane = only_pane(&core);
+    wait_for_text(&mut core, pane, "ready");
+    core.dispatch(Command::InstallAgent { pane, kind: AgentKind::Grok, args: "--yolo".into() }).unwrap();
+    let id = core.state().pane(pane).unwrap().agent.clone().unwrap().session_id.unwrap();
+    let windows = cfg!(windows);
+    let shell = InstallShell { syntax: if windows { Syntax::Cmd } else { Syntax::Posix }, windows };
+    let line = install_line(AgentKind::Grok, shell, &format!("grok --session-id {id} --yolo"));
+    // The line wraps on screen.
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    wait_for(&mut core, Duration::from_secs(20), |c, _| {
+        let text = screen_text(c, pane);
+        assert!(Instant::now() < deadline, "timed out waiting for {line:?} on the screen:\n{text}");
+        squeeze(&text).contains(&squeeze(&line))
+    });
+}
+
+#[test]
 fn second_instance_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let _core = open(dir.path());

@@ -202,6 +202,14 @@ pub enum Dialog {
         /// Keep the terminal running when Terminal Rooster quits.
         keep: bool,
     },
+    /// Starting an agent that isn't installed: install it first?
+    InstallAgent {
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+        /// What installs it, shown before it runs.
+        command: String,
+    },
     /// Offer to add the Codex hook (shown once at startup).
     CodexHook,
     /// A small Codex window for trusting the hook (`/hooks`).
@@ -1780,8 +1788,7 @@ impl App {
                     self.dispatch(Command::SetKeepRunning { pane, on: keep });
                     self.prefs.agent_args.insert(kind.as_str().to_owned(), args.trim().to_owned());
                     self.mark_prefs();
-                    self.dispatch(Command::StartAgent { pane, kind, args });
-                    return self.focus_active();
+                    return self.start_agent(pane, kind, args);
                 }
             }
             Message::DialogClearAgent => {
@@ -1892,9 +1899,8 @@ impl App {
             Message::BringBack(pane) => self.core.bring_back(pane),
             Message::StartAgent(pane, kind) => {
                 let args = self.prefs.agent_args.get(kind.as_str()).cloned().unwrap_or_default();
-                self.dispatch(Command::StartAgent { pane, kind, args });
                 self.dispatch(Command::FocusPane(pane));
-                return self.focus_active();
+                return self.start_agent(pane, kind, args);
             }
 
             Message::TogglePanel(tab) => {
@@ -2123,6 +2129,10 @@ impl App {
                 self.dispatch(Command::SetResumeCommand { pane, command: Some(resume) });
                 self.dispatch(Command::SetKeepRunning { pane, on: keep });
             }
+            Dialog::InstallAgent { pane, kind, args, .. } => {
+                self.dispatch(Command::InstallAgent { pane, kind, args });
+                self.dispatch(Command::FocusPane(pane));
+            }
             Dialog::CodexHook => return self.update(Message::AddCodexHook),
             Dialog::CodexTrust(h) => {
                 self.dialog = Some(Dialog::CodexTrust(h));
@@ -2166,6 +2176,16 @@ impl App {
                 return self.quit();
             }
         }
+        self.focus_active()
+    }
+
+    /// Starts `kind` in `pane`, or asks first when it has to be installed.
+    fn start_agent(&mut self, pane: PaneId, kind: AgentKind, args: String) -> Task<Message> {
+        if let Some(command) = self.core.agent_install_command(pane, kind) {
+            self.dialog = Some(Dialog::InstallAgent { pane, kind, args, command });
+            return Task::none();
+        }
+        self.dispatch(Command::StartAgent { pane, kind, args });
         self.focus_active()
     }
 
