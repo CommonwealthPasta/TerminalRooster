@@ -1482,7 +1482,16 @@ impl Drop for Core {
 
 /// Environment every terminal gets.
 fn base_env() -> HashMap<String, String> {
-    base_env_with(|k| std::env::var_os(k).is_some())
+    let mut env = base_env_with(|k| std::env::var_os(k).is_some());
+    // An agent installed while Terminal Rooster runs is found right away,
+    // also in the terminal that installed it (see `agent::install`).
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(path) = agent::install::path_with_install_dirs(&path, &agent::install::install_dirs())
+        && let Ok(path) = path.into_string()
+    {
+        env.insert("PATH".to_owned(), path);
+    }
+    env
 }
 
 fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {

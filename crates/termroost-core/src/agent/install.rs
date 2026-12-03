@@ -4,9 +4,12 @@
 //! agent starts in the same line.
 //!
 //! The scripts install into the user's home and need no administrator
-//! rights.
+//! rights. They add their folder to PATH for shells started later, which
+//! shells already running don't see (nor Terminal Rooster itself, on
+//! Windows), so every terminal gets the folders added: see
+//! [`path_with_install_dirs`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use super::AgentKind;
@@ -130,6 +133,25 @@ fn guarded(syntax: Syntax, program: &str, install: &str, launch: &str) -> String
     }
 }
 
+/// The folders the agents' install scripts put them in, on this machine.
+pub fn install_dirs() -> Vec<PathBuf> {
+    let Some(dirs) = directories::BaseDirs::new() else { return Vec::new() };
+    let local = cfg!(windows).then(|| dirs.data_local_dir());
+    dirs_for(cfg!(windows), dirs.home_dir(), local)
+}
+
+fn dirs_for(windows: bool, home: &Path, local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for kind in AgentKind::ALL {
+        if let Some(dir) = kind.install_dir(windows, home, local_app_data)
+            && !out.contains(&dir)
+        {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// Whether `kind` is installed: on `path` (a `PATH` value) or in the folder
 /// its install script uses.
 pub fn is_installed(kind: AgentKind, path: &OsStr) -> bool {
@@ -150,6 +172,28 @@ fn found(program: &str, path: &OsStr, own: Option<&Path>, windows: bool) -> bool
         .filter(|d| d.is_absolute())
         .chain(own.map(Path::to_path_buf))
         .any(|d| names.iter().any(|n| d.join(n).is_file()))
+}
+
+/// `path` (a `PATH` value) with `dirs` added at the end, the ones it doesn't
+/// have yet; `None` when it has them all. Added last, so an agent installed
+/// some other way still comes first.
+pub fn path_with_install_dirs(path: &OsStr, dirs: &[PathBuf]) -> Option<OsString> {
+    let key = |p: &Path| {
+        let s = p.to_string_lossy();
+        let s = s.trim_end_matches(['/', '\\']);
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() }
+    };
+    let have: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let mut missing: Vec<&PathBuf> = Vec::new();
+    for d in dirs {
+        if !have.iter().chain(missing.iter().copied()).any(|h| key(h) == key(d)) {
+            missing.push(d);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    std::env::join_paths(have.iter().filter(|p| !p.as_os_str().is_empty()).chain(missing)).ok()
 }
 
 #[cfg(test)]
@@ -262,6 +306,22 @@ mod tests {
     }
 
     #[test]
+    fn install_folders() {
+        let home = Path::new("/home/me");
+        assert_eq!(dirs_for(false, home, None), [home.join(".local/bin"), home.join(".grok/bin")]);
+        let (home, local) = (Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me\AppData\Local"));
+        assert_eq!(
+            dirs_for(true, home, Some(local)),
+            [
+                home.join(r".local\bin"),
+                local.join(r"Programs\OpenAI\Codex\bin"),
+                home.join(r".grok\bin"),
+                local.join(r"agy\bin"),
+            ]
+        );
+    }
+
+    #[test]
     fn agents_are_found_on_the_path_or_in_their_folder() {
         let (on_path, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let exe = |dir: &Path, name: &str| std::fs::write(dir.join(name), "").unwrap();
@@ -273,5 +333,23 @@ mod tests {
         assert!(!found("grok", &path, None, windows));
         exe(on_path.path(), if windows { "grok.cmd" } else { "grok" });
         assert!(found("grok", &path, None, windows), "npm's .cmd counts on Windows");
+    }
+
+    #[test]
+    fn install_folders_join_the_path_once() {
+        let (a, b) = (PathBuf::from(if cfg!(windows) { r"C:\a" } else { "/a" }), PathBuf::from("/b"));
+        let path = std::env::join_paths([&a]).unwrap();
+        let joined = path_with_install_dirs(&path, &[b.clone(), b.clone()]).unwrap();
+        assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), [a.clone(), b.clone()]);
+        assert_eq!(path_with_install_dirs(&joined, std::slice::from_ref(&b)), None);
+        if cfg!(windows) {
+            let path = std::env::join_paths([r"C:\Users\Me\.local\bin\"]).unwrap();
+            assert_eq!(path_with_install_dirs(&path, &[PathBuf::from(r"c:\users\me\.local\bin")]), None);
+        }
+        assert_eq!(
+            std::env::split_paths(&path_with_install_dirs(OsStr::new(""), std::slice::from_ref(&b)).unwrap())
+                .collect::<Vec<_>>(),
+            [b]
+        );
     }
 }
