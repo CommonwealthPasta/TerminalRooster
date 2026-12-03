@@ -39,6 +39,8 @@ pub fn install(p: Package) -> crate::Result<()> {
             run(&mut cmd, "npm")?;
             finish(p, &dir)?;
         }
+        // Its server comes with the Dart SDK.
+        Package::Dart => return Err(Error::NotFound("dart")),
     }
     if let Err(e) = super::nvim::write_servers() {
         tracing::warn!(error = %e, "could not tell Neovim about the new language servers");

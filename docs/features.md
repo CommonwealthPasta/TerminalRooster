@@ -56,6 +56,7 @@ By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u
 | JavaScript, TypeScript, React | TypeScript 7 (`tsc --lsp`) | `npm` |
 | HTML, CSS, JSON, ESLint | `vscode-langservers-extracted` | `npm` (Node.js 18+) |
 | Tailwind CSS | Tailwind CSS IntelliSense | `npm` (Node.js 18+) |
+| Dart, Flutter | Dart analysis server (`dart language-server`) | Comes with the Dart SDK (Flutter's own SDK when Flutter is on `PATH`) |
 
 - Servers install into `%LOCALAPPDATA%\TerminalRooster\data\lsp` (or your platform's local data dir) using your existing `npm`, `dotnet`, or `rustup` toolchains (missing runtimes are flagged rather than auto-installed).
 - Opening a file without a server offers **Install** / **Not now** below the editor; **Settings → Languages → Install all** installs and updates all servers automatically. Newly installed servers attach immediately to open Neovim buffers.

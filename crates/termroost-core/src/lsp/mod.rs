@@ -4,8 +4,9 @@
 //!
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
-//! for Roslyn, rustup for rust-analyzer. Node, .NET and Rust themselves are
-//! never installed; without them a language says what it needs.
+//! for Roslyn, rustup for rust-analyzer. Dart's server comes with the Dart
+//! SDK. Node, .NET, Rust and Dart themselves are never installed; without
+//! them a language says what it needs.
 
 mod install;
 pub mod nvim;
@@ -33,11 +34,13 @@ pub enum Package {
     /// VS Code's servers for HTML, CSS and JSON, and its ESLint server.
     Web,
     Tailwind,
+    /// The Dart SDK's analysis server, also for Flutter.
+    Dart,
 }
 
 impl Package {
-    pub const ALL: [Package; 5] =
-        [Package::Rust, Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind];
+    pub const ALL: [Package; 6] =
+        [Package::Rust, Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind, Package::Dart];
 
     /// The languages, for the user.
     pub fn name(self) -> &'static str {
@@ -47,6 +50,7 @@ impl Package {
             Package::TypeScript => "JavaScript and TypeScript",
             Package::Web => "HTML, CSS, JSON and ESLint",
             Package::Tailwind => "Tailwind CSS",
+            Package::Dart => "Dart",
         }
     }
 
@@ -58,6 +62,7 @@ impl Package {
             Package::TypeScript => "TypeScript 7, with npm",
             Package::Web => "VS Code's language servers, with npm",
             Package::Tailwind => "Tailwind CSS IntelliSense, with npm",
+            Package::Dart => "The Dart SDK's analysis server, also Flutter's",
         }
     }
 
@@ -69,13 +74,15 @@ impl Package {
             Package::TypeScript => &["typescript"],
             Package::Web => &["html", "css", "json", "eslint"],
             Package::Tailwind => &["tailwind"],
+            Package::Dart => &["dart"],
         }
     }
 
-    /// Its folder in [`dir`]; rust-analyzer lives with the Rust toolchain.
+    /// Its folder in [`dir`]; rust-analyzer lives with the Rust toolchain,
+    /// Dart's server with the Dart SDK.
     fn folder(self) -> Option<&'static str> {
         match self {
-            Package::Rust => None,
+            Package::Rust | Package::Dart => None,
             Package::CSharp => Some("roslyn"),
             Package::TypeScript => Some("typescript"),
             Package::Web => Some("vscode"),
@@ -91,6 +98,7 @@ impl Package {
             Package::TypeScript => "typescript@7.0.2",
             Package::Web => "vscode-langservers-extracted@4.10.0",
             Package::Tailwind => "@tailwindcss/language-server@0.16.0",
+            Package::Dart => "dart",
         }
     }
 }
@@ -132,6 +140,7 @@ pub fn for_file(path: &Path) -> Vec<Package> {
     match ext.as_str() {
         "rs" => found.push(Package::Rust),
         "cs" | "csx" => found.push(Package::CSharp),
+        "dart" => found.push(Package::Dart),
         "html" | "htm" | "css" | "scss" | "less" | "json" | "jsonc" => found.push(Package::Web),
         _ if script => found.push(Package::TypeScript),
         _ => {}
@@ -236,6 +245,8 @@ impl Runtimes {
             Package::CSharp => self.dotnet_sdk_major.is_some_and(|m| m >= DOTNET_MAJOR),
             Package::TypeScript => self.npm.is_some(),
             Package::Web | Package::Tailwind => self.npm.is_some() && node_ok,
+            // Its server comes with the SDK.
+            Package::Dart => false,
         };
         let runs = match p {
             Package::Web | Package::Tailwind => node_ok,
@@ -252,6 +263,7 @@ impl Runtimes {
             Package::CSharp => "the .NET 10 SDK",
             Package::TypeScript => "Node.js",
             Package::Web | Package::Tailwind => "Node.js 18 or newer",
+            Package::Dart => "the Dart or Flutter SDK",
         })
     }
 }
@@ -261,6 +273,7 @@ pub fn status() -> BTreeMap<Package, State> {
     let rt = Runtimes::detect();
     let installed = |p: Package| match p {
         Package::Rust => rust_analyzer().map(|_| p.pinned().to_owned()),
+        Package::Dart => dart().map(|_| p.pinned().to_owned()),
         _ => installed_spec(p),
     };
     Package::ALL.into_iter().map(|p| (p, rt.state(p, installed(p).as_deref()))).collect()
@@ -291,6 +304,23 @@ fn rust_analyzer() -> Option<PathBuf> {
     let ra = find_program("rust-analyzer", &path)?;
     let proxy = ra.parent().is_some_and(|d| find_program("rustup", d.as_os_str()).is_some());
     (!proxy || toolchain_has("rust-analyzer")).then_some(ra)
+}
+
+/// The Dart SDK's `dart` program on PATH.
+fn dart() -> Option<PathBuf> {
+    dart_in(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// The Dart SDK's `dart` program in the folders of `path`. Flutter's `dart`
+/// is a script that first checks for Flutter updates (a batch file on
+/// Windows, which needs a shell to start), so its SDK's own program is
+/// taken instead.
+fn dart_in(path: &OsStr) -> Option<PathBuf> {
+    let exe = format!("dart{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(path).filter(|d| d.is_absolute()).find_map(|d| {
+        let flutter = d.join("cache").join("dart-sdk").join("bin").join(&exe);
+        [flutter, d.join(&exe)].into_iter().find(|f| f.is_file())
+    })
 }
 
 /// Whether a rustup toolchain has program `name` (a component's).
@@ -329,6 +359,10 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
         }
         found.insert("rust-analyzer", server);
     }
+    if let Some(dart) = dart() {
+        // Its analytics stay as the user set them, and off for these runs.
+        found.insert("dart", cmd(&dart, &["--suppress-analytics", "language-server", "--protocol=lsp"]));
+    }
     for p in [Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind] {
         let Some(dir) = installed_spec(p).and(package_dir(p)) else { continue };
         for (name, file) in p.server_names().iter().zip(entry_points(p, &dir)) {
@@ -351,7 +385,7 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
 fn entry_points(p: Package, dir: &Path) -> Vec<PathBuf> {
     let modules = dir.join("node_modules");
     match p {
-        Package::Rust => Vec::new(),
+        Package::Rust | Package::Dart => Vec::new(),
         Package::CSharp => vec![roslyn_exe(dir)],
         Package::TypeScript => vec![tsc_exe(dir)],
         Package::Web => ["html", "css", "json", "eslint"]
@@ -422,6 +456,7 @@ mod tests {
         let at = |name: &str| for_file(&dir.path().join(name));
         assert_eq!(at("main.rs"), [Package::Rust]);
         assert_eq!(at("Program.cs"), [Package::CSharp]);
+        assert_eq!(at("main.dart"), [Package::Dart]);
         assert_eq!(at("App.tsx"), [Package::TypeScript]);
         assert_eq!(at("index.HTML"), [Package::Web]);
         assert_eq!(at("package.json"), [Package::Web]);
@@ -478,6 +513,27 @@ mod tests {
         let no_sdk = Runtimes::default();
         assert_eq!(no_sdk.state(Package::CSharp, Some("5.0.0")), State::Installed { outdated: false }, "can't update");
         assert_eq!(rt.state(Package::CSharp, None), State::Missing);
+    }
+
+    #[test]
+    fn dart_runs_from_flutter_sdk_or_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = format!("dart{}", std::env::consts::EXE_SUFFIX);
+        let flutter = dir.path().join("flutter").join("bin");
+        let sdk = flutter.join("cache").join("dart-sdk").join("bin");
+        let plain = dir.path().join("dart-sdk").join("bin");
+        let empty = dir.path().join("empty");
+        for d in [&sdk, &plain, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Flutter's own dart is a script; its SDK's program is used.
+        std::fs::write(flutter.join(if cfg!(windows) { "dart.bat" } else { "dart" }), "").unwrap();
+        std::fs::write(sdk.join(&exe), "").unwrap();
+        std::fs::write(plain.join(&exe), "").unwrap();
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs).unwrap();
+        assert_eq!(dart_in(&path(&[&empty, &flutter, &plain])), Some(sdk.join(&exe)));
+        assert_eq!(dart_in(&path(&[&plain, &flutter])), Some(plain.join(&exe)), "the first on PATH");
+        assert_eq!(dart_in(&path(&[&empty])), None);
     }
 
     #[test]
