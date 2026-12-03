@@ -8,7 +8,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["Emma Davenport <davenport.physics@gmail.com>"]
-rust-version = "1.89"
+rust-version = "1.95"
 
 [workspace.dependencies]
 termroost-core = { path = "crates/termroost-core" }
