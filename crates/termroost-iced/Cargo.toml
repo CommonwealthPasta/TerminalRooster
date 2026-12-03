@@ -40,6 +40,14 @@ tracing-appender = "0.2"
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
 windows-registry = "0.6"
+# Where the pointer is while another app drags files over the window; the
+# version termroost-core uses.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4.19"

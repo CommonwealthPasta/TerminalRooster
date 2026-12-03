@@ -6,6 +6,12 @@
 //! folder under the pointer, the folder of the file under it, or the tree's
 //! own folder in the empty space below the rows. Letting go beside the tree,
 //! or over the folder the entry is already in, leaves it where it is.
+//!
+//! Files dragged over from other apps light up the folder they would go
+//! into the same way, and dropping them there sends [`FileTree::on_drop`].
+//! That takes knowing where the pointer is (see [`crate::drag_pointer`]);
+//! where the system can't say, files dropped on the window go to the tree's
+//! own folder.
 
 use std::path::{Path, PathBuf};
 
@@ -40,6 +46,7 @@ pub struct FileTree<'a, Message> {
     /// The folder the tree shows.
     root: PathBuf,
     on_move: OnMove<'a, Message>,
+    on_drop: Option<OnMove<'a, Message>>,
 }
 
 /// The rows of the tree of `root`. `on_move(entry, folder)` is sent when an
@@ -50,12 +57,30 @@ pub fn file_tree<'a, Message>(
     on_move: impl Fn(PathBuf, PathBuf) -> Message + 'a,
 ) -> FileTree<'a, Message> {
     let (rows, slots) = rows.into_iter().unzip();
-    FileTree { rows, slots, root, on_move: Box::new(on_move) }
+    FileTree { rows, slots, root, on_move: Box::new(on_move), on_drop: None }
+}
+
+impl<'a, Message> FileTree<'a, Message> {
+    /// Called with `(file, folder)` for each file another app drops on the
+    /// tree. Without it, they are left alone.
+    pub fn on_drop(mut self, f: impl Fn(PathBuf, PathBuf) -> Message + 'a) -> Self {
+        self.on_drop = Some(Box::new(f));
+        self
+    }
 }
 
 #[derive(Default)]
 struct State {
     drag: Option<Drag>,
+    /// Files from another app are over the window.
+    files_over: bool,
+}
+
+impl State {
+    /// An entry is moving, or files from another app are over the window.
+    fn dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.moving) || self.files_over
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -94,11 +119,19 @@ impl<Message> FileTree<'_, Message> {
         layout.children().map(|l| l.bounds()).collect()
     }
 
-    /// Where `entry` would go with the pointer at `cursor`, if it can go
-    /// there. Beside the tree there is no position.
-    fn target(&self, entry: &Path, cursor: mouse::Cursor, layout: Layout<'_>) -> Option<&Path> {
-        let folder = folder_at(cursor.position()?, &Self::rows(layout), &self.slots, &self.root);
-        can_move(entry, folder).then_some(folder)
+    /// The folder something let go with the pointer at `cursor` goes into.
+    /// Beside the tree there is no position, and no folder.
+    fn folder(&self, cursor: mouse::Cursor, layout: Layout<'_>) -> Option<&Path> {
+        Some(folder_at(cursor.position()?, &Self::rows(layout), &self.slots, &self.root))
+    }
+
+    /// Where what is dragged now would go with the pointer at `cursor`.
+    fn target(&self, state: &State, cursor: mouse::Cursor, layout: Layout<'_>) -> Option<&Path> {
+        match state.drag.as_ref().filter(|d| d.moving) {
+            Some(drag) => self.folder(cursor, layout).filter(|f| can_move(&drag.entry, f)),
+            None if state.files_over && self.on_drop.is_some() => self.folder(cursor, layout),
+            None => None,
+        }
     }
 
     /// The part that lights up for `folder`: its rows, or for the tree's own
@@ -180,9 +213,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // While an entry is moving, the rows don't see the pointer: nothing
-        // under it lights up, and the button pressed to pick it up doesn't
-        // fire when let go.
+        // While something is dragged, the rows don't see the pointer: nothing
+        // under it lights up but the folder it would go into, and the button
+        // pressed to pick up an entry doesn't fire when let go.
         let mut row_cursor = cursor;
         let state = tree.state.downcast_mut::<State>();
         match event {
@@ -204,14 +237,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if let Some(drag) = state.drag.take().filter(|d| d.moving) {
+                if state.drag.as_ref().is_some_and(|d| d.moving) {
                     row_cursor = mouse::Cursor::Unavailable;
-                    if let Some(folder) = self.target(&drag.entry, cursor, layout) {
-                        shell.publish((self.on_move)(drag.entry, folder.to_path_buf()));
+                    if let Some(folder) = self.target(state, cursor, layout)
+                        && let Some(drag) = &state.drag
+                    {
+                        shell.publish((self.on_move)(drag.entry.clone(), folder.to_path_buf()));
                     }
                     shell.capture_event();
                     shell.request_redraw();
                 }
+                state.drag = None;
             }
             Event::Window(window::Event::Unfocused) => {
                 // The button may be let go where the window never hears of it.
@@ -219,9 +255,32 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
                     shell.request_redraw();
                 }
             }
+            Event::Window(window::Event::FileHovered(_)) => {
+                state.files_over = true;
+                shell.request_redraw();
+            }
+            Event::Window(window::Event::FilesHoveredLeft) => {
+                state.files_over = false;
+                shell.request_redraw();
+            }
+            Event::Window(window::Event::FileDropped(file)) => {
+                state.files_over = false;
+                // Where the system can't say where the pointer is, the
+                // window knows of no cursor either.
+                let folder = match cursor {
+                    mouse::Cursor::Unavailable => Some(self.root.as_path()),
+                    cursor => self.folder(cursor, layout),
+                };
+                if let Some(on_drop) = &self.on_drop
+                    && let Some(folder) = folder
+                {
+                    shell.publish(on_drop(file.clone(), folder.to_path_buf()));
+                }
+                shell.request_redraw();
+            }
             _ => {}
         }
-        if state.drag.as_ref().is_some_and(|d| d.moving) {
+        if state.dragging() {
             row_cursor = mouse::Cursor::Unavailable;
         }
         for ((row, state), layout) in self.rows.iter_mut().zip(&mut tree.children).zip(layout.children()) {
@@ -259,8 +318,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let drag = tree.state.downcast_ref::<State>().drag.as_ref().filter(|d| d.moving);
-        let lit = drag.and_then(|d| self.target(&d.entry, cursor, layout)).map(|f| self.lit(f, layout, viewport));
+        let state = tree.state.downcast_ref::<State>();
+        let drag = state.drag.as_ref().filter(|d| d.moving);
+        let lit = self.target(state, cursor, layout).map(|f| self.lit(f, layout, viewport));
         let rounded = Border::default().rounded(theme::RADIUS_SM);
         if let Some(lit) = lit {
             renderer.fill_quad(
@@ -269,7 +329,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
             );
         }
 
-        let row_cursor = if drag.is_some() { mouse::Cursor::Unavailable } else { cursor };
+        let row_cursor = if state.dragging() { mouse::Cursor::Unavailable } else { cursor };
         for ((row, state), layout) in self.rows.iter().zip(&tree.children).zip(layout.children()) {
             if layout.bounds().intersects(viewport) {
                 row.as_widget().draw(state, renderer, theme, style, layout, row_cursor, viewport);

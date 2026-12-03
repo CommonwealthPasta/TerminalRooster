@@ -1,10 +1,46 @@
-//! Moving files and folders into a folder, for the Files tab.
+//! Moving and copying files and folders into a folder, for the Files tab.
 //!
 //! Nothing is replaced: an entry whose name is taken in the folder stays
 //! where it is, and says so.
 
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// What to do with files another app dropped on a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Move,
+    Copy,
+}
+
+/// Copies each of `paths` into the folder `into`. Returns the copies, and
+/// why the others weren't made.
+pub fn copy_all(paths: &[PathBuf], into: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut copies = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        match copy_into(path, into) {
+            Ok(to) => copies.push(to),
+            Err(e) => errors.push(e),
+        }
+    }
+    (copies, errors)
+}
+
+/// Copies `path` (a file, or a folder and all in it) into the folder
+/// `into`, returning the copy.
+pub fn copy_into(path: &Path, into: &Path) -> Result<PathBuf, String> {
+    if into.starts_with(path) {
+        return Err(format!("{} can't go inside itself", name(path)));
+    }
+    let to = place(path, into)?;
+    if let Err(e) = copy_tree(path, &to) {
+        // What was copied so far; nothing was there before.
+        let _ = remove(&to);
+        return Err(format!("Can't copy {}: {e}", name(path)));
+    }
+    Ok(to)
+}
 
 /// Moves each of `paths` into the folder `into`. Returns where each one
 /// that moved went (`(from, to)`), and why the others didn't.
@@ -52,7 +88,8 @@ pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 
 /// Where `path` goes in the folder `into`, if its name is free there.
 fn place(path: &Path, into: &Path) -> Result<PathBuf, String> {
-    let file_name = path.file_name().ok_or_else(|| format!("{} can't be moved", path.display()))?;
+    // A drive, say.
+    let file_name = path.file_name().ok_or_else(|| format!("{} can't go into a folder", path.display()))?;
     let to = into.join(file_name);
     // `rename` would replace a file there (and an empty folder, outside Windows).
     if to.symlink_metadata().is_ok() {
@@ -169,6 +206,30 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert_eq!(errors[0], "b is already in to");
         assert!(errors[1].starts_with("Can't move gone: "), "{}", errors[1]);
+    }
+
+    #[test]
+    fn copies_go_beside_the_originals_without_replacing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("outside/pics")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        std::fs::write(root.join("outside/pics/a.png"), "a").unwrap();
+        std::fs::write(root.join("outside/notes.md"), "new").unwrap();
+        std::fs::write(root.join("project/notes.md"), "old").unwrap();
+
+        let (copies, errors) =
+            copy_all(&[root.join("outside/pics"), root.join("outside/notes.md")], &root.join("project"));
+        assert_eq!(copies, [root.join("project/pics")]);
+        assert_eq!(errors, ["notes.md is already in project"]);
+        assert_eq!(std::fs::read_to_string(root.join("project/pics/a.png")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(root.join("project/notes.md")).unwrap(), "old");
+        assert!(root.join("outside/pics/a.png").exists(), "the original stays");
+        assert_eq!(
+            copy_into(&root.join("project"), &root.join("project/pics")),
+            Err("project can't go inside itself".into()),
+            "it would never end"
+        );
     }
 
     #[test]

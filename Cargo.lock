@@ -4269,6 +4269,7 @@ dependencies = [
  "ttf-parser",
  "usvg",
  "windows-registry",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 

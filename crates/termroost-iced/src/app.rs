@@ -244,6 +244,12 @@ pub enum Dialog {
         doc: DocId,
         name: String,
     },
+    /// Files another app dropped on a folder of the Files tab: move or copy
+    /// them there?
+    DropFiles {
+        files: Vec<PathBuf>,
+        into: PathBuf,
+    },
     /// Closing every note of a project.
     CloseAllNotes {
         project: ProjectId,
@@ -320,6 +326,8 @@ pub enum Message {
     /// The window gained (`true`) or lost focus.
     WindowFocus(window::Id, bool),
     WindowFound(Option<window::Id>),
+    /// The window's id from the system.
+    WindowRawId(u64),
     CloseRequested,
     /// Bring a terminal into view and focus it (from a notification).
     ShowPane(PaneId),
@@ -1137,7 +1145,14 @@ impl App {
                 // An open list reads what comes in: not while the user is elsewhere.
                 self.close_inbox();
             }
-            Message::WindowFound(id) => self.window_id = self.window_id.or(id),
+            Message::WindowFound(id) => {
+                self.window_id = self.window_id.or(id);
+                // For where files from other apps are dropped (see `drag_pointer`).
+                if let Some(id) = self.window_id {
+                    return window::raw_id::<Message>(id).map(Message::WindowRawId);
+                }
+            }
+            Message::WindowRawId(raw) => crate::drag_pointer::set_window(raw),
             Message::ShowPane(pane) => return self.show_pane(pane),
             Message::DismissToast(pane) => {
                 for t in self.toasts.iter().filter(|t| t.pane == pane) {
@@ -2161,6 +2176,11 @@ impl App {
                 return Task::batch(docs.into_iter().map(|doc| self.save_doc(doc, true, false)).collect::<Vec<_>>());
             }
             Dialog::SaveConflict { doc, .. } => return self.update(Message::Editor(EditorMsg::SaveAnyway(doc))),
+            // Copying is the main action: it loses nothing.
+            dialog @ Dialog::DropFiles { .. } => {
+                self.dialog = Some(dialog);
+                return self.update(Message::Files(FilesMsg::Take(crate::file_moves::Op::Copy)));
+            }
             Dialog::CloseAllNotes { project, popup } => {
                 if popup {
                     self.dialog = Some(Dialog::Notes);

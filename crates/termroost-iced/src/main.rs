@@ -13,6 +13,7 @@ mod context_menu;
 mod desktop_entry;
 mod dialogs;
 mod diff_lines;
+mod drag_pointer;
 mod editor;
 mod file_drag;
 mod file_icons;

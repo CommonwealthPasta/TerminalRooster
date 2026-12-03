@@ -16,7 +16,8 @@
 //!
 //! Entries are moved by dragging them into another folder (see
 //! [`crate::file_drag`]). Folders open inside a moved folder stay open, and
-//! files open from it stay open.
+//! files open from it stay open. Files dropped on a folder from another app
+//! (a file manager) are moved or copied there, as the user picks.
 //!
 //! What git leaves out (`.gitignore`, `.git/info/exclude`, the global
 //! excludes file) is dimmed, along with everything inside it.
@@ -30,11 +31,12 @@ use std::time::Duration;
 use iced::widget::{button, column, container, mouse_area, operation, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 
-use crate::app::{App, Message};
+use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
+use crate::drag_pointer::follow;
 use crate::file_drag::{Slot, file_tree};
 use crate::file_icons::{self, Hues};
-use crate::file_moves;
+use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
 use crate::icons::{Icon, icon};
 use crate::reveal;
@@ -158,6 +160,19 @@ pub enum FilesMsg {
         moved: Vec<(PathBuf, PathBuf)>,
         errors: Vec<String>,
     },
+    /// Another app dropped a file on a folder: ask whether to move or copy it.
+    Dropped {
+        file: PathBuf,
+        into: PathBuf,
+    },
+    /// The answer: move or copy the dropped files.
+    Take(Op),
+    /// Copies were made in `into`, and why others weren't.
+    Copied {
+        into: PathBuf,
+        copies: Vec<PathBuf>,
+        errors: Vec<String>,
+    },
 }
 
 /// The name field of a new file.
@@ -250,6 +265,23 @@ pub fn rows<'a>(root: &Path, state: &'a FilesState) -> Vec<Row<'a>> {
     let mut out = Vec::new();
     push_rows(root, 0, false, state, &mut out);
     out
+}
+
+/// What `work` returns, from a thread: folders may be on a slow network
+/// drive, and copies (moves to another drive copy too) take a while.
+fn on_thread<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(work());
+    });
+    Task::future(async move { rx.recv().await.unwrap_or_default() })
+}
+
+/// Moves `paths` into the folder `into`.
+fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
+    let dir = into.clone();
+    on_thread(move || file_moves::move_all(&paths, &dir))
+        .map(move |(moved, errors)| Message::Files(FilesMsg::Moved { into: into.clone(), moved, errors }))
 }
 
 /// What a line is for dragging: the entry it shows, and the folder an entry
@@ -534,28 +566,11 @@ impl App {
             }
             FilesMsg::Move { from, into } => {
                 self.files.menu = None;
-                // On a thread: the folder may be on a slow network drive, and
-                // a move to another drive copies.
-                let (tx, rx) = async_channel::bounded(1);
-                let paths = vec![from];
-                let dir = into.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(file_moves::move_all(&paths, &dir));
-                });
-                let moved = Task::perform(
-                    async move {
-                        let (moved, errors) = rx.recv().await.unwrap_or_default();
-                        (into, moved, errors)
-                    },
-                    |(into, moved, errors)| Message::Files(FilesMsg::Moved { into, moved, errors }),
-                );
                 // The press took the keyboard from the terminal.
-                Task::batch([moved, self.focus_active()])
+                Task::batch([move_files(vec![from], into), self.focus_active()])
             }
             FilesMsg::Moved { into, moved, errors } => {
-                if !errors.is_empty() {
-                    self.error = Some(errors.join("\n"));
-                }
+                self.show_errors(errors);
                 if moved.is_empty() {
                     return Task::none();
                 }
@@ -564,16 +579,65 @@ impl App {
                     self.follow_move(from, to);
                     dirs.extend(from.parent().map(Path::to_path_buf));
                 }
-                // The folder opens on what went into it.
-                if self.files_root().is_some_and(|root| root != into) {
-                    self.files.expanded.insert(into.clone());
+                self.show_arrivals(&into, dirs)
+            }
+            FilesMsg::Dropped { file, into } => {
+                match &mut self.dialog {
+                    // Each dropped file comes on its own: they gather in one question.
+                    Some(Dialog::DropFiles { files, into: asked }) if *asked == into => {
+                        if !files.contains(&file) {
+                            files.push(file);
+                        }
+                    }
+                    // Not over another question.
+                    Some(_) => {}
+                    None => {
+                        self.files.menu = None;
+                        self.dialog = Some(Dialog::DropFiles { files: vec![file], into });
+                    }
                 }
-                dirs.extend(shown_dirs(&into, &self.files));
-                dirs.sort();
-                dirs.dedup();
-                self.read_dirs(dirs)
+                Task::none()
+            }
+            FilesMsg::Take(op) => {
+                let Some(Dialog::DropFiles { files, into }) = self.dialog.take() else { return Task::none() };
+                let taken = match op {
+                    Op::Move => move_files(files, into),
+                    Op::Copy => {
+                        let dir = into.clone();
+                        on_thread(move || file_moves::copy_all(&files, &dir)).map(move |(copies, errors)| {
+                            Message::Files(FilesMsg::Copied { into: into.clone(), copies, errors })
+                        })
+                    }
+                };
+                Task::batch([taken, self.focus_active()])
+            }
+            FilesMsg::Copied { into, copies, errors } => {
+                self.show_errors(errors);
+                if copies.is_empty() {
+                    return Task::none();
+                }
+                self.show_arrivals(&into, Vec::new())
             }
         }
+    }
+
+    /// Says why files didn't move or copy, if any didn't.
+    fn show_errors(&mut self, errors: Vec<String>) {
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+    }
+
+    /// Shows what went into `into`, which opens: reads it, the folders open
+    /// in it, and `dirs`.
+    fn show_arrivals(&mut self, into: &Path, mut dirs: Vec<PathBuf>) -> Task<Message> {
+        if self.files_root().is_some_and(|root| root != into) {
+            self.files.expanded.insert(into.to_path_buf());
+        }
+        dirs.extend(shown_dirs(into, &self.files));
+        dirs.sort();
+        dirs.dedup();
+        self.read_dirs(dirs)
     }
 
     /// Follows a file or folder that moved from `from` to `to`: the folders
@@ -603,7 +667,8 @@ impl App {
             let slot = slot(&r);
             (file_row(r, hues), slot)
         });
-        let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }));
+        let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }))
+            .on_drop(|file, into| Message::Files(FilesMsg::Dropped { file, into }));
         let path = mouse_area(muted_text(short_dir(&root, 40)).wrapping(text::Wrapping::None).width(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
@@ -614,7 +679,7 @@ impl App {
             .align_y(Alignment::Center);
         // Empty space below the entries is the folder's own: its menu opens
         // where it was right-clicked. Entries take their right-clicks first.
-        let tree = mouse_area(ui::scroll(lines).height(Length::Fill))
+        let tree = mouse_area(follow(ui::scroll(lines).height(Length::Fill)))
             .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
         let menu = match &self.files.menu {
             Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true)),
