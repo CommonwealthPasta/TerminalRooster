@@ -318,6 +318,31 @@ mod tests {
     }
 
     #[test]
+    fn watching_lets_folders_be_moved_and_the_session_folder_removed() {
+        // On Windows a watch on a folder keeps the folders holding it from
+        // being renamed. Watching must not get in the way of the Files tab
+        // moving folders, nor of removing the session's worktree.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("session");
+        std::fs::create_dir_all(root.join("a/deep")).unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        let mut watch = FolderWatch::default();
+        let mut wanted = HashSet::from([root.clone()]);
+        if !WHOLE_TREE {
+            wanted.extend([root.join("a"), root.join("a/deep")]);
+        }
+        watch.set(wanted);
+        assert!(!watch.needs_poll());
+        let rx = watch.changes().0;
+        std::fs::write(root.join("a/deep/x.txt"), "").unwrap();
+        assert!(wait_for(&rx, &root.join("a/deep")), "watching");
+
+        std::fs::rename(root.join("a"), root.join("b/a")).expect("into a folder");
+        std::fs::rename(root.join("b/a/deep"), root.join("deep")).expect("out of one");
+        std::fs::remove_dir_all(&root).expect("the session folder");
+    }
+
+    #[test]
     fn a_folder_that_cannot_be_watched_is_polled_until_retried() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone");
