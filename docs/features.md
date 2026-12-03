@@ -12,6 +12,10 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
   - Next/previous and reorder actions operate within the filtered results while searching.
 - **Starting agents:** Pick Claude Code, Codex, Grok, or Antigravity from a terminal's **Start agent** menu or its settings. If the agent isn't installed, Terminal Rooster shows its maker's install command and, once you confirm, runs it in that terminal and then starts the agent. The installers put agents in your home folder, and terminals find them without a restart. Installing is offered from bash, zsh, sh, PowerShell, and cmd, but not from WSL or MSYS2.
 - **Reordering:** Drag projects or sessions up or down (a drop line previews the target; drop outside to cancel), or use the [move shortcuts](shortcuts.md).
+- **Groups:** Drop a project onto another to group them. Click a group to fold it; its **⋯** menu (or a right-click) renames, archives, or deletes it. Deleting a group deletes the projects it lists, after asking.
+- **Archiving:** Right-click a project and choose **Archive** (also offered when deleting it) to take it out of the list with its sessions, tasks, notes, and scrollback. Its terminals stop; archiving asks first only if that stops running programs or closes unsaved files. **Archived** under the list shows what is archived:
+  - **Restore** puts a project back about where it was, in its group, and its terminals start as after a restart (agents resume their conversations). A project whose folder no longer exists can't be restored, only deleted.
+  - A group's archived projects are listed under its name, to restore or delete together.
 
 ## Files
 
@@ -77,7 +81,7 @@ The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for 
 - Click **+** to add a note (or simply type/paste into the empty view to create the first one).
 - Double-click a tab to rename it, click **✕** to close it, or use **Close all** (asks first; closes only this project's notes).
 - Notes persist across restarts until closed, and support undo/redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`).
-- Deleting a project deletes its notes.
+- Deleting a project deletes its notes; archiving it keeps them.
 - `Ctrl+Shift+M` shows the same notes in a large popup over everything else; press it again, `Esc` or click outside to close it.
 
 ## Git
