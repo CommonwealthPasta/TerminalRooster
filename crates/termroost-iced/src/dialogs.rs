@@ -13,7 +13,7 @@ use crate::icons::{Icon, icon};
 use crate::keymap::Keymap;
 use crate::sidebar::muted_text;
 use crate::terminal_view::{KeyboardFocus, TerminalView};
-use crate::theme::{self, SEMIBOLD, TEXT, TEXT_TITLE, Tone};
+use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_TITLE, Tone};
 use crate::ui::{self, field};
 
 /// What a dialog shows.
@@ -448,6 +448,15 @@ impl App {
                 ]
                 .spacing(14);
                 DialogParts::new("Terminal settings", body).confirm("Save", false)
+            }
+            Dialog::InstallAgent { kind, command, .. } => {
+                let label = kind.label();
+                let body = column![
+                    para(format!("{label} isn't installed. Its installer runs in this terminal, then {label} starts.")),
+                    ui::note(Tone::Neutral, text(command).font(MONO).size(12)),
+                ]
+                .spacing(12);
+                DialogParts::new(format!("Install {label}?"), body).confirm("Install", false)
             }
         };
         // The worktree, remote and branch lists need room for a path, URL or
