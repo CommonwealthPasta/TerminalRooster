@@ -21,6 +21,8 @@ pub enum Runtime {
     /// The .NET SDK, which installs Roslyn and which Roslyn loads projects
     /// with.
     Dotnet,
+    /// The Dart SDK, whose analysis server is Dart's language server.
+    Dart,
 }
 
 /// Node.js: the newest long-term support release.
@@ -59,6 +61,21 @@ const DOTNET_ARM64: Asset = Asset {
     size: 293_827_291,
 };
 
+/// The Dart SDK: the newest stable release.
+const DART_VERSION: &str = "3.14.2";
+
+const DART_X64: Asset = Asset {
+    url: "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-windows-x64-release.zip",
+    hash: Hash::Sha256("8b30218b7fa0c138c86b10b2d235cf10d1cfddd78470bc28e27cea3b793c9ad5"),
+    size: 231_469_354,
+};
+
+const DART_ARM64: Asset = Asset {
+    url: "https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk/dartsdk-windows-arm64-release.zip",
+    hash: Hash::Sha256("20fb8fbfebb41936cf336a9faee97ef04084e2a748471807a7e9bf94e2f0f278"),
+    size: 167_031_518,
+};
+
 const ARM: bool = cfg!(target_arch = "aarch64");
 
 impl Runtime {
@@ -67,13 +84,16 @@ impl Runtime {
         match self {
             Runtime::Node => "Node.js",
             Runtime::Dotnet => "the .NET 10 SDK",
+            Runtime::Dart => "the Dart SDK",
         }
     }
 
-    fn version(self) -> &'static str {
+    /// The version Terminal Rooster installs.
+    pub(super) fn version(self) -> &'static str {
         match self {
             Runtime::Node => NODE_VERSION,
             Runtime::Dotnet => DOTNET_VERSION,
+            Runtime::Dart => DART_VERSION,
         }
     }
 
@@ -83,13 +103,15 @@ impl Runtime {
             Runtime::Node => &NODE_X64,
             Runtime::Dotnet if ARM => &DOTNET_ARM64,
             Runtime::Dotnet => &DOTNET_X64,
+            Runtime::Dart if ARM => &DART_ARM64,
+            Runtime::Dart => &DART_X64,
         }
     }
 
     /// How its archive holds its files.
     fn layout(self) -> Layout {
         match self {
-            Runtime::Node => Layout::SingleFolder,
+            Runtime::Node | Runtime::Dart => Layout::SingleFolder,
             Runtime::Dotnet => Layout::Flat,
         }
     }
@@ -104,6 +126,7 @@ impl Runtime {
         let folder = match self {
             Runtime::Node => "node",
             Runtime::Dotnet => "dotnet",
+            Runtime::Dart => "dart",
         };
         Some(super::dir()?.join(folder))
     }
@@ -113,25 +136,32 @@ impl Runtime {
         match self {
             Runtime::Node => dir.join("node.exe"),
             Runtime::Dotnet => dir.join("dotnet.exe"),
+            Runtime::Dart => dir.join("bin").join("dart.exe"),
         }
     }
 
     /// The program of the copy Terminal Rooster installed, if the install
     /// finished.
     pub fn installed(self) -> Option<PathBuf> {
-        let dir = self.dir()?;
-        let program = self.program(&dir);
-        (program.is_file() && dir.join(DONE_FILE).is_file()).then_some(program)
+        self.installed_version().map(|(program, _)| program)
     }
 
-    /// Downloads and unpacks it, unless it is installed already, reporting
-    /// each step to `progress`, and returns its program. Blocks for as long
-    /// as the download takes: run it on a thread. Languages wanting the same
-    /// runtime at once share one download.
+    /// The program of the copy Terminal Rooster installed, and its version.
+    pub(super) fn installed_version(self) -> Option<(PathBuf, String)> {
+        let dir = self.dir()?;
+        let program = self.program(&dir);
+        let version = std::fs::read_to_string(dir.join(DONE_FILE)).ok()?;
+        program.is_file().then(|| (program, version.trim().to_owned()))
+    }
+
+    /// Downloads and unpacks it, unless this version is installed already,
+    /// reporting each step to `progress`, and returns its program. Blocks
+    /// for as long as the download takes: run it on a thread. Languages
+    /// wanting the same runtime at once share one download.
     pub fn install(self, progress: &dyn Fn(Progress)) -> crate::Result<PathBuf> {
-        static INSTALLING: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+        static INSTALLING: [Mutex<()>; 3] = [Mutex::new(()), Mutex::new(()), Mutex::new(())];
         let _one = INSTALLING[self as usize].lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(program) = self.installed() {
+        if let Some((program, _)) = self.installed_version().filter(|(_, v)| v == self.version()) {
             return Ok(program);
         }
         let dir = self.dir().ok_or(Error::NoDataDir)?;
@@ -154,6 +184,8 @@ mod tests {
             (&NODE_ARM64, NODE_VERSION, "-win-arm64.zip"),
             (&DOTNET_X64, DOTNET_VERSION, "-win-x64.zip"),
             (&DOTNET_ARM64, DOTNET_VERSION, "-win-arm64.zip"),
+            (&DART_X64, DART_VERSION, "-windows-x64-release.zip"),
+            (&DART_ARM64, DART_VERSION, "-windows-arm64-release.zip"),
         ];
         for (asset, version, ending) in assets {
             assert!(asset.url.contains(&format!("/v{version}/")) || asset.url.contains(&format!("/{version}/")));

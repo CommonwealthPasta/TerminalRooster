@@ -5,9 +5,9 @@
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
 //! for Roslyn, rustup for rust-analyzer. Dart's server comes with the Dart
-//! SDK. On Windows, Node.js and the .NET SDK are downloaded too when the
-//! computer has none that will do (see [`runtime`]); otherwise a language
-//! says what it needs.
+//! SDK. On Windows, Node.js, the .NET SDK and the Dart SDK are downloaded
+//! too when the computer has none that will do (see [`runtime`]); otherwise
+//! a language says what it needs.
 
 mod install;
 pub mod nvim;
@@ -93,7 +93,8 @@ impl Package {
         }
     }
 
-    /// What is installed: an npm package spec, or Roslyn's version.
+    /// What is installed: an npm package spec, Roslyn's version, or the
+    /// Dart SDK's.
     fn pinned(self) -> &'static str {
         match self {
             Package::Rust => "rustup",
@@ -101,7 +102,7 @@ impl Package {
             Package::TypeScript => "typescript@7.0.2",
             Package::Web => "vscode-langservers-extracted@4.10.0",
             Package::Tailwind => "@tailwindcss/language-server@0.16.0",
-            Package::Dart => "dart",
+            Package::Dart => Runtime::Dart.version(),
         }
     }
 
@@ -111,6 +112,7 @@ impl Package {
         match self {
             Package::TypeScript | Package::Web | Package::Tailwind => Some(Runtime::Node),
             Package::CSharp => Some(Runtime::Dotnet),
+            Package::Dart => Some(Runtime::Dart),
             _ => None,
         }
     }
@@ -252,6 +254,8 @@ struct Runtimes {
     dotnet: Option<PathBuf>,
     dotnet_sdk_major: Option<u32>,
     rustup: Option<PathBuf>,
+    /// The computer's own Dart SDK (not Terminal Rooster's).
+    dart: Option<PathBuf>,
     /// Whether what the computer lacks can be downloaded
     /// ([`runtime::SUPPORTED`]).
     download: bool,
@@ -280,6 +284,7 @@ impl Runtimes {
             dotnet,
             dotnet_sdk_major,
             rustup: find_program("rustup", &path),
+            dart: dart_in(&path),
             download: runtime::SUPPORTED,
         }
     }
@@ -291,8 +296,8 @@ impl Runtimes {
             Package::CSharp => self.dotnet_sdk_major.is_some_and(|m| m >= DOTNET_MAJOR),
             Package::TypeScript => self.npm.is_some(),
             Package::Web | Package::Tailwind => self.npm.is_some() && self.node_ok(),
-            // Its server comes with the SDK.
-            Package::Dart => false,
+            // Its server comes with the SDK: nothing to install with one.
+            Package::Dart => self.dart.is_some(),
         }
     }
 
@@ -335,7 +340,9 @@ pub fn status() -> BTreeMap<Package, State> {
     let rt = Runtimes::detect();
     let installed = |p: Package| match p {
         Package::Rust => rust_analyzer().map(|_| p.pinned().to_owned()),
-        Package::Dart => dart().map(|_| p.pinned().to_owned()),
+        // The computer's own is as good as new.
+        Package::Dart if rt.dart.is_some() => Some(p.pinned().to_owned()),
+        Package::Dart => Runtime::Dart.installed_version().map(|(_, version)| version),
         _ => installed_spec(p),
     };
     Package::ALL.into_iter().map(|p| (p, rt.state(p, installed(p).as_deref()))).collect()
@@ -368,9 +375,10 @@ fn rust_analyzer() -> Option<PathBuf> {
     (!proxy || toolchain_has("rust-analyzer")).then_some(ra)
 }
 
-/// The Dart SDK's `dart` program on PATH.
+/// The Dart SDK's `dart` program: the computer's own on PATH (Flutter's,
+/// say, which matches its projects), else Terminal Rooster's.
 fn dart() -> Option<PathBuf> {
-    dart_in(&std::env::var_os("PATH").unwrap_or_default())
+    dart_in(&std::env::var_os("PATH").unwrap_or_default()).or_else(|| Runtime::Dart.installed())
 }
 
 /// The Dart SDK's `dart` program in the folders of `path`. Flutter's `dart`
@@ -578,6 +586,7 @@ mod tests {
         let none = Runtimes::default();
         assert_eq!(none.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));
+        assert_eq!(none.state(Package::Dart, None), State::Needs("the Dart or Flutter SDK"));
         let old = Runtimes { dotnet_sdk_major: Some(9), node_major: Some(16), ..Runtimes::default() };
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
@@ -600,6 +609,13 @@ mod tests {
         assert_eq!(none.state(Package::CSharp, None), dotnet);
         let sdk9 = Runtimes { dotnet: Some("dotnet".into()), dotnet_sdk_major: Some(9), ..none.clone() };
         assert_eq!(sdk9.state(Package::CSharp, None), dotnet, "too old");
+        assert_eq!(none.state(Package::Dart, None), State::Missing { download: Some(Runtime::Dart) });
+        let older = State::Installed { outdated: true };
+        assert_eq!(none.state(Package::Dart, Some("3.0.0")), older, "Terminal Rooster's, older");
+        let flutter = Runtimes { dart: Some("dart".into()), ..none.clone() };
+        let current = Package::Dart.pinned();
+        assert_eq!(flutter.state(Package::Dart, Some(current)), State::Installed { outdated: false });
+        assert_eq!(flutter.to_download(Package::Dart), None, "the computer's own will do");
         let old = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..none };
         assert_eq!(old.state(Package::Web, None), node, "too old");
         let web = Package::Web.pinned();
