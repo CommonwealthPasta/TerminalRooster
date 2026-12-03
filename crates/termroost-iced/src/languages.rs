@@ -2,12 +2,12 @@
 //! Neovim (`termroost_core::lsp`). Settings lists them; a file opened in
 //! Neovim offers its language's, unless the user chose to install them all.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced::widget::{Row, column, container, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 use serde::{Deserialize, Serialize};
-use termroost_core::lsp::{self, Package, State};
+use termroost_core::lsp::{self, Package, Runtime, State, Step};
 
 use crate::app::{App, Message};
 use crate::theme::{self, TEXT_SM, Tone};
@@ -26,7 +26,8 @@ pub enum InstallMode {
 /// An install that hasn't finished well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Install {
-    Running,
+    /// How far it got, once it says.
+    Running(Option<Step>),
     Failed(String),
 }
 
@@ -45,6 +46,7 @@ pub struct Languages {
 pub enum LangMsg {
     Detected(BTreeMap<Package, State>),
     Install(Vec<Package>),
+    Progress(Package, Step),
     Installed(Package, Result<(), String>),
     Decline(Vec<Package>),
     Mode(InstallMode),
@@ -55,11 +57,15 @@ impl Languages {
         self.status.as_ref()?.get(&p)
     }
 
+    fn running(&self, p: Package) -> bool {
+        matches!(self.installs.get(&p), Some(Install::Running(_)))
+    }
+
     /// The packages to install now that everything is to be: the missing
     /// and the outdated, unless being installed.
     fn to_install_all(&self) -> Vec<Package> {
         let Some(status) = &self.status else { return Vec::new() };
-        let wanted = |s: &State| matches!(s, State::Missing | State::Installed { outdated: true });
+        let wanted = |s: &State| matches!(s, State::Missing { .. } | State::Installed { outdated: true });
         status.iter().filter(|(p, s)| wanted(s) && !self.installs.contains_key(p)).map(|(p, _)| *p).collect()
     }
 }
@@ -75,6 +81,11 @@ impl App {
                 }
             }
             LangMsg::Install(packages) => return self.install_languages(packages),
+            LangMsg::Progress(p, step) => {
+                if let Some(Install::Running(at)) = self.languages.installs.get_mut(&p) {
+                    *at = Some(step);
+                }
+            }
             LangMsg::Installed(p, Ok(())) => {
                 self.languages.installs.remove(&p);
                 return self.detect_languages();
@@ -116,25 +127,26 @@ impl App {
         if packages.is_empty() {
             return Task::none();
         }
-        let missing = |p: &Package| matches!(self.languages.state(*p), None | Some(State::Missing));
+        let missing = |p: &Package| matches!(self.languages.state(*p), None | Some(State::Missing { .. }));
         if packages.iter().any(missing) { self.detect_languages() } else { Task::none() }
     }
 
     fn install_languages(&mut self, packages: Vec<Package>) -> Task<Message> {
         let mut tasks = Vec::new();
         for p in packages {
-            if self.languages.installs.get(&p) == Some(&Install::Running) {
+            if self.languages.running(p) {
                 continue;
             }
-            self.languages.installs.insert(p, Install::Running);
-            let (tx, rx) = async_channel::bounded(1);
+            self.languages.installs.insert(p, Install::Running(None));
+            let (tx, rx) = async_channel::unbounded();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(lsp::install(p).map_err(|e| e.to_string()));
+                let report = tx.clone();
+                let result = lsp::install(p, &move |step| {
+                    let _ = report.send_blocking(LangMsg::Progress(p, step));
+                });
+                let _ = tx.send_blocking(LangMsg::Installed(p, result.map_err(|e| e.to_string())));
             });
-            tasks.push(Task::perform(
-                async move { rx.recv().await.unwrap_or_else(|_| Err("the install stopped".into())) },
-                move |r| Message::Languages(LangMsg::Installed(p, r)),
-            ));
+            tasks.push(Task::run(rx, Message::Languages));
         }
         Task::batch(tasks)
     }
@@ -143,8 +155,7 @@ impl App {
     /// support, or what installing it needs, or how it goes.
     pub(crate) fn language_banner<'a>(&'a self, packages: &[Package]) -> Element<'a, Message> {
         let l = &self.languages;
-        let running: Vec<Package> =
-            packages.iter().copied().filter(|p| l.installs.get(p) == Some(&Install::Running)).collect();
+        let running: Vec<Package> = packages.iter().copied().filter(|p| l.running(*p)).collect();
         let failed = packages.iter().find_map(|p| match l.installs.get(p) {
             Some(Install::Failed(e)) => Some((*p, e)),
             _ => None,
@@ -153,11 +164,17 @@ impl App {
             .iter()
             .copied()
             .filter(|p| !l.declined.contains(p) && !l.installs.contains_key(p))
-            .filter(|p| matches!(l.state(*p), Some(State::Missing | State::Needs(_))))
+            .filter(|p| matches!(l.state(*p), Some(State::Missing { .. } | State::Needs(_))))
             .collect();
         let msg = |m: LangMsg| Message::Languages(m);
         if !running.is_empty() {
-            return banner(format!("Installing {} support…", names(&running)), row![], Tone::Neutral);
+            // A download says how far it got; installing servers is quick.
+            let download = running.iter().find_map(|p| match l.installs.get(p) {
+                Some(Install::Running(Some(step @ Step::Runtime(..)))) => Some(step.to_string()),
+                _ => None,
+            });
+            let message = download.unwrap_or_else(|| format!("Installing {} support…", names(&running)));
+            return banner(message, row![], Tone::Neutral);
         }
         if let Some((p, e)) = failed {
             let buttons = row![
@@ -167,13 +184,19 @@ impl App {
             return banner(format!("Could not install {} support: {e}", p.name()), buttons, Tone::Danger);
         }
         let installable: Vec<Package> =
-            open.iter().copied().filter(|p| matches!(l.state(*p), Some(State::Missing))).collect();
+            open.iter().copied().filter(|p| matches!(l.state(*p), Some(State::Missing { .. }))).collect();
         if !installable.is_empty() && self.prefs.install_languages == InstallMode::Ask {
             let buttons = row![
                 ui::small("Install", theme::button_primary).on_press(msg(LangMsg::Install(installable.clone()))),
                 ui::small("Not now", theme::button_ghost).on_press(msg(LangMsg::Decline(installable.clone()))),
             ];
-            return banner(format!("Install {} support?", names(&installable)), buttons, Tone::Accent);
+            let downloads: BTreeSet<Runtime> = installable.iter().filter_map(|p| l.download(*p)).collect();
+            let mut question = format!("Install {} support?", names(&installable));
+            if !downloads.is_empty() {
+                question.push(' ');
+                question.push_str(&downloads_sentence(&downloads));
+            }
+            return banner(question, buttons, Tone::Accent);
         }
         if let Some((p, needs)) = open.iter().find_map(|p| match l.state(*p) {
             Some(State::Needs(needs)) => Some((*p, *needs)),
@@ -207,7 +230,10 @@ impl App {
             ui::small(label, theme::button_secondary).on_press(Message::Languages(LangMsg::Install(vec![p]))).into()
         };
         let control: Element<'_, Message> = match (l.installs.get(&p), l.state(p)) {
-            (Some(Install::Running), _) => text("Installing…").size(TEXT_SM).style(ui::muted).into(),
+            (Some(Install::Running(step)), _) => {
+                let step = step.map_or_else(|| "Installing…".to_owned(), |s| s.to_string());
+                text(step).size(TEXT_SM).style(ui::muted).into()
+            }
             (Some(Install::Failed(e)), _) => {
                 let note = container(ui::note_text(Tone::Danger, e.clone())).max_width(360);
                 row![note, install("Try again")].spacing(12).align_y(Alignment::Center).into()
@@ -215,16 +241,34 @@ impl App {
             (None, None) => text("…").size(TEXT_SM).style(ui::muted).into(),
             (None, Some(State::Installed { outdated: false })) => ui::badge("Installed", Tone::Success),
             (None, Some(State::Installed { outdated: true })) => install("Update"),
-            (None, Some(State::Missing)) => install("Install"),
+            (None, Some(State::Missing { .. })) => install("Install"),
             (None, Some(State::Needs(needs))) => text(format!("Needs {needs}")).size(TEXT_SM).style(ui::muted).into(),
         };
-        language_row(p.name(), p.servers(), control)
+        let about = match l.download(p) {
+            Some(r) => format!("{}. {}", p.servers(), downloads_sentence(&BTreeSet::from([r]))),
+            None => p.servers().to_owned(),
+        };
+        language_row(p.name(), about, control)
+    }
+}
+
+impl Languages {
+    /// What installing `p` downloads first.
+    fn download(&self, p: Package) -> Option<Runtime> {
+        match self.state(p) {
+            Some(State::Missing { download }) => *download,
+            _ => None,
+        }
     }
 }
 
 /// A row of the Languages section: a name, a line under it, and `control`.
-fn language_row<'a>(name: &'a str, about: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    let label = column![text(name).size(14), text(about).size(TEXT_SM).style(ui::muted)].spacing(3);
+fn language_row<'a>(
+    name: &'a str,
+    about: impl Into<String>,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let label = column![text(name).size(14), text(about.into()).size(TEXT_SM).style(ui::muted)].spacing(3);
     row![container(label).width(Length::Fill), control.into()]
         .spacing(24)
         .align_y(Alignment::Center)
@@ -232,10 +276,19 @@ fn language_row<'a>(name: &'a str, about: &'a str, control: impl Into<Element<'a
         .into()
 }
 
+/// "Downloads Node.js (42 MB)."
+fn downloads_sentence(runtimes: &BTreeSet<Runtime>) -> String {
+    let mb: u64 = runtimes.iter().map(|r| r.download_size()).sum::<u64>().div_ceil(1_000_000);
+    format!("Downloads {} ({mb} MB).", list(runtimes.iter().map(|r| r.name()).collect()))
+}
+
 /// The packages' names, for a sentence.
 fn names(packages: &[Package]) -> String {
-    let names: Vec<&str> = packages.iter().map(|p| p.name()).collect();
-    match names.as_slice() {
+    list(packages.iter().map(|p| p.name()).collect())
+}
+
+fn list(items: Vec<&str>) -> String {
+    match items.as_slice() {
         [] => String::new(),
         [one] => (*one).to_owned(),
         [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
@@ -263,12 +316,19 @@ mod tests {
         assert!(l.to_install_all().is_empty(), "nothing known yet");
         l.status = Some(BTreeMap::from([
             (Package::Rust, State::Installed { outdated: false }),
-            (Package::CSharp, State::Missing),
+            (Package::CSharp, State::Missing { download: None }),
             (Package::TypeScript, State::Installed { outdated: true }),
             (Package::Web, State::Needs("Node.js 18 or newer")),
-            (Package::Tailwind, State::Missing),
+            (Package::Tailwind, State::Missing { download: None }),
+            (Package::Dart, State::Missing { download: Some(Runtime::Node) }),
         ]));
-        l.installs.insert(Package::Tailwind, Install::Running);
-        assert_eq!(l.to_install_all(), [Package::CSharp, Package::TypeScript]);
+        l.installs.insert(Package::Tailwind, Install::Running(None));
+        assert_eq!(l.to_install_all(), [Package::CSharp, Package::TypeScript, Package::Dart], "also what downloads");
+    }
+
+    #[test]
+    fn downloads_say_their_size() {
+        let mb = Runtime::Node.download_size().div_ceil(1_000_000);
+        assert_eq!(downloads_sentence(&BTreeSet::from([Runtime::Node])), format!("Downloads Node.js ({mb} MB)."));
     }
 }

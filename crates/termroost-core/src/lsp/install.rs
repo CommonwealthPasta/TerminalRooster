@@ -1,15 +1,22 @@
-//! Installing a [`Package`] with the computer's own npm, dotnet or rustup.
+//! Installing a [`Package`] with the computer's own npm, dotnet or rustup,
+//! or with a runtime Terminal Rooster downloads first.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::{DONE_FILE, Package, Runtimes, entry_points, package_dir, servers};
+use super::{DONE_FILE, Package, Runtimes, Step, entry_points, package_dir, servers};
 use crate::Error;
 
-/// Installs `p` (again, if it was), blocking until it is done: run it on a
-/// thread. Afterwards Neovim setups that are running start its servers.
-pub fn install(p: Package) -> crate::Result<()> {
-    let rt = Runtimes::detect();
+/// Installs `p` (again, if it was), reporting each step to `progress` and
+/// blocking until it is done: run it on a thread. Afterwards Neovim setups
+/// that are running start its servers.
+pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
+    let mut rt = Runtimes::detect();
+    if let Some(r) = rt.to_download(p) {
+        r.install(&|step| progress(Step::Runtime(r, step)))?;
+        rt = Runtimes::detect();
+    }
+    progress(Step::Servers);
     match p {
         Package::Rust => {
             let rustup = rt.rustup.as_deref().ok_or(Error::NotFound("rustup"))?;

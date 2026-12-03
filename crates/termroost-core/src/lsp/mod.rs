@@ -5,11 +5,12 @@
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
 //! for Roslyn, rustup for rust-analyzer. Dart's server comes with the Dart
-//! SDK. Node, .NET, Rust and Dart themselves are never installed; without
-//! them a language says what it needs.
+//! SDK. On Windows, Node.js is downloaded too when the computer has none
+//! that will do (see [`runtime`]); otherwise a language says what it needs.
 
 mod install;
 pub mod nvim;
+pub mod runtime;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -18,8 +19,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use install::install;
+pub use runtime::Runtime;
 
-use crate::session::bundle;
+use crate::session::bundle::{self, Progress};
 use crate::session::shell::find_program;
 
 /// What is installed together: one or more servers for some languages.
@@ -99,6 +101,38 @@ impl Package {
             Package::Web => "vscode-langservers-extracted@4.10.0",
             Package::Tailwind => "@tailwindcss/language-server@0.16.0",
             Package::Dart => "dart",
+        }
+    }
+
+    /// What its servers are installed or run with that Terminal Rooster
+    /// can download.
+    fn runtime(self) -> Option<Runtime> {
+        match self {
+            Package::TypeScript | Package::Web | Package::Tailwind => Some(Runtime::Node),
+            _ => None,
+        }
+    }
+}
+
+/// How an install goes, for showing while it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Downloading what the servers need first.
+    Runtime(Runtime, Progress),
+    /// Installing the servers.
+    Servers,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MB: u64 = 1_000_000;
+        match self {
+            Step::Runtime(r, Progress::Downloading { done, total }) => {
+                write!(f, "Downloading {}… {} of {} MB", r.name(), done / MB, total.div_ceil(MB))
+            }
+            Step::Runtime(_, Progress::Verifying) => f.write_str("Checking the download…"),
+            Step::Runtime(r, Progress::Unpacking) => write!(f, "Unpacking {}…", r.name()),
+            Step::Servers => f.write_str("Installing…"),
         }
     }
 }
@@ -200,8 +234,9 @@ pub enum State {
     /// Ready to use; `outdated` when Terminal Rooster now installs a newer
     /// version.
     Installed { outdated: bool },
-    /// Not installed, and installing it works.
-    Missing,
+    /// Not installed, and installing it works; it downloads `download`
+    /// first, which the computer lacks.
+    Missing { download: Option<Runtime> },
     /// It can't be installed or run: what the computer lacks.
     Needs(&'static str),
 }
@@ -215,48 +250,73 @@ struct Runtimes {
     dotnet: Option<PathBuf>,
     dotnet_sdk_major: Option<u32>,
     rustup: Option<PathBuf>,
+    /// Whether what the computer lacks can be downloaded
+    /// ([`runtime::SUPPORTED`]).
+    download: bool,
 }
 
 impl Runtimes {
     /// Finds them on PATH and asks Node and .NET for their versions, which
-    /// takes a moment: run it on a thread.
+    /// takes a moment: run it on a thread. Terminal Rooster's own Node,
+    /// installed for want of one that would do, comes first.
     fn detect() -> Runtimes {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let node = find_program("node", &path);
+        let (node, npm) = match Runtime::Node.installed() {
+            Some(node) => {
+                let npm = node.parent().and_then(|d| find_npm(d.as_os_str()));
+                (Some(node), npm)
+            }
+            None => (find_program("node", &path), find_npm(&path)),
+        };
         let node_major = node.as_deref().and_then(|n| output(n, &["--version"])).and_then(|v| node_major(&v));
         let dotnet = find_program("dotnet", &path);
         let dotnet_sdk_major = dotnet.as_deref().and_then(|d| output(d, &["--list-sdks"])).and_then(|s| sdk_major(&s));
         Runtimes {
             node,
             node_major,
-            npm: find_npm(&path),
+            npm,
             dotnet,
             dotnet_sdk_major,
             rustup: find_program("rustup", &path),
+            download: runtime::SUPPORTED,
         }
+    }
+
+    /// Whether `p` installs with what the computer has.
+    fn can_install(&self, p: Package) -> bool {
+        match p {
+            Package::Rust => self.rustup.is_some(),
+            Package::CSharp => self.dotnet_sdk_major.is_some_and(|m| m >= DOTNET_MAJOR),
+            Package::TypeScript => self.npm.is_some(),
+            Package::Web | Package::Tailwind => self.npm.is_some() && self.node_ok(),
+            // Its server comes with the SDK.
+            Package::Dart => false,
+        }
+    }
+
+    fn node_ok(&self) -> bool {
+        self.node.is_some() && self.node_major.is_some_and(|m| m >= NODE_MAJOR)
+    }
+
+    /// What to download before installing `p`, when the computer lacks it.
+    fn to_download(&self, p: Package) -> Option<Runtime> {
+        p.runtime().filter(|_| self.download && !self.can_install(p))
     }
 
     /// Where `p` stands, `installed` being what is installed of it
     /// ([`Package::pinned`]'s value when it was installed).
     fn state(&self, p: Package, installed: Option<&str>) -> State {
-        let node_ok = self.node.is_some() && self.node_major.is_some_and(|m| m >= NODE_MAJOR);
-        let can_install = match p {
-            Package::Rust => self.rustup.is_some(),
-            Package::CSharp => self.dotnet_sdk_major.is_some_and(|m| m >= DOTNET_MAJOR),
-            Package::TypeScript => self.npm.is_some(),
-            Package::Web | Package::Tailwind => self.npm.is_some() && node_ok,
-            // Its server comes with the SDK.
-            Package::Dart => false,
-        };
+        let can_install = self.can_install(p);
+        let download = self.to_download(p);
         let runs = match p {
-            Package::Web | Package::Tailwind => node_ok,
+            Package::Web | Package::Tailwind => self.node_ok(),
             _ => true,
         };
         if let Some(installed) = installed.filter(|_| runs) {
-            return State::Installed { outdated: installed != p.pinned() && can_install };
+            return State::Installed { outdated: installed != p.pinned() && (can_install || download.is_some()) };
         }
-        if can_install {
-            return State::Missing;
+        if can_install || download.is_some() {
+            return State::Missing { download };
         }
         State::Needs(match p {
             Package::Rust => "Rust, installed with rustup",
@@ -346,7 +406,7 @@ pub struct Server {
 /// `servers.lua` gives them. Only looks at files: fine on the UI thread.
 pub fn servers() -> BTreeMap<&'static str, Server> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let node = find_program("node", &path);
+    let node = Runtime::Node.installed().or_else(|| find_program("node", &path));
     let mut found = BTreeMap::new();
     let cmd = |program: &Path, args: &[&str]| -> Server {
         let cmd = std::iter::once(program.display().to_string()).chain(args.iter().map(|a| (*a).to_owned())).collect();
@@ -499,9 +559,28 @@ mod tests {
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
         assert_eq!(npm.state(Package::Web, None), State::Needs("Node.js 18 or newer"));
-        assert_eq!(npm.state(Package::TypeScript, None), State::Missing, "TypeScript 7 doesn't run on Node");
+        let installs = State::Missing { download: None };
+        assert_eq!(npm.state(Package::TypeScript, None), installs, "TypeScript 7 doesn't run on Node");
         let web = Package::Web.pinned();
         assert_eq!(npm.state(Package::Web, Some(web)), State::Needs("Node.js 18 or newer"), "installed, can't run");
+    }
+
+    #[test]
+    fn what_a_computer_lacks_can_be_downloaded() {
+        let none = Runtimes { download: true, ..Runtimes::default() };
+        let node = State::Missing { download: Some(Runtime::Node) };
+        for p in [Package::TypeScript, Package::Web, Package::Tailwind] {
+            assert_eq!(none.state(p, None), node, "{p:?}");
+        }
+        assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));
+        let old = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..none };
+        assert_eq!(old.state(Package::Web, None), node, "too old");
+        let web = Package::Web.pinned();
+        assert_eq!(old.state(Package::Web, Some(web)), node, "installed, can't run");
+        assert_eq!(old.state(Package::TypeScript, None), State::Missing { download: None }, "npm will do");
+        let gone = Runtimes { download: true, ..Runtimes::default() };
+        let ts = State::Installed { outdated: true };
+        assert_eq!(gone.state(Package::TypeScript, Some("typescript@7.0.0")), ts, "runs without Node, updates with it");
     }
 
     #[test]
@@ -512,7 +591,7 @@ mod tests {
         assert_eq!(rt.state(Package::CSharp, Some("5.0.0")), State::Installed { outdated: true });
         let no_sdk = Runtimes::default();
         assert_eq!(no_sdk.state(Package::CSharp, Some("5.0.0")), State::Installed { outdated: false }, "can't update");
-        assert_eq!(rt.state(Package::CSharp, None), State::Missing);
+        assert_eq!(rt.state(Package::CSharp, None), State::Missing { download: None });
     }
 
     #[test]
