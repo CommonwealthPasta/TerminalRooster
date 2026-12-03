@@ -456,6 +456,161 @@ fn groups_keep_their_projects_together() {
     assert_eq!(list(&core), [(d, None), (c, None)]);
 }
 
+fn create_project(core: &mut Core, name: &str, dir: &Path) -> ProjectId {
+    match core.dispatch(Command::CreateProject { name: name.into(), working_dir: dir.into(), shell: None }).unwrap() {
+        Outcome::Project(p) => p,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn listed(core: &Core) -> Vec<ProjectId> {
+    core.state().projects.iter().map(|p| p.id).collect()
+}
+
+fn archived(core: &Core) -> Vec<ProjectId> {
+    core.state().archived.iter().map(|a| a.project.id).collect()
+}
+
+#[test]
+fn archived_projects_come_back_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, p, b, tab, pane) = {
+        let mut core = open(dir.path());
+        core.dispatch(Command::SetDefaultShell(Some(printer("marker-arch", None)))).unwrap();
+        let a = create_project(&mut core, "a", dir.path());
+        let p = create_project(&mut core, "p", dir.path());
+        let b = create_project(&mut core, "b", dir.path());
+        core.dispatch(Command::SelectProject(p)).unwrap();
+        let tab = core.state().active_tab().unwrap().id;
+        let pane = only_pane(&core);
+        core.dispatch(Command::CreateTab { project: p, title: Some("second".into()), working_dir: None }).unwrap();
+        core.dispatch(Command::SelectTab(tab)).unwrap();
+        core.dispatch(Command::SetResumeCommand { pane, command: Some("echo resumed-ok".into()) }).unwrap();
+        core.dispatch(Command::CreateTask { project: p, title: "t".into(), tab: Some(tab) }).unwrap();
+        core.dispatch(Command::CreateNote { project: p, title: None }).unwrap();
+        wait_for_text(&mut core, pane, "marker-arch");
+        core.terminal(pane).unwrap().text("typed-ok\r");
+        wait_for_text(&mut core, pane, "typed-ok");
+
+        core.dispatch(Command::ArchiveProject(p)).unwrap();
+        assert_eq!(listed(&core), [a, b]);
+        assert_eq!(archived(&core), [p]);
+        assert!(core.terminal(pane).is_none(), "its terminals stop");
+        assert_eq!(core.state().selected_project, Some(b), "the next one is selected");
+        let s = core.state();
+        assert!(s.tab(tab).is_none() && s.pane(pane).is_none() && s.tasks.is_empty() && s.notes.is_empty());
+        let kept = s.archived(p).unwrap();
+        assert_eq!((kept.tabs.len(), kept.tasks.len(), kept.notes.len()), (2, 1, 1));
+        assert!(core.dispatch(Command::SelectProject(p)).is_err(), "not in the list");
+        assert!(core.dispatch(Command::CreateTab { project: p, title: None, working_dir: None }).is_err());
+        assert!(core.dispatch(Command::ArchiveProject(p)).is_err(), "archived already");
+        (a, p, b, tab, pane)
+    };
+
+    let mut core = open(dir.path());
+    assert_eq!(listed(&core), [a, b]);
+    assert_eq!(archived(&core), [p]);
+    assert_eq!(core.state().selected_project, Some(b));
+
+    core.dispatch(Command::RestoreProject(p)).unwrap();
+    assert_eq!(listed(&core), [a, p, b], "where it was");
+    assert!(core.state().archived.is_empty());
+    assert_eq!(core.state().selected_project, Some(p), "and selected");
+    assert_eq!(core.state().active_tab().unwrap().id, tab);
+    assert_eq!(core.state().tasks_of(p).count(), 1);
+    assert_eq!(core.state().notes_of(p).count(), 1);
+    // Its terminal starts as after a restart: its old screen, then its resume command.
+    wait_for_text(&mut core, pane, "typed-ok");
+    wait_for_text(&mut core, pane, "resumed-ok");
+    assert!(core.dispatch(Command::RestoreProject(p)).is_err(), "restored already");
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(listed(&core), [a, p, b]);
+    assert!(core.state().archived.is_empty());
+}
+
+#[test]
+fn archived_projects_whose_folder_is_gone_stay_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("gone");
+    std::fs::create_dir(&folder).unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let a = create_project(&mut core, "a", dir.path());
+    let gone = create_project(&mut core, "gone", &folder);
+    core.dispatch(Command::ArchiveProject(gone)).unwrap();
+    assert_eq!(core.state().selected_project, Some(a), "the one before, when it was last");
+    // Windows keeps the folder while the stopped shell is still on its way out.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(e) = std::fs::remove_dir(&folder) {
+        assert!(Instant::now() < deadline, "{e}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(core.dispatch(Command::RestoreProject(gone)).is_err());
+    assert_eq!(archived(&core), [gone]);
+
+    // It can still be deleted.
+    core.dispatch(Command::DeleteProject(gone)).unwrap();
+    assert!(core.state().archived.is_empty());
+    assert_eq!(listed(&core), [a]);
+    drop(core);
+    let core = open(dir.path());
+    assert!(core.state().archived.is_empty());
+    assert_eq!(listed(&core), [a]);
+}
+
+#[test]
+fn groups_are_archived_restored_and_deleted_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let [a, b, c, d, e, f] = ["a", "b", "c", "d", "e", "f"].map(|n| create_project(&mut core, n, dir.path()));
+    let Outcome::Group(g) = core.dispatch(Command::GroupProjects { project: c, with: b }).unwrap() else { panic!() };
+    let Outcome::Group(h) = core.dispatch(Command::GroupProjects { project: f, with: e }).unwrap() else { panic!() };
+    core.dispatch(Command::SelectProject(c)).unwrap();
+
+    core.dispatch(Command::ArchiveGroup(g)).unwrap();
+    assert_eq!(listed(&core), [a, d, e, f]);
+    assert_eq!(core.state().selected_project, Some(d), "the project after the group");
+    assert!(core.state().group(g).is_some(), "the group stays, for its archived projects");
+    assert!(core.dispatch(Command::ArchiveGroup(g)).is_err(), "nothing of it is listed");
+    drop(core);
+
+    let mut core = open(dir.path());
+    assert_eq!(listed(&core), [a, d, e, f]);
+    let mut kept = archived(&core);
+    kept.sort();
+    assert_eq!(kept, [b, c]);
+    assert!(core.state().archived.iter().all(|x| x.project.group == Some(g)));
+    core.dispatch(Command::RestoreGroup(g)).unwrap();
+    assert_eq!(listed(&core), [a, b, c, d, e, f], "back where they were, together");
+    assert!(core.state().projects_in(g).count() == 2);
+    assert_eq!(core.state().selected_project, Some(b));
+
+    // A group's archived projects stay when its listed ones are deleted.
+    core.dispatch(Command::ArchiveProject(e)).unwrap();
+    core.dispatch(Command::DeleteGroup { group: h, archived: false }).unwrap();
+    assert_eq!(listed(&core), [a, b, c, d]);
+    assert_eq!(archived(&core), [e]);
+    assert!(core.state().group(h).is_some());
+    // Restored, one comes back into its group.
+    core.dispatch(Command::RestoreProject(e)).unwrap();
+    assert_eq!(core.state().project(e).unwrap().group, Some(h));
+    assert_eq!(listed(&core), [a, b, c, d, e]);
+
+    core.dispatch(Command::ArchiveProject(e)).unwrap();
+    core.dispatch(Command::DeleteGroup { group: h, archived: true }).unwrap();
+    assert!(core.state().archived.is_empty());
+    assert!(core.state().group(h).is_none(), "gone with its last project");
+    core.dispatch(Command::DeleteGroup { group: g, archived: false }).unwrap();
+    assert_eq!(listed(&core), [a, d]);
+    assert!(core.state().groups.is_empty());
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(listed(&core), [a, d]);
+    assert!(core.state().groups.is_empty() && core.state().archived.is_empty());
+}
+
 const CRASH_CHILD_ENV: &str = "TERMINALROOSTER_TEST_CRASH_CHILD";
 
 /// Runs in a child process: builds some state, then aborts without cleanup.

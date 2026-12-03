@@ -175,7 +175,11 @@ impl Core {
             store.write(repairs);
         }
         if let Some(dir) = &integration {
-            session::integration::forget_history(dir, |pane| state.panes.contains_key(&pane));
+            // Archived terminals keep their history for when they are back.
+            let archived: HashSet<PaneId> = state.archived.iter().flat_map(|a| a.panes.iter().map(|p| p.id)).collect();
+            session::integration::forget_history(dir, |pane| {
+                state.panes.contains_key(&pane) || archived.contains(&pane)
+            });
         }
 
         let (events_tx, events_rx) = async_channel::unbounded();
@@ -216,6 +220,7 @@ impl Core {
         tracing::info!(
             data_dir = %core.data_dir.display(),
             projects = core.state.projects.len(),
+            archived = core.state.archived.len(),
             tabs = core.state.tabs.len(),
             terminals = core.state.panes.len(),
             tasks = core.state.tasks.len(),
@@ -488,28 +493,25 @@ impl Core {
                 Ok(Outcome::None)
             }
             C::DeleteProject(project) => {
-                let index =
-                    self.state.projects.iter().position(|p| p.id == project).ok_or(Error::NotFound("project"))?;
-                let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
-                for tab in &tabs {
-                    self.stop_tab_sessions(*tab);
+                if self.state.archived(project).is_some() {
+                    self.delete_archived(&[project], ops);
+                } else {
+                    self.state.project(project).ok_or(Error::NotFound("project"))?;
+                    self.take_out(&[project], ops, |core, project, ops| core.delete_listed(project, ops));
                 }
-                self.state.panes.retain(|_, p| !tabs.contains(&p.tab));
-                self.state.tabs.retain(|t| t.project != project);
-                self.state.tasks.retain(|t| t.project != project);
-                self.state.notes.retain(|n| n.project != project);
-                self.state.projects.remove(index);
-                ops.push(StoreOp::DeleteProject(project));
-                self.drop_empty_groups(ops);
-                if self.state.selected_project == Some(project) {
-                    let next = self
-                        .state
-                        .projects
-                        .get(index)
-                        .or_else(|| index.checked_sub(1).and_then(|i| self.state.projects.get(i)))
-                        .map(|p| p.id);
-                    self.select_project(next, ops);
+                Ok(Outcome::None)
+            }
+            C::ArchiveProject(project) => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                self.archive(&[project], ops);
+                Ok(Outcome::None)
+            }
+            C::RestoreProject(project) => {
+                let dir = &self.state.archived(project).ok_or(Error::NotFound("archived project"))?.project.working_dir;
+                if !dir.is_dir() {
+                    return Err(Error::Invalid(format!("{} no longer exists", dir.display())));
                 }
+                self.restore(&[project], ops)?;
                 Ok(Outcome::None)
             }
             C::MoveProject { project, to_index, group } => {
@@ -571,6 +573,46 @@ impl Core {
                 if g.collapsed != collapsed {
                     g.collapsed = collapsed;
                     ops.push(StoreOp::UpsertGroup(g.clone()));
+                }
+                Ok(Outcome::None)
+            }
+            C::ArchiveGroup(group) => {
+                self.state.group(group).ok_or(Error::NotFound("group"))?;
+                let listed: Vec<ProjectId> = self.state.projects_in(group).map(|p| p.id).collect();
+                if listed.is_empty() {
+                    return Err(Error::Invalid("the group has no projects in the list".into()));
+                }
+                self.archive(&listed, ops);
+                Ok(Outcome::None)
+            }
+            C::RestoreGroup(group) => {
+                self.state.group(group).ok_or(Error::NotFound("group"))?;
+                let found: Vec<ProjectId> = self
+                    .state
+                    .archived_in(group)
+                    .filter(|a| a.project.working_dir.is_dir())
+                    .map(|a| a.project.id)
+                    .collect();
+                if found.is_empty() {
+                    return Err(Error::Invalid("the group has no archived project whose directory exists".into()));
+                }
+                self.restore(&found, ops)?;
+                Ok(Outcome::None)
+            }
+            C::DeleteGroup { group, archived } => {
+                self.state.group(group).ok_or(Error::NotFound("group"))?;
+                if archived {
+                    let projects: Vec<ProjectId> = self.state.archived_in(group).map(|a| a.project.id).collect();
+                    if projects.is_empty() {
+                        return Err(Error::Invalid("the group has no archived projects".into()));
+                    }
+                    self.delete_archived(&projects, ops);
+                } else {
+                    let listed: Vec<ProjectId> = self.state.projects_in(group).map(|p| p.id).collect();
+                    if listed.is_empty() {
+                        return Err(Error::Invalid("the group has no projects in the list".into()));
+                    }
+                    self.take_out(&listed, ops, |core, project, ops| core.delete_listed(project, ops));
                 }
                 Ok(Outcome::None)
             }
@@ -1063,15 +1105,117 @@ impl Core {
         Ok(())
     }
 
+    /// Deletes the groups no project is in, listed or archived.
     fn drop_empty_groups(&mut self, ops: &mut Vec<StoreOp>) {
-        let projects = &self.state.projects;
+        let s = &self.state;
+        let used: HashSet<GroupId> =
+            s.projects.iter().map(|p| p.group).chain(s.archived.iter().map(|a| a.project.group)).flatten().collect();
         self.state.groups.retain(|g| {
-            let used = projects.iter().any(|p| p.group == Some(g.id));
-            if !used {
+            if !used.contains(&g.id) {
                 ops.push(StoreOp::DeleteGroup(g.id));
             }
-            used
+            used.contains(&g.id)
         });
+    }
+
+    /// Takes listed `projects` out of the list with `take`, which deletes or
+    /// archives each. Groups left without projects are deleted. If the
+    /// selected project goes, the first after it that stays is selected,
+    /// else the last before it.
+    fn take_out(
+        &mut self,
+        projects: &[ProjectId],
+        ops: &mut Vec<StoreOp>,
+        mut take: impl FnMut(&mut Self, ProjectId, &mut Vec<StoreOp>),
+    ) {
+        let order: Vec<ProjectId> = self.state.projects.iter().map(|p| p.id).collect();
+        for &project in projects {
+            take(self, project, ops);
+        }
+        self.drop_empty_groups(ops);
+        if let Some(selected) = self.state.selected_project.filter(|p| projects.contains(p)) {
+            let at = order.iter().position(|p| *p == selected).unwrap_or(0);
+            let stays = |p: &&ProjectId| !projects.contains(p);
+            let next = order[at..].iter().find(stays).or_else(|| order[..at].iter().rev().find(stays)).copied();
+            self.select_project(next, ops);
+        }
+    }
+
+    /// Deletes a listed project; see [`Core::take_out`].
+    fn delete_listed(&mut self, project: ProjectId, ops: &mut Vec<StoreOp>) {
+        let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+        for tab in &tabs {
+            self.stop_tab_sessions(*tab);
+        }
+        self.state.panes.retain(|_, p| !tabs.contains(&p.tab));
+        self.state.tabs.retain(|t| t.project != project);
+        self.state.tasks.retain(|t| t.project != project);
+        self.state.notes.retain(|n| n.project != project);
+        self.state.projects.retain(|p| p.id != project);
+        ops.push(StoreOp::DeleteProject(project));
+    }
+
+    /// Deletes archived projects, and groups left without projects.
+    fn delete_archived(&mut self, projects: &[ProjectId], ops: &mut Vec<StoreOp>) {
+        self.state.archived.retain(|a| !projects.contains(&a.project.id));
+        ops.extend(projects.iter().map(|p| StoreOp::DeleteProject(*p)));
+        self.drop_empty_groups(ops);
+    }
+
+    /// Moves listed `projects` into the archive, each with its place in the
+    /// list as its `sort_order`, for restoring it there. Their terminals
+    /// stop, their scrollback saved first.
+    fn archive(&mut self, projects: &[ProjectId], ops: &mut Vec<StoreOp>) {
+        // A last look at which conversation each agent is in, as on quitting.
+        for (pane, agent) in self.bg.scan_terminals() {
+            self.record_agent(pane, agent.as_ref());
+        }
+        let places: HashMap<ProjectId, usize> =
+            self.state.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let at = model::now();
+        self.take_out(projects, ops, |core, project, ops| {
+            let tabs: Vec<TabId> = core.state.tabs_of(project).map(|t| t.id).collect();
+            let panes: Vec<PaneId> =
+                core.state.panes.values().filter(|p| tabs.contains(&p.tab)).map(|p| p.id).collect();
+            core.bg.save_now(&panes);
+            for tab in &tabs {
+                core.stop_tab_sessions(*tab);
+            }
+            let p = core.state.project_mut(project).expect("listed");
+            p.sort_order = places[&project] as i64;
+            ops.push(StoreOp::UpsertProject(p.clone()));
+            ops.push(StoreOp::ArchiveProject(project, Some(at)));
+            core.state.take_into_archive(project, at);
+        });
+        tracing::info!(projects = ?projects, "archived");
+    }
+
+    /// Puts archived `projects` back in the list, each about where it was
+    /// and in its group, and selects the first. Their terminals start as
+    /// after a restart: with their saved scrollback and resume commands.
+    fn restore(&mut self, projects: &[ProjectId], ops: &mut Vec<StoreOp>) -> Result<()> {
+        // In the order they were listed in.
+        let mut restoring: Vec<(i64, ProjectId)> =
+            projects.iter().filter_map(|p| Some((self.state.archived(*p)?.project.sort_order, *p))).collect();
+        restoring.sort();
+        for &(was, project) in &restoring {
+            let mut ids: Vec<ProjectId> = self.state.projects.iter().map(|p| p.id).collect();
+            let groups: Vec<Option<GroupId>> = self.state.projects.iter().map(|p| p.group).collect();
+            let archived_at = self.state.take_from_archive(project).expect("archived");
+            // An older version may have deleted its group.
+            let group = self.state.project(project).and_then(|p| p.group).filter(|g| self.state.group(*g).is_some());
+            ids.insert(restore_place(&groups, group, was.max(0) as usize), project);
+            if let Err(e) = self.arrange(ids, &[(project, group)], None, ops) {
+                self.state.take_into_archive(project, archived_at);
+                return Err(e);
+            }
+            ops.push(StoreOp::ArchiveProject(project, None));
+            let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+            self.restored.extend(self.state.panes.values().filter(|p| tabs.contains(&p.tab)).map(|p| p.id));
+        }
+        tracing::info!(projects = ?projects, "restored from the archive");
+        self.select_project(restoring.first().map(|r| r.1), ops);
+        Ok(())
     }
 
     /// Starts the terminals of a tab that are not running yet.
@@ -1548,6 +1692,26 @@ fn together(groups: &[Option<GroupId>]) -> bool {
     true
 }
 
+/// Where a project restored from the archive goes in a list whose projects
+/// are in `groups`: at `was`, its place when it was archived, if that is
+/// among its group's projects (when the list has some) or between groups;
+/// else as near as that allows.
+fn restore_place(groups: &[Option<GroupId>], group: Option<GroupId>, was: usize) -> usize {
+    let was = was.min(groups.len());
+    if let Some(g) = group
+        && let Some(first) = groups.iter().position(|x| *x == Some(g))
+    {
+        let last = groups.iter().rposition(|x| *x == Some(g)).expect("found");
+        return was.clamp(first, last + 1);
+    }
+    // Not between two projects of a group, but past them.
+    let mut at = was;
+    while at > 0 && at < groups.len() && groups[at].is_some() && groups[at - 1] == groups[at] {
+        at += 1;
+    }
+    at
+}
+
 fn max_id(s: &AppState) -> i64 {
     let p = s.projects.iter().map(|x| x.id.0);
     let g = s.groups.iter().map(|x| x.id.0);
@@ -1555,7 +1719,12 @@ fn max_id(s: &AppState) -> i64 {
     let pa = s.panes.keys().map(|x| x.0);
     let ta = s.tasks.iter().map(|x| x.id.0);
     let n = s.notes.iter().map(|x| x.id.0);
-    p.chain(g).chain(t).chain(pa).chain(ta).chain(n).max().unwrap_or(0)
+    let a = s.archived.iter().flat_map(|a| {
+        let ids = a.tabs.iter().map(|x| x.id.0).chain(a.panes.iter().map(|x| x.id.0));
+        let ids = ids.chain(a.tasks.iter().map(|x| x.id.0)).chain(a.notes.iter().map(|x| x.id.0));
+        std::iter::once(a.project.id.0).chain(ids)
+    });
+    p.chain(g).chain(t).chain(pa).chain(ta).chain(n).chain(a).max().unwrap_or(0)
 }
 
 /// "Note N", with the lowest N none of `notes` is named.
@@ -1567,6 +1736,12 @@ fn new_note_title<'a>(notes: impl Iterator<Item = &'a Note>) -> String {
 /// Fixes saved state that does not hang together (e.g. after a crash between
 /// writes or a manual database edit). Returns the writes that persist the fixes.
 fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
+    // Archived projects are repaired with the others, so that they are whole
+    // when they come back.
+    let archived: Vec<(ProjectId, i64)> = state.archived.iter().map(|a| (a.project.id, a.archived_at)).collect();
+    for (project, _) in &archived {
+        state.take_from_archive(*project);
+    }
     let mut ops = Vec::new();
     let project_ids: HashSet<ProjectId> = state.projects.iter().map(|p| p.id).collect();
     state.tabs.retain(|t| project_ids.contains(&t.project));
@@ -1652,8 +1827,13 @@ fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
         used
     });
     state.sort();
+    // Each goes in first: the last one first keeps them in their order.
+    for (project, at) in archived.into_iter().rev() {
+        state.take_into_archive(project, at);
+    }
 
-    let selected_ok = state.selected_project.is_some_and(|p| project_ids.contains(&p));
+    // Not an archived one, which an older version may have selected.
+    let selected_ok = state.selected_project.is_some_and(|p| state.project(p).is_some());
     if !selected_ok {
         let first = state.projects.first().map(|p| p.id);
         if first != state.selected_project {
@@ -1675,5 +1855,22 @@ mod tests {
 
         let env = base_env_with(|k| k == "AGY_CLI_OSC7501");
         assert!(!env.contains_key("AGY_CLI_OSC7501"));
+    }
+
+    #[test]
+    fn restored_projects_go_back_where_they_were_unless_that_splits_a_group() {
+        const G: Option<GroupId> = Some(GroupId(1));
+        const H: Option<GroupId> = Some(GroupId(2));
+        // a, then G's b and c, then d.
+        let list = [None, G, G, None];
+        assert_eq!(restore_place(&list, None, 0), 0);
+        assert_eq!(restore_place(&list, None, 1), 1, "just before a group");
+        assert_eq!(restore_place(&list, None, 2), 3, "not inside a group: past it");
+        assert_eq!(restore_place(&list, None, 9), 4, "past the end: last");
+        assert_eq!(restore_place(&list, G, 2), 2, "in its group, where it was");
+        assert_eq!(restore_place(&list, G, 0), 1, "in its group: its first");
+        assert_eq!(restore_place(&list, G, 4), 3, "in its group: its last");
+        assert_eq!(restore_place(&list, H, 2), 3, "its group isn't listed: as if it had none");
+        assert_eq!(restore_place(&[], G, 5), 0);
     }
 }
