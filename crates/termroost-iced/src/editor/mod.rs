@@ -335,6 +335,21 @@ impl App {
         self.file_label(self.active_tab_id(), path)
     }
 
+    /// A file or folder moved from `from` to `to` in the Files tab: the files
+    /// open from it go with it. Not those in a terminal editor, which keeps
+    /// the file it opened.
+    pub(crate) fn follow_moved_docs(&mut self, from: &Path, to: &Path) {
+        for doc in self.editors.values_mut().flat_map(|f| &mut f.open) {
+            if !doc.is_file() || matches!(doc.kind, DocKind::Terminal { .. }) {
+                continue;
+            }
+            if let Some(path) = crate::file_moves::moved_path(&doc.path, from, to) {
+                doc.path = path;
+                self.open_files_dirty = true;
+            }
+        }
+    }
+
     /// Shows the visible session's terminals instead of a file.
     pub(crate) fn show_terminals(&mut self) {
         if let Some(files) = self.session_files_mut() {

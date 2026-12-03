@@ -14,6 +14,10 @@
 //! file manager. Right-clicking empty space opens the menu of the folder it
 //! is in, at the pointer.
 //!
+//! Entries are moved by dragging them into another folder (see
+//! [`crate::file_drag`]). Folders open inside a moved folder stay open, and
+//! files open from it stay open.
+//!
 //! What git leaves out (`.gitignore`, `.git/info/exclude`, the global
 //! excludes file) is dimmed, along with everything inside it.
 //!
@@ -28,7 +32,9 @@ use iced::{Alignment, Element, Length, Task};
 
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
+use crate::file_drag::{Slot, file_tree};
 use crate::file_icons::{self, Hues};
+use crate::file_moves;
 use crate::folder_watch::{self, Changes, FolderWatch};
 use crate::icons::{Icon, icon};
 use crate::reveal;
@@ -141,6 +147,17 @@ pub enum FilesMsg {
         path: PathBuf,
         result: Result<(), String>,
     },
+    /// An entry was dragged into a folder.
+    Move {
+        from: PathBuf,
+        into: PathBuf,
+    },
+    /// Entries were moved into `into` (`(from, to)`), and why others weren't.
+    Moved {
+        into: PathBuf,
+        moved: Vec<(PathBuf, PathBuf)>,
+        errors: Vec<String>,
+    },
 }
 
 /// The name field of a new file.
@@ -233,6 +250,19 @@ pub fn rows<'a>(root: &Path, state: &'a FilesState) -> Vec<Row<'a>> {
     let mut out = Vec::new();
     push_rows(root, 0, false, state, &mut out);
     out
+}
+
+/// What a line is for dragging: the entry it shows, and the folder an entry
+/// let go over it goes into.
+fn slot(row: &Row<'_>) -> Slot {
+    match row {
+        Row::Entry { entry, .. } => {
+            let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
+            Slot { entry: Some(entry.path.clone()), folder: folder.unwrap_or(&entry.path).to_path_buf() }
+        }
+        Row::Note { dir, .. } => Slot { entry: None, folder: dir.clone() },
+        Row::NewFile { new, .. } => Slot { entry: None, folder: new.dir.clone() },
+    }
 }
 
 /// `dir` and the open folders shown below it, which are what a refresh reads.
@@ -502,7 +532,62 @@ impl App {
                 }
                 Task::none()
             }
+            FilesMsg::Move { from, into } => {
+                self.files.menu = None;
+                // On a thread: the folder may be on a slow network drive, and
+                // a move to another drive copies.
+                let (tx, rx) = async_channel::bounded(1);
+                let paths = vec![from];
+                let dir = into.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(file_moves::move_all(&paths, &dir));
+                });
+                let moved = Task::perform(
+                    async move {
+                        let (moved, errors) = rx.recv().await.unwrap_or_default();
+                        (into, moved, errors)
+                    },
+                    |(into, moved, errors)| Message::Files(FilesMsg::Moved { into, moved, errors }),
+                );
+                // The press took the keyboard from the terminal.
+                Task::batch([moved, self.focus_active()])
+            }
+            FilesMsg::Moved { into, moved, errors } => {
+                if !errors.is_empty() {
+                    self.error = Some(errors.join("\n"));
+                }
+                if moved.is_empty() {
+                    return Task::none();
+                }
+                let mut dirs = Vec::new();
+                for (from, to) in &moved {
+                    self.follow_move(from, to);
+                    dirs.extend(from.parent().map(Path::to_path_buf));
+                }
+                // The folder opens on what went into it.
+                if self.files_root().is_some_and(|root| root != into) {
+                    self.files.expanded.insert(into.clone());
+                }
+                dirs.extend(shown_dirs(&into, &self.files));
+                dirs.sort();
+                dirs.dedup();
+                self.read_dirs(dirs)
+            }
         }
+    }
+
+    /// Follows a file or folder that moved from `from` to `to`: the folders
+    /// open inside it stay open, and the files open from it stay open.
+    fn follow_move(&mut self, from: &Path, to: &Path) {
+        let expanded = std::mem::take(&mut self.files.expanded);
+        self.files.expanded =
+            expanded.into_iter().map(|dir| file_moves::moved_path(&dir, from, to).unwrap_or(dir)).collect();
+        if let Some(new) = &mut self.files.new_file
+            && let Some(dir) = file_moves::moved_path(&new.dir, from, to)
+        {
+            new.dir = dir;
+        }
+        self.follow_moved_docs(from, to);
     }
 
     /// Stops naming a new file, if one is being named.
@@ -514,7 +599,11 @@ impl App {
     pub(crate) fn view_files(&self) -> Element<'_, Message> {
         let Some(root) = self.files_root() else { return space::horizontal().width(0).into() };
         let hues = Hues::of(&self.active_theme());
-        let lines = rows(&root, &self.files).into_iter().map(|r| file_row(r, hues));
+        let lines = rows(&root, &self.files).into_iter().map(|r| {
+            let slot = slot(&r);
+            (file_row(r, hues), slot)
+        });
+        let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }));
         let path = mouse_area(muted_text(short_dir(&root, 40)).wrapping(text::Wrapping::None).width(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
@@ -525,7 +614,7 @@ impl App {
             .align_y(Alignment::Center);
         // Empty space below the entries is the folder's own: its menu opens
         // where it was right-clicked. Entries take their right-clicks first.
-        let tree = mouse_area(ui::scroll(column(lines).width(Length::Fill)).height(Length::Fill))
+        let tree = mouse_area(ui::scroll(lines).height(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
         let menu = match &self.files.menu {
             Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true)),
