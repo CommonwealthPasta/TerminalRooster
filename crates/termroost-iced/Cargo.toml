@@ -39,7 +39,7 @@ tracing-appender = "0.2"
 # Desktop notifications: Windows toasts (with a click handler), and D-Bus elsewhere.
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
-windows-registry = "0.6"
+windows-registry = "0.101"
 # Where the pointer is while another app drags files over the window; the
 # version termroost-core uses.
 windows-sys = { version = "0.101", features = [
