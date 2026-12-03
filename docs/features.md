@@ -57,8 +57,10 @@ By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u
 | JavaScript, TypeScript, React | TypeScript 7 (`tsc --lsp`) | `npm` |
 | HTML, CSS, JSON, ESLint | `vscode-langservers-extracted` | `npm` (Node.js 18+) |
 | Tailwind CSS | Tailwind CSS IntelliSense | `npm` (Node.js 18+) |
+| Dart, Flutter | Dart analysis server (`dart language-server`) | Comes with the Dart SDK (Flutter's own SDK when Flutter is on `PATH`) |
 
-- Servers install into `%LOCALAPPDATA%\TerminalRooster\data\lsp` (or your platform's local data dir) using your existing `npm`, `dotnet`, or `rustup` toolchains (missing runtimes are flagged rather than auto-installed).
+- Servers install into `%LOCALAPPDATA%\TerminalRooster\data\lsp` (or your platform's local data dir) using your existing `npm`, `dotnet`, or `rustup` toolchains.
+- **Missing runtimes on Windows:** If Node.js (18+), the .NET 10 SDK, or the Dart SDK isn't on `PATH`, installing a language that needs it first downloads a pinned release (Node.js LTS, the latest .NET 10 SDK, or the latest stable Dart SDK), verifies the hash its publisher lists (SHA-256 for Node.js and Dart, SHA-512 for .NET), and unpacks it into `lsp\node`, `lsp\dotnet`, or `lsp\dart`. Those copies are used only to install and run language servers; nothing on the system changes (the .NET SDK's first run doesn't add to your `PATH` or create a development certificate). The install offer and **Settings → Languages** state the download size. Elsewhere, missing runtimes are flagged rather than installed.
 - Opening a file without a server offers **Install** / **Not now** below the editor; **Settings → Languages → Install all** installs and updates all servers automatically. Newly installed servers attach immediately to open Neovim buffers.
 - ESLint and Tailwind activate only in projects configured for them. Visual Basic gets syntax highlighting only (Roslyn's published server does not load VB projects).
 

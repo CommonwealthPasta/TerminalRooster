@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 pub use super::bundle::Progress;
-use super::bundle::{self, Asset, Layout};
+use super::bundle::{self, Asset, Hash, Layout};
 use crate::session::shell::ShellOption;
 
 /// Whether TerminalRooster can install its own bash on this platform.
@@ -25,14 +25,14 @@ pub const GIT_VERSION: &str = "2.56.1";
 #[cfg(target_arch = "aarch64")]
 const ASSET: Asset = Asset {
     url: "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/Git-2.56.1-arm64.tar.bz2",
-    sha256: "4a5e1555ac8453033d504930857ec8ba4eef20275d784b4e71df84a3da071afb",
+    hash: Hash::Sha256("4a5e1555ac8453033d504930857ec8ba4eef20275d784b4e71df84a3da071afb"),
     size: 172_843_751,
 };
 
 #[cfg(not(target_arch = "aarch64"))]
 const ASSET: Asset = Asset {
     url: "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/Git-2.56.1-64-bit.tar.bz2",
-    sha256: "d7d89e69855f00e73d957b513c49538a420c465c84b9d212cf1add400eecdf54",
+    hash: Hash::Sha256("d7d89e69855f00e73d957b513c49538a420c465c84b9d212cf1add400eecdf54"),
     size: 124_091_126,
 };
 
@@ -85,8 +85,7 @@ mod tests {
     #[test]
     fn pinned_asset_is_consistent() {
         assert!(ASSET.url.contains(GIT_VERSION));
-        assert_eq!(ASSET.sha256.len(), 64);
-        assert!(ASSET.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(matches!(ASSET.hash, Hash::Sha256(_)) && ASSET.hash.well_formed());
     }
 
     #[test]

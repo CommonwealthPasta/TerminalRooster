@@ -1,15 +1,22 @@
-//! Installing a [`Package`] with the computer's own npm, dotnet or rustup.
+//! Installing a [`Package`] with the computer's own npm, dotnet or rustup,
+//! or with a runtime Terminal Rooster downloads first.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::{DONE_FILE, Package, Runtimes, entry_points, package_dir, servers};
+use super::{DONE_FILE, Package, Runtimes, Step, entry_points, package_dir, servers};
 use crate::Error;
 
-/// Installs `p` (again, if it was), blocking until it is done: run it on a
-/// thread. Afterwards Neovim setups that are running start its servers.
-pub fn install(p: Package) -> crate::Result<()> {
-    let rt = Runtimes::detect();
+/// Installs `p` (again, if it was), reporting each step to `progress` and
+/// blocking until it is done: run it on a thread. Afterwards Neovim setups
+/// that are running start its servers.
+pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
+    let mut rt = Runtimes::detect();
+    if let Some(r) = rt.to_download(p) {
+        r.install(&|step| progress(Step::Runtime(r, step)))?;
+        rt = Runtimes::detect();
+    }
+    progress(Step::Servers);
     match p {
         Package::Rust => {
             let rustup = rt.rustup.as_deref().ok_or(Error::NotFound("rustup"))?;
@@ -39,6 +46,10 @@ pub fn install(p: Package) -> crate::Result<()> {
             run(&mut cmd, "npm")?;
             finish(p, &dir)?;
         }
+        // Its server comes with the Dart SDK, downloaded above.
+        Package::Dart => {
+            super::dart().ok_or(Error::NotFound("dart"))?;
+        }
     }
     if let Err(e) = super::nvim::write_servers() {
         tracing::warn!(error = %e, "could not tell Neovim about the new language servers");
@@ -65,7 +76,11 @@ fn install_roslyn(dotnet: &Path, tool: &Path, dir: &Path) -> crate::Result<()> {
         // Not in a project, whose global.json could ask for an older SDK.
         .current_dir(tool)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-        .env("DOTNET_NOLOGO", "1");
+        .env("DOTNET_NOLOGO", "1")
+        // What an SDK's first run does otherwise: add its tools folder to
+        // the user's PATH and make a certificate for ASP.NET Core.
+        .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
+        .env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false");
     run(&mut cmd, "dotnet")?;
     let exe = format!("roslyn-language-server{}", std::env::consts::EXE_SUFFIX);
     let store = tool.join(".store").join("roslyn-language-server");

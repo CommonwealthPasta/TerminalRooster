@@ -2,16 +2,71 @@
 //! Neovim), so people needn't install anything system-wide.
 //!
 //! A pinned release file is downloaded with Windows' own `curl.exe`, checked
-//! against its SHA-256 and unpacked with Windows' own `tar.exe` into the local
-//! data directory. Nothing downloaded runs during the install.
+//! against the hash its release publishes and unpacked with Windows' own
+//! `tar.exe` into the local data directory. Nothing downloaded runs during
+//! the install.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// A pinned release file. Hashes are the ones the release publishes.
+use sha2::{Digest, Sha256, Sha512};
+
+/// A pinned release file.
 pub(crate) struct Asset {
     pub url: &'static str,
-    pub sha256: &'static str,
+    pub hash: Hash,
     pub size: u64,
+}
+
+/// The hash a release publishes for a file, in lowercase hex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hash {
+    Sha256(&'static str),
+    /// What Microsoft publishes for .NET.
+    Sha512(&'static str),
+}
+
+impl Hash {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn hex(self) -> &'static str {
+        match self {
+            Hash::Sha256(h) | Hash::Sha512(h) => h,
+        }
+    }
+
+    /// Whether it is what its kind of hash looks like, for tests of pinned
+    /// assets.
+    #[cfg(test)]
+    pub(crate) fn well_formed(self) -> bool {
+        let len = match self {
+            Hash::Sha256(_) => 64,
+            Hash::Sha512(_) => 128,
+        };
+        let hex = self.hex();
+        hex.len() == len && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+}
+
+/// `file`'s hash of the kind `like` is, in lowercase hex.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hash_file(like: Hash, file: &Path) -> std::io::Result<String> {
+    fn digest<D: Digest>(file: &Path) -> std::io::Result<String> {
+        let mut f = std::fs::File::open(file)?;
+        let mut hasher = D::new();
+        let mut buf = vec![0; 1 << 20];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+    match like {
+        Hash::Sha256(_) => digest::<Sha256>(file),
+        Hash::Sha512(_) => digest::<Sha512>(file),
+    }
 }
 
 /// Install steps, reported while an install runs.
@@ -100,9 +155,7 @@ mod imp {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
-    use sha2::{Digest, Sha256};
-
-    use super::{Asset, Layout, Progress, archive_ext, promote};
+    use super::{Asset, Layout, Progress, archive_ext, hash_file, promote};
     use crate::Error;
     use crate::session::shell::CREATE_NO_WINDOW;
 
@@ -175,22 +228,12 @@ mod imp {
     }
 
     fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
-        let mut f = std::fs::File::open(file)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0; 1 << 20];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if got == asset.sha256 {
+        let got = hash_file(asset.hash, file)?;
+        if got == asset.hash.hex() {
             Ok(())
         } else {
-            tracing::warn!(url = asset.url, expected = asset.sha256, got, "download has the wrong SHA-256");
-            Err(Error::Invalid("the download is damaged or was changed (its SHA-256 does not match)".into()))
+            tracing::warn!(url = asset.url, expected = asset.hash.hex(), got, "download has the wrong hash");
+            Err(Error::Invalid("the download is damaged or was changed (its hash does not match)".into()))
         }
     }
 
@@ -224,6 +267,22 @@ mod tests {
         assert_eq!(archive_ext("https://x/Git-2.56.1-64-bit.tar.bz2"), Some(".tar.bz2"));
         assert_eq!(archive_ext("https://x/nvim-win64.zip"), Some(".zip"));
         assert_eq!(archive_ext("https://x/setup.exe"), None);
+    }
+
+    #[test]
+    fn files_are_hashed_the_way_their_release_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("abc.txt");
+        std::fs::write(&file, "abc").unwrap();
+        // FIPS 180-2's examples.
+        let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sha512 = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+                      2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+        assert_eq!(hash_file(Hash::Sha256(""), &file).unwrap(), sha256);
+        assert_eq!(hash_file(Hash::Sha512(""), &file).unwrap(), sha512);
+        assert!(Hash::Sha256(sha256).well_formed() && Hash::Sha512(sha512).well_formed());
+        assert!(!Hash::Sha512(sha256).well_formed(), "too short");
+        assert!(!Hash::Sha256("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD").well_formed());
     }
 
     #[test]

@@ -360,4 +360,18 @@ servers['tailwind'] = {
   end,
 }
 
+-- Dart ----------------------------------------------------------------
+
+servers['dart'] = {
+  filetypes = { 'dart' },
+  -- One server for a repository, else for the package. It analyzes only
+  -- the packages of open files, not the whole folder.
+  root_markers = { '.git', 'pubspec.yaml' },
+  init_options = {
+    onlyAnalyzeProjectsWithOpenFiles = true,
+    suggestFromUnimportedLibraries = true,
+  },
+  settings = { dart = { completeFunctionCalls = true } },
+}
+
 return servers
