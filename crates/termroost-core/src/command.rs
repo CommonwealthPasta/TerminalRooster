@@ -122,6 +122,14 @@ pub enum Command {
         kind: AgentKind,
         args: String,
     },
+    /// Starts a coding agent as [`Command::StartAgent`] does, installing it
+    /// first unless the pane's shell finds it (see
+    /// [`Core::agent_install_command`](crate::Core::agent_install_command)).
+    InstallAgent {
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+    },
     /// Stops tracking the pane's agent (it will not be resumed).
     ClearAgent(PaneId),
     /// Starts a new shell in an exited (or running) pane, keeping its scrollback.

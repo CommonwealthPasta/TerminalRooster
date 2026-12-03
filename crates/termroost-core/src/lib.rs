@@ -340,6 +340,19 @@ impl Core {
         found
     }
 
+    /// The command that would install `kind` in `pane`'s terminal, when the
+    /// agent isn't installed and can be installed from that terminal's shell
+    /// (not from WSL, say): show it before [`Command::InstallAgent`]. `None`:
+    /// start the agent with [`Command::StartAgent`].
+    pub fn agent_install_command(&self, pane: PaneId, kind: AgentKind) -> Option<String> {
+        let shell = agent::install::InstallShell::of(&self.pane_shell(pane)?)?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if agent::install::is_installed(kind, &path) {
+            return None;
+        }
+        Some(agent::install::install_command(kind, shell.windows))
+    }
+
     /// Leaves a directory that is about to be deleted, such as a git worktree.
     /// Tabs working in it (or below it), in any project, are deleted as
     /// [`Command::DeleteTab`] does. Terminals of other tabs whose shell is in
@@ -754,27 +767,8 @@ impl Core {
                 ops.push(StoreOp::UpsertPane(p.clone()));
                 Ok(Outcome::None)
             }
-            C::StartAgent { pane, kind, args } => {
-                self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
-                let handle = self.ensure_session(pane, GridSize::default());
-                let fresh = !handle.is_running();
-                if fresh {
-                    self.start_process(pane, &handle, false);
-                }
-                let session = AgentSession::new(kind, args);
-                tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, "starting agent");
-                let line = session.launch_command();
-                if fresh {
-                    type_later(&handle, line)
-                } else {
-                    handle.write(format!("{line}\r"))
-                }
-                handle.set_agent(Some(kind));
-                let p = self.state.panes.get_mut(&pane).expect("checked");
-                p.agent = Some(session);
-                ops.push(StoreOp::UpsertPane(p.clone()));
-                Ok(Outcome::None)
-            }
+            C::StartAgent { pane, kind, args } => self.start_agent(pane, kind, args, false, ops),
+            C::InstallAgent { pane, kind, args } => self.start_agent(pane, kind, args, true, ops),
             C::ClearAgent(pane) => {
                 let p = self.state.panes.get_mut(&pane).ok_or(Error::NotFound("pane"))?;
                 p.agent = None;
@@ -1245,11 +1239,51 @@ impl Core {
         }
     }
 
+    /// [`Command::StartAgent`], and with `install` [`Command::InstallAgent`].
+    fn start_agent(
+        &mut self,
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+        install: bool,
+        ops: &mut Vec<StoreOp>,
+    ) -> Result<Outcome> {
+        self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
+        let handle = self.ensure_session(pane, GridSize::default());
+        let fresh = !handle.is_running();
+        if fresh {
+            self.start_process(pane, &handle, false);
+        }
+        let session = AgentSession::new(kind, args);
+        tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
+        let mut line = session.launch_command();
+        if install && let Some(shell) = self.pane_shell(pane).as_ref().and_then(agent::install::InstallShell::of) {
+            line = agent::install::install_line(kind, shell, &line);
+        }
+        if fresh {
+            type_later(&handle, line)
+        } else {
+            handle.write(format!("{line}\r"))
+        }
+        handle.set_agent(Some(kind));
+        let p = self.state.panes.get_mut(&pane).expect("checked");
+        p.agent = Some(session);
+        ops.push(StoreOp::UpsertPane(p.clone()));
+        Ok(Outcome::None)
+    }
+
+    /// The shell `pane`'s terminal starts.
+    fn pane_shell(&self, pane: PaneId) -> Option<session::shell::ShellCommand> {
+        let tab = self.state.tab(self.state.pane(pane)?.tab)?;
+        let project = self.state.project(tab.project)?;
+        Some(session::shell::resolve(project.shell.as_deref(), self.state.settings.default_shell.as_deref()))
+    }
+
     fn spawn_spec(&self, pane: PaneId) -> Option<SpawnSpec> {
         let record = self.state.pane(pane)?;
         let tab = self.state.tab(record.tab)?;
         let project = self.state.project(tab.project)?;
-        let mut shell = session::shell::resolve(project.shell.as_deref(), self.state.settings.default_shell.as_deref());
+        let mut shell = self.pane_shell(pane)?;
         // Where the shell last was, unless that directory is gone.
         let cwd = record.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| self.state.tab_working_dir(tab));
         let mut env = base_env();
