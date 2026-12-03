@@ -74,7 +74,11 @@ fn install_roslyn(dotnet: &Path, tool: &Path, dir: &Path) -> crate::Result<()> {
         // Not in a project, whose global.json could ask for an older SDK.
         .current_dir(tool)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-        .env("DOTNET_NOLOGO", "1");
+        .env("DOTNET_NOLOGO", "1")
+        // What an SDK's first run does otherwise: add its tools folder to
+        // the user's PATH and make a certificate for ASP.NET Core.
+        .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
+        .env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false");
     run(&mut cmd, "dotnet")?;
     let exe = format!("roslyn-language-server{}", std::env::consts::EXE_SUFFIX);
     let store = tool.join(".store").join("roslyn-language-server");

@@ -24,8 +24,22 @@ local servers = dofile(vim.fs.joinpath(here, 'servers.lua'))
 -- that changes.
 local enabled = {}
 
+-- An environment with `dirs` first on PATH. Under the name PATH already
+-- has (Path on Windows, often): Neovim would pass on both names.
+local function path_first(dirs)
+  local name = 'PATH'
+  for key in pairs(vim.fn.environ()) do
+    if key:upper() == 'PATH' then
+      name = key
+    end
+  end
+  local sep = vim.fn.has('win32') == 1 and ';' or ':'
+  return { [name] = table.concat(dirs, sep) .. sep .. (vim.env.PATH or '') }
+end
+
 -- Starts the servers installed.json lists. It says how to run each one
--- Terminal Rooster installed: `{ "<name>": { "cmd": [...], "settings": {...} } }`.
+-- Terminal Rooster installed:
+-- `{ "<name>": { "cmd": [...], "path": [...], "settings": {...} } }`.
 local function enable_installed()
   local file = io.open(vim.fs.joinpath(here, 'installed.json'), 'r')
   if not file then
@@ -41,6 +55,9 @@ local function enable_installed()
     if servers[name] and enabled[name] ~= key then
       enabled[name] = key
       local config = vim.tbl_deep_extend('force', servers[name], { cmd = how.cmd })
+      if how.path then
+        config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, path_first(how.path))
+      end
       if how.settings then
         config.settings = vim.tbl_deep_extend('force', config.settings or {}, how.settings)
       end

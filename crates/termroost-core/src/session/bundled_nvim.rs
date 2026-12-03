@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 pub use super::bundle::Progress;
-use super::bundle::{self, Asset, Layout};
+use super::bundle::{self, Asset, Hash, Layout};
 
 /// Whether TerminalRooster can install Neovim on this platform.
 pub const SUPPORTED: bool = cfg!(windows);
@@ -19,13 +19,13 @@ pub const NVIM_VERSION: &str = "0.12.6";
 
 const X64: Asset = Asset {
     url: "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-win64.zip",
-    sha256: "4e12b7103b601ffc8f25954b4da100f339faa73dccb69a5b135e897fa3d893ed",
+    hash: Hash::Sha256("4e12b7103b601ffc8f25954b4da100f339faa73dccb69a5b135e897fa3d893ed"),
     size: 12_624_741,
 };
 
 const ARM64: Asset = Asset {
     url: "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-win-arm64.zip",
-    sha256: "2e58d259ffcc6145e5112ea02330126c6b57da09087bb9265fb2fa9aa10b485c",
+    hash: Hash::Sha256("2e58d259ffcc6145e5112ea02330126c6b57da09087bb9265fb2fa9aa10b485c"),
     size: 13_188_877,
 };
 
@@ -75,8 +75,7 @@ mod tests {
         for asset in [&X64, &ARM64] {
             assert!(asset.url.contains(&format!("/v{NVIM_VERSION}/")), "{}", asset.url);
             assert!(asset.url.ends_with(".zip"));
-            assert_eq!(asset.sha256.len(), 64);
-            assert!(asset.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            assert!(matches!(asset.hash, Hash::Sha256(_)) && asset.hash.well_formed());
         }
     }
 }

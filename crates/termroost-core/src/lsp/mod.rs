@@ -5,8 +5,9 @@
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
 //! for Roslyn, rustup for rust-analyzer. Dart's server comes with the Dart
-//! SDK. On Windows, Node.js is downloaded too when the computer has none
-//! that will do (see [`runtime`]); otherwise a language says what it needs.
+//! SDK. On Windows, Node.js and the .NET SDK are downloaded too when the
+//! computer has none that will do (see [`runtime`]); otherwise a language
+//! says what it needs.
 
 mod install;
 pub mod nvim;
@@ -109,6 +110,7 @@ impl Package {
     fn runtime(self) -> Option<Runtime> {
         match self {
             Package::TypeScript | Package::Web | Package::Tailwind => Some(Runtime::Node),
+            Package::CSharp => Some(Runtime::Dotnet),
             _ => None,
         }
     }
@@ -257,8 +259,8 @@ struct Runtimes {
 
 impl Runtimes {
     /// Finds them on PATH and asks Node and .NET for their versions, which
-    /// takes a moment: run it on a thread. Terminal Rooster's own Node,
-    /// installed for want of one that would do, comes first.
+    /// takes a moment: run it on a thread. Terminal Rooster's own Node and
+    /// .NET, installed for want of ones that would do, come first.
     fn detect() -> Runtimes {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let (node, npm) = match Runtime::Node.installed() {
@@ -269,7 +271,7 @@ impl Runtimes {
             None => (find_program("node", &path), find_npm(&path)),
         };
         let node_major = node.as_deref().and_then(|n| output(n, &["--version"])).and_then(|v| node_major(&v));
-        let dotnet = find_program("dotnet", &path);
+        let dotnet = Runtime::Dotnet.installed().or_else(|| find_program("dotnet", &path));
         let dotnet_sdk_major = dotnet.as_deref().and_then(|d| output(d, &["--list-sdks"])).and_then(|s| sdk_major(&s));
         Runtimes {
             node,
@@ -397,6 +399,10 @@ fn toolchain_has(name: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Server {
     pub cmd: Vec<String>,
+    /// Folders to put first on the server's PATH, for the programs it
+    /// starts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
     /// Settings Terminal Rooster chooses, merged into the server's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<serde_json::Value>,
@@ -410,7 +416,7 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
     let mut found = BTreeMap::new();
     let cmd = |program: &Path, args: &[&str]| -> Server {
         let cmd = std::iter::once(program.display().to_string()).chain(args.iter().map(|a| (*a).to_owned())).collect();
-        Server { cmd, settings: None }
+        Server { cmd, path: Vec::new(), settings: None }
     };
     if let Some(ra) = rust_analyzer() {
         let mut server = cmd(&ra, &[]);
@@ -423,11 +429,28 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
         // Its analytics stay as the user set them, and off for these runs.
         found.insert("dart", cmd(&dart, &["--suppress-analytics", "language-server", "--protocol=lsp"]));
     }
+    // Roslyn needs .NET 10, which Terminal Rooster's own .NET is, for want
+    // of one installed.
+    let own_dotnet = Runtime::Dotnet.installed();
     for p in [Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind] {
         let Some(dir) = installed_spec(p).and(package_dir(p)) else { continue };
         for (name, file) in p.server_names().iter().zip(entry_points(p, &dir)) {
             let server = match p {
-                Package::CSharp => cmd(&file, &["--stdio", "--autoLoadProjects", "--telemetryLevel", "off"]),
+                Package::CSharp => {
+                    let args = ["--stdio", "--autoLoadProjects", "--telemetryLevel", "off"];
+                    match &own_dotnet {
+                        // Its own program would look for .NET where .NET
+                        // installs; its project loader is started as
+                        // `dotnet`, found on PATH.
+                        Some(dotnet) => {
+                            let dll = file.with_extension("dll").display().to_string();
+                            let mut server = cmd(dotnet, &[&[dll.as_str()][..], &args].concat());
+                            server.path = dotnet.parent().map(|d| d.display().to_string()).into_iter().collect();
+                            server
+                        }
+                        None => cmd(&file, &args),
+                    }
+                }
                 Package::TypeScript => cmd(&file, &["--lsp", "--stdio"]),
                 _ => match &node {
                     Some(node) => cmd(node, &[&file.display().to_string(), "--stdio"]),
@@ -573,6 +596,10 @@ mod tests {
             assert_eq!(none.state(p, None), node, "{p:?}");
         }
         assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));
+        let dotnet = State::Missing { download: Some(Runtime::Dotnet) };
+        assert_eq!(none.state(Package::CSharp, None), dotnet);
+        let sdk9 = Runtimes { dotnet: Some("dotnet".into()), dotnet_sdk_major: Some(9), ..none.clone() };
+        assert_eq!(sdk9.state(Package::CSharp, None), dotnet, "too old");
         let old = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..none };
         assert_eq!(old.state(Package::Web, None), node, "too old");
         let web = Package::Web.pinned();
