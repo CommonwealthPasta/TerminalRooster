@@ -11,7 +11,8 @@
 //!
 //! Right-clicking an entry (or the folder at the top) opens a small menu that
 //! floats under it, for a new file there or to show the entry in the system's
-//! file manager.
+//! file manager. Right-clicking empty space opens the menu of the folder it
+//! is in, at the pointer.
 //!
 //! What git leaves out (`.gitignore`, `.git/info/exclude`, the global
 //! excludes file) is dimmed, along with everything inside it.
@@ -75,12 +76,21 @@ pub struct FilesState {
     reading: HashSet<PathBuf>,
     /// Folders that changed while being read: read again once that's done.
     again: HashSet<PathBuf>,
-    /// The entry whose menu is open (it was right-clicked).
-    menu: Option<PathBuf>,
+    /// The menu that is open.
+    menu: Option<Menu>,
     /// A file being named, shown at the top of its folder.
     new_file: Option<NewFile>,
     /// Hears of changes in the folders shown.
     pub(crate) watch: FolderWatch,
+}
+
+/// Whose menu is open, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Menu {
+    /// An entry's (or the folder's, at the top), under it.
+    Entry(PathBuf),
+    /// A folder's, at the pointer: empty space in it was right-clicked.
+    Space(PathBuf),
 }
 
 /// A new file, until it has a name.
@@ -109,6 +119,8 @@ pub enum FilesMsg {
     Poll,
     /// An entry was right-clicked: open its menu.
     Menu(PathBuf),
+    /// Empty space in a folder was right-clicked: open the folder's menu there.
+    SpaceMenu(PathBuf),
     /// Something else was clicked, or the wheel turned, while the menu was open.
     CloseMenu,
     /// Show a file, or open a folder, in the system's file manager.
@@ -210,8 +222,8 @@ pub enum Row<'a> {
         /// Its menu is open.
         menu: bool,
     },
-    /// "Loading…", an error, or how many entries are not shown.
-    Note { text: String, depth: usize },
+    /// "Loading…", an error, or how many entries are not shown, in `dir`.
+    Note { text: String, depth: usize, dir: PathBuf },
     /// The name of a new file, at the top of its folder.
     NewFile { new: &'a NewFile, depth: usize },
 }
@@ -261,24 +273,25 @@ fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out
     if let Some(new) = new {
         out.push(Row::NewFile { new, depth });
     }
+    let note = |text: String| Row::Note { text, depth, dir: dir.to_path_buf() };
     match state.listings.get(dir) {
-        None => out.push(Row::Note { text: "Loading…".into(), depth }),
-        Some(Listing::Failed(e)) => out.push(Row::Note { text: format!("Can't read this folder: {e}"), depth }),
+        None => out.push(note("Loading…".into())),
+        Some(Listing::Failed(e)) => out.push(note(format!("Can't read this folder: {e}"))),
         Some(Listing::Ready(entries)) => {
             if entries.is_empty() && depth == 0 && new.is_none() {
-                out.push(Row::Note { text: "This folder is empty.".into(), depth });
+                out.push(note("This folder is empty.".into()));
             }
             for entry in entries.iter().take(MAX_ENTRIES) {
                 let open = entry.is_dir && state.expanded.contains(&entry.path);
                 let dim = dim || entry.ignored;
-                let menu = state.menu.as_ref() == Some(&entry.path);
+                let menu = matches!(&state.menu, Some(Menu::Entry(p)) if *p == entry.path);
                 out.push(Row::Entry { entry, depth, open, dim, menu });
                 if open {
                     push_rows(&entry.path, depth + 1, dim, state, out);
                 }
             }
             if entries.len() > MAX_ENTRIES {
-                out.push(Row::Note { text: format!("… {} more", entries.len() - MAX_ENTRIES), depth });
+                out.push(note(format!("… {} more", entries.len() - MAX_ENTRIES)));
             }
         }
     }
@@ -405,7 +418,11 @@ impl App {
             }
             FilesMsg::Poll => self.refresh_files(),
             FilesMsg::Menu(path) => {
-                self.files.menu = Some(path);
+                self.files.menu = Some(Menu::Entry(path));
+                Task::none()
+            }
+            FilesMsg::SpaceMenu(dir) => {
+                self.files.menu = Some(Menu::Space(dir));
                 Task::none()
             }
             FilesMsg::CloseMenu => {
@@ -501,11 +518,21 @@ impl App {
         let path = mouse_area(muted_text(short_dir(&root, 40)).wrapping(text::Wrapping::None).width(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
-        let menu = (self.files.menu.as_ref() == Some(&root)).then(|| file_menu(root.clone(), true));
+        let menu =
+            matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root).then(|| file_menu(root.clone(), true));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
         let top = row![path, icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file")]
             .align_y(Alignment::Center);
-        column![top, ui::scroll(column(lines).width(Length::Fill)).height(Length::Fill)].spacing(8).into()
+        // Empty space below the entries is the folder's own: its menu opens
+        // where it was right-clicked. Entries take their right-clicks first.
+        let tree = mouse_area(ui::scroll(column(lines).width(Length::Fill)).height(Length::Fill))
+            .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
+        let menu = match &self.files.menu {
+            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true)),
+            _ => None,
+        };
+        let tree = context_menu(tree, menu, Message::Files(FilesMsg::CloseMenu)).at_pointer();
+        column![top, tree].spacing(8).into()
     }
 }
 
@@ -541,12 +568,13 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .indent(6.0 + depth as f32 * INDENT + CHEVRON + GAP)
                 .into()
         }
-        // Lined up with the icons of the entries around it.
-        Row::Note { text: note, depth } => {
-            row![space::horizontal().width(depth as f32 * INDENT + CHEVRON + GAP), muted_text(note)]
-                .padding([3, 6])
-                .into()
-        }
+        // Lined up with the icons of the entries around it. It is empty
+        // space of its folder, for that folder's menu.
+        Row::Note { text: note, depth, dir } => mouse_area(
+            row![space::horizontal().width(depth as f32 * INDENT + CHEVRON + GAP), muted_text(note)].padding([3, 6]),
+        )
+        .on_right_press(Message::Files(FilesMsg::SpaceMenu(dir)))
+        .into(),
         Row::NewFile { new, depth } => {
             let indent = depth as f32 * INDENT;
             let name = ui::input("File name", &new.name)
@@ -686,7 +714,7 @@ mod tests {
                     let menu = if menu { "[menu]" } else { "" };
                     format!("{depth}:{mark}{}{dim}{menu}", entry.name)
                 }
-                Row::Note { text, depth } => format!("{depth}:({text})"),
+                Row::Note { text, depth, .. } => format!("{depth}:({text})"),
                 Row::NewFile { new, depth } => format!("{depth}:[new file {:?}]", new.name),
             })
             .collect()
@@ -789,12 +817,31 @@ mod tests {
         state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true), entry("/r/x.md", false)]));
         state.listings.insert("/r/src".into(), Listing::Ready(vec![entry("/r/src/lib.rs", false)]));
         state.expanded.insert("/r/src".into());
-        state.menu = Some("/r/src".into());
+        state.menu = Some(Menu::Entry("/r/src".into()));
         assert_eq!(lines("/r", &state), ["0:▾src[menu]", "1:lib.rs", "0:x.md"]);
-        state.menu = Some("/r/src/lib.rs".into());
+        state.menu = Some(Menu::Entry("/r/src/lib.rs".into()));
         assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs[menu]", "0:x.md"]);
-        state.menu = Some("/r".into());
+        state.menu = Some(Menu::Entry("/r".into()));
         assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs", "0:x.md"], "the folder's own is at the top");
+        state.menu = Some(Menu::Space("/r/src".into()));
+        assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs", "0:x.md"], "at the pointer, not under src");
+    }
+
+    #[test]
+    fn notes_know_their_folder() {
+        let mut state = FilesState::default();
+        state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true)]));
+        state.expanded.insert("/r/src".into());
+        let dirs: Vec<PathBuf> = rows(Path::new("/r"), &state)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Note { dir, .. } => Some(dir),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dirs, [PathBuf::from("/r/src")], "src's Loading…");
+        state.listings.insert("/r".into(), Listing::Ready(Vec::new()));
+        assert!(matches!(&rows(Path::new("/r"), &state)[..], [Row::Note { dir, .. }] if dir == Path::new("/r")));
     }
 
     #[test]
