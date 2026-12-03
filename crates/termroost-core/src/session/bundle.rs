@@ -213,6 +213,23 @@ mod imp {
             Err(Error::Invalid(format!("unpacking failed: {first}")))
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_download_is_checked_against_its_sha256() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("download");
+            std::fs::write(&file, "abc").unwrap();
+            // The SHA-256 of "abc" from FIPS 180-2.
+            let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            assert!(verify(&Asset { url: "", sha256, size: 3 }, &file).is_ok());
+            let wrong = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+            assert!(verify(&Asset { url: "", sha256: wrong, size: 3 }, &file).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
