@@ -28,8 +28,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
-# Same version alacritty_terminal uses.
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

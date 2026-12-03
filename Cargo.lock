@@ -4228,7 +4228,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4255,7 +4255,7 @@ dependencies = [
  "ttf-parser",
  "usvg",
  "windows-registry",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 
