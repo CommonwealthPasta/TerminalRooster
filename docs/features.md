@@ -10,6 +10,7 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
   - `Enter` opens the top match and restores the full list.
   - `Esc` clears the search and returns focus to the terminal; **✕** clears the search only.
   - Next/previous and reorder actions operate within the filtered results while searching.
+- **Starting agents:** Pick Claude Code, Codex, Grok, or Antigravity from a terminal's **Start agent** menu or its settings. If the agent isn't installed, Terminal Rooster shows its maker's install command and, once you confirm, runs it in that terminal and then starts the agent. The installers put agents in your home folder, and terminals find them without a restart. Installing is offered from bash, zsh, sh, PowerShell, and cmd, but not from WSL or MSYS2.
 - **Reordering:** Drag projects or sessions up or down (a drop line previews the target; drop outside to cancel), or use the [move shortcuts](shortcuts.md).
 
 ## Files
