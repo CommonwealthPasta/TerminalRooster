@@ -138,7 +138,7 @@ impl Default for Prefs {
             shortcuts: BTreeMap::new(),
             notify_errors: Level::Subtle,
             notify_agents: Level::Prominent,
-            toast_position: toasts::Position::TopRight,
+            toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
             log_all_branches: false,
             pull_rebase: true,
