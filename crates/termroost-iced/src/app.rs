@@ -23,12 +23,13 @@ use crate::color_picker::{ColorPicker, Hsl};
 use crate::dictation::{Dictating, DictationMsg};
 use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
-use crate::git_panel::{GitLog, GitSync, LogRead, SyncOp};
+use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
 use crate::git_view::{GitViewMsg, LineAt};
 use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
+use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
 use crate::mcp::{McpMsg, McpServer};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
@@ -299,6 +300,12 @@ pub enum Dialog {
         /// Asked from the notes popup, which comes back after.
         popup: bool,
     },
+    /// Reverting a commit of the Git tab's log: committing its opposite.
+    ConfirmRevert(Box<RevertQuestion>),
+    /// Deleting a stash of the Git tab's log.
+    ConfirmDropStash(Box<DropStashQuestion>),
+    /// A checkout from the Git tab that leaves commits behind.
+    ConfirmLeave(Box<LeaveQuestion>),
     /// The selected project's notes, over everything else.
     Notes,
     /// Dictating needs the speech model: download it, then dictate into
@@ -567,13 +574,22 @@ pub enum Message {
     },
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
-    LogRead(LogRead),
+    LogRead(Box<LogRead>),
     LogAllBranches(bool),
-    /// Pull, push or change the remote of the Git tab's repository.
-    GitSync(SyncOp),
-    GitSynced(PathBuf, Result<String, String>),
+    /// Do something to the Git tab's repository: pull, push or change its
+    /// remote, check out a commit or branch, revert a commit, or stash the
+    /// changes or bring them back.
+    GitOp(GitOp),
+    /// It was done (what happened, and whether a note says so), or why not.
+    GitOpDone(PathBuf, Result<Done, String>),
+    /// Open the menu of an item of the Git tab's log, or close it (`None`).
+    LogMenu(Option<LogMenu>),
+    /// Ask before reverting a commit of the log (by id).
+    AskRevert(String),
+    /// Ask before deleting a stash (by id).
+    AskDropStash(String),
     PullRebase(bool),
-    DismissSync,
+    DismissGitNote,
     Remotes(RemotesMsg),
     Branches(BranchesMsg),
     /// Commits shown in place of the terminals.
@@ -611,6 +627,8 @@ pub struct App {
     pub(crate) strip_menu: Option<MenuOf>,
     /// The line of a commit's or the changes' hunks whose menu is open.
     pub(crate) line_menu: Option<LineAt>,
+    /// The item of the Git tab's log whose menu is open.
+    pub(crate) log_menu: Option<LogMenu>,
     /// The line (from 1) a file not read yet (or its editor not started
     /// yet) goes to once it is.
     pub(crate) go_to: HashMap<DocId, u32>,
@@ -655,8 +673,8 @@ pub struct App {
     pub(crate) git_logs: HashMap<PathBuf, GitLog>,
     /// Whole versions of the files whose changes are open, for coloring.
     pub(crate) sources: crate::git_view::Sources,
-    /// The Git tab's last pull, push or change of remote.
-    pub(crate) git_sync: Option<GitSync>,
+    /// What the Git tab did last to a repository, or is doing.
+    pub(crate) git_run: Option<GitRun>,
     /// Working trees whose log is being read.
     pub(crate) log_reads: HashSet<PathBuf>,
     /// Logs of other sessions to read ahead (see `read_ahead`).
@@ -777,6 +795,7 @@ impl App {
             editors: HashMap::new(),
             strip_menu: None,
             line_menu: None,
+            log_menu: None,
             go_to: HashMap::new(),
             next_doc: 0,
             next_version: 0,
@@ -797,7 +816,7 @@ impl App {
             branch_reads: 0,
             git_logs: HashMap::new(),
             sources: Default::default(),
-            git_sync: None,
+            git_run: None,
             log_reads: HashSet::new(),
             ahead_queue: VecDeque::new(),
             reading_ahead: None,
@@ -1340,6 +1359,7 @@ impl App {
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
+                    || self.close_log_menu()
                 {
                     return Task::none();
                 }
@@ -1398,6 +1418,9 @@ impl App {
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
                             | Dialog::CloseAllNotes { .. }
+                            | Dialog::ConfirmRevert(_)
+                            | Dialog::ConfirmDropStash(_)
+                            | Dialog::ConfirmLeave(_)
                     )
                 ) {
                     return self.submit_dialog();
@@ -2171,14 +2194,17 @@ impl App {
             }
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
-            Message::LogRead(read) => return self.log_read(read),
-            Message::GitSync(op) => return self.start_sync(op),
-            Message::GitSynced(worktree, result) => return self.sync_done(worktree, result),
+            Message::LogRead(read) => return self.log_read(*read),
+            Message::GitOp(op) => return self.git_op(op),
+            Message::LogMenu(menu) => self.log_menu = menu,
+            Message::AskRevert(id) => self.ask_revert(&id),
+            Message::AskDropStash(id) => self.ask_drop_stash(&id),
+            Message::GitOpDone(worktree, result) => return self.op_done(worktree, result),
             Message::PullRebase(on) => {
                 self.prefs.pull_rebase = on;
                 self.mark_prefs();
             }
-            Message::DismissSync => self.git_sync = None,
+            Message::DismissGitNote => self.git_run = None,
             Message::Remotes(msg) => return self.update_remotes(msg),
             Message::Branches(msg) => return self.update_branches(msg),
             Message::GitView(msg) => return self.update_git_view(msg),
@@ -2304,6 +2330,19 @@ impl App {
             Dialog::Notes => {}
             Dialog::DictationModel { pane } => {
                 return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
+            }
+            // Where it was asked, whichever session is on screen now.
+            Dialog::ConfirmRevert(q) => {
+                let RevertQuestion { repo, commit, .. } = *q;
+                return Task::batch([self.run_op(repo, GitOp::Revert(commit.id)), self.focus_active()]);
+            }
+            Dialog::ConfirmDropStash(q) => {
+                let DropStashQuestion { repo, stash } = *q;
+                return Task::batch([self.run_op(repo, GitOp::DropStash(stash.id)), self.focus_active()]);
+            }
+            Dialog::ConfirmLeave(q) => {
+                let LeaveQuestion { repo, op, .. } = *q;
+                return Task::batch([self.run_op(repo, leaving_behind(op)), self.focus_active()]);
             }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {

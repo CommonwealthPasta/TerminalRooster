@@ -6,18 +6,25 @@
 //! so switching shows the log at once, as it is now. Commits that are on no
 //! remote are marked, and the branch's distance to its upstream is shown,
 //! with Pull (rebasing by default) and Push. A commit clicked shows what it
-//! changed in place of the terminals (see `git_view`).
+//! changed in place of the terminals (see `git_view`); right-clicked, its
+//! menu checks it out or reverts it (see `log_menus`). Under the branch is
+//! where HEAD is: at its head, or (detached) how far from the head of the
+//! branch it was checked out from, the commits after it dimmed. Stashes
+//! are listed under the uncommitted changes, whose menu stashes them, and
+//! each one's menu pops it.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
-use iced::widget::{button, column, container, pick_list, row, space, text};
+use iced::widget::{button, column, container, mouse_area, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
-use termroost_core::git::{Commit, Head, Repo, Tracking};
+use termroost_core::git::{Commit, Detached, Head, Repo, Stash, Tracking};
 
 use crate::app::{App, Message};
+use crate::context_menu::context_menu;
 use crate::git_view::GitViewMsg;
 use crate::icons::Icon;
+use crate::log_menus::{LogMenu, detached_status};
 use crate::remotes::RemotesMsg;
 use crate::side_panel::SideTab;
 use crate::sidebar::{branch_label, muted_text};
@@ -27,20 +34,53 @@ use crate::ui::{self, icon_button};
 /// How many commits the log shows.
 const LOG_LIMIT: usize = 200;
 
-/// What the Git tab does with the remote.
+/// How many of the commits after a detached HEAD the log shows over it.
+const LATER_SHOWN: usize = 50;
+
+/// What the Git tab does to its repository, one at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SyncOp {
+pub enum GitOp {
     Pull,
     Push,
     /// Make the checked-out branch pull from and push to this remote.
     UseRemote(String),
+    /// Check out a commit (by id), leaving HEAD detached at it. Commits on
+    /// no branch at a detached HEAD are left behind only if `leave_behind`
+    /// (once that is confirmed).
+    CheckOutCommit {
+        id: String,
+        leave_behind: bool,
+    },
+    CheckOutBranch {
+        branch: String,
+        leave_behind: bool,
+    },
+    /// Commit the opposite of a commit (by id) on top of HEAD.
+    Revert(String),
+    /// Set the uncommitted changes aside in the stash.
+    Stash,
+    /// Bring the changes of a stash (by id) back, taking it out of the
+    /// stash unless `keep`.
+    Unstash {
+        id: String,
+        keep: bool,
+    },
+    /// Delete a stash (by id).
+    DropStash(String),
 }
 
-/// A pull, push or change of remote: running while `result` is `None`.
+/// What an operation did, in a sentence, and whether a note says so.
 #[derive(Clone, Debug)]
-pub struct GitSync {
+pub struct Done {
+    pub said: String,
+    pub noted: bool,
+}
+
+/// What the Git tab does (see [`GitOp`]): running while `result` is `None`.
+#[derive(Clone, Debug)]
+pub struct GitRun {
     pub worktree: PathBuf,
-    pub op: SyncOp,
+    pub op: GitOp,
     /// What happened, in a sentence, or what git said went wrong.
     pub result: Option<Result<String, String>>,
 }
@@ -58,6 +98,15 @@ pub struct GitLog {
     /// How many files (or new folders) changed since the last commit;
     /// `None` until read.
     pub changes: Option<usize>,
+    /// Where a detached HEAD stands; `None` on a branch, until read, or
+    /// when git could not tell.
+    pub detached: Option<Detached>,
+    /// What is in the repository's stash, the newest first; empty until
+    /// read, or when git could not tell.
+    pub stashes: Vec<Stash>,
+    /// Branches other working trees have (see [`Repo::branches_elsewhere`]):
+    /// git checks none of them out here.
+    pub elsewhere: HashSet<String>,
 }
 
 /// A log read in the background.
@@ -69,8 +118,24 @@ pub struct LogRead {
     /// `None` when the refs have not moved since the log kept was read.
     pub commits: Option<Result<Vec<Commit>, String>>,
     pub tracking: Option<Tracking>,
+    pub detached: Option<Detached>,
+    pub stashes: Vec<Stash>,
+    /// Read every time: another working tree switching branches moves no
+    /// ref of this one.
+    pub elsewhere: HashSet<String>,
     /// `None` when not counted (see `App::read_log`).
     pub changes: Option<Result<usize, String>>,
+}
+
+/// The commits after a detached HEAD listed over it, at most `LATER_SHOWN`
+/// (none in the log of every branch, which has them already), and how many
+/// more of which branch are not.
+fn later_listed(detached: Option<&Detached>, all: bool) -> (&[Commit], Option<(usize, &str)>) {
+    let Some(d) = detached.filter(|_| !all) else { return (&[], None) };
+    let later = &d.later[..d.later.len().min(LATER_SHOWN)];
+    let more = d.behind.saturating_sub(later.len());
+    let branch = d.branch.as_deref().filter(|_| more > 0 && !later.is_empty());
+    (later, branch.map(|b| (more, b)))
 }
 
 /// What a thread that ran git returned; one that panicked counts as failing.
@@ -192,19 +257,34 @@ impl App {
             // The stamp first: a commit landing in between is caught next time.
             let stamp = repo.ref_stamp();
             let changed = known != Some(stamp);
-            // The three run at once: starting git is most of what each costs.
-            let (commits, tracking, changes) = std::thread::scope(|s| {
+            // The branch a detached HEAD left, which the tracking and where
+            // HEAD is both need: found once (on a branch, from a file).
+            let left = if changed { repo.detached_from() } else { None };
+            let left = left.as_deref();
+            // They run at once: starting git is most of what each costs.
+            let (commits, tracking, detached, stashes, changes) = std::thread::scope(|s| {
                 let commits = changed.then(|| s.spawn(|| repo.log(all, LOG_LIMIT)));
-                let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT)));
+                let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT, left)));
+                let detached = changed.then(|| s.spawn(|| repo.detached(left, LOG_LIMIT)));
+                let stashes = changed.then(|| s.spawn(|| repo.stashes()));
                 let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
-                (commits.map(joined), tracking.map(joined), changes)
+                (commits.map(joined), tracking.map(joined), detached.map(joined), stashes.map(joined), changes)
             });
             let tracking =
                 tracking.and_then(|t| t.map_err(|e| tracing::warn!(error = %e, "reading the git remotes failed")).ok());
-            let _ = tx.send_blocking(LogRead { worktree: repo.worktree, all, stamp, commits, tracking, changes });
+            let detached = detached
+                .and_then(|d| d.map_err(|e| tracing::warn!(error = %e, "finding where HEAD is failed")).ok())
+                .flatten();
+            let stashes = stashes
+                .and_then(|s| s.map_err(|e| tracing::warn!(error = %e, "reading the stash failed")).ok())
+                .unwrap_or_default();
+            let elsewhere = repo.branches_elsewhere();
+            let worktree = repo.worktree;
+            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, elsewhere, changes };
+            let _ = tx.send_blocking(read);
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {
-            Some(read) => Message::LogRead(read),
+            Some(read) => Message::LogRead(Box::new(read)),
             None => Message::Noop,
         })
     }
@@ -225,12 +305,15 @@ impl App {
         if let Some(changes) = read.changes {
             log.changes = changes.ok();
         }
+        log.elsewhere = read.elsewhere;
         match read.commits {
             None => {}
             Some(Ok(commits)) => {
                 log.commits = Some(Ok(commits));
                 log.stamp = Some(read.stamp);
                 log.tracking = read.tracking;
+                log.detached = read.detached;
+                log.stashes = read.stashes;
             }
             // Without a stamp, the next poll tries again.
             Some(Err(e)) => {
@@ -262,7 +345,7 @@ impl App {
         let folder = self.active_repo().and_then(|r| r.worktree.file_name()).map(|n| n.to_string_lossy().into_owned());
         let mut title = column![].spacing(4);
         if let Some(head) = head {
-            title = title.push(branch_label(head, 13.0, 36));
+            title = title.push(branch_label(head, 13.0, 36)).push(self.head_position(head));
         }
         let mut options = row![].spacing(8).align_y(Alignment::Center);
         if let Some(folder) = folder {
@@ -288,11 +371,11 @@ impl App {
         if let Some(t) = tracking.filter(|t| t.remote.is_some()) {
             title = title.push(self.sync_buttons(t, head));
         }
-        if let Some(note) = self.sync_note() {
+        if let Some(note) = self.op_note() {
             title = title.push(note);
         }
 
-        let changes = changes_item(self.git_log().and_then(|l| l.changes), self.changes_shown());
+        let changes = self.changes_item();
         let body: Element<'_, Message> = match self.git_log().and_then(|l| l.commits.as_ref()) {
             None => muted_text("Reading the log…").size(12).into(),
             Some(Err(e)) => ui::note_text(Tone::Danger, e),
@@ -301,10 +384,23 @@ impl App {
             }
             Some(Ok(commits)) => {
                 let now = chrono::Utc::now().timestamp();
-                let unpushed = |c: &Commit| tracking.is_some_and(|t| t.unpushed.contains(&c.id));
-                let shown = self.shown_commit();
-                let items = commits.iter().map(|c| commit_item(c, unpushed(c), shown == Some(&c.id), now));
-                let list = column(std::iter::once(changes).chain(items))
+                let detached = self.git_log().and_then(|l| l.detached.as_ref());
+                let stashes = self.git_log().map_or(&[][..], |l| &l.stashes[..]);
+                let stashes = stashes.iter().map(|s| self.stash_item(s, now));
+                // A detached HEAD's log: the newest commits after it, then how
+                // many more there are, then HEAD's own history.
+                let (later, more) = later_listed(detached, self.prefs.log_all_branches);
+                let more = more.map(|(n, branch)| {
+                    let commits = if n == 1 { "1 more commit".to_owned() } else { format!("{n} more commits") };
+                    let line = muted_text(format!("{commits} of {}", shorten(branch, 24))).size(12);
+                    container(line).padding([2, 8]).into()
+                });
+                let items = later
+                    .iter()
+                    .map(|c| self.commit_item(c, head, tracking, detached, now))
+                    .chain(more)
+                    .chain(commits.iter().map(|c| self.commit_item(c, head, tracking, detached, now)));
+                let list = column(std::iter::once(changes).chain(stashes).chain(items))
                     .spacing(4)
                     .padding(iced::Padding { right: 10.0, ..iced::Padding::ZERO });
                 ui::scroll(list).height(Length::Fill).into()
@@ -313,9 +409,144 @@ impl App {
         column![title, body].spacing(10).into()
     }
 
-    /// The pull, push or change of remote that is running, if any.
-    fn running_sync(&self) -> Option<&SyncOp> {
-        self.git_sync.as_ref().filter(|s| s.result.is_none()).map(|s| &s.op)
+    /// The operation on a repository that is running, if any.
+    pub(crate) fn running_op(&self) -> Option<&GitOp> {
+        self.git_run.as_ref().filter(|r| r.result.is_none()).map(|r| &r.op)
+    }
+
+    /// The first item of the log: what is not committed yet, and how much.
+    /// Pressed, it shows the changes, to stage and commit them;
+    /// right-clicked, its menu stashes them.
+    fn changes_item(&self) -> Element<'_, Message> {
+        let count = self.git_log().and_then(|l| l.changes);
+        let mut item = column![text("Uncommitted changes").size(13)].spacing(3);
+        if let Some(n) = count {
+            item = item.push(muted_text(match n {
+                0 => "Nothing to commit".to_owned(),
+                1 => "1 change".to_owned(),
+                n => format!("{n} changes"),
+            }));
+        }
+        let menu = self.changes_menu(count);
+        let item = button(item)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::list_button(menu.is_some() || self.changes_shown()))
+            .on_press(Message::GitView(GitViewMsg::OpenChanges));
+        let item = mouse_area(item).on_right_press(Message::LogMenu(Some(LogMenu::Changes)));
+        context_menu(item, menu, Message::LogMenu(None)).at_pointer().into()
+    }
+
+    /// Changes set aside in the stash: their message (or that they were
+    /// stashed), where they are in the stash, the branch they were on and
+    /// when. Pressed, it shows what they changed (but new files);
+    /// right-clicked, its menu pops, applies or deletes it.
+    fn stash_item<'a>(&'a self, s: &'a Stash, now: i64) -> Element<'a, Message> {
+        let mut meta = row![
+            text(format!("stash@{{{}}}", s.index))
+                .font(theme::MONO)
+                .size(11)
+                .style(|t: &iced::Theme| text::Style { color: Some(theme::accent(t)) }),
+        ]
+        .spacing(6);
+        if let Some(branch) = &s.branch {
+            meta = meta.push(muted_text(format!("on {}", shorten(branch, 24))).wrapping(text::Wrapping::None));
+        }
+        meta = meta.push(muted_text(ago(s.time, now)).wrapping(text::Wrapping::None));
+        let title = s.message.as_deref().unwrap_or("Stashed changes");
+        let item = column![text(title).size(13), meta].spacing(3);
+        let menu = self.stash_menu(s);
+        let raised = menu.is_some() || self.shown_commit() == Some(&s.id);
+        let item = button(item)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::list_button(raised))
+            .on_press(Message::GitView(GitViewMsg::OpenCommit(s.id.clone())));
+        let item = mouse_area(item).on_right_press(Message::LogMenu(Some(LogMenu::Stash(s.id.clone()))));
+        context_menu(item, menu, Message::LogMenu(None)).at_pointer().into()
+    }
+
+    /// Where HEAD is: at the head of its branch, or (detached) how far from
+    /// the head of the branch it was checked out from, with a button back.
+    fn head_position<'a>(&'a self, head: &'a Head) -> Element<'a, Message> {
+        if let Head::Branch(branch) = head {
+            return muted_text(format!("At the head of {}", shorten(branch, 36))).size(12).into();
+        }
+        let detached = self.git_log().and_then(|l| l.detached.as_ref());
+        let mut line =
+            row![text(detached_status(detached)).size(12).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+        // git checks nothing out during a rebase.
+        if let Some(branch) = detached.filter(|d| !d.rebasing).and_then(|d| d.branch.as_ref()) {
+            let back = GitOp::CheckOutBranch { branch: branch.clone(), leave_behind: false };
+            // (Not when another working tree has it now.)
+            let free = self.git_log().is_none_or(|l| !l.elsewhere.contains(branch));
+            let back = (self.running_op().is_none() && free).then_some(Message::GitOp(back));
+            let back = ui::small(format!("Back to {}", shorten(branch, 20)), theme::button_secondary)
+                .padding([2, 10])
+                .on_press_maybe(back);
+            line = line.push(back);
+        }
+        ui::note(Tone::Warning, line)
+    }
+
+    /// One commit: subject, then id, author and age, then branches and tags,
+    /// and whether it is on no remote yet. Pressed, it shows what it changed;
+    /// right-clicked, its menu opens; the one shown (or whose menu is open)
+    /// is raised. On a detached HEAD, the commit checked out is marked, and
+    /// those after it on the branch it left are dimmed.
+    fn commit_item<'a>(
+        &'a self,
+        c: &'a Commit,
+        head: Option<&Head>,
+        tracking: Option<&Tracking>,
+        detached: Option<&Detached>,
+        now: i64,
+    ) -> Element<'a, Message> {
+        let unpushed = tracking.is_some_and(|t| t.unpushed.contains(&c.id));
+        let checked_out_here = c.head && matches!(head, Some(Head::Detached(_)));
+        let later = detached.is_some_and(|d| d.is_later(&c.id));
+        let meta = row![
+            text(&c.short)
+                .font(theme::MONO)
+                .size(11)
+                .style(|t: &iced::Theme| text::Style { color: Some(theme::accent(t)) }),
+            muted_text(&c.author).wrapping(text::Wrapping::None),
+            muted_text(ago(c.time, now)).wrapping(text::Wrapping::None),
+        ]
+        .spacing(6);
+        let mut subject = text(&c.subject).size(13);
+        if later {
+            subject = subject.style(ui::muted);
+        }
+        let mut item = column![subject, meta].spacing(3);
+        if !c.refs.is_empty() || unpushed || checked_out_here {
+            let head_branch = match head {
+                Some(Head::Branch(b)) if c.head => Some(b),
+                _ => None,
+            };
+            let mut badges: Vec<Element<'_, Message>> = Vec::new();
+            if checked_out_here {
+                badges.push(ui::badge("HEAD", Tone::Accent));
+            }
+            if unpushed {
+                badges.push(ui::badge("not pushed", Tone::Warning));
+            }
+            badges.extend(
+                c.refs
+                    .iter()
+                    .map(|r| ui::badge(r.as_str(), if Some(r) == head_branch { Tone::Accent } else { Tone::Neutral })),
+            );
+            item = item.push(row(badges).spacing(4).wrap().vertical_spacing(4));
+        }
+        let menu = self.commit_menu(c, head, later);
+        let raised = menu.is_some() || self.shown_commit() == Some(&c.id);
+        let item = button(item)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::list_button(raised))
+            .on_press(Message::GitView(GitViewMsg::OpenCommit(c.id.clone())));
+        let item = mouse_area(item).on_right_press(Message::LogMenu(Some(LogMenu::Commit(c.id.clone()))));
+        context_menu(item, menu, Message::LogMenu(None)).at_pointer().into()
     }
 
     /// The remote the branch pulls from and pushes to, and its URLs. With
@@ -329,17 +560,17 @@ impl App {
                 .align_y(Alignment::Center)
                 .into();
         };
-        let switching = match self.running_sync() {
-            Some(SyncOp::UseRemote(r)) => Some(r.as_str()),
+        let switching = match self.running_op() {
+            Some(GitOp::UseRemote(r)) => Some(r.as_str()),
             _ => None,
         };
         let shown = switching.unwrap_or(current);
-        let can_pick = self.running_sync().is_none() && matches!(head, Some(Head::Branch(_))) && t.remotes.len() > 1;
+        let can_pick = self.running_op().is_none() && matches!(head, Some(Head::Branch(_))) && t.remotes.len() > 1;
         let name: Element<'_, Message> = if can_pick {
             let names: Vec<String> = t.remotes.iter().map(|r| r.name.clone()).collect();
             let chosen = current.to_owned();
             pick_list(names, Some(chosen.clone()), move |r: String| {
-                if r == chosen { Message::Noop } else { Message::GitSync(SyncOp::UseRemote(r)) }
+                if r == chosen { Message::Noop } else { Message::GitOp(GitOp::UseRemote(r)) }
             })
             .text_size(12)
             .padding([2, 8])
@@ -373,87 +604,121 @@ impl App {
 
     /// Pull (rebasing or not) and Push, for a repository with a remote.
     fn sync_buttons<'a>(&'a self, t: &Tracking, head: Option<&Head>) -> Element<'a, Message> {
-        let running = self.running_sync();
+        let running = self.running_op();
         let on_branch = matches!(head, Some(Head::Branch(_)));
         let idle = running.is_none() && on_branch;
-        let action = |glyph: Icon, label: &'a str, busy: &'a str, op: SyncOp, enabled: bool| {
+        let action = |glyph: Icon, label: &'a str, busy: &'a str, op: GitOp, enabled: bool| {
             let label = if running == Some(&op) { busy } else { label };
             ui::small_with_icon(glyph, label, theme::button_secondary)
-                .on_press_maybe((idle && enabled).then_some(Message::GitSync(op)))
+                .on_press_maybe((idle && enabled).then_some(Message::GitOp(op)))
         };
         row![
             // Pulling needs a remote branch to pull from.
-            action(Icon::ArrowDown, "Pull", "Pulling…", SyncOp::Pull, t.upstream.is_some()),
+            action(Icon::ArrowDown, "Pull", "Pulling…", GitOp::Pull, t.upstream.is_some()),
             ui::check(self.prefs.pull_rebase).label("Rebase").on_toggle(Message::PullRebase).text_size(12),
             space::horizontal(),
-            action(Icon::ArrowUp, "Push", "Pushing…", SyncOp::Push, true),
+            action(Icon::ArrowUp, "Push", "Pushing…", GitOp::Push, true),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
         .into()
     }
 
-    /// What the last pull or push of this repository did, or why changing
-    /// its remote failed, until dismissed.
-    fn sync_note(&self) -> Option<Element<'_, Message>> {
-        let sync = self.git_sync.as_ref()?;
-        let shown = self.active_repo().is_some_and(|r| r.worktree == sync.worktree);
-        let result = sync.result.as_ref().filter(|_| shown)?;
+    /// What the last operation on this repository did (a pull, push or
+    /// revert), or why one failed, until dismissed.
+    fn op_note(&self) -> Option<Element<'_, Message>> {
+        let run = self.git_run.as_ref()?;
+        let shown = self.active_repo().is_some_and(|r| r.worktree == run.worktree);
+        let result = run.result.as_ref().filter(|_| shown)?;
         let (message, tone) = match result {
             Ok(done) => (done, Tone::Neutral),
             Err(e) => (e, Tone::Danger),
         };
-        let line =
-            row![text(message).size(12).width(Length::Fill), icon_button(Icon::Close, Message::DismissSync, "Dismiss")]
-                .spacing(4)
-                .align_y(Alignment::Start);
+        let line = row![
+            text(message).size(12).width(Length::Fill),
+            icon_button(Icon::Close, Message::DismissGitNote, "Dismiss")
+        ]
+        .spacing(4)
+        .align_y(Alignment::Start);
         Some(ui::note(tone, line))
     }
 
-    /// Pulls, pushes or changes the remote of the Git tab's repository on a
-    /// thread.
-    pub(crate) fn start_sync(&mut self, op: SyncOp) -> Task<Message> {
-        if self.running_sync().is_some() {
+    /// Does `op` to the Git tab's repository on a thread, unless another one
+    /// is running.
+    pub(crate) fn start_op(&mut self, op: GitOp) -> Task<Message> {
+        let Some(repo) = self.active_repo().cloned() else { return Task::none() };
+        self.run_op(repo, op)
+    }
+
+    /// Does `op` to `repo` on a thread, unless another one is running: as
+    /// [`App::start_op`], for one confirmed in a dialog that was asked while
+    /// `repo` was on screen.
+    pub(crate) fn run_op(&mut self, repo: Repo, op: GitOp) -> Task<Message> {
+        if self.running_op().is_some() {
             return Task::none();
         }
-        let Some(repo) = self.active_repo().cloned() else { return Task::none() };
         let rebase = self.prefs.pull_rebase;
-        tracing::info!(repo = %repo.worktree.display(), ?op, rebase, "git sync started");
-        self.git_sync = Some(GitSync { worktree: repo.worktree.clone(), op: op.clone(), result: None });
+        tracing::info!(repo = %repo.worktree.display(), ?op, rebase, "git operation started");
+        self.git_run = Some(GitRun { worktree: repo.worktree.clone(), op: op.clone(), result: None });
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
+            let noted = |said| Done { said, noted: true };
+            // The remote line shows the new remote, the line under the
+            // branch what is checked out, and the log the stash: only a
+            // failure needs a note.
+            let quiet = |said| Done { said, noted: false };
             let result = match op {
-                SyncOp::Pull => repo.pull(rebase),
-                SyncOp::Push => repo.push(),
-                SyncOp::UseRemote(remote) => repo.use_remote(&remote),
+                GitOp::Pull => repo.pull(rebase).map(noted),
+                GitOp::Push => repo.push().map(noted),
+                GitOp::UseRemote(remote) => repo.use_remote(&remote).map(quiet),
+                GitOp::CheckOutCommit { id, leave_behind } => repo.check_out_commit(&id, leave_behind).map(quiet),
+                GitOp::CheckOutBranch { branch, leave_behind } => {
+                    repo.check_out_branch(&branch, leave_behind).map(quiet)
+                }
+                GitOp::Revert(id) => repo.revert(&id).map(noted),
+                GitOp::Stash => repo.stash().map(quiet),
+                // Staged changes that came back unstaged are not in the log.
+                GitOp::Unstash { id, keep } => {
+                    repo.unstash(&id, keep).map(|u| Done { said: u.said, noted: u.unstaged })
+                }
+                GitOp::DropStash(id) => repo.drop_stash(&id).map(|()| quiet("Deleted the stash.".into())),
             };
             let _ = tx.send_blocking((repo.worktree, result));
         });
         Task::perform(async move { rx.recv().await.ok() }, |done| match done {
-            Some((worktree, result)) => Message::GitSynced(worktree, result),
+            Some((worktree, result)) => Message::GitOpDone(worktree, result),
             None => Message::Noop,
         })
     }
 
-    /// Shows how a pull or push went, or why a change of remote failed, and
-    /// reads the log again right away.
-    pub(crate) fn sync_done(&mut self, worktree: PathBuf, result: Result<String, String>) -> Task<Message> {
+    /// Shows how an operation went (a pull, push or revert), or why it
+    /// failed, and reads the log (and the changes shown) again right away.
+    /// A failure is shown over the terminals when the Git tab is not.
+    pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<Done, String>) -> Task<Message> {
         match &result {
-            Ok(done) => tracing::info!(repo = %worktree.display(), "{done}"),
-            Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git sync failed"),
+            Ok(done) => tracing::info!(repo = %worktree.display(), "{}", done.said),
+            Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git operation failed"),
         }
-        if let Some(sync) = self.git_sync.as_mut().filter(|s| s.worktree == worktree) {
-            sync.result = Some(result);
-        }
-        // The remote line shows the new remote; only a failure needs a note.
-        if matches!(&self.git_sync, Some(GitSync { op: SyncOp::UseRemote(_), result: Some(Ok(_)), .. })) {
-            self.git_sync = None;
+        let ours = self.git_run.as_ref().is_some_and(|r| r.worktree == worktree);
+        match result {
+            // Such as stashing from the changes, with another tab on the side.
+            Err(e) if !self.git_tab_shown() => {
+                self.error = Some(e);
+                self.git_run = None;
+            }
+            Ok(Done { noted: false, .. }) if ours => self.git_run = None,
+            result => {
+                if let Some(run) = self.git_run.as_mut().filter(|_| ours) {
+                    run.result = Some(result.map(|done| done.said));
+                }
+            }
         }
         // A pull that brought nothing leaves the refs as they were; read anyway.
         if let Some(log) = self.git_logs.get_mut(&worktree) {
             log.stamp = None;
         }
-        Task::batch([self.refresh_log(), self.read_git()])
+        // The files may have changed too.
+        Task::batch([self.refresh_log(), self.read_git(), self.poll_changes()])
     }
 }
 
@@ -479,60 +744,6 @@ fn remote_status(t: &Tracking, head: Option<&Head>) -> Option<String> {
     })
 }
 
-/// The first item of the log: what is not committed yet, and how much.
-/// Pressed, it shows the changes, to stage and commit them.
-fn changes_item<'a>(count: Option<usize>, shown: bool) -> Element<'a, Message> {
-    let mut item = column![text("Uncommitted changes").size(13)].spacing(3);
-    if let Some(n) = count {
-        item = item.push(muted_text(match n {
-            0 => "Nothing to commit".to_owned(),
-            1 => "1 change".to_owned(),
-            n => format!("{n} changes"),
-        }));
-    }
-    button(item)
-        .padding([6, 8])
-        .width(Length::Fill)
-        .style(theme::list_button(shown))
-        .on_press(Message::GitView(GitViewMsg::OpenChanges))
-        .into()
-}
-
-/// One commit: subject, then id, author and age, then branches and tags,
-/// and whether it is on no remote yet. Pressed, it shows what it changed;
-/// the one `shown` is raised.
-fn commit_item(c: &Commit, unpushed: bool, shown: bool, now: i64) -> Element<'_, Message> {
-    let meta = row![
-        text(&c.short)
-            .font(theme::MONO)
-            .size(11)
-            .style(|t: &iced::Theme| text::Style { color: Some(theme::accent(t)) }),
-        muted_text(&c.author).wrapping(text::Wrapping::None),
-        muted_text(ago(c.time, now)).wrapping(text::Wrapping::None),
-    ]
-    .spacing(6);
-    let mut item = column![text(&c.subject).size(13), meta].spacing(3);
-    if !c.refs.is_empty() || unpushed {
-        let head_branch = c.head.then(|| c.refs.first()).flatten();
-        let mut badges: Vec<Element<'_, Message>> = Vec::new();
-        if unpushed {
-            badges.push(ui::badge("not pushed", Tone::Warning));
-        }
-        badges.extend(
-            c.refs
-                .iter()
-                .map(|r| ui::badge(r.as_str(), if Some(r) == head_branch { Tone::Accent } else { Tone::Neutral })),
-        );
-        item = item.push(row(badges).spacing(4).wrap().vertical_spacing(4));
-    }
-    button(item)
-        .padding([6, 8])
-        .width(Length::Fill)
-        .style(theme::list_button(shown))
-        .on_press(Message::GitView(GitViewMsg::OpenCommit(c.id.clone())))
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +764,28 @@ mod tests {
         assert_eq!(status(t(Some("origin/main"), 2, 3)).unwrap(), "2 commits to push · 3 to pull (origin/main)");
         assert_eq!(status(t(None, 0, 0)).unwrap(), "main is not on origin yet");
         assert_eq!(status(Tracking::default()), None, "no remote");
+    }
+
+    #[test]
+    fn a_detached_head_shows_under_the_newest_commits_after_it() {
+        let commit = |n: usize| Commit { id: format!("{n:040}"), ..Commit::default() };
+        let d = |behind: usize, listed: usize| Detached {
+            branch: Some("main".into()),
+            behind,
+            later: (0..listed).map(commit).collect(),
+            ..Detached::default()
+        };
+        let shown = |d: &Detached, all| {
+            let (later, more) = later_listed(Some(d), all);
+            (later.len(), more.map(|(n, b)| (n, b.to_owned())))
+        };
+        assert_eq!(shown(&d(2, 2), false), (2, None));
+        // Far behind: the newest, then how many more, then HEAD.
+        assert_eq!(shown(&d(500, 200), false), (LATER_SHOWN, Some((500 - LATER_SHOWN, "main".into()))));
+        // The log of every branch lists them already.
+        assert_eq!(shown(&d(500, 200), true), (0, None));
+        assert_eq!(shown(&Detached::default(), false), (0, None), "not behind a known branch");
+        assert_eq!(later_listed(None, false).0.len(), 0, "on a branch");
     }
 
     #[test]

@@ -3,15 +3,19 @@
 //! commits and in the working tree, and stages and commits changes; the
 //! `ignored` module keeps the changes the user ignored out of the way; the
 //! `branch_list` module lists branches with how far they are merged, and
-//! deletes them.
+//! deletes them; the `checkout` module moves the working tree to another
+//! commit or branch, and reverts commits; the `stash` module sets changes
+//! aside and brings them back.
 //!
 //! [`Repo::discover`] and [`Repo::head`] only read files under `.git`, so a
 //! front end can poll them for every visible session. Everything else runs
 //! the `git` program.
 
 mod branch_list;
+mod checkout;
 mod diff;
 mod ignored;
+mod stash;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -20,7 +24,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
+pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
+pub use stash::{Stash, Unstashed};
 
 /// The working tree a directory belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,9 +258,11 @@ impl Repo {
     }
 
     /// How this working tree's commits stand against the remotes, as of the
-    /// last fetch. `unpushed` covers the newest `limit` commits of HEAD, or
-    /// of every branch when `all`.
-    pub fn tracking(&self, all: bool, limit: usize) -> Result<Tracking, String> {
+    /// last fetch. `unpushed` covers the newest `limit` commits of HEAD
+    /// (and of `left`, the branch a detached HEAD was checked out from,
+    /// whose commits after it the log lists too), or of every branch when
+    /// `all`.
+    pub fn tracking(&self, all: bool, limit: usize, left: Option<&str>) -> Result<Tracking, String> {
         let branch = match self.head() {
             Some(Head::Branch(branch)) => Some(branch),
             _ => None,
@@ -262,7 +270,12 @@ impl Repo {
         // A new repository has no HEAD commit to list from.
         let listed = all || self.head_commit().is_some();
         let max = format!("--max-count={limit}");
-        let tips = if all { "--branches" } else { "HEAD" };
+        let left = left.map(|b| format!("refs/heads/{b}"));
+        let tips = match (all, &left) {
+            (true, _) => vec!["--branches"],
+            (false, Some(left)) => vec!["HEAD", left],
+            (false, None) => vec!["HEAD"],
+        };
         // Starting git is most of what each of these costs, so they run at
         // once, before it is known whether there is a remote at all.
         std::thread::scope(|s| {
@@ -272,8 +285,14 @@ impl Repo {
                     git(&self.worktree, &["for-each-ref", format, &format!("refs/heads/{branch}")])
                 })
             });
-            let unpushed =
-                listed.then(|| s.spawn(|| git(&self.worktree, &["rev-list", tips, "--not", "--remotes", &max])));
+            let unpushed = listed.then(|| {
+                s.spawn(|| {
+                    let mut args = vec!["rev-list"];
+                    args.extend(&tips);
+                    args.extend(["--not", "--remotes", &max]);
+                    git(&self.worktree, &args)
+                })
+            });
             let remotes = self.remotes()?;
             if remotes.is_empty() {
                 return Ok(Tracking::default());
@@ -337,7 +356,7 @@ impl Repo {
         let Some(Head::Branch(branch)) = self.head() else {
             return Err("Not on a branch: check one out to push it.".into());
         };
-        let t = self.tracking(false, 1)?;
+        let t = self.tracking(false, 1, None)?;
         let Some(remote) = t.remote else { return Err("This repository has no remote to push to.".into()) };
         match &t.upstream {
             Some(upstream) => {
@@ -358,7 +377,7 @@ impl Repo {
         let Some(Head::Branch(branch)) = self.head() else {
             return Err("Not on a branch: check one out to pull into it.".into());
         };
-        let t = self.tracking(false, 1)?;
+        let t = self.tracking(false, 1, None)?;
         if t.remote.is_none() {
             return Err("This repository has no remote to pull from.".into());
         }
@@ -399,7 +418,7 @@ impl Repo {
         git(&self.worktree, &["config", &format!("branch.{branch}.remote"), remote])?;
         git(&self.worktree, &["config", &merge_key, &merge])?;
         let name = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-        Ok(match self.tracking(false, 1)?.upstream {
+        Ok(match self.tracking(false, 1, None)?.upstream {
             Some(upstream) => format!("{branch} now pulls from and pushes to {upstream}."),
             None => format!("{branch} now uses {remote}, which has no {name} branch yet: Push makes it."),
         })
@@ -417,21 +436,30 @@ impl Repo {
     }
 
     /// The latest `limit` commits of this working tree's HEAD, or of every
-    /// branch and tag when `all`, newest first.
+    /// branch and tag when `all` (not the stash), newest first. (Those of
+    /// the branch a detached HEAD was checked out from that are after it
+    /// come with [`Repo::detached`].)
     pub fn log(&self, all: bool, limit: usize) -> Result<Vec<Commit>, String> {
-        let max = format!("--max-count={limit}");
-        // Unit and record separators keep subjects and names unambiguous.
-        let format = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%s%x1e";
-        let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", &max, format];
-        if all {
-            args.push("--all");
-        }
-        match git(&self.worktree, &args) {
-            Ok(out) => Ok(parse_log(&out)),
+        // Each stash would show as two or three commits.
+        let revs: &[&str] = if all { &["--exclude=refs/stash", "--all"] } else { &["HEAD"] };
+        match self.commits(revs, limit) {
+            Ok(commits) => Ok(commits),
             // A new repository: git complains that there are no commits yet.
             Err(_) if self.head_commit().is_none() && !all => Ok(Vec::new()),
             Err(e) => Err(e),
         }
+    }
+
+    /// The latest `limit` commits of `revs`, newest first.
+    fn commits(&self, revs: &[&str], limit: usize) -> Result<Vec<Commit>, String> {
+        let max = format!("--max-count={limit}");
+        // Unit and record separators keep subjects and names unambiguous.
+        // Full ref names tell local branches from remote ones.
+        let format = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%P%x1f%s%x1e";
+        let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", "--decorate=full", &max, format];
+        args.extend(revs);
+        args.push("--");
+        git(&self.worktree, &args).map(|out| parse_log(&out))
     }
 
     /// The commit HEAD points at, read from the files under `.git`.
@@ -447,17 +475,18 @@ impl Repo {
         packed.lines().find_map(|l| l.strip_suffix(target)?.strip_suffix(' ').map(str::to_owned))
     }
 
-    /// A fingerprint of where HEAD and every branch and tag point, and of the
-    /// repository's config. It changes when a commit, checkout, reset, rebase
-    /// or fetch moves a ref, and when a remote or the branch a branch tracks
-    /// changes. It only reads files, so it can be checked often to decide
+    /// A fingerprint of where HEAD and every branch and tag point, of the
+    /// stash, and of the repository's config. It changes when a commit,
+    /// checkout, reset, rebase or fetch moves a ref, when a stash is made or
+    /// taken out, and when a remote or the branch a branch tracks changes. It only reads files, so it can be checked often to decide
     /// when to run `git log`.
     pub fn ref_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let read = |p: &Path| std::fs::read(p).ok();
         read(&self.git_dir.join("HEAD")).hash(&mut h);
-        for file in ["config", "packed-refs", "reftable/tables.list"] {
+        // Taking out a stash but the newest only changes the stash's log.
+        for file in ["config", "packed-refs", "reftable/tables.list", "logs/refs/stash"] {
             read(&self.common_dir.join(file)).hash(&mut h);
         }
         let mut dirs = vec![self.common_dir.join("refs")];
@@ -530,7 +559,7 @@ fn fill_remote_urls(remotes: &mut [Remote], out: &str) {
 }
 
 /// One commit, as `git log` lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Commit {
     pub id: String,
     /// The abbreviated id.
@@ -539,13 +568,19 @@ pub struct Commit {
     /// When it was authored, in seconds since the epoch.
     pub time: i64,
     pub subject: String,
-    /// Branches and tags pointing at it (tags as `tag: v1.0`).
+    /// Branches and tags pointing at it (tags as `tag: v1.0`, remote
+    /// branches as `origin/main`).
     pub refs: Vec<String>,
+    /// The local branches among `refs`.
+    pub branches: Vec<String>,
     /// The working tree's HEAD points at it.
     pub head: bool,
+    /// It has more than one parent.
+    pub merge: bool,
 }
 
-/// Parses `git log` output in the format [`Repo::log`] asks for.
+/// Parses `git log --decorate=full` output in the format [`Repo::log`]
+/// asks for.
 fn parse_log(out: &str) -> Vec<Commit> {
     out.split('\u{1e}')
         .filter_map(|record| {
@@ -555,21 +590,36 @@ fn parse_log(out: &str) -> Vec<Commit> {
             let author = f.next()?.to_owned();
             let time = f.next()?.parse().unwrap_or(0);
             let decorations = f.next()?;
+            let merge = f.next()?.split_whitespace().count() > 1;
             let subject = f.next()?.trim_end().to_owned();
             let mut head = false;
-            let mut refs = Vec::new();
+            let (mut refs, mut branches) = (Vec::new(), Vec::new());
             for d in decorations.split(", ").filter(|d| !d.is_empty()) {
-                if let Some(branch) = d.strip_prefix("HEAD -> ") {
-                    head = true;
+                let d = match d.strip_prefix("HEAD -> ") {
+                    Some(branch) => {
+                        head = true;
+                        branch
+                    }
+                    None if d == "HEAD" => {
+                        head = true;
+                        continue;
+                    }
+                    None => d,
+                };
+                // `origin/HEAD` only repeats the remote's default branch.
+                if d.ends_with("/HEAD") {
+                    continue;
+                }
+                if let Some(branch) = d.strip_prefix("refs/heads/") {
+                    branches.push(branch.to_owned());
                     refs.push(branch.to_owned());
-                } else if d == "HEAD" {
-                    head = true;
-                } else if !d.ends_with("/HEAD") {
-                    // `origin/HEAD` only repeats the remote's default branch.
-                    refs.push(d.to_owned());
+                } else if let Some(tag) = d.strip_prefix("tag: refs/tags/") {
+                    refs.push(format!("tag: {tag}"));
+                } else {
+                    refs.push(d.strip_prefix("refs/remotes/").unwrap_or(d).to_owned());
                 }
             }
-            Some(Commit { id, short, author, time, subject, refs, head })
+            Some(Commit { id, short, author, time, subject, refs, branches, head, merge })
         })
         .collect()
 }
@@ -807,6 +857,13 @@ fn outcome(
 /// Runs git in `dir`; returns its output, or what it said went wrong.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     run_git(dir, args, false)
+}
+
+/// Like [`git`], with git's messages in English, for a caller that reads
+/// them.
+fn git_in_english(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = command(dir, args).env("LC_ALL", "C").output().map_err(spawn_error)?;
+    outcome(args, out.status, &out.stdout, &out.stderr, false)
 }
 
 /// Like [`git`], but a failure keeps every line git wrote (but hints), for
@@ -1104,23 +1161,29 @@ mod tests {
         repo.add_worktree(&path, "fix", &Plan::NewBranch, Some("origin/main")).unwrap();
         let fix = Repo::discover(&path).unwrap();
         assert_eq!(fix.head_commit(), repo.head_commit());
-        let t = fix.tracking(false, 50).unwrap();
+        let t = fix.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("origin"), None));
         assert_eq!(fix.push().unwrap(), "Pushed fix to origin, which it now tracks.");
     }
 
     #[test]
     fn parses_the_log() {
-        let out = "aaaa1111\u{1f}aaaa1\u{1f}Ann\u{1f}1700000000\u{1f}HEAD -> main, origin/main, origin/HEAD, tag: v1\
-                   \u{1f}Add: a thing\u{1e}\n\
-                   bbbb2222\u{1f}bbbb2\u{1f}Bo B\u{1f}1690000000\u{1f}\u{1f}Fix: x, y\u{1e}\n";
+        let out = "aaaa1111\u{1f}aaaa1\u{1f}Ann\u{1f}1700000000\u{1f}HEAD -> refs/heads/main, \
+                   refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1, refs/heads/fix/a\
+                   \u{1f}bbbb2222 cccc3333\u{1f}Add: a thing\u{1e}\n\
+                   bbbb2222\u{1f}bbbb2\u{1f}Bo B\u{1f}1690000000\u{1f}\u{1f}cccc3333\u{1f}Fix: x, y\u{1e}\n\
+                   cccc3333\u{1f}cccc3\u{1f}Cy\u{1f}1680000000\u{1f}HEAD, refs/stash\u{1f}\u{1f}First\u{1e}\n";
         let log = parse_log(out);
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].refs, vec!["main", "origin/main", "tag: v1"]);
-        assert!(log[0].head);
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].refs, vec!["main", "origin/main", "tag: v1", "fix/a"]);
+        assert_eq!(log[0].branches, vec!["main", "fix/a"]);
+        assert!(log[0].head && log[0].merge);
         assert_eq!((log[0].short.as_str(), log[0].author.as_str(), log[0].time), ("aaaa1", "Ann", 1_700_000_000));
         assert_eq!(log[1].subject, "Fix: x, y");
-        assert!(log[1].refs.is_empty() && !log[1].head);
+        assert!(log[1].refs.is_empty() && !log[1].head && !log[1].merge);
+        // Detached there.
+        assert!(log[2].head && log[2].branches.is_empty());
+        assert_eq!(log[2].refs, vec!["refs/stash"]);
         assert!(parse_log("").is_empty());
     }
 
@@ -1147,6 +1210,7 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!((log[0].subject.as_str(), log[0].author.as_str()), ("first", "Tess"));
         assert_eq!(log[0].refs, vec!["main"]);
+        assert_eq!(log[0].branches, vec!["main"]);
         assert!(log[0].head);
 
         commit("second");
@@ -1285,14 +1349,14 @@ mod tests {
 
         let a = clone("a");
         let one = commit(&a, "one");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("origin"), None));
         assert_eq!(t.unpushed, HashSet::from([one.clone()]));
         assert!(a.pull(true).unwrap_err().contains("push it first"));
 
         // The first push sets the upstream.
         assert_eq!(a.push().unwrap(), "Pushed main to origin, which it now tracks.");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.upstream.as_deref(), t.ahead, t.behind), (Some("origin/main"), 0, 0));
         assert!(t.unpushed.is_empty());
 
@@ -1301,13 +1365,13 @@ mod tests {
         commit(&b, "two");
         assert_eq!(b.push().unwrap(), "Pushed main to origin/main.");
         let three = commit(&a, "three");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.ahead, t.behind), (1, 0), "a has not fetched yet");
         assert_eq!(t.unpushed, HashSet::from([three]));
         let err = a.push().unwrap_err();
         assert!(err.contains("rejected") && !err.contains("hint:"), "{err}");
         git(&a.worktree, &["fetch", "-q"]).unwrap();
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.ahead, t.behind), (1, 1), "once fetched");
 
         // Rebasing keeps the history a line: three now sits on two.
@@ -1324,14 +1388,22 @@ mod tests {
         assert_eq!(a.pull(false).unwrap(), "Pulled origin/main into main.");
         let parents = git(&a.worktree, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "a merge commit has two parents");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.ahead, t.behind, t.unpushed.len()), (2, 0, 2));
+
+        // Detached where origin is: the two after it, on main, are not pushed.
+        git(&a.worktree, &["switch", "-q", "--detach", "origin/main"]).unwrap();
+        let left = a.detached_from();
+        assert_eq!(left.as_deref(), Some("main"));
+        assert!(a.tracking(false, 50, None).unwrap().unpushed.is_empty(), "HEAD's own are");
+        assert_eq!(a.tracking(false, 50, left.as_deref()).unwrap().unpushed.len(), 2);
+        git(&a.worktree, &["switch", "-q", "main"]).unwrap();
 
         // No remote, or no branch: nothing to push.
         let lone = dir.path().join("lone");
         git(dir.path(), &["init", "-q", "-b", "main", &lone.to_string_lossy()]).unwrap();
         let lone = Repo::discover(&lone).unwrap();
-        assert_eq!(lone.tracking(false, 50).unwrap(), Tracking::default());
+        assert_eq!(lone.tracking(false, 50, None).unwrap(), Tracking::default());
         assert!(lone.push().unwrap_err().contains("no remote"));
         git(&a.worktree, &["switch", "-q", "--detach"]).unwrap();
         assert!(a.push().unwrap_err().contains("Not on a branch"));
@@ -1371,10 +1443,10 @@ mod tests {
         git(&a.worktree, &["remote", "add", "fork", &fork.to_string_lossy()]).unwrap();
         git(&a.worktree, &["config", "branch.main.remote", "fork"]).unwrap();
 
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("fork"), None));
         assert_eq!(a.push().unwrap(), "Pushed main to fork, which it now tracks.");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("fork"), Some("fork/main")));
     }
 
@@ -1393,7 +1465,7 @@ mod tests {
         a.push().unwrap();
         run(&["remote", "add", "fork", &fork.to_string_lossy()]);
         let standing = || {
-            let t = a.tracking(false, 50).unwrap();
+            let t = a.tracking(false, 50, None).unwrap();
             (t.remote.unwrap(), t.upstream, t.ahead, t.behind)
         };
 
@@ -1459,7 +1531,7 @@ mod tests {
         assert_eq!(remotes[1].url, "../fork.git");
         assert_eq!(remotes[1].push_url.as_deref(), Some("git@example.com:me/fork.git"));
         assert!(remotes[2].url.ends_with("origin.git"), "{}", remotes[2].url);
-        assert_eq!(a.tracking(false, 50).unwrap().remotes, remotes);
+        assert_eq!(a.tracking(false, 50, None).unwrap().remotes, remotes);
 
         // Adding and changing them.
         a.add_remote("up", "https://example.com/up.git").unwrap();

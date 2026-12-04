@@ -32,6 +32,7 @@ mod keymap;
 mod languages;
 mod layout_conv;
 mod leave_room;
+mod log_menus;
 mod logging;
 mod mcp;
 mod notes;

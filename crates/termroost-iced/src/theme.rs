@@ -330,7 +330,9 @@ pub fn segment_tray(t: &Theme) -> container::Style {
 /// A line of a list or menu that takes clicks, such as a file in the Files tab.
 pub fn row_button(t: &Theme, status: button::Status) -> button::Style {
     match status {
-        button::Status::Active | button::Status::Disabled => button_style(None, ink(t), RADIUS_SM),
+        button::Status::Active => button_style(None, ink(t), RADIUS_SM),
+        // Such as a menu item that can't be chosen now.
+        button::Status::Disabled => button_style(None, faint(t), RADIUS_SM),
         button::Status::Hovered => button_style(Some(hover_fill(t)), ink(t), RADIUS_SM),
         button::Status::Pressed => button_style(Some(press_fill(t)), ink(t), RADIUS_SM),
     }
@@ -528,6 +530,18 @@ pub fn text_box(t: &Theme, status: text_editor::Status) -> text_editor::Style {
     text_editor::Style {
         background: field(t).into(),
         border: Border { width: 1.0, color: edge_color, radius: RADIUS.into() },
+        placeholder: faint(t),
+        value: ink(t),
+        selection: accent(t).scale_alpha(0.3),
+    }
+}
+
+/// Text to select and copy from, such as a commit's message: unframed, like
+/// any other text.
+pub fn selectable_text(t: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
         placeholder: faint(t),
         value: ink(t),
         selection: accent(t).scale_alpha(0.3),

@@ -4,7 +4,8 @@
 //! hunk (and one to revert it, not staged). Lines chosen in a hunk are
 //! marked, and its buttons then act on just those; a line's menu has them
 //! too. Above it all (not scrolled away) is the message of the next commit
-//! with its button, and one that folds or unfolds every file.
+//! with its button, then one that stashes every change and one that folds
+//! or unfolds every file.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +23,7 @@ use crate::app::{App, Message};
 use crate::diff_lines::DiffLines;
 use crate::editor::DocId;
 use crate::files::FilesMsg;
+use crate::git_panel::GitOp;
 use crate::icons::{Icon, icon};
 use crate::keymap::Keymap;
 use crate::sidebar::muted_text;
@@ -162,8 +164,9 @@ impl App {
             .id(CHANGES_SCROLL)
             .height(Length::Fill);
         // Always there, so the list keeps its place (and scroll) in the tree.
+        let stash = (self.running_op().is_none() && !c.busy).then_some(Message::GitOp(GitOp::Stash));
         let bar: Element<'a, Message> =
-            if empty { space::vertical().height(0).into() } else { fold_bar(doc, c, changes) };
+            if empty { space::vertical().height(0).into() } else { fold_bar(doc, c, changes, stash) };
         column![bar, self.with_line_menu(doc, list)].into()
     }
 
@@ -331,16 +334,22 @@ fn hunk_button<'a>(label: String, press: Option<Message>) -> Element<'a, Message
         .into()
 }
 
-/// Over the list, not scrolled away: Collapse all while a file shows its
-/// changes, else Expand all.
-fn fold_bar<'a>(doc: DocId, c: &ChangesDoc, changes: &WorkingChanges) -> Element<'a, Message> {
+/// Over the list, not scrolled away: Stash changes (pressed with
+/// `stash`), and Collapse all while a file shows its changes, else Expand
+/// all.
+fn fold_bar<'a>(doc: DocId, c: &ChangesDoc, changes: &WorkingChanges, stash: Option<Message>) -> Element<'a, Message> {
     let unfolded = c.any_unfolded(changes, MAX_FILES);
     let label = if unfolded { "Collapse all" } else { "Expand all" };
     // With every section folded, no file would show either way.
     let open = Section::ALL.into_iter().any(|s| !c.section_folded(s) && s.files(changes).next().is_some());
     let press = open.then_some(Message::GitView(GitViewMsg::FoldAll(doc, unfolded)));
     let toggle = ui::small(label, theme::button_ghost).on_press_maybe(press);
-    row![space::horizontal(), toggle].padding(Padding { top: 0.0, right: 14.0, bottom: 4.0, left: 4.0 }).into()
+    let stash = tip(
+        ui::small("Stash changes", theme::button_secondary).on_press_maybe(stash),
+        "Set every change aside, new files too\nPop it from the Git tab",
+        tooltip::Position::Bottom,
+    );
+    row![stash, space::horizontal(), toggle].padding(Padding { top: 0.0, right: 14.0, bottom: 4.0, left: 4.0 }).into()
 }
 
 /// A section's title and how many files it has, with a button for all of
