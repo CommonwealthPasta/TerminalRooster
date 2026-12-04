@@ -4,7 +4,8 @@
 //! `ignored` module keeps the changes the user ignored out of the way; the
 //! `branch_list` module lists branches with how far they are merged, and
 //! deletes them; the `checkout` module moves the working tree to another
-//! commit or branch.
+//! commit or branch, and reverts commits; the `stash` module sets changes
+//! aside and brings them back.
 //!
 //! [`Repo::discover`] and [`Repo::head`] only read files under `.git`, so a
 //! front end can poll them for every visible session. Everything else runs
@@ -14,6 +15,7 @@ mod branch_list;
 mod checkout;
 mod diff;
 mod ignored;
+mod stash;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -24,6 +26,7 @@ use std::time::{Duration, Instant};
 pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
 pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
+pub use stash::Stash;
 
 /// The working tree a directory belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,7 +423,7 @@ impl Repo {
     }
 
     /// The latest `limit` commits of this working tree's HEAD, or of every
-    /// branch and tag when `all`, newest first. A detached HEAD's log has
+    /// branch and tag when `all` (not the stash), newest first. A detached HEAD's log has
     /// the branch it was checked out from too (see [`Repo::detached_from`]),
     /// so the commits after it show.
     pub fn log(&self, all: bool, limit: usize) -> Result<Vec<Commit>, String> {
@@ -431,7 +434,8 @@ impl Repo {
         let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", "--decorate=full", &max, format];
         let left = if all { None } else { self.detached_from().map(|b| format!("refs/heads/{b}")) };
         if all {
-            args.push("--all");
+            // Each stash would show as two or three commits.
+            args.extend(["--exclude=refs/stash", "--all"]);
         } else if let Some(tip) = &left {
             // Newer commits of the branch above HEAD, whatever their dates.
             args.extend(["--date-order", "HEAD", tip, "--"]);
@@ -457,17 +461,18 @@ impl Repo {
         packed.lines().find_map(|l| l.strip_suffix(target)?.strip_suffix(' ').map(str::to_owned))
     }
 
-    /// A fingerprint of where HEAD and every branch and tag point, and of the
-    /// repository's config. It changes when a commit, checkout, reset, rebase
-    /// or fetch moves a ref, and when a remote or the branch a branch tracks
-    /// changes. It only reads files, so it can be checked often to decide
+    /// A fingerprint of where HEAD and every branch and tag point, of the
+    /// stash, and of the repository's config. It changes when a commit,
+    /// checkout, reset, rebase or fetch moves a ref, when a stash is made or
+    /// taken out, and when a remote or the branch a branch tracks changes. It only reads files, so it can be checked often to decide
     /// when to run `git log`.
     pub fn ref_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let read = |p: &Path| std::fs::read(p).ok();
         read(&self.git_dir.join("HEAD")).hash(&mut h);
-        for file in ["config", "packed-refs", "reftable/tables.list"] {
+        // Taking out a stash but the newest only changes the stash's log.
+        for file in ["config", "packed-refs", "reftable/tables.list", "logs/refs/stash"] {
             read(&self.common_dir.join(file)).hash(&mut h);
         }
         let mut dirs = vec![self.common_dir.join("refs")];
