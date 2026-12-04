@@ -70,8 +70,9 @@ impl Repo {
             args.extend(["-m", "1"]);
         }
         args.push(id);
-        // Signing the commit may need a key's passphrase.
-        let out = let_ask(command(&self.worktree, &args)).output().map_err(spawn_error)?;
+        // Signing the commit may need a key's passphrase. (In English, as
+        // what it says is read.)
+        let out = let_ask(command(&self.worktree, &args)).env("LC_ALL", "C").output().map_err(spawn_error)?;
         if let Err(e) = outcome(&args, out.status, &out.stdout, &out.stderr, false) {
             // Stopped at conflicts, for them to be resolved: back out. (No
             // revert was under way before, so this one is.)

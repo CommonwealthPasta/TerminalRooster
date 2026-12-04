@@ -845,6 +845,13 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     run_git(dir, args, false)
 }
 
+/// Like [`git`], with git's messages in English, for a caller that reads
+/// them.
+fn git_in_english(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = command(dir, args).env("LC_ALL", "C").output().map_err(spawn_error)?;
+    outcome(args, out.status, &out.stdout, &out.stderr, false)
+}
+
 /// Like [`git`], but a failure keeps every line git wrote (but hints), for
 /// a command about many things at once.
 fn git_each(dir: &Path, args: &[&str]) -> Result<String, String> {

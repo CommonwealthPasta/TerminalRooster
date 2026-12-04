@@ -2,7 +2,7 @@
 //! back. The stash belongs to the repository: every working tree of it
 //! shares one.
 
-use super::{Repo, git};
+use super::{Repo, git, git_in_english};
 
 /// Changes set aside in the stash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,10 +54,10 @@ impl Repo {
         let verb = if keep { "apply" } else { "pop" };
         let conflicted = || git(&self.worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let before = conflicted();
-        let result = git(&self.worktree, &["stash", verb, "--index", &entry]).or_else(|e| {
+        let result = git_in_english(&self.worktree, &["stash", verb, "--index", &entry]).or_else(|e| {
             // What was staged no longer applies to the index: the changes
             // still can, unstaged. git changed nothing yet.
-            if e.contains("--index") { git(&self.worktree, &["stash", verb, &entry]) } else { Err(e) }
+            if e.contains("Try without --index") { git(&self.worktree, &["stash", verb, &entry]) } else { Err(e) }
         });
         if let Err(e) = result {
             if before.trim().is_empty() && !conflicted().trim().is_empty() {
@@ -203,5 +203,36 @@ mod tests {
         assert!(err.contains("conflicts"), "{err}");
         assert!(run(&repo, &["diff", "--name-only", "--diff-filter=U"]).contains("b.txt"));
         assert_eq!(repo.stashes().unwrap().len(), 1);
+    }
+
+    /// Ten lines, but those given.
+    fn lines(changed: &[(usize, &str)]) -> String {
+        (1..=10)
+            .map(|i| changed.iter().find(|(n, _)| *n == i).map_or_else(|| format!("{i}\n"), |(_, t)| format!("{t}\n")))
+            .collect()
+    }
+
+    /// A staged change that no longer applies to the index comes back
+    /// unstaged, with git installed.
+    #[test]
+    fn brings_back_unstaged_what_no_longer_stages_with_git() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        write(&repo, "a.txt", &lines(&[]));
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-q", "-m", "first"]);
+        write(&repo, "a.txt", &lines(&[(5, "five")]));
+        run(&repo, &["add", "a.txt"]);
+        repo.stash().unwrap();
+        // A line in its context changes: the patch of what was staged no
+        // longer applies, but the change still merges.
+        write(&repo, "a.txt", &lines(&[(3, "three")]));
+        run(&repo, &["commit", "-q", "-am", "second"]);
+
+        let id = repo.stashes().unwrap()[0].id.clone();
+        repo.unstash(&id, false).unwrap();
+        let read = std::fs::read_to_string(repo.worktree.join("a.txt")).unwrap();
+        assert_eq!(read, lines(&[(3, "three"), (5, "five")]));
+        assert_eq!(run(&repo, &["status", "--porcelain"]), " M a.txt\n", "unstaged");
+        assert_eq!(repo.stashes().unwrap(), Vec::new());
     }
 }
