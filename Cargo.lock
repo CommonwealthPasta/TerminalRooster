@@ -4474,9 +4474,12 @@ version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "cc",
  "chrono",
+ "clang-sys",
  "cpal",
  "directories",
+ "pkg-config",
  "polling",
  "rusqlite",
  "serde",
