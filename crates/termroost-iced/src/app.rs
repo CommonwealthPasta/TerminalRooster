@@ -1170,6 +1170,8 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         let revived = self.revive_shown();
+        // Whatever closed a terminal takes along a dictation into it.
+        self.drop_orphaned_dictation();
         // A shortcut or git can open these with the bell's list open: settings
         // hide the bell, and the list would float over a dialog or git's question.
         if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
@@ -2027,7 +2029,6 @@ impl App {
                 return self.focus_active();
             }
             Message::ClosePane(pane) => {
-                self.forget_dictation(pane);
                 self.flush_pending();
                 let tab = self.core.state().pane(pane).map(|p| p.tab);
                 if self.dispatch(Command::ClosePane(pane)).is_some()

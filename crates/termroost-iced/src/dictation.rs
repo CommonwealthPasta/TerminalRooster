@@ -87,8 +87,14 @@ impl App {
     pub(crate) fn update_dictation(&mut self, msg: DictationMsg) -> Task<Message> {
         match msg {
             // A download, or Whisper, goes on, and the text goes to the
-            // terminal it was for.
-            DictationMsg::Toggle(_) | DictationMsg::Download(_) if self.dictation_busy() => {}
+            // terminal it was for. A download whose terminal went meanwhile
+            // listens in this one once it is done.
+            DictationMsg::Toggle(pane) | DictationMsg::Download(pane) if self.dictation_busy() => {
+                let core = &self.core;
+                if let Some(d) = self.dictating.as_mut().filter(|d| core.state().pane(d.pane).is_none()) {
+                    d.pane = pane;
+                }
+            }
             DictationMsg::Toggle(pane) => {
                 if let Some(d) = self.dictating.as_ref().filter(|d| d.pane == pane) {
                     match &d.phase {
@@ -129,6 +135,11 @@ impl App {
                     InstallEvent::Progress(p) => d.phase = Phase::Downloading(p),
                     InstallEvent::Done(Ok(_)) => {
                         let pane = d.pane;
+                        // Its terminal went meanwhile: the model is in for next time.
+                        if self.core.state().pane(pane).is_none() {
+                            self.dictating = None;
+                            return Task::none();
+                        }
                         return self.start_dictation(pane);
                     }
                     InstallEvent::Done(Err(e)) => {
@@ -210,9 +221,14 @@ impl App {
         }
     }
 
-    /// Stops dictating into `pane`, which is going away.
-    pub(crate) fn forget_dictation(&mut self, pane: PaneId) {
-        if self.dictating.as_ref().is_some_and(|d| d.pane == pane && !matches!(d.phase, Phase::Downloading(_))) {
+    /// Ends a dictation whose terminal is gone, however it went: closed, its
+    /// session closed (an agent can close one), its project archived or
+    /// deleted. Its bar went with it, so nothing would show it listening.
+    /// A download goes on (curl can't be stopped half way), and starts
+    /// nothing when done.
+    pub(crate) fn drop_orphaned_dictation(&mut self) {
+        let gone = self.dictating.as_ref().is_some_and(|d| self.core.state().pane(d.pane).is_none());
+        if gone && !self.downloading_model() {
             self.dictating = None;
         }
     }
@@ -344,4 +360,121 @@ fn after(wait: Duration, msg: Message) -> Task<Message> {
         let _ = tx.send_blocking(());
     });
     Task::perform(async move { rx.recv().await.ok() }, move |_| msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use termroost_core::mcp::{Call, Tool};
+    use termroost_core::{Command, Config, Core, Outcome, ProjectId, TabId};
+
+    use super::*;
+    use crate::archive::ArchiveMsg;
+    use crate::groups::Row;
+    use crate::mcp::McpMsg;
+
+    /// An app with projects named `names`, in `dir`, each with a session
+    /// whose shell waits at its prompt.
+    fn app_with(dir: &Path, names: &[&str]) -> (App, Vec<ProjectId>) {
+        let agents = dir.join("agent-homes");
+        let config = Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = Core::open(config).unwrap();
+        let shell = if cfg!(windows) { "cmd /k" } else { "sh" };
+        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        let projects = names
+            .iter()
+            .map(|name| {
+                let created = Command::CreateProject { name: (*name).into(), working_dir: dir.into(), shell: None };
+                let Ok(Outcome::Project(p)) = core.dispatch(created) else { panic!("no project") };
+                p
+            })
+            .collect();
+        (App::new(core, None).0, projects)
+    }
+
+    /// The session of `project`, and its terminal.
+    fn session_of(app: &App, project: ProjectId) -> (TabId, PaneId) {
+        let s = app.core.state();
+        let tab = s.tabs_of(project).next().expect("a session").id;
+        let pane = s.panes.values().find(|p| p.tab == tab).expect("a terminal").id;
+        (tab, pane)
+    }
+
+    /// A dictation into `pane` at `phase`. A test has no microphone, so
+    /// one that has heard nothing ("Didn't catch anything") stands in for
+    /// one listening: they end the same way.
+    fn dictating(pane: PaneId, phase: Phase) -> Option<Dictating> {
+        Some(Dictating { pane, run: 1, phase })
+    }
+
+    fn heard_nothing() -> Phase {
+        Phase::Note { text: "Didn't catch anything".into(), error: false }
+    }
+
+    fn downloading() -> Phase {
+        Phase::Downloading(Progress::Downloading { done: 0, total: 1 })
+    }
+
+    #[test]
+    fn a_dictation_ends_with_its_terminal_however_that_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c", "d"]);
+        let [a, b, c, d] = projects[..] else { unreachable!() };
+        let pane = |app: &App, p| session_of(app, p).1;
+
+        // Another project archived: left alone.
+        app.dictating = dictating(pane(&app, b), heard_nothing());
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(Row::Project(a))));
+        assert!(app.dictating.is_some());
+
+        // Its session closed by an agent.
+        let (tab, _) = session_of(&app, b);
+        let (call, answered) = Call::new(Tool::CloseSession { session: tab }, Vec::new());
+        let _ = app.update(Message::Mcp(McpMsg::Call(call)));
+        assert!(!answered.try_recv().unwrap().is_error);
+        assert!(app.dictating.is_none());
+
+        // Its project archived.
+        app.dictating = dictating(pane(&app, c), heard_nothing());
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(Row::Project(c))));
+        assert!(app.dictating.is_none());
+
+        // Its project deleted.
+        app.dictating = dictating(pane(&app, d), heard_nothing());
+        let _ = app.update(Message::AskDeleteProject(d));
+        let _ = app.update(Message::Enter);
+        assert!(app.core.state().project(d).is_none(), "deleted");
+        assert!(app.dictating.is_none());
+    }
+
+    #[test]
+    fn a_download_whose_terminal_went_listens_in_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let [a, b] = projects[..] else { unreachable!() };
+        let (_, in_a) = session_of(&app, a);
+        let (_, in_b) = session_of(&app, b);
+
+        app.dictating = dictating(in_a, downloading());
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(Row::Project(a))));
+        assert!(app.dictating.is_some(), "the download goes on");
+        let _ = app.update(Message::Dictation(DictationMsg::Toggle(in_b)));
+        assert_eq!(app.dictating.as_ref().map(|d| d.pane), Some(in_b), "and listens here once done");
+
+        // Its terminal went too: done, it starts nothing.
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(Row::Project(b))));
+        let done = InstallEvent::Done(Ok(PathBuf::from("model.bin")));
+        let _ = app.update(Message::Dictation(DictationMsg::Downloading(1, done)));
+        assert!(app.dictating.is_none() && app.dialog.is_none());
+    }
 }
