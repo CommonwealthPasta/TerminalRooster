@@ -407,8 +407,8 @@ impl Core {
                 self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
             }
             if let Some(handle) = self.terminal(*pane).filter(|h| h.is_running()) {
-                handle.print_notice(&format!("─── left {}, which is being removed ───", dir.display()));
-                self.start_process(*pane, &handle, false);
+                let notice = format!("─── left {}, which is being removed ───", dir.display());
+                self.start_process(*pane, &handle, false, Some(&notice));
             }
         }
         // And so does this process.
@@ -702,8 +702,8 @@ impl Core {
                 }
                 for (pane, handle) in running {
                     if !stay.contains(&pane) {
-                        handle.print_notice(&format!("─── moved to {} ───", working_dir.display()));
-                        self.start_process(pane, &handle, false);
+                        let notice = format!("─── moved to {} ───", working_dir.display());
+                        self.start_process(pane, &handle, false, Some(&notice));
                     }
                     // Terminals that stay get nothing printed: it would garble a running program's screen.
                 }
@@ -865,12 +865,12 @@ impl Core {
                     if handle.is_shown_elsewhere() {
                         self.end_helper(pane);
                     }
-                    handle.print_notice(if on {
+                    let notice = if on {
                         "─── keeps running when Terminal Rooster quits ───"
                     } else {
                         "─── stops when Terminal Rooster quits ───"
-                    });
-                    self.start_process(pane, &handle, true);
+                    };
+                    self.start_process(pane, &handle, true, Some(notice));
                 } else if !on {
                     // Its session isn't open: the helper from an earlier run.
                     self.end_helper(pane);
@@ -881,8 +881,7 @@ impl Core {
                 self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
                 match self.terminal(pane) {
                     Some(handle) => {
-                        handle.print_notice("─── restarted ───");
-                        self.start_process(pane, &handle, true);
+                        self.start_process(pane, &handle, true, Some("─── restarted ───"));
                     }
                     None => {
                         self.ensure_session(pane, GridSize::default());
@@ -1293,7 +1292,7 @@ impl Core {
             .and_then(|file| host::proto::read_conn(&file).map(|info| (file, info)));
         match running {
             Some(existing) => self.attach_running(pane, &handle, existing, restored),
-            None => self.start_process(pane, &handle, restored),
+            None => self.start_process(pane, &handle, restored, None),
         }
         handle
     }
@@ -1428,7 +1427,7 @@ impl Core {
         let handle = self.ensure_session(pane, GridSize::default());
         let fresh = !handle.is_running();
         if fresh {
-            self.start_process(pane, &handle, false);
+            self.start_process(pane, &handle, false, None);
         }
         let session = AgentSession::new(kind, args);
         tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
@@ -1540,9 +1539,15 @@ impl Core {
 
     /// Starts the pane's shell, ending what ran in the terminal before.
     /// `resume`: types the pane's resume command (its agent's, say) once
-    /// the shell runs.
-    fn start_process(&mut self, pane: PaneId, handle: &TerminalHandle, resume: bool) {
+    /// the shell runs. `notice`: printed first, below what ran before.
+    fn start_process(&mut self, pane: PaneId, handle: &TerminalHandle, resume: bool, notice: Option<&str>) {
         let Some(spec) = self.process_spec(pane, handle) else { return };
+        if let Some(notice) = notice {
+            // The program it replaces stops first: what it still sent would
+            // land below the notice, or over it.
+            handle.shutdown();
+            handle.print_notice(notice);
+        }
         let line = if resume { self.resume_line(pane) } else { None };
         if let Some(new) = self.new_host(pane, &spec, handle, line.clone()) {
             tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell under a helper");

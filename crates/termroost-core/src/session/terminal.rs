@@ -1086,6 +1086,8 @@ fn read_host(
         let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
         let _ = reader.get_ref().set_read_timeout(timeout);
         let frame = match reader.next() {
+            // The terminal let go of the helper (see below).
+            Ok(Some(_)) if link.is_detached() => return,
             Ok(Some(frame)) => frame,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 parser.stop_sync(&mut *session.term.lock());
@@ -1116,6 +1118,12 @@ fn read_host(
                     }
                 }
                 let mut term = session.term.lock();
+                // What a helper sent before the terminal let go of it (to
+                // run another program, after a notice) would land on that.
+                // Looked at with the term locked, as the notice is printed.
+                if link.is_detached() {
+                    return;
+                }
                 parser.advance(&mut *term, &frame.payload);
                 if let Some(size) = screen.take() {
                     // The view changed size while the screen came.
