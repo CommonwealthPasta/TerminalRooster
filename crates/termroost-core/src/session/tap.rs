@@ -4,7 +4,11 @@
 
 use std::io::{self, Read};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
@@ -18,6 +22,8 @@ pub(crate) struct TapPty {
     scanner: OscScanner,
     signals: Vec<Signal>,
     shared: Arc<Shared>,
+    #[cfg(windows)]
+    exit: ExitHold,
     /// Declared after `inner`, so it drops once the PTY is closed.
     end: EndShell,
 }
@@ -30,7 +36,15 @@ impl TapPty {
             #[cfg(windows)]
             shell: shell_process(&inner),
         };
-        Self { inner, scanner: OscScanner::default(), signals: Vec::new(), shared, end }
+        Self {
+            inner,
+            scanner: OscScanner::default(),
+            signals: Vec::new(),
+            shared,
+            #[cfg(windows)]
+            exit: ExitHold::default(),
+            end,
+        }
     }
 
     /// The shell's process id.
@@ -43,6 +57,77 @@ impl TapPty {
         {
             self.inner.child().id()
         }
+    }
+}
+
+/// How long the shell's exit waits for its last output to stop coming.
+#[cfg(windows)]
+const EXIT_QUIET: Duration = Duration::from_millis(150);
+/// How long it waits at most.
+#[cfg(windows)]
+const EXIT_HOLD_MAX: Duration = Duration::from_secs(2);
+/// How often the event loop looks at it again meanwhile.
+#[cfg(windows)]
+const EXIT_WAKE: Duration = Duration::from_millis(25);
+
+/// The shell's exit, held back until its last output came. On Windows that
+/// output goes through the console's host and a pipe, and the exit, which
+/// comes another way, can overtake it. alacritty reads once more on the exit
+/// and stops: what came after was lost, such as the error of a program that
+/// failed at once.
+#[cfg(windows)]
+#[derive(Default)]
+struct ExitHold {
+    /// The event loop's poller, and the event that has it look at the exit.
+    wake: Option<(Arc<Poller>, PollEvent)>,
+    held: Option<(ChildEvent, Instant)>,
+    last_output: Option<Instant>,
+    /// Set once the exit is let through: the waking stops.
+    done: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl ExitHold {
+    fn next(&mut self, pty: &mut Pty) -> Option<ChildEvent> {
+        if self.held.is_none() {
+            let exited = pty.next_child_event()?;
+            if !self.wake_meanwhile() {
+                return Some(exited);
+            }
+            self.held = Some((exited, Instant::now()));
+        }
+        let since = self.held.as_ref()?.1.elapsed();
+        let quiet = self.last_output.is_none_or(|t| t.elapsed() >= EXIT_QUIET);
+        if (quiet && since >= EXIT_QUIET) || since >= EXIT_HOLD_MAX {
+            self.done.store(true, Ordering::Release);
+            return self.held.take().map(|(exited, _)| exited);
+        }
+        None
+    }
+
+    /// Wakes the event loop through `poll`: returns the event that has it
+    /// look at the shell's exit.
+    fn wake_with(&mut self, poll: &Arc<Poller>, interest: PollEvent) -> PollEvent {
+        let mut exited = interest;
+        exited.key = alacritty_terminal::tty::PTY_CHILD_EVENT_TOKEN;
+        self.wake = Some((poll.clone(), exited));
+        exited
+    }
+
+    /// Has the event loop look at the exit again every so often, until it is
+    /// let through. Returns false if it can't.
+    fn wake_meanwhile(&self) -> bool {
+        use polling::os::iocp::{CompletionPacket, PollerIocpExt};
+        let Some((poller, event)) = self.wake.clone() else { return false };
+        let done = self.done.clone();
+        let wake = move || {
+            let until = Instant::now() + EXIT_HOLD_MAX + EXIT_WAKE;
+            while !done.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(EXIT_WAKE);
+                let _ = poller.post(CompletionPacket::new(event));
+            }
+        };
+        std::thread::Builder::new().name("exit-hold".into()).spawn(wake).is_ok()
     }
 }
 
@@ -125,6 +210,10 @@ impl Read for TapPty {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.reader().read(buf)?;
         if n > 0 {
+            #[cfg(windows)]
+            {
+                self.exit.last_output = Some(Instant::now());
+            }
             self.scanner.feed(&buf[..n], &mut self.signals);
             for signal in self.signals.drain(..) {
                 self.shared.on_signal(signal);
@@ -141,20 +230,24 @@ impl EventedReadWrite for TapPty {
     unsafe fn register(&mut self, poll: &Arc<Poller>, interest: PollEvent, mode: PollMode) -> io::Result<()> {
         // SAFETY: forwarded unchanged; the caller upholds the contract.
         unsafe { self.inner.register(poll, interest, mode) }?;
-        // alacritty's watcher wakes the event loop for the shell's exit only
-        // once this registered it: an exit before then (a program that ends
-        // at once, on a busy computer) went unseen, and the terminal ran on.
         #[cfg(windows)]
-        if self.end.shell_exited() {
+        {
             use polling::os::iocp::{CompletionPacket, PollerIocpExt};
-            let mut exited = interest;
-            exited.key = alacritty_terminal::tty::PTY_CHILD_EVENT_TOKEN;
-            poll.post(CompletionPacket::new(exited))?;
+            let exited = self.exit.wake_with(poll, interest);
+            // alacritty's watcher wakes the event loop for the shell's exit
+            // only once this registered it: an exit before then (a program
+            // that ends at once, on a busy computer) went unseen, and the
+            // terminal ran on.
+            if self.end.shell_exited() {
+                poll.post(CompletionPacket::new(exited))?;
+            }
         }
         Ok(())
     }
 
     fn reregister(&mut self, poll: &Arc<Poller>, interest: PollEvent, mode: PollMode) -> io::Result<()> {
+        #[cfg(windows)]
+        self.exit.wake_with(poll, interest);
         self.inner.reregister(poll, interest, mode)
     }
 
@@ -173,7 +266,14 @@ impl EventedReadWrite for TapPty {
 
 impl EventedPty for TapPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
-        self.inner.next_child_event()
+        #[cfg(windows)]
+        {
+            self.exit.next(&mut self.inner)
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.next_child_event()
+        }
     }
 }
 
