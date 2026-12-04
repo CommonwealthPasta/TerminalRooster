@@ -20,6 +20,7 @@ use crate::notify::{Category, Level};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::themes::{ANSI_NAMES, ColorField, Hex, ThemeDef};
+use crate::toasts;
 use crate::ui::{self, tip};
 
 /// How wide the sections get on a wide window.
@@ -92,6 +93,23 @@ fn block<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
 /// A heading inside a section's card.
 fn subheading<'a>(label: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(label).size(14).font(SEMIBOLD)
+}
+
+/// The spots pop-ups can take, laid out as they sit in the window: the top
+/// row over the bottom one.
+fn position_picker<'a>(current: toasts::Position) -> Element<'a, Message> {
+    let spot = |at: toasts::Position| -> Element<'a, Message> {
+        let selected = at == current;
+        let font = if selected { SEMIBOLD } else { theme::UI };
+        button(text(at.label()).size(TEXT_SM).font(font).wrapping(text::Wrapping::None).center().width(Length::Fill))
+            .width(Length::Fill)
+            .padding([3, 10])
+            .style(theme::segment(selected))
+            .on_press(Message::ToastPosition(at))
+            .into()
+    };
+    let rows = toasts::Position::ALL.chunks(3).map(|spots| row(spots.iter().map(|&at| spot(at))).spacing(2).into());
+    container(Column::with_children(rows).spacing(2)).width(330).padding(2).style(theme::segment_tray).into()
 }
 
 /// A row of small swatches summarizing a theme.
@@ -437,6 +455,7 @@ impl App {
                     ),
                     ui::small("Send a test notification", theme::button_secondary).on_press(Message::TestNotification),
                 ),
+                setting("Pop-up position", None, position_picker(self.prefs.toast_position)),
                 setting(
                     "Shell integration for bash and PowerShell",
                     Some(

@@ -37,6 +37,7 @@ use crate::sidebar::ListMenu;
 use crate::terminal_view::{self, KeyboardFocus};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
+use crate::toasts;
 use crate::ui;
 use crate::worktree::{WorktreeForm, WorktreeMsg};
 use crate::worktree_remove::{Removal, RemoveForm, RemoveMsg};
@@ -86,6 +87,8 @@ pub struct Prefs {
     pub notify_errors: Level,
     /// How to tell the user that a coding agent finished or needs them.
     pub notify_agents: Level,
+    /// Where in the window pop-ups about alerts show.
+    pub toast_position: toasts::Position,
     /// Ask before quitting while terminals run programs.
     pub confirm_quit: bool,
     /// The git log shows every branch, not just the session's.
@@ -135,6 +138,7 @@ impl Default for Prefs {
             shortcuts: BTreeMap::new(),
             notify_errors: Level::Subtle,
             notify_agents: Level::Prominent,
+            toast_position: toasts::Position::TopRight,
             confirm_quit: true,
             log_all_branches: false,
             pull_rebase: true,
@@ -378,6 +382,7 @@ pub enum Message {
     /// Empty that list.
     ClearInbox,
     NotifyLevel(Category, Level),
+    ToastPosition(toasts::Position),
     ShellIntegration(bool),
     ConfirmQuitPref(bool),
     /// "Don't ask again" in the quit dialog.
@@ -1236,6 +1241,10 @@ impl App {
                     self.toasts.retain(|t| t.notice.category != category);
                     self.inbox.retain(|e| e.notice.category != category);
                 }
+                self.mark_prefs();
+            }
+            Message::ToastPosition(at) => {
+                self.prefs.toast_position = at;
                 self.mark_prefs();
             }
             Message::ShellIntegration(on) => {
