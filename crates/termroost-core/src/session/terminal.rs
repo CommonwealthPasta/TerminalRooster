@@ -209,6 +209,10 @@ pub(crate) struct Shared {
     cwd: Mutex<Option<PathBuf>>,
     /// Locked after the term, never before.
     pin: Mutex<Pin>,
+    /// How long the history was when the shell started under earlier output,
+    /// until its first prompt was looked at (see [`Shared::drop_repeated_prompt`]).
+    /// Locked after the term, never before.
+    earlier: Mutex<Option<usize>>,
     /// PTYs of the core's terminals that are open, or closed with their shell
     /// not seen gone yet (see `tap::EndShell`).
     pub(crate) ptys: Arc<std::sync::atomic::AtomicUsize>,
@@ -294,6 +298,13 @@ impl Shared {
 
     fn bump(&self) {
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Takes the old shell's last prompt out of the earlier output if the
+    /// new shell's first one reads the same (see
+    /// [`snapshot::drop_repeated_prompt`]). Returns whether it did.
+    fn drop_repeated_prompt(&self, term: &mut Term<Proxy>) -> bool {
+        snapshot::drop_repeated_prompt(term, &mut self.earlier.lock().unwrap(), self.scrollback_lines)
     }
 
     fn wake(&self) {
@@ -472,6 +483,7 @@ impl TerminalHandle {
             programs: Mutex::new(Vec::new()),
             cwd: Mutex::new(None),
             pin: Mutex::new(Pin::Off),
+            earlier: Mutex::new(None),
             ptys,
         });
         let config = term::Config { scrolling_history: scrollback_lines, ..Default::default() };
@@ -602,6 +614,7 @@ impl TerminalHandle {
         }
         let pin = room_for_conpty(&mut term);
         *self.0.shared.pin.lock().unwrap() = pin;
+        *self.0.shared.earlier.lock().unwrap() = Some(term.grid().history_size()).filter(|h| *h > 0);
         drop(term);
         self.0.shared.bump();
     }
@@ -727,7 +740,10 @@ impl TerminalHandle {
     fn on_user_input(&self) {
         self.0.shared.typed.store(true, Ordering::Relaxed);
         let mut term = self.0.term.lock();
-        let mut changed = term.selection.take().is_some();
+        // Before what is typed changes the prompt; after it, no more.
+        let mut changed = self.0.shared.drop_repeated_prompt(&mut term);
+        *self.0.shared.earlier.lock().unwrap() = None;
+        changed |= term.selection.take().is_some();
         let offset = term.grid().display_offset();
         if offset != 0 {
             term.scroll_display(Scroll::Bottom);
@@ -929,6 +945,7 @@ impl TerminalHandle {
         let mut cache = self.0.render.lock().unwrap();
         if cache.0 != generation {
             let mut term = self.0.term.lock();
+            self.0.shared.drop_repeated_prompt(&mut term);
             // The output moved on: the pinned view follows it.
             apply_pin(&mut term, &mut self.0.shared.pin.lock().unwrap(), false);
             cache.1.rebuild(&term, &self.0.shared.palette.read().unwrap());
@@ -939,7 +956,12 @@ impl TerminalHandle {
 
     /// Serialized scrollback, or `None` while the alternate screen is active.
     pub(crate) fn snapshot(&self, max_lines: usize) -> Option<Vec<u8>> {
-        snapshot::serialize(&*self.0.term.lock(), max_lines)
+        let mut term = self.0.term.lock();
+        // A terminal that was not shown since its shell started.
+        if self.0.shared.drop_repeated_prompt(&mut term) {
+            self.0.shared.bump();
+        }
+        snapshot::serialize(&*term, max_lines)
     }
 }
 
@@ -1042,6 +1064,7 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
         let config = term::Config { scrolling_history: shared.scrollback_lines, ..Default::default() };
         *session.term.lock() = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
         *shared.pin.lock().unwrap() = Pin::Off;
+        *shared.earlier.lock().unwrap() = None;
     }
     shared.shell_pid.store(welcome.shell_pid, Ordering::Release);
     shared.elsewhere.store(false, Ordering::Release);
@@ -1136,6 +1159,7 @@ fn read_host(
                         let mut pin = shared.pin.lock().unwrap();
                         *pin = Pin::On { follow: true, cleared: true, end: 0 };
                         apply_pin(&mut term, &mut pin, false);
+                        *shared.earlier.lock().unwrap() = Some(term.grid().history_size());
                     }
                 }
                 drop(term);
