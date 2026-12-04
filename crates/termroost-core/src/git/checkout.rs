@@ -203,7 +203,7 @@ fn left_branches(reflog: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether `s` is a whole commit id (SHA-1 or SHA-256).
-fn is_commit_id(s: &str) -> bool {
+pub(super) fn is_commit_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

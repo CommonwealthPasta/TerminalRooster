@@ -2,6 +2,7 @@
 //! back. The stash belongs to the repository: every working tree of it
 //! shares one.
 
+use super::checkout::is_commit_id;
 use super::{Repo, git, git_in_english};
 
 /// Changes set aside in the stash.
@@ -50,14 +51,17 @@ impl Repo {
     /// here, the conflicts are left to resolve and the stash is kept.
     /// Returns what happened, in a sentence.
     pub fn unstash(&self, id: &str, keep: bool) -> Result<String, String> {
-        let entry = self.stash_ref(id)?;
-        let verb = if keep { "apply" } else { "pop" };
+        // Applied by its id: where it is in the stash moves as stashes are
+        // made and taken out, by any working tree. Then dropped by id.
+        if !self.stashes()?.iter().any(|s| s.id == id) {
+            return Err(GONE.into());
+        }
         let conflicted = || git(&self.worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let before = conflicted();
-        let result = git_in_english(&self.worktree, &["stash", verb, "--index", &entry]).or_else(|e| {
+        let result = git_in_english(&self.worktree, &["stash", "apply", "--index", id]).or_else(|e| {
             // What was staged no longer applies to the index: the changes
             // still can, unstaged. git changed nothing yet.
-            if e.contains("Try without --index") { git(&self.worktree, &["stash", verb, &entry]) } else { Err(e) }
+            if e.contains("Try without --index") { git(&self.worktree, &["stash", "apply", id]) } else { Err(e) }
         });
         if let Err(e) = result {
             if before.trim().is_empty() && !conflicted().trim().is_empty() {
@@ -67,21 +71,54 @@ impl Repo {
             }
             return Err(e);
         }
-        Ok(if keep { "Applied the stash; it is kept too." } else { "Popped the stash." }.into())
+        if keep {
+            return Ok("Applied the stash; it is kept too.".into());
+        }
+        self.drop_stash(id).map_err(|e| format!("Applied the stash, but it is still in the stash: {e}"))?;
+        Ok("Popped the stash.".into())
     }
 
     /// Deletes stash `id`, and the changes in it.
     pub fn drop_stash(&self, id: &str) -> Result<(), String> {
-        let entry = self.stash_ref(id)?;
-        git(&self.worktree, &["stash", "drop", &entry]).map(drop)
+        // git drops a stash by where it is only, which moves as stashes are
+        // made and taken out: found right before, and should another be
+        // dropped (one made in between), that one is put back.
+        for _ in 0..DROP_TRIES {
+            let entry = self.stash_ref(id)?;
+            let said = git(&self.worktree, &["stash", "drop", &entry])?;
+            match dropped(&said) {
+                Some(other) if other != id => self.restore_stash(other)?,
+                _ => return Ok(()),
+            }
+        }
+        Err("The stash kept changing, so it was not deleted: try again.".into())
     }
 
     /// `stash@{n}` for stash `id`, where it is now: git only takes those
-    /// for popping and dropping, and they move as the stash changes.
+    /// for dropping, and they move as the stash changes.
     fn stash_ref(&self, id: &str) -> Result<String, String> {
         let index = self.stashes()?.into_iter().find(|s| s.id == id).map(|s| s.index);
-        index.map(|n| format!("stash@{{{n}}}")).ok_or_else(|| "That stash is gone.".into())
+        index.map(|n| format!("stash@{{{n}}}")).ok_or_else(|| GONE.into())
     }
+
+    /// Puts stash `id`, dropped, back in the stash (on top), with the
+    /// message it had.
+    fn restore_stash(&self, id: &str) -> Result<(), String> {
+        // A stash's commit has its message.
+        let message = git(&self.worktree, &["log", "-1", "--format=%s", id])?;
+        git(&self.worktree, &["stash", "store", "-m", message.trim(), id]).map(drop)
+    }
+}
+
+/// What a stash taken out by someone else is.
+const GONE: &str = "That stash is gone.";
+
+/// How many times a stash is dropped, as the stash changes meanwhile.
+const DROP_TRIES: usize = 3;
+
+/// The id of the stash git says it dropped: "Dropped stash@{1} (<id>)".
+fn dropped(said: &str) -> Option<&str> {
+    said.split(|c: char| c == '(' || c == ')' || c.is_whitespace()).find(|w| is_commit_id(w))
 }
 
 /// Parses `git stash list --format=%H%x1f%gs%x1f%ct` output.
@@ -203,6 +240,43 @@ mod tests {
         assert!(err.contains("conflicts"), "{err}");
         assert!(run(&repo, &["diff", "--name-only", "--diff-filter=U"]).contains("b.txt"));
         assert_eq!(repo.stashes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reads_which_stash_git_dropped() {
+        let id = "a307be49dc9f4d81625e8d16820bd220b234731d";
+        assert_eq!(dropped(&format!("Dropped stash@{{1}} ({id})\n")), Some(id));
+        assert_eq!(dropped(&format!("Verworfen stash@{{1}} ({id})")), Some(id), "in another language");
+        assert_eq!(dropped("Dropped stash@{1}"), None);
+    }
+
+    /// Popping one under the newest, and putting a dropped one back, with
+    /// git installed.
+    #[test]
+    fn pops_and_puts_back_stashes_by_id_with_git() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        let read = |path: &str| std::fs::read_to_string(repo.worktree.join(path)).ok();
+        write(&repo, "a.txt", "one\n");
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-q", "-m", "first"]);
+        write(&repo, "older.txt", "older\n");
+        repo.stash().unwrap();
+        write(&repo, "newer.txt", "newer\n");
+        repo.stash().unwrap();
+        let ids: Vec<String> = repo.stashes().unwrap().into_iter().map(|s| s.id).collect();
+        let (newer, older) = (&ids[0], &ids[1]);
+
+        assert_eq!(repo.unstash(older, false).unwrap(), "Popped the stash.");
+        assert_eq!((read("older.txt").as_deref(), read("newer.txt")), (Some("older\n"), None));
+        let left: Vec<String> = repo.stashes().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(left, [newer.as_str()]);
+
+        // Dropped by someone else, then put back as it was.
+        let message = repo.stashes().unwrap()[0].clone();
+        run(&repo, &["stash", "drop", "-q"]);
+        assert_eq!(repo.stashes().unwrap(), Vec::new());
+        repo.restore_stash(newer).unwrap();
+        assert_eq!(repo.stashes().unwrap(), [message]);
     }
 
     /// Ten lines, but those given.
