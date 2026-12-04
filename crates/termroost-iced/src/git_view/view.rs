@@ -3,19 +3,22 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use iced::widget::{Column, Row, button, center, column, container, row, space, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::text_editor::{Binding, Content, KeyPress, Status};
+use iced::widget::{Column, Row, button, center, column, container, row, space, text, text_editor};
+use iced::{Alignment, Element, Font, Length};
 use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature, Version};
 
 use super::changes_view::hunk_items;
-use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, Place};
+use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, MessagePart, Place};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::diff_lines::{self, DiffLines, FileColors};
 use crate::editor::{DocId, DocKind};
 use crate::files::FilesMsg;
 use crate::icons::{Icon, icon};
+use crate::keymap::{Action, Keymap};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, Tone};
 use crate::ui::{self, icon_button};
@@ -36,7 +39,7 @@ impl App {
         let refs = log
             .and_then(|l| l.commits.as_ref()?.as_ref().ok()?.iter().find(|x| x.id == d.id))
             .map_or(&[][..], |x| &x.refs[..]);
-        let mut page = column![commit_card(d, refs), summary(doc, c, &d.files)].spacing(12);
+        let mut page = column![commit_card(doc, c, d, refs, &self.keymap), summary(doc, c, &d.files)].spacing(12);
         let dark = self.theme().extended_palette().is_dark;
         for file in &d.files {
             let open = (file.status != FileStatus::Deleted).then(|| {
@@ -115,15 +118,19 @@ pub(super) fn with_menu<'a>(
     })
 }
 
-/// The message, then who made the commit and when, its id and parents.
-fn commit_card<'a>(d: &'a CommitDetails, refs: &'a [String]) -> Element<'a, Message> {
-    let (subject, body) = match d.message.split_once('\n') {
-        Some((subject, body)) => (subject, body.trim()),
-        None => (d.message.as_str(), ""),
-    };
-    let mut card = column![text(subject).size(theme::TEXT_TITLE).font(SEMIBOLD)].spacing(10);
-    if !body.is_empty() {
-        card = card.push(text(body).size(theme::TEXT));
+/// The message (of commit `doc`, to select and copy from), then who made
+/// the commit and when, its id and parents.
+fn commit_card<'a>(
+    doc: DocId,
+    c: &'a CommitDoc,
+    d: &'a CommitDetails,
+    refs: &'a [String],
+    keymap: &Arc<Keymap>,
+) -> Element<'a, Message> {
+    let subject = message_text(doc, MessagePart::Subject, &c.subject, theme::TEXT_TITLE, SEMIBOLD, keymap);
+    let mut card = column![subject].spacing(10);
+    if !c.body.is_empty() {
+        card = card.push(message_text(doc, MessagePart::Body, &c.body, theme::TEXT, theme::UI, keymap));
     }
     if !refs.is_empty() {
         let badges = refs.iter().map(|r| ui::badge(r.as_str(), Tone::Neutral));
@@ -155,6 +162,54 @@ fn commit_card<'a>(d: &'a CommitDetails, refs: &'a [String]) -> Element<'a, Mess
         facts = facts.push(fact(label, row(links).spacing(4).into()));
     }
     container(card.push(facts)).padding([12, 14]).width(Length::Fill).style(theme::card).into()
+}
+
+/// Part of a commit's message, which looks like any text but can be
+/// selected and copied.
+fn message_text<'a>(
+    doc: DocId,
+    part: MessagePart,
+    content: &'a Content,
+    size: f32,
+    font: Font,
+    keymap: &Arc<Keymap>,
+) -> Element<'a, Message> {
+    let keymap = keymap.clone();
+    text_editor(content)
+        .size(size)
+        .font(font)
+        .padding(0)
+        .height(Length::Shrink)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .key_binding(move |press| read_only_keys(&keymap, press))
+        .on_action(move |a| Message::GitView(GitViewMsg::SelectInMessage(doc, part, a)))
+        .style(theme::selectable_text)
+        .into()
+}
+
+/// What a key does in text to copy from: it copies (with the terminal copy
+/// shortcuts too), selects, or moves the caret. Other keys don't edit it,
+/// and app shortcuts reach the app.
+fn read_only_keys(keymap: &Keymap, press: KeyPress) -> Option<Binding<Message>> {
+    // iced's own bindings check this; a replacement has to as well.
+    if !matches!(press.status, Status::Focused { .. }) {
+        return None;
+    }
+    match keymap.action(&press.key, press.physical_key, press.modifiers) {
+        Some(Action::Copy) => return Some(Binding::Copy),
+        Some(action) if !action.in_terminal() => return None,
+        _ => {}
+    }
+    match Binding::from_key_press(press)? {
+        binding @ (Binding::Copy
+        | Binding::Move(_)
+        | Binding::Select(_)
+        | Binding::SelectWord
+        | Binding::SelectLine
+        | Binding::SelectAll
+        | Binding::Unfocus) => Some(binding),
+        _ => None,
+    }
 }
 
 /// One line of a commit's facts: a label, then what it says.
@@ -324,4 +379,64 @@ fn file_body<'a>(
 pub(super) fn file_digits(file: &FileDiff) -> usize {
     let last = file.hunks.iter().map(|h| (h.old_start + h.old_lines).max(h.new_start + h.new_lines)).max();
     diff_lines::digits(last.unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use iced::keyboard::key::{Code, Named, Physical};
+    use iced::keyboard::{Key, Modifiers};
+    use iced::widget::text_editor::Motion;
+
+    use super::*;
+
+    fn press(key: Key, code: Code, mods: Modifiers, text: Option<&str>, focused: bool) -> KeyPress {
+        KeyPress {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(code),
+            modifiers: mods,
+            text: text.map(Into::into),
+            status: if focused { Status::Focused { is_hovered: false } } else { Status::Active },
+        }
+    }
+
+    fn letter(c: &str, code: Code, mods: Modifiers) -> KeyPress {
+        // With Ctrl held the text is a control character, as on Windows.
+        let text = if mods.control() { None } else { Some(c) };
+        press(Key::Character(c.into()), code, mods, text, true)
+    }
+
+    fn named(key: Named, code: Code, mods: Modifiers) -> KeyPress {
+        press(Key::Named(key), code, mods, None, true)
+    }
+
+    #[test]
+    fn a_commits_message_is_copied_from_not_typed_in() {
+        let keymap = Keymap::new(&BTreeMap::new());
+        let b = |p| format!("{:?}", read_only_keys(&keymap, p));
+        let (ctrl, shift) = (Modifiers::CTRL, Modifiers::SHIFT);
+        assert_eq!(b(letter("c", Code::KeyC, ctrl)), "Some(Copy)");
+        assert_eq!(b(letter("c", Code::KeyC, ctrl | shift)), "Some(Copy)", "the terminals' copy");
+        assert_eq!(b(named(Named::Insert, Code::Insert, ctrl)), "Some(Copy)", "Ctrl+Insert");
+        assert_eq!(b(letter("a", Code::KeyA, ctrl)), "Some(SelectAll)");
+        assert_eq!(
+            b(named(Named::ArrowRight, Code::ArrowRight, shift)),
+            format!("{:?}", Some(Binding::<Message>::Select(Motion::Right)))
+        );
+        assert_eq!(b(named(Named::Escape, Code::Escape, Modifiers::empty())), "Some(Unfocus)");
+        for (what, p) in [
+            ("typing", letter("a", Code::KeyA, Modifiers::empty())),
+            ("pasting", letter("v", Code::KeyV, ctrl)),
+            ("cutting", letter("x", Code::KeyX, ctrl)),
+            ("Backspace", named(Named::Backspace, Code::Backspace, Modifiers::empty())),
+            ("Enter", named(Named::Enter, Code::Enter, Modifiers::empty())),
+            ("an app shortcut", letter("f", Code::KeyF, ctrl | shift)),
+        ] {
+            assert_eq!(b(p), "None", "{what}");
+        }
+        let unfocused = press(Key::Character("c".into()), Code::KeyC, ctrl, None, false);
+        assert_eq!(b(unfocused), "None", "without the keyboard");
+    }
 }

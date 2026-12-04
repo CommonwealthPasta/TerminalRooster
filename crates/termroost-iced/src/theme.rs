@@ -536,6 +536,18 @@ pub fn text_box(t: &Theme, status: text_editor::Status) -> text_editor::Style {
     }
 }
 
+/// Text to select and copy from, such as a commit's message: unframed, like
+/// any other text.
+pub fn selectable_text(t: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: faint(t),
+        value: ink(t),
+        selection: accent(t).scale_alpha(0.3),
+    }
+}
+
 /// The file editor: square, framed like a terminal, in the accent color while it has the keyboard.
 pub fn file_editor(t: &Theme, status: text_editor::Status) -> text_editor::Style {
     let focused = matches!(status, text_editor::Status::Focused { .. });

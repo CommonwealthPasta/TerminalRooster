@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use iced::Task;
 use iced::widget::operation::{self, RelativeOffset};
+use iced::widget::text_editor::{self, Content};
 use termroost_core::git::{CommitDetails, FileDiff, Repo, Version, WorkingChanges};
 
 pub use changes::{ChangesDoc, Pick, Section};
@@ -47,12 +48,63 @@ pub struct CommitDoc {
     /// Every file folded (by Collapse all) or unfolded (by Expand all),
     /// instead of as they start. Files toggled since are the exceptions.
     pub all_folded: Option<bool>,
+    /// The message once read, its subject and the rest, to select and copy
+    /// from (not to change).
+    pub subject: Content,
+    pub body: Content,
+}
+
+/// The subject of a commit's message or the rest of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessagePart {
+    Subject,
+    Body,
+}
+
+/// A commit message's subject (its first line) and the rest, without the
+/// blank lines around it.
+fn split_message(message: &str) -> (&str, &str) {
+    match message.split_once('\n') {
+        Some((subject, body)) => (subject, body.trim()),
+        None => (message, ""),
+    }
 }
 
 impl CommitDoc {
     /// Commit `id` of `repo`, before it is read.
     pub fn new(repo: Repo, id: String) -> Self {
-        CommitDoc { repo, id, details: None, toggled: HashSet::new(), all_folded: None }
+        CommitDoc {
+            repo,
+            id,
+            details: None,
+            toggled: HashSet::new(),
+            all_folded: None,
+            subject: Content::new(),
+            body: Content::new(),
+        }
+    }
+
+    /// The commit as read (or why it couldn't be), its message ready to
+    /// select from.
+    fn set_details(&mut self, details: Result<CommitDetails, String>) {
+        if let Ok(d) = &details {
+            let (subject, body) = split_message(&d.message);
+            self.subject = Content::with_text(subject);
+            self.body = Content::with_text(body);
+        }
+        self.details = Some(details);
+    }
+
+    /// Selects in the message as `action` says, or moves the caret: it is
+    /// there to copy from, so edits do nothing.
+    fn select_in_message(&mut self, part: MessagePart, action: text_editor::Action) {
+        if action.is_edit() {
+            return;
+        }
+        match part {
+            MessagePart::Subject => self.subject.perform(action),
+            MessagePart::Body => self.body.perform(action),
+        }
     }
 
     /// The abbreviated id, for the strip of open files.
@@ -136,6 +188,8 @@ pub enum GitViewMsg {
     ToggleFile(DocId, String),
     /// Fold (`true`) or unfold every file of the commit shown.
     FoldCommit(DocId, bool),
+    /// Selecting in the message of the commit shown, or moving about in it.
+    SelectInMessage(DocId, MessagePart, text_editor::Action),
     /// Show the uncommitted changes of the session's repository.
     OpenChanges,
     /// The changes were read (the read's number, for the changes view of `DocId`).
@@ -202,6 +256,7 @@ impl GitViewMsg {
                 | GitViewMsg::Moved(..)
                 | GitViewMsg::Reverted(..)
                 | GitViewMsg::MessageEdit(..)
+                | GitViewMsg::SelectInMessage(..)
                 | GitViewMsg::LastMessage(..)
                 | GitViewMsg::Committed(..)
                 | GitViewMsg::SourcesRead(..)
@@ -297,7 +352,12 @@ impl App {
                 }
                 // Another commit may have been picked meanwhile.
                 if let Some(c) = self.commit_doc_mut(doc).filter(|c| c.id == id) {
-                    c.details = Some(*result);
+                    c.set_details(*result);
+                }
+            }
+            GitViewMsg::SelectInMessage(doc, part, action) => {
+                if let Some(c) = self.commit_doc_mut(doc) {
+                    c.select_in_message(part, action);
                 }
             }
             GitViewMsg::ToggleFile(doc, path) => {
@@ -427,6 +487,33 @@ mod tests {
         // Folded by hand after that, a file stays folded.
         c.toggle_file(big.path.clone());
         assert!(c.folded(&big) && !c.folded(&small));
+    }
+
+    #[test]
+    fn a_commits_message_is_selected_not_changed() {
+        use iced::widget::text_editor::{Action, Edit};
+        let repo = Repo { worktree: "/w".into(), git_dir: "/w/.git".into(), common_dir: "/w/.git".into() };
+        let mut c = CommitDoc::new(repo, "abc".into());
+        let who = termroost_core::git::Signature { name: "Ann".into(), email: "ann@example.com".into(), time: 0 };
+        c.set_details(Ok(CommitDetails {
+            id: "abc".into(),
+            parents: Vec::new(),
+            author: who.clone(),
+            committer: who,
+            message: "Fix: The thing\n\nIt broke.\nNow it doesn't.\n".into(),
+            files: Vec::new(),
+        }));
+        assert_eq!(c.subject.text(), "Fix: The thing");
+        assert_eq!(c.body.text().trim_end(), "It broke.\nNow it doesn't.");
+
+        c.select_in_message(MessagePart::Body, Action::Edit(Edit::Insert('x')));
+        c.select_in_message(MessagePart::Body, Action::Edit(Edit::Paste(Arc::new("pasted".into()))));
+        assert_eq!(c.body.text().trim_end(), "It broke.\nNow it doesn't.", "not changed");
+        c.select_in_message(MessagePart::Body, Action::SelectAll);
+        assert_eq!(c.body.selection().as_deref(), Some("It broke.\nNow it doesn't."));
+        assert_eq!(c.subject.selection(), None, "only the part selected in");
+        c.select_in_message(MessagePart::Subject, Action::SelectWord);
+        assert_eq!(c.subject.selection().as_deref(), Some("Fix"));
     }
 
     #[test]
