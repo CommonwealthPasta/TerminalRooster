@@ -11,7 +11,7 @@ Configure agents and failed commands independently in **Settings → Notificatio
 
 - **Subtle:** Shows `✓` (agent) or `✗` (failure) beside the session and project, plus a status label in the terminal title bar until you focus that terminal.
 - **Prominent:** Includes the same indicators, plus:
-  - **App focused (terminal out of view):** A toast appears in the top-right corner with a **Show** button.
+  - **App focused (terminal out of view):** A toast with a **Show** button appears at the top center of the window. Pick another spot (top or bottom; left, center or right) under **Pop-up position**.
   - **App in background:** Sends a desktop notification and flashes the taskbar icon; clicking the notification focuses the terminal.
 
 The currently focused terminal never notifies. Use **Send a test notification** in Settings to verify desktop notifications. On Windows, Terminal Rooster registers its app name and icon under `HKCU\Software\Classes\AppUserModelId` (removed on uninstall).
