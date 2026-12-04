@@ -410,6 +410,35 @@ mod tests {
         assert_eq!(app.error, Some(said));
     }
 
+    /// A git failure in a repository the Git tab doesn't show is shown over
+    /// the terminals, saying where.
+    #[test]
+    fn a_failure_elsewhere_is_shown_and_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, on_screen)) = app_in_a_repo(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        app.prefs.panel_open = true;
+        app.prefs.side_tab = crate::side_panel::SideTab::Git;
+        assert!(app.git_tab_shown());
+        let elsewhere = dir.path().join("elsewhere");
+        let running = |worktree: &Path| Some(GitRun { worktree: worktree.into(), op: GitOp::Stash, result: None });
+        let failed =
+            |worktree: &Path| Message::GitOpDone(worktree.into(), Err("error: no local changes to save".into()));
+
+        app.git_run = running(&elsewhere);
+        let _ = app.update(failed(&elsewhere));
+        let said = format!("{}: error: no local changes to save", display_dir(&elsewhere));
+        assert_eq!(app.error.take(), Some(said));
+        assert!(app.git_run.is_none());
+
+        // The one on screen says it in the Git tab.
+        app.git_run = running(&on_screen.worktree);
+        let _ = app.update(failed(&on_screen.worktree));
+        assert!(app.error.is_none());
+        assert!(matches!(&app.git_run, Some(GitRun { result: Some(Err(_)), .. })));
+    }
+
     /// Checking out a branch from a detached HEAD with a commit on no
     /// branch asks first.
     #[test]

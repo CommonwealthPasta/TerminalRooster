@@ -27,7 +27,7 @@ use crate::icons::Icon;
 use crate::log_menus::{LogMenu, detached_status};
 use crate::remotes::RemotesMsg;
 use crate::side_panel::SideTab;
-use crate::sidebar::{branch_label, muted_text};
+use crate::sidebar::{branch_label, display_dir, muted_text};
 use crate::theme::{self, Tone};
 use crate::ui::{self, icon_button};
 
@@ -693,18 +693,25 @@ impl App {
 
     /// Shows how an operation went (a pull, push or revert), or why it
     /// failed, and reads the log (and the changes shown) again right away.
-    /// A failure is shown over the terminals when the Git tab is not.
+    /// A failure is shown over the terminals when the Git tab doesn't show
+    /// that repository: it is hidden, or shows another session's (a question
+    /// confirmed after a notification was clicked, or after an agent closed
+    /// the session it was asked in).
     pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<Done, String>) -> Task<Message> {
         match &result {
             Ok(done) => tracing::info!(repo = %worktree.display(), "{}", done.said),
             Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git operation failed"),
         }
         let ours = self.git_run.as_ref().is_some_and(|r| r.worktree == worktree);
+        let on_screen = self.active_repo().is_some_and(|r| r.worktree == worktree);
         match result {
             // Such as stashing from the changes, with another tab on the side.
-            Err(e) if !self.git_tab_shown() => {
-                self.error = Some(e);
-                self.git_run = None;
+            Err(e) if !(on_screen && self.git_tab_shown()) => {
+                // Not the session on screen: say which.
+                self.error = Some(if on_screen { e } else { format!("{}: {e}", display_dir(&worktree)) });
+                if ours {
+                    self.git_run = None;
+                }
             }
             Ok(Done { noted: false, .. }) if ours => self.git_run = None,
             result => {
