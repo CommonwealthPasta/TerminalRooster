@@ -3,13 +3,15 @@
 //! commits and in the working tree, and stages and commits changes; the
 //! `ignored` module keeps the changes the user ignored out of the way; the
 //! `branch_list` module lists branches with how far they are merged, and
-//! deletes them.
+//! deletes them; the `checkout` module moves the working tree to another
+//! commit or branch.
 //!
 //! [`Repo::discover`] and [`Repo::head`] only read files under `.git`, so a
 //! front end can poll them for every visible session. Everything else runs
 //! the `git` program.
 
 mod branch_list;
+mod checkout;
 mod diff;
 mod ignored;
 
@@ -20,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
+pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
 
 /// The working tree a directory belongs to.
@@ -417,15 +420,21 @@ impl Repo {
     }
 
     /// The latest `limit` commits of this working tree's HEAD, or of every
-    /// branch and tag when `all`, newest first.
+    /// branch and tag when `all`, newest first. A detached HEAD's log has
+    /// the branch it was checked out from too (see [`Repo::detached_from`]),
+    /// so the commits after it show.
     pub fn log(&self, all: bool, limit: usize) -> Result<Vec<Commit>, String> {
         let max = format!("--max-count={limit}");
         // Unit and record separators keep subjects and names unambiguous.
         // Full ref names tell local branches from remote ones.
         let format = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%P%x1f%s%x1e";
         let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", "--decorate=full", &max, format];
+        let left = if all { None } else { self.detached_from().map(|b| format!("refs/heads/{b}")) };
         if all {
             args.push("--all");
+        } else if let Some(tip) = &left {
+            // Newer commits of the branch above HEAD, whatever their dates.
+            args.extend(["--date-order", "HEAD", tip, "--"]);
         }
         match git(&self.worktree, &args) {
             Ok(out) => Ok(parse_log(&out)),
