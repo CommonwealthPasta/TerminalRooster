@@ -421,6 +421,15 @@ impl App {
                     "Claude Code, Codex, Grok or Antigravity finishes its turn or waits for you. Programs that ask for \
                      a notification count too.",
                 ),
+                setting(
+                    "Notify while sub-agents run",
+                    Some(
+                        "Claude Code and Grok can end a turn while sub-agents they started still work, and go on by \
+                         themselves when those report back."
+                            .to_owned(),
+                    ),
+                    ui::switch(self.prefs.notify_subagent_waits).on_toggle(Message::NotifySubagentWaits),
+                ),
                 level_row(
                     Category::Error,
                     "Failed commands",

@@ -15,8 +15,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use termroost_core::{
-    Alert, Axis, Command, Core, Event, Layout, MouseEventKind, MouseInput, Outcome, PaneId, ProjectId, SelectionKind,
-    TabId, TerminalHandle, git,
+    AgentEvent, Alert, Axis, Command, Core, Event, Layout, MouseEventKind, MouseInput, Outcome, PaneId, ProjectId,
+    SelectionKind, TabId, TerminalHandle, git,
 };
 
 use crate::panes::{Divider, Placed};
@@ -303,6 +303,8 @@ impl App {
             }
             Event::ProcessExited { pane, code } => self.exited(pane, code),
             Event::ClipboardStore(text) => self.out.push(clipboard::osc52(&text)),
+            // It goes on by itself when its sub-agents report back.
+            Event::Alert { alert: Alert::Agent { event: AgentEvent::WaitingOnSubagents, .. }, .. } => {}
             Event::Alert { pane, alert } => {
                 if !(self.window_focused && self.shown(pane)) {
                     self.alerts.insert(pane, alert);

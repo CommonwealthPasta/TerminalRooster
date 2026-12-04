@@ -17,9 +17,9 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Rgb as ARgb;
 
 use crate::agent::AgentKind;
-use crate::alert::{Alert, Tracker};
+use crate::alert::{AgentEvent, Alert, Tracker};
 use crate::command::Event;
-use crate::detect::Program;
+use crate::detect::{AgentHomes, ObservedAgent, Program};
 use crate::host::client::{self, Connected, Connection, HostCommand, HostLink, LinkQueue};
 use crate::host::proto::{self, ConnInfo, Exited, FrameReader, Refusal, Spec, Welcome};
 use crate::model::PaneId;
@@ -200,6 +200,8 @@ pub(crate) struct Shared {
     palette: SharedPalette,
     /// Turns what the program sends into alerts (failed commands, finished agents).
     tracker: Mutex<Tracker>,
+    /// Where to look up the sub-agents of the agent running here.
+    subagents: Mutex<Option<Arc<crate::subagents::Watch>>>,
     /// What runs below the shell, as the background scan last saw it.
     programs: Mutex<Vec<Program>>,
     /// The directory the shell last reported (shells report it at every prompt).
@@ -217,10 +219,27 @@ impl Shared {
     }
 
     fn alert(&self, alert: Option<Alert>) {
-        if let Some(alert) = alert {
-            tracing::debug!(pane = %self.pane, ?alert, "alert");
-            self.send(Event::Alert { pane: self.pane, alert });
+        let Some(alert) = alert else { return };
+        // The end of a Claude Code or Grok turn may only mean it waits for its
+        // sub-agents. Their records take a moment to read: not on this thread.
+        if let Alert::Agent { agent: Some(kind), event: AgentEvent::Done, message } = &alert
+            && let Some(watch) = self.subagents.lock().unwrap().clone().filter(|w| w.kind() == *kind)
+        {
+            let (events, pane, ended) = (self.events.clone(), self.pane, std::time::SystemTime::now());
+            let (kind, message) = (*kind, message.clone());
+            let spawned = std::thread::Builder::new().name("terminalrooster-subagents".into()).spawn(move || {
+                let event = if watch.running(ended) { AgentEvent::WaitingOnSubagents } else { AgentEvent::Done };
+                let alert = Alert::Agent { agent: Some(kind), event, message };
+                tracing::debug!(%pane, ?alert, "alert");
+                let _ = events.try_send(Event::Alert { pane, alert });
+            });
+            match spawned {
+                Ok(_) => return,
+                Err(e) => tracing::warn!(error = %e, "could not look up sub-agents"),
+            }
         }
+        tracing::debug!(pane = %self.pane, ?alert, "alert");
+        self.send(Event::Alert { pane: self.pane, alert });
     }
 
     /// A sequence found in the output by the PTY tap. Runs while the PTY
@@ -448,6 +467,7 @@ impl TerminalHandle {
             size: Mutex::new(size),
             palette,
             tracker: Mutex::new(Tracker::default()),
+            subagents: Mutex::new(None),
             programs: Mutex::new(Vec::new()),
             cwd: Mutex::new(None),
             pin: Mutex::new(Pin::Off),
@@ -639,6 +659,20 @@ impl TerminalHandle {
     /// bell, progress, notifications) count as the agent finishing a turn.
     pub(crate) fn set_agent(&self, agent: Option<AgentKind>) {
         self.0.shared.tracker.lock().unwrap().agent = agent;
+        let mut watch = self.0.shared.subagents.lock().unwrap();
+        if watch.as_ref().is_some_and(|w| Some(w.kind()) != agent) {
+            *watch = None;
+        }
+    }
+
+    /// Records the agent the background scan saw running in the terminal (see
+    /// [`Self::set_agent`]), whose sub-agents are looked up when its turn ends.
+    pub(crate) fn observe_agent(&self, agent: Option<&ObservedAgent>, homes: &AgentHomes) {
+        self.set_agent(agent.map(|a| a.kind));
+        let mut watch = self.0.shared.subagents.lock().unwrap();
+        if !matches!((watch.as_deref(), agent), (Some(w), Some(a)) if w.is_for(a)) {
+            *watch = agent.and_then(|a| crate::subagents::Watch::new(a, homes)).map(Arc::new);
+        }
     }
 
     /// The agent in this terminal is working on a turn, as far as its own

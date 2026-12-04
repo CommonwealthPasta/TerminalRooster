@@ -14,6 +14,10 @@
 //! * **Notifications** a program asks for (`OSC 9`, `OSC 777`, `OSC 99`),
 //!   and the bell, which agents use at the end of a turn in terminals they
 //!   have no better way to notify in.
+//!
+//! A Claude Code or Grok turn that ends while its sub-agents still run is
+//! told apart afterwards, from what the agent writes down (see
+//! [`crate::subagents`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +50,9 @@ pub enum AgentEvent {
     /// It finished its turn. Claude Code shows the same state when it waits
     /// for an answer, so for Claude this also means "waiting for you".
     Done,
+    /// It ended its turn while sub-agents it started still run, and goes on
+    /// by itself when they report back (see [`crate::subagents`]).
+    WaitingOnSubagents,
     /// The turn ended with an error.
     Failed,
     /// It needs an approval.

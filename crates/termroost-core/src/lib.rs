@@ -31,6 +31,7 @@ pub mod model;
 pub mod paths;
 pub mod session;
 pub mod store;
+pub mod subagents;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -332,7 +333,7 @@ impl Core {
             self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
         }
         if let Some(h) = self.terminal(pane) {
-            h.set_agent(observed.map(|o| o.kind));
+            h.observe_agent(observed, &self.homes);
         }
     }
 

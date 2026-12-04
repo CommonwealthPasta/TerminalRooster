@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
 use termroost_core::{
-    Activity, AgentKind, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId, TabId, TaskId,
-    dictation, git,
+    Activity, AgentEvent, AgentKind, Alert, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId,
+    TabId, TaskId, dictation, git,
 };
 
 use crate::archive::ArchiveMsg;
@@ -87,6 +87,9 @@ pub struct Prefs {
     pub notify_errors: Level,
     /// How to tell the user that a coding agent finished or needs them.
     pub notify_agents: Level,
+    /// Also tell when an agent ends its turn while its sub-agents still run;
+    /// it goes on by itself when they report back.
+    pub notify_subagent_waits: bool,
     /// Ask before quitting while terminals run programs.
     pub confirm_quit: bool,
     /// The git log shows every branch, not just the session's.
@@ -138,6 +141,7 @@ impl Default for Prefs {
             shortcuts: BTreeMap::new(),
             notify_errors: Level::Subtle,
             notify_agents: Level::Prominent,
+            notify_subagent_waits: false,
             confirm_quit: true,
             log_all_branches: false,
             pull_rebase: true,
@@ -382,6 +386,7 @@ pub enum Message {
     /// Empty that list.
     ClearInbox,
     NotifyLevel(Category, Level),
+    NotifySubagentWaits(bool),
     ShellIntegration(bool),
     ConfirmQuitPref(bool),
     /// "Don't ask again" in the quit dialog.
@@ -1202,6 +1207,9 @@ impl App {
                         };
                     }
                     Event::ClipboardStore(text) => return iced::clipboard::write(text),
+                    // It goes on by itself when its sub-agents report back.
+                    Event::Alert { alert: Alert::Agent { event: AgentEvent::WaitingOnSubagents, .. }, .. }
+                        if !self.prefs.notify_subagent_waits => {}
                     Event::Alert { pane, alert } => return self.on_notice(pane, Notice::from_alert(&alert)),
                     Event::ProcessExited { pane, code: Some(code) } if code != 0 => {
                         return self.on_notice(pane, Notice::shell_exited(code));
@@ -1258,6 +1266,10 @@ impl App {
                     self.toasts.retain(|t| t.notice.category != category);
                     self.inbox.retain(|e| e.notice.category != category);
                 }
+                self.mark_prefs();
+            }
+            Message::NotifySubagentWaits(on) => {
+                self.prefs.notify_subagent_waits = on;
                 self.mark_prefs();
             }
             Message::ShellIntegration(on) => {
