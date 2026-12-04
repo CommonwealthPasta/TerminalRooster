@@ -27,6 +27,9 @@ pub struct Detached {
     /// Commits at HEAD that no branch, tag or other ref has: checking out
     /// anything else leaves them to git's reflog only.
     pub orphaned: usize,
+    /// A rebase (of `branch`) is under way: git checks nothing else out
+    /// until it is done.
+    pub rebasing: bool,
 }
 
 impl Repo {
@@ -220,12 +223,13 @@ impl Repo {
             (orphaned, counts, later)
         });
         let orphaned = orphaned?;
-        let Some(branch) = left else { return Ok(Some(Detached { orphaned, ..Detached::default() })) };
+        let rebasing = self.in_progress() == Some("a rebase");
+        let Some(branch) = left else { return Ok(Some(Detached { orphaned, rebasing, ..Detached::default() })) };
         let counts = counts.transpose()?.unwrap_or_default();
         let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
         let (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
         let later = later.transpose()?.unwrap_or_default();
-        Ok(Some(Detached { branch: Some(branch.to_owned()), behind, ahead, later, orphaned }))
+        Ok(Some(Detached { branch: Some(branch.to_owned()), behind, ahead, later, orphaned, rebasing }))
     }
 }
 
@@ -410,6 +414,31 @@ mod tests {
         assert_eq!(read("c.txt").as_deref(), Some("side\n"));
         repo.revert(&merge).unwrap();
         assert_eq!(read("c.txt"), None);
+    }
+
+    /// Where HEAD is during a rebase stopped at a conflict, with git
+    /// installed.
+    #[test]
+    fn tells_a_rebase_is_under_way_with_git() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        let commit = |text: &str, msg: &str| {
+            write(&repo, "a.txt", text);
+            run(&repo, &["add", "-A"]);
+            run(&repo, &["commit", "-q", "-m", msg]);
+            run(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let first = commit("one\n", "first");
+        commit("main\n", "on main");
+        run(&repo, &["switch", "-q", "-c", "side", &first]);
+        commit("side\n", "on side");
+        assert!(git(&repo.worktree, &["rebase", "main"]).is_err(), "conflicts");
+
+        let left = repo.detached_from();
+        assert_eq!(left.as_deref(), Some("side"), "the branch rebased");
+        assert!(repo.detached(left.as_deref(), 50).unwrap().unwrap().rebasing);
+        assert_eq!(repo.revert(&first).unwrap_err(), "Can't revert during a rebase: finish or abort it first.");
+        run(&repo, &["rebase", "--abort"]);
+        assert_eq!(repo.detached(repo.detached_from().as_deref(), 50).unwrap(), None, "back on side");
     }
 
     /// A revert started by hand, its conflict being resolved, is left as it

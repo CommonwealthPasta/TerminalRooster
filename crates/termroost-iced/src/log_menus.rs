@@ -86,7 +86,9 @@ impl App {
         if self.log_menu.as_ref() != Some(&LogMenu::Commit(c.id.clone())) {
             return None;
         }
-        let idle = self.running_op().is_none();
+        // git does none of it while a rebase is under way.
+        let rebasing = self.git_log().and_then(|l| l.detached.as_ref()).is_some_and(|d| d.rebasing);
+        let idle = self.running_op().is_none() && !rebasing;
         let when_idle = |op: GitOp| idle.then_some(Message::GitOp(op));
         let mut items: Vec<Element<'_, Message>> = c
             .branches
@@ -224,6 +226,9 @@ impl App {
 /// Where a detached HEAD stands against the branch it was checked out
 /// from: "3 commits behind the head of main".
 pub(crate) fn detached_status(d: Option<&Detached>) -> String {
+    if let Some(d) = d.filter(|d| d.rebasing) {
+        return d.branch.as_ref().map_or_else(|| "Rebasing.".to_owned(), |b| format!("Rebasing {b}."));
+    }
     let Some((d, branch)) = d.and_then(|d| Some((d, d.branch.as_ref()?))) else {
         return "Not on a branch.".into();
     };
@@ -452,6 +457,7 @@ mod tests {
         assert_eq!(status(d(Some("main"), 0, 2)), "2 commits ahead of main, on no branch.");
         assert_eq!(status(d(Some("main"), 2, 1)), "2 commits behind the head of main, and 1 not on it.");
         assert_eq!(status(d(None, 0, 0)), "Not on a branch.");
+        assert_eq!(status(Detached { rebasing: true, ..d(Some("fix/a"), 2, 1) }), "Rebasing fix/a.");
         assert_eq!(detached_status(None), "Not on a branch.");
     }
 }

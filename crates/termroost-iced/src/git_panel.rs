@@ -467,7 +467,8 @@ impl App {
         let detached = self.git_log().and_then(|l| l.detached.as_ref());
         let mut line =
             row![text(detached_status(detached)).size(12).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
-        if let Some(branch) = detached.and_then(|d| d.branch.as_ref()) {
+        // git checks nothing out during a rebase.
+        if let Some(branch) = detached.filter(|d| !d.rebasing).and_then(|d| d.branch.as_ref()) {
             let back = GitOp::CheckOutBranch { branch: branch.clone(), leave_behind: false };
             let back = self.running_op().is_none().then_some(Message::GitOp(back));
             let back = ui::small(format!("Back to {}", shorten(branch, 20)), theme::button_secondary)
