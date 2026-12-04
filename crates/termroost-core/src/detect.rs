@@ -209,12 +209,7 @@ impl Detector {
             // Working directories are read below, only for Codex processes.
             ProcessRefreshKind::nothing().without_tasks().with_cmd(UpdateKind::OnlyIfNotSet),
         );
-        let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
-        for (pid, p) in sys.processes() {
-            if let Some(parent) = p.parent() {
-                children.entry(parent).or_default().push(*pid);
-            }
-        }
+        let mut children = children_of(sys);
         for kids in children.values_mut() {
             kids.sort();
         }
@@ -580,11 +575,19 @@ pub(crate) fn idle_shells(shells: &[(PaneId, u32)]) -> HashSet<PaneId> {
     trees.iter().filter(|(_, tree)| idle(tree)).map(|(pane, _)| *pane).collect()
 }
 
-/// Each process's children.
+/// The process that started `p`, if it still runs. A process whose parent
+/// is gone keeps that parent's id, which a newer process may have by now: a
+/// process that started after `p` is not its parent.
+fn parent_of(sys: &System, p: &Process) -> Option<Pid> {
+    let parent = p.parent()?;
+    sys.process(parent).is_some_and(|pp| pp.start_time() <= p.start_time()).then_some(parent)
+}
+
+/// Each process's children (see [`parent_of`]).
 fn children_of(sys: &System) -> HashMap<Pid, Vec<Pid>> {
     let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
     for (pid, p) in sys.processes() {
-        if let Some(parent) = p.parent() {
+        if let Some(parent) = parent_of(sys, p) {
             children.entry(parent).or_default().push(*pid);
         }
     }
@@ -618,20 +621,19 @@ pub(crate) fn process_trees(shells: &[u32]) -> Vec<u32> {
 }
 
 /// `pid` and the processes above it, nearest first: its parent, the
-/// parent's parent, and so on. A parent that started after its child has
-/// taken over the id of the real one, which is gone; the list ends there.
+/// parent's parent, and so on, up to one whose parent is gone (see
+/// [`parent_of`]).
 pub(crate) fn ancestors(pid: u32) -> Vec<u32> {
     let mut out = vec![pid];
     let Ok(mut sys) = System::new() else { return out };
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
     let mut at = Pid::from_u32(pid);
     while let Some(child) = sys.process(at)
-        && let Some(parent) = child.parent().and_then(|p| sys.process(p))
-        && parent.start_time() <= child.start_time()
-        && !out.contains(&parent.pid().as_u32())
+        && let Some(parent) = parent_of(&sys, child)
+        && !out.contains(&parent.as_u32())
     {
-        out.push(parent.pid().as_u32());
-        at = parent.pid();
+        out.push(parent.as_u32());
+        at = parent;
     }
     out
 }
@@ -692,7 +694,7 @@ pub fn processes_in(dir: &Path, shells: &[u32]) -> Vec<FolderProcess> {
     let mut found: Vec<FolderProcess> = sys
         .processes()
         .iter()
-        .filter(|(pid, p)| **pid != me && p.parent() != Some(me) && !skip.contains(pid))
+        .filter(|(pid, p)| **pid != me && parent_of(&sys, p) != Some(me) && !skip.contains(pid))
         .filter(|(_, p)| within(p.cwd()) || within(p.exe()))
         .map(|(pid, p)| FolderProcess {
             pid: pid.as_u32(),
