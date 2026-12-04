@@ -120,7 +120,7 @@ Repositories display a **Git** tab in the right panel (between **Tasks** and **F
 
 ### Commits and changes
 
-- **Inspecting commits:** Click any commit in the log to open its metadata and file diffs in the main view. Click a file header to fold/unfold, or use **Collapse all** / **Expand all**. Hunks receive full-file syntax highlighting (accurately coloring multiline comments and docstrings).
+- **Inspecting commits:** Click any commit in the log to open its metadata and file diffs in the main view. Select text in the commit message to copy it (`Ctrl+C`). Click a file header to fold/unfold, or use **Collapse all** / **Expand all**. Hunks receive full-file syntax highlighting (accurately coloring multiline comments and docstrings).
 - **Staging & committing:** Click **Uncommitted changes** at the top of the log to view merge conflicts, staged changes (folded by default as a commit checklist), unstaged changes, and untracked files.
   - Stage or unstage whole files, hunks, or individual lines (click/drag, `Shift`-click for a range, `Ctrl`-click to toggle).
   - Use **Revert hunk** / **Revert N lines** to discard unstaged edits (with an inline **Undo**).
