@@ -277,6 +277,8 @@ pub enum Dialog {
     },
     /// Reverting a commit of the Git tab's log: committing its opposite.
     ConfirmRevert(Box<git::Commit>),
+    /// Deleting a stash of the Git tab's log.
+    ConfirmDropStash(Box<git::Stash>),
     /// The selected project's notes, over everything else.
     Notes,
 }
@@ -536,10 +538,11 @@ pub enum Message {
     },
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
-    LogRead(LogRead),
+    LogRead(Box<LogRead>),
     LogAllBranches(bool),
     /// Do something to the Git tab's repository: pull, push or change its
-    /// remote, check out a commit or branch, or revert a commit.
+    /// remote, check out a commit or branch, revert a commit, or stash the
+    /// changes or bring them back.
     GitOp(GitOp),
     /// It was done (what happened, in a sentence), or why not.
     GitOpDone(PathBuf, Result<String, String>),
@@ -547,6 +550,8 @@ pub enum Message {
     LogMenu(Option<LogMenu>),
     /// Ask before reverting a commit of the log (by id).
     AskRevert(String),
+    /// Ask before deleting a stash (by id).
+    AskDropStash(String),
     PullRebase(bool),
     DismissGitNote,
     Remotes(RemotesMsg),
@@ -1347,6 +1352,7 @@ impl App {
                             | Dialog::CloseFiles { .. }
                             | Dialog::CloseAllNotes { .. }
                             | Dialog::ConfirmRevert(_)
+                            | Dialog::ConfirmDropStash(_)
                     )
                 ) {
                     return self.submit_dialog();
@@ -2117,7 +2123,7 @@ impl App {
             }
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
-            Message::LogRead(read) => return self.log_read(read),
+            Message::LogRead(read) => return self.log_read(*read),
             Message::GitOp(op) => {
                 // (From a menu of the log, too.)
                 self.log_menu = None;
@@ -2125,6 +2131,7 @@ impl App {
             }
             Message::LogMenu(menu) => self.log_menu = menu,
             Message::AskRevert(id) => self.ask_revert(&id),
+            Message::AskDropStash(id) => self.ask_drop_stash(&id),
             Message::GitOpDone(worktree, result) => return self.op_done(worktree, result),
             Message::PullRebase(on) => {
                 self.prefs.pull_rebase = on;
@@ -2256,6 +2263,9 @@ impl App {
             Dialog::Notes => {}
             Dialog::ConfirmRevert(commit) => {
                 return Task::batch([self.start_op(GitOp::Revert(commit.id)), self.focus_active()]);
+            }
+            Dialog::ConfirmDropStash(stash) => {
+                return Task::batch([self.start_op(GitOp::DropStash(stash.id)), self.focus_active()]);
             }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {

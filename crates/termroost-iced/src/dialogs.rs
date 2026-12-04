@@ -408,6 +408,7 @@ impl App {
             }
             Dialog::Notes => return self.view_notes_popup(),
             Dialog::ConfirmRevert(commit) => self.view_confirm_revert(commit),
+            Dialog::ConfirmDropStash(stash) => self.view_confirm_drop_stash(stash),
             Dialog::CodexTrust(handle) => {
                 return codex_window(
                     handle,

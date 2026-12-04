@@ -9,14 +9,16 @@
 //! changed in place of the terminals (see `git_view`); right-clicked, its
 //! menu checks it out or reverts it (see `log_menus`). Under the branch is
 //! where HEAD is: at its head, or (detached) how far from the head of the
-//! branch it was checked out from, the commits after it dimmed.
+//! branch it was checked out from, the commits after it dimmed. Stashes
+//! are listed under the uncommitted changes, whose menu stashes them, and
+//! each one's menu pops it.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use iced::widget::{button, column, container, mouse_area, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
-use termroost_core::git::{Commit, Detached, Head, Repo, Tracking};
+use termroost_core::git::{Commit, Detached, Head, Repo, Stash, Tracking};
 
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
@@ -44,6 +46,16 @@ pub enum GitOp {
     CheckOutBranch(String),
     /// Commit the opposite of a commit (by id) on top of HEAD.
     Revert(String),
+    /// Set the uncommitted changes aside in the stash.
+    Stash,
+    /// Bring the changes of a stash (by id) back, taking it out of the
+    /// stash unless `keep`.
+    Unstash {
+        id: String,
+        keep: bool,
+    },
+    /// Delete a stash (by id).
+    DropStash(String),
 }
 
 /// What the Git tab does (see [`GitOp`]): running while `result` is `None`.
@@ -71,6 +83,9 @@ pub struct GitLog {
     /// Where a detached HEAD stands; `None` on a branch, until read, or
     /// when git could not tell.
     pub detached: Option<Detached>,
+    /// What is in the repository's stash, the newest first; empty until
+    /// read, or when git could not tell.
+    pub stashes: Vec<Stash>,
 }
 
 /// A log read in the background.
@@ -83,6 +98,7 @@ pub struct LogRead {
     pub commits: Option<Result<Vec<Commit>, String>>,
     pub tracking: Option<Tracking>,
     pub detached: Option<Detached>,
+    pub stashes: Vec<Stash>,
     /// `None` when not counted (see `App::read_log`).
     pub changes: Option<Result<usize, String>>,
 }
@@ -207,23 +223,28 @@ impl App {
             let stamp = repo.ref_stamp();
             let changed = known != Some(stamp);
             // They run at once: starting git is most of what each costs.
-            let (commits, tracking, detached, changes) = std::thread::scope(|s| {
+            let (commits, tracking, detached, stashes, changes) = std::thread::scope(|s| {
                 let commits = changed.then(|| s.spawn(|| repo.log(all, LOG_LIMIT)));
                 let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT)));
                 let detached = changed.then(|| s.spawn(|| repo.detached(LOG_LIMIT)));
+                let stashes = changed.then(|| s.spawn(|| repo.stashes()));
                 let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
-                (commits.map(joined), tracking.map(joined), detached.map(joined), changes)
+                (commits.map(joined), tracking.map(joined), detached.map(joined), stashes.map(joined), changes)
             });
             let tracking =
                 tracking.and_then(|t| t.map_err(|e| tracing::warn!(error = %e, "reading the git remotes failed")).ok());
             let detached = detached
                 .and_then(|d| d.map_err(|e| tracing::warn!(error = %e, "finding where HEAD is failed")).ok())
                 .flatten();
-            let read = LogRead { worktree: repo.worktree, all, stamp, commits, tracking, detached, changes };
+            let stashes = stashes
+                .and_then(|s| s.map_err(|e| tracing::warn!(error = %e, "reading the stash failed")).ok())
+                .unwrap_or_default();
+            let worktree = repo.worktree;
+            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, changes };
             let _ = tx.send_blocking(read);
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {
-            Some(read) => Message::LogRead(read),
+            Some(read) => Message::LogRead(Box::new(read)),
             None => Message::Noop,
         })
     }
@@ -251,6 +272,7 @@ impl App {
                 log.stamp = Some(read.stamp);
                 log.tracking = read.tracking;
                 log.detached = read.detached;
+                log.stashes = read.stashes;
             }
             // Without a stamp, the next poll tries again.
             Some(Err(e)) => {
@@ -312,7 +334,7 @@ impl App {
             title = title.push(note);
         }
 
-        let changes = changes_item(self.git_log().and_then(|l| l.changes), self.changes_shown());
+        let changes = self.changes_item();
         let body: Element<'_, Message> = match self.git_log().and_then(|l| l.commits.as_ref()) {
             None => muted_text("Reading the log…").size(12).into(),
             Some(Err(e)) => ui::note_text(Tone::Danger, e),
@@ -322,8 +344,10 @@ impl App {
             Some(Ok(commits)) => {
                 let now = chrono::Utc::now().timestamp();
                 let detached = self.git_log().and_then(|l| l.detached.as_ref());
+                let stashes = self.git_log().map_or(&[][..], |l| &l.stashes[..]);
+                let stashes = stashes.iter().map(|s| self.stash_item(s, now));
                 let items = commits.iter().map(|c| self.commit_item(c, head, tracking, detached, now));
-                let list = column(std::iter::once(changes).chain(items))
+                let list = column(std::iter::once(changes).chain(stashes).chain(items))
                     .spacing(4)
                     .padding(iced::Padding { right: 10.0, ..iced::Padding::ZERO });
                 ui::scroll(list).height(Length::Fill).into()
@@ -335,6 +359,58 @@ impl App {
     /// The operation on a repository that is running, if any.
     pub(crate) fn running_op(&self) -> Option<&GitOp> {
         self.git_run.as_ref().filter(|r| r.result.is_none()).map(|r| &r.op)
+    }
+
+    /// The first item of the log: what is not committed yet, and how much.
+    /// Pressed, it shows the changes, to stage and commit them;
+    /// right-clicked, its menu stashes them.
+    fn changes_item(&self) -> Element<'_, Message> {
+        let count = self.git_log().and_then(|l| l.changes);
+        let mut item = column![text("Uncommitted changes").size(13)].spacing(3);
+        if let Some(n) = count {
+            item = item.push(muted_text(match n {
+                0 => "Nothing to commit".to_owned(),
+                1 => "1 change".to_owned(),
+                n => format!("{n} changes"),
+            }));
+        }
+        let menu = self.changes_menu(count);
+        let item = button(item)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::list_button(menu.is_some() || self.changes_shown()))
+            .on_press(Message::GitView(GitViewMsg::OpenChanges));
+        let item = mouse_area(item).on_right_press(Message::LogMenu(Some(LogMenu::Changes)));
+        context_menu(item, menu, Message::LogMenu(None)).at_pointer().into()
+    }
+
+    /// Changes set aside in the stash: their message (or that they were
+    /// stashed), where they are in the stash, the branch they were on and
+    /// when. Pressed, it shows what they changed (but new files);
+    /// right-clicked, its menu pops, applies or deletes it.
+    fn stash_item<'a>(&'a self, s: &'a Stash, now: i64) -> Element<'a, Message> {
+        let mut meta = row![
+            text(format!("stash@{{{}}}", s.index))
+                .font(theme::MONO)
+                .size(11)
+                .style(|t: &iced::Theme| text::Style { color: Some(theme::accent(t)) }),
+        ]
+        .spacing(6);
+        if let Some(branch) = &s.branch {
+            meta = meta.push(muted_text(format!("on {}", shorten(branch, 24))).wrapping(text::Wrapping::None));
+        }
+        meta = meta.push(muted_text(ago(s.time, now)).wrapping(text::Wrapping::None));
+        let title = s.message.as_deref().unwrap_or("Stashed changes");
+        let item = column![text(title).size(13), meta].spacing(3);
+        let menu = self.stash_menu(s);
+        let raised = menu.is_some() || self.shown_commit() == Some(&s.id);
+        let item = button(item)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::list_button(raised))
+            .on_press(Message::GitView(GitViewMsg::OpenCommit(s.id.clone())));
+        let item = mouse_area(item).on_right_press(Message::LogMenu(Some(LogMenu::Stash(s.id.clone()))));
+        context_menu(item, menu, Message::LogMenu(None)).at_pointer().into()
     }
 
     /// Where HEAD is: at the head of its branch, or (detached) how far from
@@ -529,6 +605,9 @@ impl App {
                 GitOp::CheckOutCommit(id) => repo.check_out_commit(&id),
                 GitOp::CheckOutBranch(branch) => repo.check_out_branch(&branch),
                 GitOp::Revert(id) => repo.revert(&id),
+                GitOp::Stash => repo.stash(),
+                GitOp::Unstash { id, keep } => repo.unstash(&id, keep),
+                GitOp::DropStash(id) => repo.drop_stash(&id).map(|()| "Deleted the stash.".into()),
             };
             let _ = tx.send_blocking((repo.worktree, result));
         });
@@ -538,22 +617,35 @@ impl App {
         })
     }
 
-    /// Shows how an operation went (a pull, push or revert), or why it failed, and
-    /// reads the log (and the changes shown) again right away.
+    /// Shows how an operation went (a pull, push or revert), or why it
+    /// failed, and reads the log (and the changes shown) again right away.
+    /// A failure is shown over the terminals when the Git tab is not.
     pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<String, String>) -> Task<Message> {
         match &result {
             Ok(done) => tracing::info!(repo = %worktree.display(), "{done}"),
             Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git operation failed"),
         }
-        if let Some(run) = self.git_run.as_mut().filter(|r| r.worktree == worktree) {
+        // Such as stashing from the changes, with another tab on the side.
+        if let Err(e) = &result
+            && !self.git_tab_shown()
+        {
+            self.error = Some(e.clone());
+            self.git_run = None;
+        } else if let Some(run) = self.git_run.as_mut().filter(|r| r.worktree == worktree) {
             run.result = Some(result);
         }
-        // The remote line shows the new remote, and the line under the
-        // branch what is checked out: only a failure needs a note.
+        // The remote line shows the new remote, the line under the branch
+        // what is checked out, and the log the stash: only a failure needs
+        // a note.
         let quiet = matches!(
             &self.git_run,
             Some(GitRun {
-                op: GitOp::UseRemote(_) | GitOp::CheckOutCommit(_) | GitOp::CheckOutBranch(_),
+                op: GitOp::UseRemote(_)
+                    | GitOp::CheckOutCommit(_)
+                    | GitOp::CheckOutBranch(_)
+                    | GitOp::Stash
+                    | GitOp::Unstash { .. }
+                    | GitOp::DropStash(_),
                 result: Some(Ok(_)),
                 ..
             })
@@ -590,25 +682,6 @@ fn remote_status(t: &Tracking, head: Option<&Head>) -> Option<String> {
         (None, Some(Head::Branch(branch))) => format!("{branch} is not on {remote} yet"),
         (None, _) => format!("Not on a branch; {remote} is the remote"),
     })
-}
-
-/// The first item of the log: what is not committed yet, and how much.
-/// Pressed, it shows the changes, to stage and commit them.
-fn changes_item<'a>(count: Option<usize>, shown: bool) -> Element<'a, Message> {
-    let mut item = column![text("Uncommitted changes").size(13)].spacing(3);
-    if let Some(n) = count {
-        item = item.push(muted_text(match n {
-            0 => "Nothing to commit".to_owned(),
-            1 => "1 change".to_owned(),
-            n => format!("{n} changes"),
-        }));
-    }
-    button(item)
-        .padding([6, 8])
-        .width(Length::Fill)
-        .style(theme::list_button(shown))
-        .on_press(Message::GitView(GitViewMsg::OpenChanges))
-        .into()
 }
 
 #[cfg(test)]

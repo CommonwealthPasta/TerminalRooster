@@ -1,13 +1,15 @@
 //! The right-click menus of the Git tab's log. A commit's checks it out,
-//! or the branch at it, or reverts it once that is confirmed.
+//! or the branch at it, or reverts it once that is confirmed. The
+//! uncommitted changes' stashes them; a stash's pops or applies it, or
+//! deletes it once that is confirmed.
 
 use iced::widget::{Column, button, column, container, text};
 use iced::{Element, Length};
-use termroost_core::git::{Commit, Detached, Head};
+use termroost_core::git::{Commit, Detached, Head, Stash};
 
 use crate::app::{App, Dialog, Message};
 use crate::dialogs::{DialogParts, para};
-use crate::git_panel::{GitOp, shorten};
+use crate::git_panel::{GitOp, ago, shorten};
 use crate::theme;
 
 /// Width of a menu of the log.
@@ -16,6 +18,10 @@ const MENU_WIDTH: f32 = 200.0;
 /// Which item of the log has its menu open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogMenu {
+    /// The uncommitted changes.
+    Changes,
+    /// A stash, by id.
+    Stash(String),
     /// A commit, by id.
     Commit(String),
 }
@@ -81,6 +87,48 @@ impl App {
         DialogParts::new(format!("Revert “{}”?", shorten(&c.subject, 48)), body).confirm("Revert", false)
     }
 
+    /// The menu of the uncommitted changes (`count` of them, when known),
+    /// while it is open: stash them.
+    pub(crate) fn changes_menu(&self, count: Option<usize>) -> Option<Element<'_, Message>> {
+        if self.log_menu != Some(LogMenu::Changes) {
+            return None;
+        }
+        let stash = (self.running_op().is_none() && count != Some(0)).then_some(Message::GitOp(GitOp::Stash));
+        Some(menu(vec![item("Stash changes".into(), stash)]))
+    }
+
+    /// The menu of stash `s`, while it is open: pop it, apply it (keeping
+    /// it), or delete it.
+    pub(crate) fn stash_menu(&self, s: &Stash) -> Option<Element<'_, Message>> {
+        if self.log_menu.as_ref() != Some(&LogMenu::Stash(s.id.clone())) {
+            return None;
+        }
+        let idle = self.running_op().is_none();
+        let unstash = |keep| idle.then(|| Message::GitOp(GitOp::Unstash { id: s.id.clone(), keep }));
+        Some(menu(vec![
+            item("Pop".into(), unstash(false)),
+            item("Apply".into(), unstash(true)),
+            item("Delete…".into(), idle.then(|| Message::AskDropStash(s.id.clone()))),
+        ]))
+    }
+
+    /// Asks before deleting stash `id`.
+    pub(crate) fn ask_drop_stash(&mut self, id: &str) {
+        self.log_menu = None;
+        if let Some(s) = self.git_log().and_then(|l| l.stashes.iter().find(|s| s.id == id)) {
+            self.dialog = Some(Dialog::ConfirmDropStash(Box::new(s.clone())));
+        }
+    }
+
+    /// The question before deleting stash `s`.
+    pub(crate) fn view_confirm_drop_stash<'a>(&'a self, s: &'a Stash) -> DialogParts<'a> {
+        let name = s.message.as_deref().map_or_else(|| "Stashed changes".to_owned(), |m| format!("“{m}”"));
+        let place = s.branch.as_ref().map(|b| format!(" on {b}")).unwrap_or_default();
+        let when = ago(s.time, chrono::Utc::now().timestamp());
+        let body = para(format!("{name}, stashed{place} {when}. Its changes are lost."));
+        DialogParts::new(format!("Delete stash@{{{}}}?", s.index), body).confirm("Delete", true)
+    }
+
     /// Closes the menu of an item of the log, if one is open.
     pub(crate) fn close_log_menu(&mut self) -> bool {
         self.log_menu.take().is_some()
@@ -124,7 +172,10 @@ mod tests {
         let root = dir.join("repo");
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "-q", "-b", "main"])?;
-        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        // Files are compared as written, whatever the machine's setting.
+        let settings =
+            [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")];
+        for (key, value) in settings {
             git(&root, &["config", key, value]).unwrap();
         }
         for (file, msg) in [("a.txt", "first"), ("b.txt", "second")] {
@@ -181,6 +232,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!repo.worktree.join("b.txt").exists());
+    }
+
+    /// Waits until `done` holds, for git working on a thread.
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} took too long");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn changes_are_stashed_and_popped_from_the_menus() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, repo)) = app_in_a_repo(dir.path()) else { return eprintln!("git not available; skipping") };
+        let file = repo.worktree.join("a.txt");
+        std::fs::write(&file, "changed\n").unwrap();
+        let stashed = || git(&repo.worktree, &["stash", "list"]).unwrap_or_default();
+
+        let _ = app.update(Message::LogMenu(Some(LogMenu::Changes)));
+        assert_eq!(app.log_menu, Some(LogMenu::Changes));
+        let _ = app.update(Message::GitOp(GitOp::Stash));
+        assert!(app.log_menu.is_none());
+        wait_for("stashing", || !stashed().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\n");
+        let _ = app.update(Message::GitOpDone(repo.worktree.clone(), Ok("Stashed.".into())));
+        assert!(app.git_run.is_none(), "the log shows it: no note");
+
+        let stashes = repo.stashes().unwrap();
+        let id = stashes[0].id.clone();
+        app.git_logs.get_mut(&repo.worktree).unwrap().stashes = stashes;
+        let _ = app.update(Message::LogMenu(Some(LogMenu::Stash(id.clone()))));
+        let _ = app.update(Message::AskDropStash(id.clone()));
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmDropStash(s)) if s.id == id));
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.git_run.is_none(), "kept");
+
+        let _ = app.update(Message::GitOp(GitOp::Unstash { id, keep: false }));
+        wait_for("popping", || stashed().is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed\n");
     }
 
     #[test]
