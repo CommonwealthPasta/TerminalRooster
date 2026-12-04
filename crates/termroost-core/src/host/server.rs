@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as AEvent, EventListener, OnResize};
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{self, Term};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{Processor, Rgb as ARgb};
@@ -109,6 +110,12 @@ struct Clients {
 struct Hub {
     /// Locked before `clients`.
     term: Mutex<Term<Listener>>,
+    /// How long the history was when the program started under earlier
+    /// output, until its first prompt was looked at (see
+    /// [`snapshot::drop_repeated_prompt`]). Locked after `term`.
+    earlier: Mutex<Option<usize>>,
+    /// History kept by the term.
+    scrollback_lines: usize,
     clients: Mutex<Clients>,
     shared: Arc<Shared>,
     commands: Sender<Command>,
@@ -182,12 +189,14 @@ fn run(spec: Spec) -> io::Result<()> {
     });
     let config = term::Config { scrolling_history: spec.scrollback_lines, ..Default::default() };
     let mut term = Term::new(config, &spec.size, Listener(shared.clone()));
+    let mut earlier = None;
     if let Some(preload) = &spec.preload {
         snapshot::replay(&mut term, preload.as_bytes());
         // ConPTY clears the screen as it starts: the earlier output goes
         // into the history first (as `make_room_for_conpty` does).
         if cfg!(windows) {
             snapshot::screen_to_history(&mut term);
+            earlier = Some(term.grid().history_size()).filter(|h| *h > 0);
         }
     }
 
@@ -212,6 +221,8 @@ fn run(spec: Spec) -> io::Result<()> {
     let (told, told_rx) = mpsc::channel();
     let hub = Arc::new(Hub {
         term: Mutex::new(term),
+        earlier: Mutex::new(earlier),
+        scrollback_lines: spec.scrollback_lines,
         clients: Mutex::new(Clients::default()),
         shared,
         commands,
@@ -430,6 +441,8 @@ fn read_output(
             }
         }
         parser.advance(&mut *term, &buf[..n]);
+        // The client, which gets the same bytes, does the same to its copy.
+        snapshot::drop_repeated_prompt(&mut term, &mut hub.earlier.lock().unwrap(), hub.scrollback_lines);
         if let Some(c) = &hub.clients.lock().unwrap().active {
             c.send(proto::OUTPUT, buf[..n].to_vec());
         }
@@ -459,7 +472,6 @@ fn resize(pty: &mut Pty, hub: &Hub, size: GridSize) {
 }
 
 fn resize_term(term: &mut Term<Listener>, size: GridSize) {
-    use alacritty_terminal::grid::Dimensions;
     if term.columns() == size.cols as usize && term.screen_lines() == size.rows as usize {
         return;
     }
