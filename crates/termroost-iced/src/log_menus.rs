@@ -159,7 +159,7 @@ mod tests {
     use termroost_core::{Command, Outcome};
 
     use super::*;
-    use crate::git_panel::GitLog;
+    use crate::git_panel::{Done, GitLog};
 
     fn git(dir: &Path, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
@@ -257,7 +257,8 @@ mod tests {
         assert!(app.log_menu.is_none());
         wait_for("stashing", || !stashed().is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\n");
-        let _ = app.update(Message::GitOpDone(repo.worktree.clone(), Ok("Stashed.".into())));
+        let _ =
+            app.update(Message::GitOpDone(repo.worktree.clone(), Ok(Done { said: "Stashed.".into(), noted: false })));
         assert!(app.git_run.is_none(), "the log shows it: no note");
 
         let stashes = repo.stashes().unwrap();

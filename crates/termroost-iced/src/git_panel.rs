@@ -58,6 +58,13 @@ pub enum GitOp {
     DropStash(String),
 }
 
+/// What an operation did, in a sentence, and whether a note says so.
+#[derive(Clone, Debug)]
+pub struct Done {
+    pub said: String,
+    pub noted: bool,
+}
+
 /// What the Git tab does (see [`GitOp`]): running while `result` is `None`.
 #[derive(Clone, Debug)]
 pub struct GitRun {
@@ -598,16 +605,21 @@ impl App {
         self.git_run = Some(GitRun { worktree: repo.worktree.clone(), op: op.clone(), result: None });
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
+            let noted = |said| Done { said, noted: true };
+            // The remote line shows the new remote, the line under the
+            // branch what is checked out, and the log the stash: only a
+            // failure needs a note.
+            let quiet = |said| Done { said, noted: false };
             let result = match op {
-                GitOp::Pull => repo.pull(rebase),
-                GitOp::Push => repo.push(),
-                GitOp::UseRemote(remote) => repo.use_remote(&remote),
-                GitOp::CheckOutCommit(id) => repo.check_out_commit(&id),
-                GitOp::CheckOutBranch(branch) => repo.check_out_branch(&branch),
-                GitOp::Revert(id) => repo.revert(&id),
-                GitOp::Stash => repo.stash(),
-                GitOp::Unstash { id, keep } => repo.unstash(&id, keep),
-                GitOp::DropStash(id) => repo.drop_stash(&id).map(|()| "Deleted the stash.".into()),
+                GitOp::Pull => repo.pull(rebase).map(noted),
+                GitOp::Push => repo.push().map(noted),
+                GitOp::UseRemote(remote) => repo.use_remote(&remote).map(quiet),
+                GitOp::CheckOutCommit(id) => repo.check_out_commit(&id).map(quiet),
+                GitOp::CheckOutBranch(branch) => repo.check_out_branch(&branch).map(quiet),
+                GitOp::Revert(id) => repo.revert(&id).map(noted),
+                GitOp::Stash => repo.stash().map(quiet),
+                GitOp::Unstash { id, keep } => repo.unstash(&id, keep).map(quiet),
+                GitOp::DropStash(id) => repo.drop_stash(&id).map(|()| quiet("Deleted the stash.".into())),
             };
             let _ = tx.send_blocking((repo.worktree, result));
         });
@@ -620,38 +632,24 @@ impl App {
     /// Shows how an operation went (a pull, push or revert), or why it
     /// failed, and reads the log (and the changes shown) again right away.
     /// A failure is shown over the terminals when the Git tab is not.
-    pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<String, String>) -> Task<Message> {
+    pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<Done, String>) -> Task<Message> {
         match &result {
-            Ok(done) => tracing::info!(repo = %worktree.display(), "{done}"),
+            Ok(done) => tracing::info!(repo = %worktree.display(), "{}", done.said),
             Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git operation failed"),
         }
-        // Such as stashing from the changes, with another tab on the side.
-        if let Err(e) = &result
-            && !self.git_tab_shown()
-        {
-            self.error = Some(e.clone());
-            self.git_run = None;
-        } else if let Some(run) = self.git_run.as_mut().filter(|r| r.worktree == worktree) {
-            run.result = Some(result);
-        }
-        // The remote line shows the new remote, the line under the branch
-        // what is checked out, and the log the stash: only a failure needs
-        // a note.
-        let quiet = matches!(
-            &self.git_run,
-            Some(GitRun {
-                op: GitOp::UseRemote(_)
-                    | GitOp::CheckOutCommit(_)
-                    | GitOp::CheckOutBranch(_)
-                    | GitOp::Stash
-                    | GitOp::Unstash { .. }
-                    | GitOp::DropStash(_),
-                result: Some(Ok(_)),
-                ..
-            })
-        );
-        if quiet {
-            self.git_run = None;
+        let ours = self.git_run.as_ref().is_some_and(|r| r.worktree == worktree);
+        match result {
+            // Such as stashing from the changes, with another tab on the side.
+            Err(e) if !self.git_tab_shown() => {
+                self.error = Some(e);
+                self.git_run = None;
+            }
+            Ok(Done { noted: false, .. }) if ours => self.git_run = None,
+            result => {
+                if let Some(run) = self.git_run.as_mut().filter(|_| ours) {
+                    run.result = Some(result.map(|done| done.said));
+                }
+            }
         }
         // A pull that brought nothing leaves the refs as they were; read anyway.
         if let Some(log) = self.git_logs.get_mut(&worktree) {

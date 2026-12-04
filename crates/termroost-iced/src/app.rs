@@ -21,7 +21,7 @@ use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
-use crate::git_panel::{GitLog, GitOp, GitRun, LogRead};
+use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
 use crate::git_view::{GitViewMsg, LineAt};
 use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
@@ -544,8 +544,8 @@ pub enum Message {
     /// remote, check out a commit or branch, revert a commit, or stash the
     /// changes or bring them back.
     GitOp(GitOp),
-    /// It was done (what happened, in a sentence), or why not.
-    GitOpDone(PathBuf, Result<String, String>),
+    /// It was done (what happened, and whether a note says so), or why not.
+    GitOpDone(PathBuf, Result<Done, String>),
     /// Open the menu of an item of the Git tab's log, or close it (`None`).
     LogMenu(Option<LogMenu>),
     /// Ask before reverting a commit of the log (by id).
