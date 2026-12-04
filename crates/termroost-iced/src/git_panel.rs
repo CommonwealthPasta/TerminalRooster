@@ -618,7 +618,10 @@ impl App {
                 GitOp::CheckOutBranch(branch) => repo.check_out_branch(&branch).map(quiet),
                 GitOp::Revert(id) => repo.revert(&id).map(noted),
                 GitOp::Stash => repo.stash().map(quiet),
-                GitOp::Unstash { id, keep } => repo.unstash(&id, keep).map(quiet),
+                // Staged changes that came back unstaged are not in the log.
+                GitOp::Unstash { id, keep } => {
+                    repo.unstash(&id, keep).map(|u| Done { said: u.said, noted: u.unstaged })
+                }
                 GitOp::DropStash(id) => repo.drop_stash(&id).map(|()| quiet("Deleted the stash.".into())),
             };
             let _ = tx.send_blocking((repo.worktree, result));

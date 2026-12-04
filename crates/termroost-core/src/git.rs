@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
 pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
-pub use stash::Stash;
+pub use stash::{Stash, Unstashed};
 
 /// The working tree a directory belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]

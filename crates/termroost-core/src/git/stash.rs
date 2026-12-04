@@ -20,6 +20,16 @@ pub struct Stash {
     pub time: i64,
 }
 
+/// How a stash came back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unstashed {
+    /// What happened, in a sentence.
+    pub said: String,
+    /// What was staged in it came back unstaged: it no longer applied to
+    /// the index.
+    pub unstaged: bool,
+}
+
 impl Repo {
     /// What is in the stash, the newest first.
     pub fn stashes(&self) -> Result<Vec<Stash>, String> {
@@ -49,8 +59,7 @@ impl Repo {
     /// again where they were (when they still can be), and takes them out
     /// of the stash unless `keep`. When they conflict with the changes
     /// here, the conflicts are left to resolve and the stash is kept.
-    /// Returns what happened, in a sentence.
-    pub fn unstash(&self, id: &str, keep: bool) -> Result<String, String> {
+    pub fn unstash(&self, id: &str, keep: bool) -> Result<Unstashed, String> {
         // Applied by its id: where it is in the stash moves as stashes are
         // made and taken out, by any working tree. Then dropped by id.
         if !self.stashes()?.iter().any(|s| s.id == id) {
@@ -58,11 +67,16 @@ impl Repo {
         }
         let conflicted = || git(&self.worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let before = conflicted();
-        let result = git_in_english(&self.worktree, &["stash", "apply", "--index", id]).or_else(|e| {
+        let mut unstaged = false;
+        let result = match git_in_english(&self.worktree, &["stash", "apply", "--index", id]) {
             // What was staged no longer applies to the index: the changes
             // still can, unstaged. git changed nothing yet.
-            if e.contains("Try without --index") { git(&self.worktree, &["stash", "apply", id]) } else { Err(e) }
-        });
+            Err(e) if e.contains("Try without --index") => {
+                unstaged = true;
+                git(&self.worktree, &["stash", "apply", id])
+            }
+            result => result,
+        };
         if let Err(e) = result {
             if before.trim().is_empty() && !conflicted().trim().is_empty() {
                 return Err("The stash conflicts with the changes here: resolve the conflicts under Uncommitted \
@@ -71,11 +85,16 @@ impl Repo {
             }
             return Err(e);
         }
-        if keep {
-            return Ok("Applied the stash; it is kept too.".into());
+        if !keep {
+            self.drop_stash(id).map_err(|e| format!("Applied the stash, but it is still in the stash: {e}"))?;
         }
-        self.drop_stash(id).map_err(|e| format!("Applied the stash, but it is still in the stash: {e}"))?;
-        Ok("Popped the stash.".into())
+        let done = if keep { "Applied the stash; it is kept too" } else { "Popped the stash" };
+        let said = if unstaged {
+            format!("{done}. What was staged in it no longer stages here, so it came back unstaged.")
+        } else {
+            format!("{done}.")
+        };
+        Ok(Unstashed { said, unstaged })
     }
 
     /// Deletes stash `id`, and the changes in it.
@@ -204,7 +223,8 @@ mod tests {
 
         // Back as they were, staged or not; and out of the stash.
         let stamp = repo.ref_stamp();
-        assert_eq!(repo.unstash(&stashes[0].id, false).unwrap(), "Popped the stash.");
+        let popped = Unstashed { said: "Popped the stash.".into(), unstaged: false };
+        assert_eq!(repo.unstash(&stashes[0].id, false).unwrap(), popped);
         assert_eq!(status(), changed);
         assert_eq!(read("new.txt").as_deref(), Some("new\n"));
         assert_eq!(repo.stashes().unwrap(), Vec::new());
@@ -218,7 +238,7 @@ mod tests {
         let stashes = repo.stashes().unwrap();
         assert_eq!(stashes.len(), 2);
         let (newer, older) = (&stashes[0], &stashes[1]);
-        assert_eq!(repo.unstash(&newer.id, true).unwrap(), "Applied the stash; it is kept too.");
+        assert_eq!(repo.unstash(&newer.id, true).unwrap().said, "Applied the stash; it is kept too.");
         assert_eq!(read("b.txt").as_deref(), Some("two, again\n"));
         assert_eq!(repo.stashes().unwrap().len(), 2);
         run(&repo, &["checkout", "--", "b.txt"]);
@@ -266,7 +286,7 @@ mod tests {
         let ids: Vec<String> = repo.stashes().unwrap().into_iter().map(|s| s.id).collect();
         let (newer, older) = (&ids[0], &ids[1]);
 
-        assert_eq!(repo.unstash(older, false).unwrap(), "Popped the stash.");
+        assert_eq!(repo.unstash(older, false).unwrap().said, "Popped the stash.");
         assert_eq!((read("older.txt").as_deref(), read("newer.txt")), (Some("older\n"), None));
         let left: Vec<String> = repo.stashes().unwrap().into_iter().map(|s| s.id).collect();
         assert_eq!(left, [newer.as_str()]);
@@ -303,7 +323,12 @@ mod tests {
         run(&repo, &["commit", "-q", "-am", "second"]);
 
         let id = repo.stashes().unwrap()[0].id.clone();
-        repo.unstash(&id, false).unwrap();
+        let done = repo.unstash(&id, false).unwrap();
+        assert!(done.unstaged);
+        assert_eq!(
+            done.said,
+            "Popped the stash. What was staged in it no longer stages here, so it came back unstaged."
+        );
         let read = std::fs::read_to_string(repo.worktree.join("a.txt")).unwrap();
         assert_eq!(read, lines(&[(3, "three"), (5, "five")]));
         assert_eq!(run(&repo, &["status", "--porcelain"]), " M a.txt\n", "unstaged");

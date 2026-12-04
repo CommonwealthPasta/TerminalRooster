@@ -159,7 +159,7 @@ mod tests {
     use termroost_core::{Command, Outcome};
 
     use super::*;
-    use crate::git_panel::{Done, GitLog};
+    use crate::git_panel::{Done, GitLog, GitRun};
 
     fn git(dir: &Path, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
@@ -273,6 +273,26 @@ mod tests {
         let _ = app.update(Message::GitOp(GitOp::Unstash { id, keep: false }));
         wait_for("popping", || stashed().is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed\n");
+    }
+
+    #[test]
+    fn only_outcomes_worth_saying_leave_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, repo)) = app_in_a_repo(dir.path()) else { return eprintln!("git not available; skipping") };
+        let running = || {
+            let op = GitOp::Unstash { id: "1234567".into(), keep: false };
+            Some(GitRun { worktree: repo.worktree.clone(), op, result: None })
+        };
+        let done = |said: &str, noted| Message::GitOpDone(repo.worktree.clone(), Ok(Done { said: said.into(), noted }));
+
+        app.git_run = running();
+        let _ = app.update(done("Popped the stash.", false));
+        assert!(app.git_run.is_none(), "the log shows it");
+
+        app.git_run = running();
+        let said = "Popped the stash. What was staged in it no longer stages here, so it came back unstaged.";
+        let _ = app.update(done(said, true));
+        assert_eq!(app.git_run.and_then(|r| r.result), Some(Ok(said.to_owned())));
     }
 
     #[test]
