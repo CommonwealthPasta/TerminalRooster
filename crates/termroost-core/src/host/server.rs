@@ -187,7 +187,7 @@ fn run(spec: Spec) -> io::Result<()> {
         // ConPTY clears the screen as it starts: the earlier output goes
         // into the history first (as `make_room_for_conpty` does).
         if cfg!(windows) {
-            snapshot::replay(&mut term, b"\x1b[0m\x1b[2J\x1b[H");
+            snapshot::screen_to_history(&mut term);
         }
     }
 

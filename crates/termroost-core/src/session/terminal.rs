@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as AEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{self, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Rgb as ARgb;
@@ -603,9 +604,7 @@ impl TerminalHandle {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return;
         }
-        // Scrolls everything up to the last non-blank line into the history.
-        snapshot::replay(&mut term, b"\x1b[0m\x1b[2J\x1b[H");
-        let pin = if term.grid().history_size() > 0 { Pin::starting() } else { Pin::Off };
+        let pin = room_for_conpty(&mut term);
         *self.0.shared.pin.lock().unwrap() = pin;
         drop(term);
         self.0.shared.bump();
@@ -809,7 +808,9 @@ impl TerminalHandle {
         {
             let mut term = self.0.term.lock();
             resize_grid(&mut term, size);
-            apply_pin(&mut term, &mut self.0.shared.pin.lock().unwrap(), false);
+            let mut pin = self.0.shared.pin.lock().unwrap();
+            pin.resized();
+            apply_pin(&mut term, &mut pin, false);
         }
         if let Some(link) = self.0.shared.link.lock().unwrap().as_ref() {
             link.resize(size);
@@ -944,6 +945,14 @@ impl TerminalHandle {
     pub(crate) fn snapshot(&self, max_lines: usize) -> Option<Vec<u8>> {
         snapshot::serialize(&*self.0.term.lock(), max_lines)
     }
+}
+
+/// Moves what is on the screen into the history (see
+/// [`TerminalHandle::make_room_for_conpty`]). Returns the pin that keeps it
+/// in sight, if there is any earlier output.
+fn room_for_conpty<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>) -> Pin {
+    snapshot::screen_to_history(term);
+    if term.grid().history_size() > 0 { Pin::starting() } else { Pin::Off }
 }
 
 /// Resizes a term the way its PTY resizes the program's screen.
@@ -1121,7 +1130,7 @@ fn read_host(
                     if std::mem::take(&mut restored) && cfg!(windows) && term.grid().history_size() > 0 {
                         // ConPTY's own clear went by in the helper.
                         let mut pin = shared.pin.lock().unwrap();
-                        *pin = Pin::On { follow: true, cleared: true };
+                        *pin = Pin::On { follow: true, cleared: true, end: 0 };
                         apply_pin(&mut term, &mut pin, false);
                     }
                 }
@@ -1151,17 +1160,21 @@ fn read_host(
 /// [`TerminalHandle::make_room_for_conpty`]). The new shell's first prompt
 /// would then sit at the top of an empty screen. Instead, while the new
 /// output has not reached the bottom row, the view stays scrolled back just
-/// far enough that it ends at the cursor's row, with the earlier output right
-/// above, as if the screen had never been cleared.
+/// far enough that it ends at the output's last row (see [`output_end`]),
+/// with the earlier output right above, as if the screen had never been
+/// cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pin {
     Off,
     /// `follow`: the view stays with the newest output (the user has not
     /// scrolled further back). `cleared`: ConPTY's clear of its first frame
-    /// has come by; the next clear is a program's.
+    /// has come by; the next clear is a program's. `end`: the lowest row the
+    /// output reached. The view keeps showing it after what was there goes
+    /// (a menu that closed), as a screen that had scrolled for it would.
     On {
         follow: bool,
         cleared: bool,
+        end: usize,
     },
     /// A program cleared the screen: the view goes back to the live screen.
     Ending {
@@ -1171,23 +1184,30 @@ pub(crate) enum Pin {
 
 impl Pin {
     fn starting() -> Pin {
-        Pin::On { follow: true, cleared: false }
+        Pin::On { follow: true, cleared: false, end: 0 }
     }
 
     /// The output cleared the screen or reset the terminal.
     fn screen_cleared(&mut self) {
         *self = match *self {
-            Pin::On { follow, cleared: false } => Pin::On { follow, cleared: true },
-            Pin::On { follow, cleared: true } => Pin::Ending { follow },
+            Pin::On { follow, cleared: false, end } => Pin::On { follow, cleared: true, end },
+            Pin::On { follow, cleared: true, .. } => Pin::Ending { follow },
             other => other,
         };
+    }
+
+    /// The screen changed size, and its program draws it anew.
+    fn resized(&mut self) {
+        if let Pin::On { end, .. } = self {
+            *end = 0;
+        }
     }
 }
 
 /// Moves the view to where the pin keeps it. `user`: the user just moved the
 /// view, which decides whether it follows the output from now on.
 fn apply_pin<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, pin: &mut Pin, user: bool) {
-    let follow = match *pin {
+    let (follow, end) = match *pin {
         Pin::Off => return,
         Pin::Ending { follow } => {
             if follow {
@@ -1198,11 +1218,12 @@ fn apply_pin<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, pi
         }
         // Full-screen programs draw on a screen of their own.
         Pin::On { .. } if term.mode().contains(TermMode::ALT_SCREEN) => return,
-        Pin::On { follow, .. } => follow,
+        Pin::On { follow, end, .. } => (follow, end),
     };
     let grid = term.grid();
-    // How far back the view must be for its last row to be the cursor's.
-    let below = term.screen_lines().saturating_sub(1).saturating_sub(grid.cursor.point.line.0.max(0) as usize);
+    let end = end.max(output_end(grid));
+    // How far back the view must be for its last row to be the output's.
+    let below = term.screen_lines().saturating_sub(1).saturating_sub(end);
     let floor = below.min(grid.history_size());
     let offset = grid.display_offset();
     let follow = if user { offset <= floor } else { follow };
@@ -1217,9 +1238,18 @@ fn apply_pin<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, pi
     if follow || offset < floor {
         term.scroll_display(Scroll::Delta(floor as i32 - offset as i32));
     }
-    if let Pin::On { follow: f, .. } = pin {
+    if let Pin::On { follow: f, end: e, .. } = pin {
         *f = follow;
+        *e = end;
     }
+}
+
+/// The lowest screen row the output reached: the cursor's, or a row below
+/// it with something on it. (Claude Code keeps the cursor in its input box,
+/// above its status line.)
+fn output_end(grid: &Grid<Cell>) -> usize {
+    let cursor = grid.cursor.point.line.0.max(0) as usize;
+    (cursor + 1..grid.screen_lines()).rev().find(|&row| !grid[Line(row as i32)].is_clear()).unwrap_or(cursor)
 }
 
 /// Resizes the way ConPTY resizes its screen, which it then redraws from the
@@ -1273,7 +1303,7 @@ mod tests {
         use alacritty_terminal::term::{self, Term};
         use alacritty_terminal::vte::ansi::Processor;
 
-        use super::super::{GridSize, Pin, apply_pin, resize_like_conpty};
+        use super::super::{GridSize, Pin, apply_pin, resize_like_conpty, room_for_conpty};
 
         fn term(cols: u16, rows: u16) -> Term<VoidListener> {
             let size = GridSize { cols, rows, cell_width: 1, cell_height: 1 };
@@ -1304,8 +1334,7 @@ mod tests {
                 feed(&mut t, &format!("old-{i}\r\n"));
             }
             feed(&mut t, "-- restored --\r\n");
-            feed(&mut t, "\x1b[0m\x1b[2J\x1b[H");
-            let mut pin = Pin::starting();
+            let mut pin = room_for_conpty(&mut t);
             pin.screen_cleared();
             feed(&mut t, "\x1b[2J\x1b[H\r\n$ ");
             apply_pin(&mut t, &mut pin, false);
@@ -1338,6 +1367,13 @@ mod tests {
         }
 
         #[test]
+        fn a_new_terminal_is_not_pinned() {
+            let mut t = term(20, 6);
+            assert_eq!(room_for_conpty(&mut t), Pin::Off);
+            assert_eq!(t.grid().history_size(), 0);
+        }
+
+        #[test]
         fn a_program_clearing_the_screen_ends_the_pin() {
             let (mut t, mut pin) = restored();
             pin.screen_cleared();
@@ -1363,6 +1399,51 @@ mod tests {
             apply_pin(&mut t, &mut pin, true);
             assert_eq!(view(&t)[5], "$");
             assert_eq!(view(&t)[0], "old-7");
+        }
+
+        #[test]
+        fn output_below_the_cursor_stays_in_sight() {
+            let (mut t, mut pin) = restored();
+            // Claude Code keeps the cursor in its input box, above its status line.
+            feed(&mut t, "claude\r\n> \r\nstatus\x1b[A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(view(&t), ["old-8", "-- restored --", "", "$ claude", ">", "status"]);
+
+            // Scrolling down still ends there.
+            t.scroll_display(Scroll::Bottom);
+            apply_pin(&mut t, &mut pin, true);
+            assert_eq!(view(&t)[5], "status");
+
+            // A menu opening below moves the view up. Closing, it leaves its
+            // row in the view, as on a screen that had scrolled for it.
+            feed(&mut t, "\x1b[2B\r\x1b[Kmenu\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(view(&t), ["-- restored --", "", "$ claude", ">", "status", "menu"]);
+            feed(&mut t, "\x1b[2B\r\x1b[K\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(view(&t), ["-- restored --", "", "$ claude", ">", "status", ""]);
+
+            // Output below the cursor reaching the bottom row ends the pin.
+            feed(&mut t, "\x1b[3B\r\x1b[Kmore\x1b[3A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(pin, Pin::Off);
+            assert_eq!(view(&t)[5], "more");
+        }
+
+        #[test]
+        fn a_resize_measures_the_output_anew() {
+            let (mut t, mut pin) = restored();
+            feed(&mut t, "claude\r\n> \r\nstatus\r\nmenu\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            feed(&mut t, "\x1b[2B\r\x1b[K\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+
+            // One row less: the row the menu left would be the bottom one.
+            resize_like_conpty(&mut t, GridSize { cols: 20, rows: 5, cell_width: 1, cell_height: 1 });
+            pin.resized();
+            apply_pin(&mut t, &mut pin, false);
+            assert!(matches!(pin, Pin::On { .. }));
+            assert_eq!(view(&t), ["-- restored --", "", "$ claude", ">", "status"]);
         }
 
         #[test]
