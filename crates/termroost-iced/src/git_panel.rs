@@ -34,6 +34,9 @@ use crate::ui::{self, icon_button};
 /// How many commits the log shows.
 const LOG_LIMIT: usize = 200;
 
+/// How many of the commits after a detached HEAD the log shows over it.
+const LATER_SHOWN: usize = 50;
+
 /// What the Git tab does to its repository, one at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitOp {
@@ -108,6 +111,17 @@ pub struct LogRead {
     pub stashes: Vec<Stash>,
     /// `None` when not counted (see `App::read_log`).
     pub changes: Option<Result<usize, String>>,
+}
+
+/// The commits after a detached HEAD listed over it, at most `LATER_SHOWN`
+/// (none in the log of every branch, which has them already), and how many
+/// more of which branch are not.
+fn later_listed(detached: Option<&Detached>, all: bool) -> (&[Commit], Option<(usize, &str)>) {
+    let Some(d) = detached.filter(|_| !all) else { return (&[], None) };
+    let later = &d.later[..d.later.len().min(LATER_SHOWN)];
+    let more = d.behind.saturating_sub(later.len());
+    let branch = d.branch.as_deref().filter(|_| more > 0 && !later.is_empty());
+    (later, branch.map(|b| (more, b)))
 }
 
 /// What a thread that ran git returned; one that panicked counts as failing.
@@ -353,7 +367,19 @@ impl App {
                 let detached = self.git_log().and_then(|l| l.detached.as_ref());
                 let stashes = self.git_log().map_or(&[][..], |l| &l.stashes[..]);
                 let stashes = stashes.iter().map(|s| self.stash_item(s, now));
-                let items = commits.iter().map(|c| self.commit_item(c, head, tracking, detached, now));
+                // A detached HEAD's log: the newest commits after it, then how
+                // many more there are, then HEAD's own history.
+                let (later, more) = later_listed(detached, self.prefs.log_all_branches);
+                let more = more.map(|(n, branch)| {
+                    let commits = if n == 1 { "1 more commit".to_owned() } else { format!("{n} more commits") };
+                    let line = muted_text(format!("{commits} of {}", shorten(branch, 24))).size(12);
+                    container(line).padding([2, 8]).into()
+                });
+                let items = later
+                    .iter()
+                    .map(|c| self.commit_item(c, head, tracking, detached, now))
+                    .chain(more)
+                    .chain(commits.iter().map(|c| self.commit_item(c, head, tracking, detached, now)));
                 let list = column(std::iter::once(changes).chain(stashes).chain(items))
                     .spacing(4)
                     .padding(iced::Padding { right: 10.0, ..iced::Padding::ZERO });
@@ -454,7 +480,7 @@ impl App {
     ) -> Element<'a, Message> {
         let unpushed = tracking.is_some_and(|t| t.unpushed.contains(&c.id));
         let checked_out_here = c.head && matches!(head, Some(Head::Detached(_)));
-        let later = detached.is_some_and(|d| d.later.contains(&c.id));
+        let later = detached.is_some_and(|d| d.is_later(&c.id));
         let meta = row![
             text(&c.short)
                 .font(theme::MONO)
@@ -712,6 +738,28 @@ mod tests {
         assert_eq!(status(t(Some("origin/main"), 2, 3)).unwrap(), "2 commits to push · 3 to pull (origin/main)");
         assert_eq!(status(t(None, 0, 0)).unwrap(), "main is not on origin yet");
         assert_eq!(status(Tracking::default()), None, "no remote");
+    }
+
+    #[test]
+    fn a_detached_head_shows_under_the_newest_commits_after_it() {
+        let commit = |n: usize| Commit { id: format!("{n:040}"), ..Commit::default() };
+        let d = |behind: usize, listed: usize| Detached {
+            branch: Some("main".into()),
+            behind,
+            later: (0..listed).map(commit).collect(),
+            ..Detached::default()
+        };
+        let shown = |d: &Detached, all| {
+            let (later, more) = later_listed(Some(d), all);
+            (later.len(), more.map(|(n, b)| (n, b.to_owned())))
+        };
+        assert_eq!(shown(&d(2, 2), false), (2, None));
+        // Far behind: the newest, then how many more, then HEAD.
+        assert_eq!(shown(&d(500, 200), false), (LATER_SHOWN, Some((500 - LATER_SHOWN, "main".into()))));
+        // The log of every branch lists them already.
+        assert_eq!(shown(&d(500, 200), true), (0, None));
+        assert_eq!(shown(&Detached::default(), false), (0, None), "not behind a known branch");
+        assert_eq!(later_listed(None, false).0.len(), 0, "on a branch");
     }
 
     #[test]

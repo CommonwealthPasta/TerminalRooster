@@ -423,29 +423,30 @@ impl Repo {
     }
 
     /// The latest `limit` commits of this working tree's HEAD, or of every
-    /// branch and tag when `all` (not the stash), newest first. A detached HEAD's log has
-    /// the branch it was checked out from too (see [`Repo::detached_from`]),
-    /// so the commits after it show.
+    /// branch and tag when `all` (not the stash), newest first. (Those of
+    /// the branch a detached HEAD was checked out from that are after it
+    /// come with [`Repo::detached`].)
     pub fn log(&self, all: bool, limit: usize) -> Result<Vec<Commit>, String> {
+        // Each stash would show as two or three commits.
+        let revs: &[&str] = if all { &["--exclude=refs/stash", "--all"] } else { &["HEAD"] };
+        match self.commits(revs, limit) {
+            Ok(commits) => Ok(commits),
+            // A new repository: git complains that there are no commits yet.
+            Err(_) if self.head_commit().is_none() && !all => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The latest `limit` commits of `revs`, newest first.
+    fn commits(&self, revs: &[&str], limit: usize) -> Result<Vec<Commit>, String> {
         let max = format!("--max-count={limit}");
         // Unit and record separators keep subjects and names unambiguous.
         // Full ref names tell local branches from remote ones.
         let format = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%P%x1f%s%x1e";
         let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", "--decorate=full", &max, format];
-        let left = if all { None } else { self.detached_from().map(|b| format!("refs/heads/{b}")) };
-        if all {
-            // Each stash would show as two or three commits.
-            args.extend(["--exclude=refs/stash", "--all"]);
-        } else if let Some(tip) = &left {
-            // Newer commits of the branch above HEAD, whatever their dates.
-            args.extend(["--date-order", "HEAD", tip, "--"]);
-        }
-        match git(&self.worktree, &args) {
-            Ok(out) => Ok(parse_log(&out)),
-            // A new repository: git complains that there are no commits yet.
-            Err(_) if self.head_commit().is_none() && !all => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
+        args.extend(revs);
+        args.push("--");
+        git(&self.worktree, &args).map(|out| parse_log(&out))
     }
 
     /// The commit HEAD points at, read from the files under `.git`.
@@ -545,7 +546,7 @@ fn fill_remote_urls(remotes: &mut [Remote], out: &str) {
 }
 
 /// One commit, as `git log` lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Commit {
     pub id: String,
     /// The abbreviated id.

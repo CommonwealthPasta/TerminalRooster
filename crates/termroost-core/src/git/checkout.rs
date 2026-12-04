@@ -2,9 +2,7 @@
 //! detached HEAD stands against the branch it was checked out from, and
 //! reverting commits.
 
-use std::collections::HashSet;
-
-use super::{Head, Repo, command, git, joined, let_ask, outcome, spawn_error};
+use super::{Commit, Head, Repo, command, git, joined, let_ask, outcome, spawn_error};
 
 /// How many entries of HEAD's reflog are searched for the branch it left.
 const REFLOG_DEPTH: &str = "--max-count=500";
@@ -23,8 +21,9 @@ pub struct Detached {
     /// Commits at HEAD that are not on the branch: made since it was
     /// checked out, or on another line of history.
     pub ahead: usize,
-    /// The ids of the newest commits `behind` counts, as many as asked for.
-    pub later: HashSet<String>,
+    /// The newest commits `behind` counts, as many as asked for, newest
+    /// first. HEAD's log leaves them out.
+    pub later: Vec<Commit>,
 }
 
 impl Repo {
@@ -171,24 +170,31 @@ impl Repo {
             .map(str::to_owned)
     }
 
-    /// Where HEAD stands against the branch it was checked out from, the
-    /// newest `limit` commits after it listed. `None` on a branch.
+    /// Where HEAD stands against the branch it was checked out from, with
+    /// the newest `limit` commits after it. `None` on a branch.
     pub fn detached(&self, limit: usize) -> Result<Option<Detached>, String> {
         if !matches!(self.head(), Some(Head::Detached(_))) {
             return Ok(None);
         }
         let Some(branch) = self.detached_from() else { return Ok(Some(Detached::default())) };
         let tip = format!("refs/heads/{branch}");
-        let (both, after, max) = (format!("HEAD...{tip}"), format!("HEAD..{tip}"), format!("--max-count={limit}"));
+        let (both, after) = (format!("HEAD...{tip}"), format!("HEAD..{tip}"));
         let (counts, later) = std::thread::scope(|s| {
-            let later = s.spawn(|| git(&self.worktree, &["rev-list", &max, &after, "--"]));
+            let later = s.spawn(|| self.commits(&[&after], limit));
             (git(&self.worktree, &["rev-list", "--left-right", "--count", &both, "--"]), joined(later))
         });
         let counts = counts?;
         let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
         let (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
-        let later = later?.lines().map(str::trim).filter(|l| !l.is_empty()).map(Into::into).collect();
-        Ok(Some(Detached { branch: Some(branch), behind, ahead, later }))
+        Ok(Some(Detached { branch: Some(branch), behind, ahead, later: later? }))
+    }
+}
+
+impl Detached {
+    /// Whether commit `id` is one of the newest after HEAD (as listed in
+    /// [`Detached::later`]).
+    pub fn is_later(&self, id: &str) -> bool {
+        self.later.iter().any(|c| c.id == id)
     }
 }
 
@@ -249,14 +255,16 @@ mod tests {
         assert_eq!(repo.detached_from().as_deref(), Some("main"));
         let d = repo.detached(50).unwrap().unwrap();
         assert_eq!((d.branch.as_deref(), d.behind, d.ahead), (Some("main"), 2, 0));
-        assert_eq!(d.later, HashSet::from([ids[2].clone(), ids[3].clone()]));
-        assert_eq!(repo.detached(1).unwrap().unwrap().later.len(), 1, "as many as asked for");
-        // The log still lists the branch's newer commits, HEAD among them.
-        let log = repo.log(false, 50).unwrap();
-        let subjects: Vec<&str> = log.iter().map(|c| c.subject.as_str()).collect();
-        assert_eq!(subjects.len(), 4);
-        assert!(log.iter().find(|c| c.id == ids[1]).unwrap().head);
-        assert_eq!(log.iter().find(|c| c.id == ids[3]).unwrap().branches, ["main"]);
+        let later: Vec<&str> = d.later.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(later, [ids[3].as_str(), ids[2].as_str()], "newest first");
+        assert_eq!(d.later[0].branches, ["main"]);
+        assert!(d.is_later(&ids[2]) && !d.is_later(&ids[1]));
+        let newest: Vec<String> = repo.detached(1).unwrap().unwrap().later.into_iter().map(|c| c.id).collect();
+        assert_eq!(newest, [ids[3].clone()], "as many as asked for");
+        // HEAD's log has HEAD on top, however far behind it is.
+        let log = repo.log(false, 1).unwrap();
+        assert!(log[0].head && log[0].id == ids[1]);
+        assert_eq!(repo.log(false, 50).unwrap().len(), 2);
         // Every branch, as before.
         assert_eq!(repo.log(true, 50).unwrap().len(), 4);
 
