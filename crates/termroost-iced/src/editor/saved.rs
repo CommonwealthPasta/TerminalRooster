@@ -193,13 +193,7 @@ mod tests {
                 git_dir: "/w/.git".into(),
                 common_dir: "/w/.git".into(),
             };
-            let doc = crate::git_view::CommitDoc {
-                repo,
-                id: "abc".into(),
-                details: None,
-                toggled: Default::default(),
-                all_folded: None,
-            };
+            let doc = crate::git_view::CommitDoc::new(repo, "abc".into());
             OpenFile { id: DocId(id), path: "/w".into(), kind: DocKind::Commit(Box::new(doc)) }
         };
         let mut with_files = files(&[("/w/a.rs", Text), ("/w/b.rs", Text)], Some(1));

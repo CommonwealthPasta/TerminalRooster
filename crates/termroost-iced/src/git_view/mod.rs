@@ -50,6 +50,11 @@ pub struct CommitDoc {
 }
 
 impl CommitDoc {
+    /// Commit `id` of `repo`, before it is read.
+    pub fn new(repo: Repo, id: String) -> Self {
+        CommitDoc { repo, id, details: None, toggled: HashSet::new(), all_folded: None }
+    }
+
     /// The abbreviated id, for the strip of open files.
     pub fn short(&self) -> &str {
         self.id.get(..7).unwrap_or(&self.id)
@@ -236,13 +241,7 @@ impl App {
         });
         let fresh = existing.is_none().then(|| self.new_doc_id());
         let files = self.editors.entry(tab).or_default();
-        let kind = DocKind::Commit(Box::new(CommitDoc {
-            repo: repo.clone(),
-            id: id.clone(),
-            details: None,
-            toggled: HashSet::new(),
-            all_folded: None,
-        }));
+        let kind = DocKind::Commit(Box::new(CommitDoc::new(repo.clone(), id.clone())));
         let doc = match (existing, fresh) {
             (Some((doc, true)), _) => {
                 files.shown = Some(doc);
@@ -409,7 +408,7 @@ mod tests {
     #[test]
     fn every_file_of_a_commit_folds_and_unfolds_at_once() {
         let repo = Repo { worktree: "/w".into(), git_dir: "/w/.git".into(), common_dir: "/w/.git".into() };
-        let mut c = CommitDoc { repo, id: "abc".into(), details: None, toggled: HashSet::new(), all_folded: None };
+        let mut c = CommitDoc::new(repo, "abc".into());
         let (small, big) = (file("small.rs", 3), file("big.rs", FOLD_LINES + 1));
         let files = [small.clone(), big.clone()];
         assert!(!c.folded(&small) && c.folded(&big), "only big files start folded");
