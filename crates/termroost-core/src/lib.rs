@@ -26,6 +26,7 @@ pub mod git;
 pub mod host;
 pub mod layout;
 pub mod lsp;
+pub mod mcp;
 pub mod model;
 pub mod paths;
 pub mod session;
