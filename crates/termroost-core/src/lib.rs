@@ -19,6 +19,8 @@ pub mod askpass;
 pub mod codex_hook;
 pub mod command;
 pub mod detect;
+#[cfg(feature = "dictation")]
+pub mod dictation;
 pub mod error;
 pub mod git;
 pub mod host;
