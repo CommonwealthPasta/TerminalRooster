@@ -213,6 +213,16 @@ pub(crate) fn replay<T: alacritty_terminal::event::EventListener>(term: &mut Ter
     parser.advance(term, data);
 }
 
+/// Moves what is on the screen into the history, before ConPTY's clear on
+/// start would lose it. An empty screen moves nothing: alacritty's clear
+/// would still push a blank line, which then counted as earlier output.
+pub(crate) fn screen_to_history<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>) {
+    let grid = term.grid();
+    let empty = (0..grid.screen_lines()).all(|row| grid[Line(row as i32)].is_clear());
+    let clear: &[u8] = if empty { b"\x1b[0m\x1b[H" } else { b"\x1b[0m\x1b[2J\x1b[H" };
+    replay(term, clear);
+}
+
 const BANNER_EDGE: &str = "───";
 
 /// Saved scrollback without the `─── restored session from … ───` lines
@@ -447,5 +457,19 @@ mod tests {
         feed(&mut c, "first line of output\r\n");
         feed(&mut c, prompt);
         assert!(!just_a_prompt(&serialize(&c, 100).unwrap()));
+    }
+
+    #[test]
+    fn an_empty_screen_adds_nothing_to_the_history() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\r\n\r\n");
+        screen_to_history(&mut t);
+        assert_eq!(t.grid().history_size(), 0);
+        assert_eq!((t.grid().cursor.point.line, t.grid().cursor.point.column), (Line(0), Column(0)));
+
+        feed(&mut t, "a\r\nb\r\n");
+        screen_to_history(&mut t);
+        assert_eq!(t.grid().history_size(), 2);
+        assert_eq!(visible_text(&t), ["a", "b"]);
     }
 }

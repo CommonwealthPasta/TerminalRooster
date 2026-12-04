@@ -584,9 +584,7 @@ impl TerminalHandle {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return;
         }
-        // Scrolls everything up to the last non-blank line into the history.
-        snapshot::replay(&mut term, b"\x1b[0m\x1b[2J\x1b[H");
-        let pin = if term.grid().history_size() > 0 { Pin::starting() } else { Pin::Off };
+        let pin = room_for_conpty(&mut term);
         *self.0.shared.pin.lock().unwrap() = pin;
         drop(term);
         self.0.shared.bump();
@@ -913,6 +911,14 @@ impl TerminalHandle {
     pub(crate) fn snapshot(&self, max_lines: usize) -> Option<Vec<u8>> {
         snapshot::serialize(&*self.0.term.lock(), max_lines)
     }
+}
+
+/// Moves what is on the screen into the history (see
+/// [`TerminalHandle::make_room_for_conpty`]). Returns the pin that keeps it
+/// in sight, if there is any earlier output.
+fn room_for_conpty<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>) -> Pin {
+    snapshot::screen_to_history(term);
+    if term.grid().history_size() > 0 { Pin::starting() } else { Pin::Off }
 }
 
 /// Resizes a term the way its PTY resizes the program's screen.
@@ -1263,7 +1269,7 @@ mod tests {
         use alacritty_terminal::term::{self, Term};
         use alacritty_terminal::vte::ansi::Processor;
 
-        use super::super::{GridSize, Pin, apply_pin, resize_like_conpty};
+        use super::super::{GridSize, Pin, apply_pin, resize_like_conpty, room_for_conpty};
 
         fn term(cols: u16, rows: u16) -> Term<VoidListener> {
             let size = GridSize { cols, rows, cell_width: 1, cell_height: 1 };
@@ -1294,8 +1300,7 @@ mod tests {
                 feed(&mut t, &format!("old-{i}\r\n"));
             }
             feed(&mut t, "-- restored --\r\n");
-            feed(&mut t, "\x1b[0m\x1b[2J\x1b[H");
-            let mut pin = Pin::starting();
+            let mut pin = room_for_conpty(&mut t);
             pin.screen_cleared();
             feed(&mut t, "\x1b[2J\x1b[H\r\n$ ");
             apply_pin(&mut t, &mut pin, false);
@@ -1325,6 +1330,13 @@ mod tests {
             assert_eq!(t.grid().display_offset(), 0);
             assert_eq!(view(&t)[5], "$");
             assert_eq!(view(&t)[0], "$ ls");
+        }
+
+        #[test]
+        fn a_new_terminal_is_not_pinned() {
+            let mut t = term(20, 6);
+            assert_eq!(room_for_conpty(&mut t), Pin::Off);
+            assert_eq!(t.grid().history_size(), 0);
         }
 
         #[test]
