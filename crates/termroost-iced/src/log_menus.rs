@@ -5,7 +5,7 @@
 
 use iced::widget::{Column, button, column, container, text};
 use iced::{Element, Length};
-use termroost_core::git::{Commit, Detached, Head, Stash};
+use termroost_core::git::{Commit, Detached, Head, Repo, Stash};
 
 use crate::app::{App, Dialog, Message};
 use crate::dialogs::{DialogParts, para};
@@ -24,6 +24,23 @@ pub enum LogMenu {
     Stash(String),
     /// A commit, by id.
     Commit(String),
+}
+
+/// A revert waiting to be confirmed, with the repository it was asked
+/// for: the session on screen may change before it is.
+#[derive(Clone, Debug)]
+pub struct RevertQuestion {
+    pub repo: Repo,
+    /// The branch checked out there when asked, if any.
+    pub branch: Option<String>,
+    pub commit: Commit,
+}
+
+/// Deleting a stash, waiting to be confirmed, as [`RevertQuestion`].
+#[derive(Clone, Debug)]
+pub struct DropStashQuestion {
+    pub repo: Repo,
+    pub stash: Stash,
 }
 
 /// An item of a menu, greyed out without `press`.
@@ -66,18 +83,25 @@ impl App {
     /// Asks before reverting commit `id` of the log on screen.
     pub(crate) fn ask_revert(&mut self, id: &str) {
         self.log_menu = None;
+        let Some(repo) = self.active_repo().cloned() else { return };
+        let head = self.core.state().active_tab().and_then(|t| self.git_of(t)).and_then(|g| g.head.as_ref());
+        let branch = match head {
+            Some(Head::Branch(b)) => Some(b.clone()),
+            _ => None,
+        };
         let commits = self.git_log().and_then(|l| l.commits.as_ref()?.as_ref().ok());
         if let Some(c) = commits.and_then(|cs| cs.iter().find(|c| c.id == id)) {
-            self.dialog = Some(Dialog::ConfirmRevert(Box::new(c.clone())));
+            let question = RevertQuestion { repo, branch, commit: c.clone() };
+            self.dialog = Some(Dialog::ConfirmRevert(Box::new(question)));
         }
     }
 
-    /// The question before reverting commit `c`: what it makes, and where.
-    pub(crate) fn view_confirm_revert<'a>(&'a self, c: &'a Commit) -> DialogParts<'a> {
-        let head = self.core.state().active_tab().and_then(|t| self.git_of(t)).and_then(|g| g.head.as_ref());
-        let place = match head {
-            Some(Head::Branch(b)) => format!("on {b}"),
-            _ => "on top of HEAD, on no branch,".into(),
+    /// The question before reverting a commit: what it makes, and where.
+    pub(crate) fn view_confirm_revert<'a>(&'a self, q: &'a RevertQuestion) -> DialogParts<'a> {
+        let c = &q.commit;
+        let place = match &q.branch {
+            Some(b) => format!("on {b}"),
+            None => "on top of HEAD, on no branch,".into(),
         };
         let what = format!("A new commit {place} undoes the changes of {}, which stays in the history.", c.short);
         let mut body = column![para(what)].spacing(10);
@@ -115,13 +139,16 @@ impl App {
     /// Asks before deleting stash `id`.
     pub(crate) fn ask_drop_stash(&mut self, id: &str) {
         self.log_menu = None;
+        let Some(repo) = self.active_repo().cloned() else { return };
         if let Some(s) = self.git_log().and_then(|l| l.stashes.iter().find(|s| s.id == id)) {
-            self.dialog = Some(Dialog::ConfirmDropStash(Box::new(s.clone())));
+            let question = DropStashQuestion { repo, stash: s.clone() };
+            self.dialog = Some(Dialog::ConfirmDropStash(Box::new(question)));
         }
     }
 
-    /// The question before deleting stash `s`.
-    pub(crate) fn view_confirm_drop_stash<'a>(&'a self, s: &'a Stash) -> DialogParts<'a> {
+    /// The question before deleting a stash.
+    pub(crate) fn view_confirm_drop_stash<'a>(&'a self, q: &'a DropStashQuestion) -> DialogParts<'a> {
+        let s = &q.stash;
         let name = s.message.as_deref().map_or_else(|| "Stashed changes".to_owned(), |m| format!("“{m}”"));
         let place = s.branch.as_ref().map(|b| format!(" on {b}")).unwrap_or_default();
         let when = ago(s.time, chrono::Utc::now().timestamp());
@@ -166,23 +193,29 @@ mod tests {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
-    /// An app on a database of its own, its one project in a repository
-    /// with two commits, its log read.
-    fn app_in_a_repo(dir: &Path) -> Option<(App, Repo)> {
-        let root = dir.join("repo");
-        std::fs::create_dir(&root).unwrap();
-        git(&root, &["init", "-q", "-b", "main"])?;
+    /// A repository in `root` with two commits, "first" and "second".
+    fn two_commits(root: &Path) -> Option<Repo> {
+        std::fs::create_dir(root).unwrap();
+        git(root, &["init", "-q", "-b", "main"])?;
         // Files are compared as written, whatever the machine's setting.
         let settings =
             [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")];
         for (key, value) in settings {
-            git(&root, &["config", key, value]).unwrap();
+            git(root, &["config", key, value]).unwrap();
         }
         for (file, msg) in [("a.txt", "first"), ("b.txt", "second")] {
             std::fs::write(root.join(file), "x\n").unwrap();
-            git(&root, &["add", "-A"]).unwrap();
-            git(&root, &["commit", "-q", "-m", msg]).unwrap();
+            git(root, &["add", "-A"]).unwrap();
+            git(root, &["commit", "-q", "-m", msg]).unwrap();
         }
+        Repo::discover(root)
+    }
+
+    /// An app on a database of its own, its one project in a repository
+    /// with two commits, its log read.
+    fn app_in_a_repo(dir: &Path) -> Option<(App, Repo)> {
+        let root = dir.join("repo");
+        two_commits(&root)?;
         let agents = dir.join("agent-homes");
         let config = termroost_core::Config {
             data_dir: Some(dir.join("data")),
@@ -218,7 +251,7 @@ mod tests {
         let _ = app.update(Message::LogMenu(Some(LogMenu::Commit(second.clone()))));
         let _ = app.update(Message::AskRevert(second.clone()));
         assert!(app.log_menu.is_none());
-        assert!(matches!(&app.dialog, Some(Dialog::ConfirmRevert(c)) if c.id == second));
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmRevert(q)) if q.commit.id == second));
         let _ = app.update(Message::DialogCancel);
         assert!(app.dialog.is_none() && app.git_run.is_none(), "nothing happens");
 
@@ -232,6 +265,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!repo.worktree.join("b.txt").exists());
+    }
+
+    /// A revert asked in one repository and confirmed once another one's
+    /// session is on screen (a notification clicked meanwhile) happens in
+    /// the first.
+    #[test]
+    fn a_confirmed_revert_happens_where_it_was_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, on_screen)) = app_in_a_repo(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let asked = two_commits(&dir.path().join("asked")).unwrap();
+        let commit = asked.log(false, 5).unwrap().remove(0);
+        let question = RevertQuestion { repo: asked.clone(), branch: Some("main".into()), commit };
+        app.dialog = Some(Dialog::ConfirmRevert(Box::new(question)));
+        let _ = app.update(Message::Enter);
+        let subject = |repo: &Repo| git(&repo.worktree, &["log", "-1", "--format=%s"]).unwrap_or_default();
+        wait_for("reverting", || subject(&asked) == "Revert \"second\"");
+        assert_eq!(subject(&on_screen), "second", "the one on screen is left alone");
     }
 
     /// Waits until `done` holds, for git working on a thread.
@@ -266,7 +318,7 @@ mod tests {
         app.git_logs.get_mut(&repo.worktree).unwrap().stashes = stashes;
         let _ = app.update(Message::LogMenu(Some(LogMenu::Stash(id.clone()))));
         let _ = app.update(Message::AskDropStash(id.clone()));
-        assert!(matches!(&app.dialog, Some(Dialog::ConfirmDropStash(s)) if s.id == id));
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmDropStash(q)) if q.stash.id == id));
         let _ = app.update(Message::DialogCancel);
         assert!(app.git_run.is_none(), "kept");
 

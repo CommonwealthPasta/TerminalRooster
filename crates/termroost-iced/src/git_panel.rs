@@ -596,10 +596,17 @@ impl App {
     /// Does `op` to the Git tab's repository on a thread, unless another one
     /// is running.
     pub(crate) fn start_op(&mut self, op: GitOp) -> Task<Message> {
+        let Some(repo) = self.active_repo().cloned() else { return Task::none() };
+        self.run_op(repo, op)
+    }
+
+    /// Does `op` to `repo` on a thread, unless another one is running: as
+    /// [`App::start_op`], for one confirmed in a dialog that was asked while
+    /// `repo` was on screen.
+    pub(crate) fn run_op(&mut self, repo: Repo, op: GitOp) -> Task<Message> {
         if self.running_op().is_some() {
             return Task::none();
         }
-        let Some(repo) = self.active_repo().cloned() else { return Task::none() };
         let rebase = self.prefs.pull_rebase;
         tracing::info!(repo = %repo.worktree.display(), ?op, rebase, "git operation started");
         self.git_run = Some(GitRun { worktree: repo.worktree.clone(), op: op.clone(), result: None });

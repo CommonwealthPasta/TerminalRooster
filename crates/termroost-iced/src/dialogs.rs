@@ -407,8 +407,8 @@ impl App {
                 DialogParts::new(title, para("Their text is gone.")).confirm("Close all", true)
             }
             Dialog::Notes => return self.view_notes_popup(),
-            Dialog::ConfirmRevert(commit) => self.view_confirm_revert(commit),
-            Dialog::ConfirmDropStash(stash) => self.view_confirm_drop_stash(stash),
+            Dialog::ConfirmRevert(q) => self.view_confirm_revert(q),
+            Dialog::ConfirmDropStash(q) => self.view_confirm_drop_stash(q),
             Dialog::CodexTrust(handle) => {
                 return codex_window(
                     handle,

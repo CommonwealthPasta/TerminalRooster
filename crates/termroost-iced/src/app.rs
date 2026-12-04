@@ -27,7 +27,7 @@ use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
-use crate::log_menus::LogMenu;
+use crate::log_menus::{DropStashQuestion, LogMenu, RevertQuestion};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -276,9 +276,9 @@ pub enum Dialog {
         popup: bool,
     },
     /// Reverting a commit of the Git tab's log: committing its opposite.
-    ConfirmRevert(Box<git::Commit>),
+    ConfirmRevert(Box<RevertQuestion>),
     /// Deleting a stash of the Git tab's log.
-    ConfirmDropStash(Box<git::Stash>),
+    ConfirmDropStash(Box<DropStashQuestion>),
     /// The selected project's notes, over everything else.
     Notes,
 }
@@ -2261,11 +2261,14 @@ impl App {
                 return self.update(Message::Notes(NotesMsg::CloseAll(project)));
             }
             Dialog::Notes => {}
-            Dialog::ConfirmRevert(commit) => {
-                return Task::batch([self.start_op(GitOp::Revert(commit.id)), self.focus_active()]);
+            // Where it was asked, whichever session is on screen now.
+            Dialog::ConfirmRevert(q) => {
+                let RevertQuestion { repo, commit, .. } = *q;
+                return Task::batch([self.run_op(repo, GitOp::Revert(commit.id)), self.focus_active()]);
             }
-            Dialog::ConfirmDropStash(stash) => {
-                return Task::batch([self.start_op(GitOp::DropStash(stash.id)), self.focus_active()]);
+            Dialog::ConfirmDropStash(q) => {
+                let DropStashQuestion { repo, stash } = *q;
+                return Task::batch([self.run_op(repo, GitOp::DropStash(stash.id)), self.focus_active()]);
             }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
