@@ -23,12 +23,13 @@ A project-based terminal manager for running coding agents (Claude Code, Codex, 
 **Linux:**
 
 ```sh
+cargo xtask setup    # first time only: build tools for dictation
 cargo run --release -p termroost-iced
 ```
 
 **Windows (Windows 10 1809+):**
 
-Run `TerminalRooster-<version>-x64-setup.exe`, or build from source with `cargo build --release`.
+Run `TerminalRooster-<version>-x64-setup.exe`, or build from source with `cargo xtask setup` (first time only) and `cargo build --release`.
 
 See [Installing and running](docs/installing.md) for build prerequisites, Bash on Windows, data locations, and logs.
 
