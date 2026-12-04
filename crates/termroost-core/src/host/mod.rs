@@ -49,7 +49,8 @@ mod tests {
             program: program.to_owned(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             cwd: dir.to_path_buf(),
-            env: Default::default(),
+            // As in a terminal: cargo's long PATH is too much for cmd.
+            env: [("PATH".to_owned(), crate::terminal_path().to_string_lossy().into_owned())].into(),
             size: GridSize::default(),
             scrollback_lines: 1000,
             preload: None,

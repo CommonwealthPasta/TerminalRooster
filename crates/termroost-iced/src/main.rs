@@ -13,6 +13,7 @@ mod context_menu;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod dialogs;
+mod dictation;
 mod diff_lines;
 mod drag_pointer;
 mod editor;

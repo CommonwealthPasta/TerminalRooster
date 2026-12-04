@@ -5,9 +5,14 @@
 //! against the hash its release publishes and unpacked with Windows' own
 //! `tar.exe` into the local data directory. Nothing downloaded runs during
 //! the install.
+//!
+//! Single files (dictation's speech models) are fetched the same way on
+//! every platform, with the system's `curl` outside Windows.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256, Sha512};
 
@@ -27,7 +32,7 @@ pub(crate) enum Hash {
 }
 
 impl Hash {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
     fn hex(self) -> &'static str {
         match self {
             Hash::Sha256(h) | Hash::Sha512(h) => h,
@@ -48,7 +53,7 @@ impl Hash {
 }
 
 /// `file`'s hash of the kind `like` is, in lowercase hex.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn hash_file(like: Hash, file: &Path) -> std::io::Result<String> {
     fn digest<D: Digest>(file: &Path) -> std::io::Result<String> {
         let mut f = std::fs::File::open(file)?;
@@ -113,6 +118,89 @@ pub(crate) fn install(asset: &Asset, dir: &Path, layout: Layout, progress: &dyn 
     imp::install(asset, dir, layout, progress)
 }
 
+/// Downloads `asset`, a single file, to `to` and checks it, replacing what
+/// was there. A download that fails or is damaged leaves nothing behind.
+/// Blocks for as long as the download takes, so run it on its own thread.
+#[cfg_attr(not(feature = "dictation"), allow(dead_code))]
+pub(crate) fn fetch(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
+    let parent = to.parent().ok_or(crate::Error::NoDataDir)?;
+    std::fs::create_dir_all(parent)?;
+    let name = to.file_name().ok_or(crate::Error::NoDataDir)?.to_string_lossy();
+    let partial = parent.join(format!("{name}.download"));
+    let _ = std::fs::remove_file(&partial);
+    let result = download(asset, &partial, progress)
+        .and_then(|()| {
+            progress(Progress::Verifying);
+            verify(asset, &partial)
+        })
+        .and_then(|()| Ok(std::fs::rename(&partial, to)?));
+    let _ = std::fs::remove_file(&partial);
+    result
+}
+
+/// curl: Windows' own, never a same-named program earlier on PATH; the
+/// system's elsewhere.
+#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
+fn curl() -> crate::Result<Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(imp::system_tool("curl.exe")?);
+        cmd.creation_flags(crate::session::shell::CREATE_NO_WINDOW);
+        Ok(cmd)
+    }
+    #[cfg(not(windows))]
+    Ok(Command::new("curl"))
+}
+
+#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
+fn download(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
+    let total = asset.size;
+    progress(Progress::Downloading { done: 0, total });
+    let mut child = curl()?
+        .args(["--fail", "--location", "--silent", "--show-error", "--retry", "3", "--output"])
+        .arg(to)
+        .arg(asset.url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                crate::Error::Invalid("downloading needs curl, which isn't installed".into())
+            }
+            _ => e.into(),
+        })?;
+    // curl only writes a line on error, so stderr cannot fill up meanwhile.
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let done = std::fs::metadata(to).map_or(0, |m| m.len());
+        progress(Progress::Downloading { done, total });
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut err = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut err);
+    }
+    Err(crate::Error::Invalid(format!("download failed: {}", err.trim().trim_start_matches("curl: "))))
+}
+
+#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
+fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
+    let got = hash_file(asset.hash, file)?;
+    if got == asset.hash.hex() {
+        Ok(())
+    } else {
+        tracing::warn!(url = asset.url, expected = asset.hash.hex(), got, "download has the wrong hash");
+        Err(crate::Error::Invalid("the download is damaged or was changed (its hash does not match)".into()))
+    }
+}
+
 /// The archive's file name ending, which also says how to unpack it.
 fn archive_ext(url: &str) -> Option<&'static str> {
     [".tar.bz2", ".zip"].into_iter().find(|ext| url.ends_with(ext))
@@ -149,13 +237,11 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
-    use super::{Asset, Layout, Progress, archive_ext, hash_file, promote};
+    use super::{Asset, Layout, Progress, archive_ext, download, promote, verify};
     use crate::Error;
     use crate::session::shell::CREATE_NO_WINDOW;
 
@@ -186,54 +272,13 @@ mod imp {
     }
 
     /// Windows' own tools, never a same-named program earlier on PATH.
-    fn system_tool(exe: &str) -> crate::Result<PathBuf> {
+    pub(super) fn system_tool(exe: &str) -> crate::Result<PathBuf> {
         let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let path = root.join("System32").join(exe);
         if path.is_file() {
             Ok(path)
         } else {
             Err(Error::Invalid(format!("{} not found (it comes with Windows 10 1803 and newer)", path.display())))
-        }
-    }
-
-    fn download(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
-        let total = asset.size;
-        progress(Progress::Downloading { done: 0, total });
-        let mut child = Command::new(system_tool("curl.exe")?)
-            .args(["--fail", "--location", "--silent", "--show-error", "--retry", "3", "--output"])
-            .arg(to)
-            .arg(asset.url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        // curl only writes a line on error, so stderr cannot fill up meanwhile.
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            let done = std::fs::metadata(to).map_or(0, |m| m.len());
-            progress(Progress::Downloading { done, total });
-            std::thread::sleep(Duration::from_millis(250));
-        };
-        if status.success() {
-            return Ok(());
-        }
-        let mut err = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut err);
-        }
-        Err(Error::Invalid(format!("download failed: {}", err.trim().trim_start_matches("curl: "))))
-    }
-
-    fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
-        let got = hash_file(asset.hash, file)?;
-        if got == asset.hash.hex() {
-            Ok(())
-        } else {
-            tracing::warn!(url = asset.url, expected = asset.hash.hex(), got, "download has the wrong hash");
-            Err(Error::Invalid("the download is damaged or was changed (its hash does not match)".into()))
         }
     }
 
@@ -256,29 +301,43 @@ mod imp {
             Err(Error::Invalid(format!("unpacking failed: {first}")))
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::super::Hash;
-        use super::*;
-
-        #[test]
-        fn a_download_is_checked_against_its_hash() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("download");
-            std::fs::write(&file, "abc").unwrap();
-            // The SHA-256 of "abc" from FIPS 180-2.
-            let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-            assert!(verify(&Asset { url: "", hash: Hash::Sha256(sha256), size: 3 }, &file).is_ok());
-            let wrong = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
-            assert!(verify(&Asset { url: "", hash: Hash::Sha256(wrong), size: 3 }, &file).is_err());
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SHA-256 of "abc" from FIPS 180-2.
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn a_download_is_checked_against_its_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("download");
+        std::fs::write(&file, "abc").unwrap();
+        assert!(verify(&Asset { url: "", hash: Hash::Sha256(ABC_SHA256), size: 3 }, &file).is_ok());
+        let wrong = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+        assert!(verify(&Asset { url: "", hash: Hash::Sha256(wrong), size: 3 }, &file).is_err());
+    }
+
+    #[test]
+    fn a_fetched_file_lands_only_when_its_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.bin");
+        std::fs::write(&source, "abc").unwrap();
+        // curl reads file:// URLs, so this needs no network.
+        let path = source.display().to_string().replace('\\', "/");
+        let url: &'static str = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" }).leak();
+        let to = dir.path().join("models").join("model.bin");
+
+        let wrong = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+        assert!(fetch(&Asset { url, hash: Hash::Sha256(wrong), size: 3 }, &to, &|_| {}).is_err());
+        assert!(!to.exists(), "a damaged download is not kept");
+        assert!(!dir.path().join("models").join("model.bin.download").exists());
+
+        fetch(&Asset { url, hash: Hash::Sha256(ABC_SHA256), size: 3 }, &to, &|_| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "abc");
+    }
 
     #[test]
     fn archives_are_known_by_their_ending() {

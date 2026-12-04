@@ -12,13 +12,15 @@ use serde::{Deserialize, Serialize};
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
 use termroost_core::{
-    Activity, AgentKind, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId, TabId, TaskId, git,
+    Activity, AgentKind, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId, TabId, TaskId,
+    dictation, git,
 };
 
 use crate::archive::ArchiveMsg;
 use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
+use crate::dictation::{Dictating, DictationMsg};
 use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{GitLog, GitSync, LogRead, SyncOp};
@@ -105,6 +107,13 @@ pub struct Prefs {
     pub shown_notes: BTreeMap<ProjectId, NoteId>,
     /// The branch each project's new worktrees last started from.
     pub worktree_base: BTreeMap<ProjectId, String>,
+    /// The speech model dictation uses.
+    pub dictation_model: dictation::Model,
+    /// Dictation stops on its own after this many milliseconds of quiet
+    /// following speech; `None` listens until stopped.
+    pub dictation_stop_after_ms: Option<u32>,
+    /// Dictated text is followed by Enter.
+    pub dictation_enter: bool,
 }
 
 impl Default for Prefs {
@@ -135,6 +144,9 @@ impl Default for Prefs {
             install_languages: InstallMode::Ask,
             shown_notes: BTreeMap::new(),
             worktree_base: BTreeMap::new(),
+            dictation_model: dictation::Model::default(),
+            dictation_stop_after_ms: Some(2000),
+            dictation_enter: true,
         }
     }
 }
@@ -157,6 +169,11 @@ impl Prefs {
             Category::Error => self.notify_errors,
             Category::Agent => self.notify_agents,
         }
+    }
+
+    /// How long dictation waits in quiet after speech before it stops.
+    pub fn dictation_stop_after(&self) -> Option<Duration> {
+        self.dictation_stop_after_ms.map(|ms| Duration::from_millis(ms.into()))
     }
 }
 
@@ -276,6 +293,11 @@ pub enum Dialog {
     },
     /// The selected project's notes, over everything else.
     Notes,
+    /// Dictating needs the speech model: download it, then dictate into
+    /// `pane`?
+    DictationModel {
+        pane: PaneId,
+    },
 }
 
 /// State of the settings page while it is open.
@@ -484,6 +506,7 @@ pub enum Message {
     Files(FilesMsg),
     Editor(EditorMsg),
     Notes(NotesMsg),
+    Dictation(DictationMsg),
     /// Edit files in the built-in editor or in a terminal editor (settings).
     FileEditor(FileEditor),
     /// The terminal editor's command line changed (settings).
@@ -590,6 +613,11 @@ pub struct App {
     pub(crate) disk_polling: bool,
     /// The text of the notes, being edited.
     pub(crate) notes: Notes,
+    /// Dictation into a terminal, while it listens or writes down, or its
+    /// last note.
+    pub(crate) dictating: Option<Dictating>,
+    /// How many dictations were started (see [`Dictating`]).
+    pub(crate) dictation_runs: u64,
     /// Tabs with output the user has not looked at yet.
     pub(crate) activity: HashSet<TabId>,
     /// What goes on in the terminals that are not idle (see [`Activity`]).
@@ -736,6 +764,8 @@ impl App {
             open_files_dirty: false,
             disk_polling: false,
             notes,
+            dictating: None,
+            dictation_runs: 0,
             activity: HashSet::new(),
             busy: HashMap::new(),
             error: None,
@@ -1120,6 +1150,7 @@ impl App {
             | Message::Files(FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_)) => true,
             Message::Editor(msg) => !msg.loggable(),
             Message::Notes(msg) => !msg.loggable(),
+            Message::Dictation(msg) => !msg.loggable(),
             Message::GitView(msg) => !msg.loggable(),
             _ => false,
         };
@@ -1929,6 +1960,7 @@ impl App {
                 return self.focus_active();
             }
             Message::ClosePane(pane) => {
+                self.forget_dictation(pane);
                 self.flush_pending();
                 let tab = self.core.state().pane(pane).map(|p| p.tab);
                 if self.dispatch(Command::ClosePane(pane)).is_some()
@@ -1990,6 +2022,7 @@ impl App {
             Message::Files(msg) => return self.update_files(msg),
             Message::Editor(msg) => return self.update_editor(msg),
             Message::Notes(msg) => return self.update_notes(msg),
+            Message::Dictation(msg) => return self.update_dictation(msg),
             Message::FileEditor(editor) => {
                 self.prefs.file_editor = editor;
                 self.mark_prefs();
@@ -2234,6 +2267,9 @@ impl App {
                 return self.update(Message::Notes(NotesMsg::CloseAll(project)));
             }
             Dialog::Notes => {}
+            Dialog::DictationModel { pane } => {
+                return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
+            }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
                     self.prefs.confirm_quit = false;
@@ -2598,6 +2634,7 @@ impl App {
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
             Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
+            Action::Dictate => return self.dictation_shortcut(focused),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {
                 self.prefs.font_size = match action {
                     Action::FontBigger => (self.prefs.font_size + 1.0).min(32.0),
@@ -2651,9 +2688,9 @@ impl App {
     }
 }
 
-/// Runs an install of TerminalRooster's own bash or Neovim on a thread,
-/// passing on its progress and then how it ended.
-fn run_install(
+/// Runs an install of TerminalRooster's own bash or Neovim (or a speech
+/// model) on a thread, passing on its progress and then how it ended.
+pub(crate) fn run_install(
     install: impl FnOnce(&dyn Fn(bundled_bash::Progress)) -> termroost_core::Result<PathBuf> + Send + 'static,
 ) -> async_channel::Receiver<InstallEvent> {
     let (tx, rx) = async_channel::unbounded();

@@ -19,6 +19,7 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Shift+T` | New session |
 | `Ctrl+Shift+E` / `Ctrl+Shift+O` | Split right / split down |
 | `Ctrl+Shift+W` | Close terminal (delete the session to close the last terminal) |
+| `Ctrl+Shift+D` | Dictate into the focused terminal; while listening, send what was said |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous session |
 | `Ctrl+Shift+PgDn` / `Ctrl+Shift+PgUp` | Next / previous project |
 | `Ctrl+Shift+P` | Search projects |

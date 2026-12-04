@@ -283,6 +283,8 @@ mod tests {
             }
             _ => return None,
         };
+        // As in a terminal: cargo's long PATH is too much for cmd.
+        cmd.env("PATH", crate::terminal_path());
         let out = cmd.output().expect("shell runs");
         Some(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
     }

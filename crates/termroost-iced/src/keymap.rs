@@ -32,6 +32,7 @@ pub enum Action {
     SplitRight,
     SplitDown,
     CloseTerminal,
+    Dictate,
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -58,7 +59,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 31] = [
+    pub const ALL: [Action; 32] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -77,6 +78,7 @@ impl Action {
         Action::SplitRight,
         Action::SplitDown,
         Action::CloseTerminal,
+        Action::Dictate,
         Action::FocusLeft,
         Action::FocusRight,
         Action::FocusUp,
@@ -119,6 +121,7 @@ impl Action {
             Action::SplitRight => ("split_right", "Split right", TERMINALS, &["Ctrl+Shift+E"]),
             Action::SplitDown => ("split_down", "Split down", TERMINALS, &["Ctrl+Shift+O"]),
             Action::CloseTerminal => ("close_terminal", "Close terminal", TERMINALS, &["Ctrl+Shift+W"]),
+            Action::Dictate => ("dictate", "Dictate / send", TERMINALS, &["Ctrl+Shift+D"]),
             Action::FocusLeft => ("focus_left", "Go to the terminal on the left", TERMINALS, &["Alt+Left"]),
             Action::FocusRight => ("focus_right", "Go to the terminal on the right", TERMINALS, &["Alt+Right"]),
             Action::FocusUp => ("focus_up", "Go to the terminal above", TERMINALS, &["Alt+Up"]),

@@ -1,12 +1,13 @@
 //! The terminal area: header plus the split pane grid of the visible tab.
 
-use iced::widget::{center, column, container, pane_grid, pick_list, row, space, text, tooltip};
+use iced::widget::{center, column, container, pane_grid, pick_list, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{AgentKind, Axis, PaneId, Tab};
 
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, Message};
 use crate::branches::BranchesMsg;
+use crate::dictation::DictationMsg;
 use crate::icons::Icon;
 use crate::keymap::Action;
 use crate::leave_room::leave_room;
@@ -240,6 +241,7 @@ impl App {
                 .menu_style(theme::dropdown_menu),
         ]
         .push(pop_out)
+        .push(icon_button(Icon::Mic, Message::Dictation(DictationMsg::Toggle(pane)), k.tip("Dictate", Action::Dictate)))
         .push(icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings & resume command"))
         .extend([
             icon_button(
@@ -271,7 +273,8 @@ impl App {
             .style(theme::title_bar(active));
 
         // The frame's fill shows behind the title bar; the terminal sits inside its edges.
-        let body = container(body)
+        // The dictation layer is always there, so the terminal keeps its place in the tree.
+        let body = container(stack![body, self.view_dictation(pane)])
             .padding(Padding { top: 0.0, right: 1.0, bottom: 1.0, left: 1.0 })
             .width(Length::Fill)
             .height(Length::Fill);
