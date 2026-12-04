@@ -17,6 +17,7 @@ The Cargo workspace contains three application crates (plus `xtask` for packagin
   - `core.dispatch(Command)` — apply state mutations
   - `core.terminal(pane)` — get a `TerminalHandle` for input, paste, mouse, selection, resize, and `with_content` (resolved RGB cell grid)
   - `core.events()` — `async_channel` event stream passed into `core.apply_event`
+  - `mcp` — the MCP server agents start (`terminalrooster mcp`, stdio) and the app's loopback `Listener`, which hands tool calls to the front end as `mcp::Call`s
 - **`termroost-iced`** — Desktop GUI built on `iced` 0.14 (`terminalrooster`). Implements the terminal widget, pane grid, sidebars, file/Git views, dialogs, settings, and themes (passing terminal palettes to core via `core.set_palette`). Bundles **JetBrains Mono** and **Noto Sans Symbols 2** (SIL OFL 1.1; licenses in `crates/termroost-iced/fonts/`).
 - **`termroost-tui`** — Terminal front end built on `ratatui` (`terminalrooster-tui`). Renders each terminal grid into the `ratatui` buffer and maps default/ANSI colors back to the outer terminal's palette.
 
