@@ -44,9 +44,14 @@ impl Repo {
 
     /// Commits the opposite of commit `id` on top of HEAD, with git's
     /// message; a merge is undone against its first parent, the branch it
-    /// was merged into. When that conflicts with changes made since, nothing
+    /// was merged into. Not while a merge, revert, cherry-pick or rebase is
+    /// under way here. When that conflicts with changes made since, nothing
     /// is left changed. Returns what happened, in a sentence.
     pub fn revert(&self, id: &str) -> Result<String, String> {
+        // Its conflicts would be taken for this one's, and aborted.
+        if let Some(what) = self.in_progress() {
+            return Err(format!("Can't revert during {what}: finish or abort it first."));
+        }
         let merge = git(&self.worktree, &["rev-parse", "-q", "--verify", &format!("{id}^2")]).is_ok();
         let mut args = vec!["revert", "--no-edit"];
         if merge {
@@ -56,7 +61,8 @@ impl Repo {
         // Signing the commit may need a key's passphrase.
         let out = let_ask(command(&self.worktree, &args)).output().map_err(spawn_error)?;
         if let Err(e) = outcome(&args, out.status, &out.stdout, &out.stderr, false) {
-            // Stopped at conflicts, for them to be resolved: back out.
+            // Stopped at conflicts, for them to be resolved: back out. (No
+            // revert was under way before, so this one is.)
             if git(&self.worktree, &["rev-parse", "-q", "--verify", "REVERT_HEAD"]).is_ok() {
                 git(&self.worktree, &["revert", "--abort"])?;
                 return Err(format!(
@@ -68,6 +74,26 @@ impl Repo {
         }
         let made = git(&self.worktree, &["log", "-1", "--format=%h"]).unwrap_or_default();
         Ok(format!("Reverted {} in a new commit, {}.", short(id), made.trim()))
+    }
+
+    /// The operation under way in this working tree, stopped for conflicts
+    /// or between its steps, if any: "a merge", "a rebase"…
+    fn in_progress(&self) -> Option<&'static str> {
+        let has = |name: &str| self.git_dir.join(name).exists();
+        if has("rebase-merge") || has("rebase-apply") {
+            Some("a rebase")
+        } else if has("MERGE_HEAD") {
+            Some("a merge")
+        } else if has("REVERT_HEAD") {
+            Some("a revert")
+        } else if has("CHERRY_PICK_HEAD") {
+            Some("a cherry-pick")
+        } else if has("sequencer") {
+            // Between the commits of a series of them.
+            Some("a revert or cherry-pick")
+        } else {
+            None
+        }
     }
 
     /// The branch the working tree was on before HEAD was detached: the one
@@ -248,5 +274,30 @@ mod tests {
         assert_eq!(read("c.txt").as_deref(), Some("side\n"));
         repo.revert(&merge).unwrap();
         assert_eq!(read("c.txt"), None);
+    }
+
+    /// A revert started by hand, its conflict being resolved, is left as it
+    /// is, with git installed.
+    #[test]
+    fn leaves_a_revert_under_way_alone_with_git() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        let commit = |text: &str, msg: &str| {
+            write(&repo, "a.txt", text);
+            run(&repo, &["add", "-A"]);
+            run(&repo, &["commit", "-q", "-m", msg]);
+            run(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let first = commit("one\n", "first");
+        let second = commit("two\n", "second");
+        commit("three\n", "third");
+        assert!(git(&repo.worktree, &["revert", "--no-edit", &second]).is_err(), "conflicts");
+        write(&repo, "a.txt", "resolved\n");
+        run(&repo, &["add", "a.txt"]);
+
+        let err = repo.revert(&first).unwrap_err();
+        assert_eq!(err, "Can't revert during a revert: finish or abort it first.");
+        assert_eq!(std::fs::read_to_string(repo.worktree.join("a.txt")).unwrap(), "resolved\n");
+        assert!(repo.git_dir.join("REVERT_HEAD").exists(), "still under way");
+        assert_eq!(run(&repo, &["diff", "--cached", "--name-only"]).trim(), "a.txt", "still staged");
     }
 }
