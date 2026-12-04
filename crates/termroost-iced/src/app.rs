@@ -694,6 +694,8 @@ pub struct App {
     pub(crate) mcp: Option<McpServer>,
     /// Why the MCP server is off though turned on.
     pub(crate) mcp_error: Option<String>,
+    /// What agents run as their MCP server (see `mcp::server_exe`).
+    pub(crate) mcp_exe: Option<PathBuf>,
     /// How many times the MCP server was started.
     pub(crate) mcp_runs: u64,
     closing: bool,
@@ -816,6 +818,7 @@ impl App {
             clicks: async_channel::unbounded(),
             mcp: None,
             mcp_error: None,
+            mcp_exe: None,
             mcp_runs: 0,
             closing: false,
         };

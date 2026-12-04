@@ -651,8 +651,7 @@ impl App {
             col = col.push(ui::note_text(Tone::Danger, e));
         }
         if on {
-            let exe =
-                std::env::current_exe().map_or_else(|_| "terminalrooster".to_owned(), |p| p.display().to_string());
+            let exe = self.mcp_exe.as_ref().map_or_else(|| "terminalrooster".to_owned(), |p| p.display().to_string());
             let commands = [
                 ("Claude Code", format!("claude mcp add --scope user terminalrooster -- \"{exe}\" mcp")),
                 ("Codex", format!("codex mcp add terminalrooster -- \"{exe}\" mcp")),
