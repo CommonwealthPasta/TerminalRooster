@@ -391,6 +391,7 @@ impl Core {
         stopped.extend(running_strays.iter().filter(|(p, _)| !busy.contains(p)).map(|(_, pid)| *pid));
         let pids = detect::process_trees(&stopped);
 
+        self.show_staying(&closed);
         for tab in &closed {
             if let Err(e) = self.dispatch(Command::DeleteTab(*tab)) {
                 tracing::warn!(%tab, error = %e, "could not close a session in a folder being removed");
@@ -417,6 +418,33 @@ impl Core {
         }
         tracing::info!(dir = %dir.display(), closed = closed.len(), busy = busy.len(), "left a directory");
         LeftDir { closed, busy, pids }
+    }
+
+    /// Shows, in each project showing one of the tabs `closing`, the nearest
+    /// tab that stays (or none), which is where deleting them one after
+    /// another ends up. Deleting them that way would show each in turn,
+    /// starting the terminals of those not started yet just as they close.
+    fn show_staying(&mut self, closing: &[TabId]) {
+        let shown: Vec<(ProjectId, TabId)> = self
+            .state
+            .projects
+            .iter()
+            .filter_map(|p| Some((p.id, p.active_tab.filter(|t| closing.contains(t))?)))
+            .collect();
+        for (project, tab) in shown {
+            let siblings: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+            let at = siblings.iter().position(|t| *t == tab).unwrap_or(0);
+            let (before, after) = siblings.split_at(at);
+            let next = after.iter().chain(before.iter().rev()).find(|t| !closing.contains(t)).copied();
+            let p = self.state.project_mut(project).expect("listed");
+            p.active_tab = next;
+            self.store.write(vec![StoreOp::UpsertProject(p.clone())]);
+            if self.state.selected_project == Some(project)
+                && let Some(next) = next
+            {
+                self.activate_tab(next);
+            }
+        }
     }
 
     /// Blocks until all queued database writes are committed.
