@@ -4474,9 +4474,12 @@ version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "cc",
  "chrono",
+ "clang-sys",
  "cpal",
  "directories",
+ "pkg-config",
  "polling",
  "rusqlite",
  "serde",
@@ -4716,6 +4719,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -5915,7 +5919,10 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "cc",
+ "clang-sys",
  "image",
+ "toml_edit",
 ]
 
 [[package]]

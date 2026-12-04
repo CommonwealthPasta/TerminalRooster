@@ -9,7 +9,7 @@ cargo run -p termroost-core --example seed -- /some/dir  # populate demo data (c
 
 ## Architecture
 
-The Cargo workspace contains three application crates (plus `xtask` for packaging):
+The Cargo workspace contains three application crates (plus `xtask` for setup and packaging):
 
 - **`termroost-core`** — Headless core with zero GUI dependencies. Owns application state, SQLite persistence (on a dedicated writer thread), terminals (`alacritty_terminal` over PTY / ConPTY), persistent terminal host processes (`host`), autosave, and agent detection. Front ends interact strictly through a GUI-neutral API (no `iced`, `alacritty`, or `rusqlite` types leak out):
   - `Core::open(Config)` — open or initialize the store

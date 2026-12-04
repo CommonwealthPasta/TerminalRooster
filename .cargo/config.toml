@@ -1,5 +1,5 @@
 [alias]
-# Project automation: `cargo xtask package [deb|rpm|all]`.
+# Project automation: `cargo xtask setup`, `cargo xtask package [deb|rpm|all]`.
 xtask = "run --quiet --package xtask --"
 
 [env]

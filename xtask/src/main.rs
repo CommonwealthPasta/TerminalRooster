@@ -1,11 +1,12 @@
 //! Build automation for TerminalRooster.
 //!
 //! ```text
+//! cargo xtask setup [--check]                 find or install what building needs
 //! cargo xtask package [deb|rpm|all|windows]   build release packages into dist/
 //! ```
 //!
-//! With no format, Windows builds the installer and other systems build the
-//! `.deb` and `.rpm` (`all`).
+//! `setup` is in `setup.rs`. With no format, `package` builds the installer on
+//! Windows and the `.deb` and `.rpm` (`all`) elsewhere.
 //!
 //! Linux packaging builds the release binary, stages every installed file under
 //! `target/release/packaging-root/` (binary, desktop entry, AppStream metadata and the
@@ -14,6 +15,8 @@
 //! `crates/termroost-iced/Cargo.toml`.
 //!
 //! The Windows installer is built by NSIS from `packaging/windows/terminalrooster.nsi`.
+
+mod setup;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -27,13 +30,16 @@ type Result<T> = std::result::Result<T, String>;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["setup"] => setup::setup(false),
+        ["setup", "--check"] => setup::setup(true),
         ["package"] if cfg!(windows) => package_windows(),
         ["package"] | ["package", "all"] => package(true, true),
         ["package", "deb"] => package(true, false),
         ["package", "rpm"] => package(false, true),
         ["package", "windows"] => package_windows(),
         _ => {
-            eprintln!("usage: cargo xtask package [deb|rpm|all|windows]");
+            eprintln!("usage: cargo xtask setup [--check]");
+            eprintln!("       cargo xtask package [deb|rpm|all|windows]");
             return ExitCode::from(2);
         }
     };
