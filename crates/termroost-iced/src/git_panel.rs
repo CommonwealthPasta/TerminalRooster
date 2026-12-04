@@ -243,11 +243,15 @@ impl App {
             // The stamp first: a commit landing in between is caught next time.
             let stamp = repo.ref_stamp();
             let changed = known != Some(stamp);
+            // The branch a detached HEAD left, which the tracking and where
+            // HEAD is both need: found once (on a branch, from a file).
+            let left = if changed { repo.detached_from() } else { None };
+            let left = left.as_deref();
             // They run at once: starting git is most of what each costs.
             let (commits, tracking, detached, stashes, changes) = std::thread::scope(|s| {
                 let commits = changed.then(|| s.spawn(|| repo.log(all, LOG_LIMIT)));
-                let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT)));
-                let detached = changed.then(|| s.spawn(|| repo.detached(LOG_LIMIT)));
+                let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT, left)));
+                let detached = changed.then(|| s.spawn(|| repo.detached(left, LOG_LIMIT)));
                 let stashes = changed.then(|| s.spawn(|| repo.stashes()));
                 let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
                 (commits.map(joined), tracking.map(joined), detached.map(joined), stashes.map(joined), changes)

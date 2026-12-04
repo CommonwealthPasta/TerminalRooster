@@ -170,13 +170,15 @@ impl Repo {
             .map(str::to_owned)
     }
 
-    /// Where HEAD stands against the branch it was checked out from, with
-    /// the newest `limit` commits after it. `None` on a branch.
-    pub fn detached(&self, limit: usize) -> Result<Option<Detached>, String> {
+    /// Where HEAD stands against `left`, the branch it was checked out from
+    /// (as [`Repo::detached_from`] finds it, for the caller to pass on to
+    /// [`Repo::tracking`] too), with the newest `limit` commits after it.
+    /// `None` on a branch.
+    pub fn detached(&self, left: Option<&str>, limit: usize) -> Result<Option<Detached>, String> {
         if !matches!(self.head(), Some(Head::Detached(_))) {
             return Ok(None);
         }
-        let Some(branch) = self.detached_from() else { return Ok(Some(Detached::default())) };
+        let Some(branch) = left.map(str::to_owned) else { return Ok(Some(Detached::default())) };
         let tip = format!("refs/heads/{branch}");
         let (both, after) = (format!("HEAD...{tip}"), format!("HEAD..{tip}"));
         let (counts, later) = std::thread::scope(|s| {
@@ -246,20 +248,21 @@ mod tests {
             run(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
         };
         let ids: Vec<String> = (1..=4).map(commit).collect();
-        assert_eq!(repo.detached(50).unwrap(), None, "on a branch");
+        let detached = |limit| repo.detached(repo.detached_from().as_deref(), limit);
+        assert_eq!(detached(50).unwrap(), None, "on a branch");
         assert_eq!(repo.detached_from(), None);
 
         // Two commits back: those two are after it.
         assert_eq!(repo.check_out_commit(&ids[1]).unwrap(), format!("Checked out {}.", &ids[1][..7]));
         assert_eq!(repo.head(), Some(Head::Detached(ids[1][..7].to_owned())));
         assert_eq!(repo.detached_from().as_deref(), Some("main"));
-        let d = repo.detached(50).unwrap().unwrap();
+        let d = detached(50).unwrap().unwrap();
         assert_eq!((d.branch.as_deref(), d.behind, d.ahead), (Some("main"), 2, 0));
         let later: Vec<&str> = d.later.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(later, [ids[3].as_str(), ids[2].as_str()], "newest first");
         assert_eq!(d.later[0].branches, ["main"]);
         assert!(d.is_later(&ids[2]) && !d.is_later(&ids[1]));
-        let newest: Vec<String> = repo.detached(1).unwrap().unwrap().later.into_iter().map(|c| c.id).collect();
+        let newest: Vec<String> = detached(1).unwrap().unwrap().later.into_iter().map(|c| c.id).collect();
         assert_eq!(newest, [ids[3].clone()], "as many as asked for");
         // HEAD's log has HEAD on top, however far behind it is.
         let log = repo.log(false, 1).unwrap();
@@ -272,7 +275,7 @@ mod tests {
         repo.check_out_commit(&ids[0]).unwrap();
         assert_eq!(repo.detached_from().as_deref(), Some("main"), "past the last detached checkout");
         let made = commit(5);
-        let d = repo.detached(50).unwrap().unwrap();
+        let d = detached(50).unwrap().unwrap();
         assert_eq!((d.behind, d.ahead), (3, 1));
         assert!(repo.log(false, 50).unwrap().iter().any(|c| c.id == made && c.head));
 
@@ -284,7 +287,7 @@ mod tests {
 
         assert_eq!(repo.check_out_branch("main").unwrap(), "Switched to main.");
         assert_eq!(repo.head(), Some(Head::Branch("main".into())));
-        assert_eq!(repo.detached(50).unwrap(), None);
+        assert_eq!(detached(50).unwrap(), None);
 
         // A branch since deleted is not where HEAD came from (made last, as
         // it leaves HEAD detached).

@@ -258,9 +258,11 @@ impl Repo {
     }
 
     /// How this working tree's commits stand against the remotes, as of the
-    /// last fetch. `unpushed` covers the newest `limit` commits of HEAD, or
-    /// of every branch when `all`.
-    pub fn tracking(&self, all: bool, limit: usize) -> Result<Tracking, String> {
+    /// last fetch. `unpushed` covers the newest `limit` commits of HEAD
+    /// (and of `left`, the branch a detached HEAD was checked out from,
+    /// whose commits after it the log lists too), or of every branch when
+    /// `all`.
+    pub fn tracking(&self, all: bool, limit: usize, left: Option<&str>) -> Result<Tracking, String> {
         let branch = match self.head() {
             Some(Head::Branch(branch)) => Some(branch),
             _ => None,
@@ -268,7 +270,12 @@ impl Repo {
         // A new repository has no HEAD commit to list from.
         let listed = all || self.head_commit().is_some();
         let max = format!("--max-count={limit}");
-        let tips = if all { "--branches" } else { "HEAD" };
+        let left = left.map(|b| format!("refs/heads/{b}"));
+        let tips = match (all, &left) {
+            (true, _) => vec!["--branches"],
+            (false, Some(left)) => vec!["HEAD", left],
+            (false, None) => vec!["HEAD"],
+        };
         // Starting git is most of what each of these costs, so they run at
         // once, before it is known whether there is a remote at all.
         std::thread::scope(|s| {
@@ -278,8 +285,14 @@ impl Repo {
                     git(&self.worktree, &["for-each-ref", format, &format!("refs/heads/{branch}")])
                 })
             });
-            let unpushed =
-                listed.then(|| s.spawn(|| git(&self.worktree, &["rev-list", tips, "--not", "--remotes", &max])));
+            let unpushed = listed.then(|| {
+                s.spawn(|| {
+                    let mut args = vec!["rev-list"];
+                    args.extend(&tips);
+                    args.extend(["--not", "--remotes", &max]);
+                    git(&self.worktree, &args)
+                })
+            });
             let remotes = self.remotes()?;
             if remotes.is_empty() {
                 return Ok(Tracking::default());
@@ -343,7 +356,7 @@ impl Repo {
         let Some(Head::Branch(branch)) = self.head() else {
             return Err("Not on a branch: check one out to push it.".into());
         };
-        let t = self.tracking(false, 1)?;
+        let t = self.tracking(false, 1, None)?;
         let Some(remote) = t.remote else { return Err("This repository has no remote to push to.".into()) };
         match &t.upstream {
             Some(upstream) => {
@@ -364,7 +377,7 @@ impl Repo {
         let Some(Head::Branch(branch)) = self.head() else {
             return Err("Not on a branch: check one out to pull into it.".into());
         };
-        let t = self.tracking(false, 1)?;
+        let t = self.tracking(false, 1, None)?;
         if t.remote.is_none() {
             return Err("This repository has no remote to pull from.".into());
         }
@@ -405,7 +418,7 @@ impl Repo {
         git(&self.worktree, &["config", &format!("branch.{branch}.remote"), remote])?;
         git(&self.worktree, &["config", &merge_key, &merge])?;
         let name = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-        Ok(match self.tracking(false, 1)?.upstream {
+        Ok(match self.tracking(false, 1, None)?.upstream {
             Some(upstream) => format!("{branch} now pulls from and pushes to {upstream}."),
             None => format!("{branch} now uses {remote}, which has no {name} branch yet: Push makes it."),
         })
@@ -1148,7 +1161,7 @@ mod tests {
         repo.add_worktree(&path, "fix", &Plan::NewBranch, Some("origin/main")).unwrap();
         let fix = Repo::discover(&path).unwrap();
         assert_eq!(fix.head_commit(), repo.head_commit());
-        let t = fix.tracking(false, 50).unwrap();
+        let t = fix.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("origin"), None));
         assert_eq!(fix.push().unwrap(), "Pushed fix to origin, which it now tracks.");
     }
@@ -1336,14 +1349,14 @@ mod tests {
 
         let a = clone("a");
         let one = commit(&a, "one");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("origin"), None));
         assert_eq!(t.unpushed, HashSet::from([one.clone()]));
         assert!(a.pull(true).unwrap_err().contains("push it first"));
 
         // The first push sets the upstream.
         assert_eq!(a.push().unwrap(), "Pushed main to origin, which it now tracks.");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.upstream.as_deref(), t.ahead, t.behind), (Some("origin/main"), 0, 0));
         assert!(t.unpushed.is_empty());
 
@@ -1352,13 +1365,13 @@ mod tests {
         commit(&b, "two");
         assert_eq!(b.push().unwrap(), "Pushed main to origin/main.");
         let three = commit(&a, "three");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.ahead, t.behind), (1, 0), "a has not fetched yet");
         assert_eq!(t.unpushed, HashSet::from([three]));
         let err = a.push().unwrap_err();
         assert!(err.contains("rejected") && !err.contains("hint:"), "{err}");
         git(&a.worktree, &["fetch", "-q"]).unwrap();
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.ahead, t.behind), (1, 1), "once fetched");
 
         // Rebasing keeps the history a line: three now sits on two.
@@ -1375,14 +1388,22 @@ mod tests {
         assert_eq!(a.pull(false).unwrap(), "Pulled origin/main into main.");
         let parents = git(&a.worktree, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "a merge commit has two parents");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.ahead, t.behind, t.unpushed.len()), (2, 0, 2));
+
+        // Detached where origin is: the two after it, on main, are not pushed.
+        git(&a.worktree, &["switch", "-q", "--detach", "origin/main"]).unwrap();
+        let left = a.detached_from();
+        assert_eq!(left.as_deref(), Some("main"));
+        assert!(a.tracking(false, 50, None).unwrap().unpushed.is_empty(), "HEAD's own are");
+        assert_eq!(a.tracking(false, 50, left.as_deref()).unwrap().unpushed.len(), 2);
+        git(&a.worktree, &["switch", "-q", "main"]).unwrap();
 
         // No remote, or no branch: nothing to push.
         let lone = dir.path().join("lone");
         git(dir.path(), &["init", "-q", "-b", "main", &lone.to_string_lossy()]).unwrap();
         let lone = Repo::discover(&lone).unwrap();
-        assert_eq!(lone.tracking(false, 50).unwrap(), Tracking::default());
+        assert_eq!(lone.tracking(false, 50, None).unwrap(), Tracking::default());
         assert!(lone.push().unwrap_err().contains("no remote"));
         git(&a.worktree, &["switch", "-q", "--detach"]).unwrap();
         assert!(a.push().unwrap_err().contains("Not on a branch"));
@@ -1422,10 +1443,10 @@ mod tests {
         git(&a.worktree, &["remote", "add", "fork", &fork.to_string_lossy()]).unwrap();
         git(&a.worktree, &["config", "branch.main.remote", "fork"]).unwrap();
 
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("fork"), None));
         assert_eq!(a.push().unwrap(), "Pushed main to fork, which it now tracks.");
-        let t = a.tracking(false, 50).unwrap();
+        let t = a.tracking(false, 50, None).unwrap();
         assert_eq!((t.remote.as_deref(), t.upstream.as_deref()), (Some("fork"), Some("fork/main")));
     }
 
@@ -1444,7 +1465,7 @@ mod tests {
         a.push().unwrap();
         run(&["remote", "add", "fork", &fork.to_string_lossy()]);
         let standing = || {
-            let t = a.tracking(false, 50).unwrap();
+            let t = a.tracking(false, 50, None).unwrap();
             (t.remote.unwrap(), t.upstream, t.ahead, t.behind)
         };
 
@@ -1510,7 +1531,7 @@ mod tests {
         assert_eq!(remotes[1].url, "../fork.git");
         assert_eq!(remotes[1].push_url.as_deref(), Some("git@example.com:me/fork.git"));
         assert!(remotes[2].url.ends_with("origin.git"), "{}", remotes[2].url);
-        assert_eq!(a.tracking(false, 50).unwrap().remotes, remotes);
+        assert_eq!(a.tracking(false, 50, None).unwrap().remotes, remotes);
 
         // Adding and changing them.
         a.add_remote("up", "https://example.com/up.git").unwrap();
