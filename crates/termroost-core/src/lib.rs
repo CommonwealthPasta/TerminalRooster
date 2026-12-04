@@ -1483,15 +1483,44 @@ impl Drop for Core {
 /// Environment every terminal gets.
 fn base_env() -> HashMap<String, String> {
     let mut env = base_env_with(|k| std::env::var_os(k).is_some());
+    let path = terminal_path();
     // An agent installed while Terminal Rooster runs is found right away,
     // also in the terminal that installed it (see `agent::install`).
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(path) = agent::install::path_with_install_dirs(&path, &agent::install::install_dirs())
-        && let Ok(path) = path.into_string()
-    {
+    let path = agent::install::path_with_install_dirs(&path, &agent::install::install_dirs()).unwrap_or(path);
+    if let Ok(path) = path.into_string() {
         env.insert("PATH".to_owned(), path);
     }
     env
+}
+
+/// `PATH` as terminals get it: without the folders cargo adds (see
+/// [`without_cargo_build_dirs`]).
+pub(crate) fn terminal_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let exe = std::env::current_exe().ok();
+    exe.and_then(|exe| without_cargo_build_dirs(&path, &exe)).unwrap_or(path)
+}
+
+/// `path` without the folders `cargo run` and `cargo test` put in front of
+/// it, those of build scripts' native libraries, when `exe` runs from a
+/// cargo target folder; `None` when it has none. whisper.cpp's build alone
+/// adds some 16,000 characters, more than cmd.exe takes (it then finds no
+/// programs), and none of them belong in a user's shell.
+fn without_cargo_build_dirs(path: &std::ffi::OsStr, exe: &std::path::Path) -> Option<std::ffi::OsString> {
+    // The profile folder (target/debug) holds cargo's lock file.
+    let profile = exe.ancestors().find(|a| a.join(".cargo-lock").is_file())?;
+    let key = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.trim_end_matches('/');
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() }
+    };
+    let build = key(&profile.join("build")) + "/";
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let kept: Vec<&PathBuf> = dirs.iter().filter(|d| !(key(d) + "/").starts_with(&build)).collect();
+    if kept.len() == dirs.len() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
 }
 
 fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
@@ -1675,5 +1704,29 @@ mod tests {
 
         let env = base_env_with(|k| k == "AGY_CLI_OSC7501");
         assert!(!env.contains_key("AGY_CLI_OSC7501"));
+    }
+
+    #[test]
+    fn terminals_get_no_cargo_build_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("target").join("debug");
+        std::fs::create_dir_all(&profile).unwrap();
+        let system = if cfg!(windows) { PathBuf::from(r"C:\Windows\System32") } else { PathBuf::from("/usr/bin") };
+        let lib = profile.join("build").join("whisper-rs-sys").join("0e6a60d55a18773e").join("out").join("build");
+        // Not a build script's: kept.
+        let deps = profile.join("deps");
+        let builder = root.path().join("buildtools");
+        let path = std::env::join_paths([&lib, &deps, &system, &builder]).unwrap();
+        let exe = profile.join("terminalrooster.exe");
+
+        assert_eq!(without_cargo_build_dirs(&path, &exe), None, "not in a cargo target folder");
+        std::fs::write(profile.join(".cargo-lock"), "").unwrap();
+        let kept = without_cargo_build_dirs(&path, &exe).unwrap();
+        assert_eq!(std::env::split_paths(&kept).collect::<Vec<_>>(), [deps, system, builder]);
+        // Tests run from inside the build folder.
+        let test_exe = profile.join("build").join("termroost-core").join("1a2b").join("out").join("core.exe");
+        assert!(without_cargo_build_dirs(&path, &test_exe).is_some());
+        let clean = std::env::join_paths([root.path().join("bin")]).unwrap();
+        assert_eq!(without_cargo_build_dirs(&clean, &exe), None);
     }
 }
