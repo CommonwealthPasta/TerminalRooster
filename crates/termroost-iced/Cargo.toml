@@ -13,7 +13,8 @@ name = "terminalrooster"
 path = "src/main.rs"
 
 [dependencies]
-termroost-core.workspace = true
+# Dictation: speech to text in terminals.
+termroost-core = { workspace = true, features = ["dictation"] }
 iced.workspace = true
 rfd.workspace = true
 serde.workspace = true

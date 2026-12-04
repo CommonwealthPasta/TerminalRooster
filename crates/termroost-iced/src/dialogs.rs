@@ -483,6 +483,16 @@ impl App {
                 .spacing(12);
                 DialogParts::new(format!("Install {label}?"), body).confirm("Install", false)
             }
+            Dialog::DictationModel { .. } => {
+                let model = self.prefs.dictation_model;
+                let mb = model.download_size().div_ceil(1_000_000);
+                let body = para(format!(
+                    "Dictation turns speech into text on this computer, with Whisper. It needs Whisper's {} model: \
+                     a {mb} MB download into Terminal Rooster's own folder, done once.",
+                    crate::dictation::model_name(model)
+                ));
+                DialogParts::new("Download the speech model?", body).confirm("Download and dictate", false)
+            }
         };
         // The worktree, remote and branch lists need room for a path, URL or
         // branch and its buttons.
