@@ -530,15 +530,11 @@ impl TerminalHandle {
         if cfg!(windows) {
             self.make_room_for_conpty();
         }
-        let pty = tty::new(&options, size.window_size(), shared.pane.0 as u64)?;
-        #[cfg(not(windows))]
-        let shell_pid = pty.child().id();
-        #[cfg(windows)]
-        let shell_pid = pty.child_watcher().pid().map_or(0, |p| p.get());
-        shared.shell_pid.store(shell_pid, Ordering::Release);
+        // At once: on Windows the shell gets a job of its own (see `TapPty`).
+        let pty = TapPty::new(tty::new(&options, size.window_size(), shared.pane.0 as u64)?, shared.clone());
+        shared.shell_pid.store(pty.shell_pid(), Ordering::Release);
         shared.track(Tracker::reset);
         shared.set_programs(Vec::new());
-        let pty = TapPty::new(pty, shared.clone());
         let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let proxy = Proxy { shared: shared.clone(), run: Some(run) };
         let event_loop = EventLoop::new(self.0.term.clone(), proxy, pty, true, false)?;

@@ -32,6 +32,18 @@ impl TapPty {
         };
         Self { inner, scanner: OscScanner::default(), signals: Vec::new(), shared, end }
     }
+
+    /// The shell's process id.
+    pub fn shell_pid(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.inner.child_watcher().pid().map_or(0, |p| p.get())
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.child().id()
+        }
+    }
 }
 
 /// How long a shell gets to exit once its console is closed, before it is
@@ -44,10 +56,8 @@ const SHELL_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// runs on without a window. Counts the PTY in [`Shared::ptys`] until done.
 struct EndShell {
     ptys: Arc<std::sync::atomic::AtomicUsize>,
-    /// The shell's process id, and a handle to the process that keeps the
-    /// id from going to another process meanwhile.
     #[cfg(windows)]
-    shell: Option<(u32, std::os::windows::io::OwnedHandle)>,
+    shell: Option<Shell>,
 }
 
 impl EndShell {
@@ -60,17 +70,27 @@ impl EndShell {
         // SAFETY: an open process handle; a zero wait only looks.
         self.shell
             .as_ref()
-            .is_some_and(|(_, process)| unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0)
+            .is_some_and(|s| unsafe { WaitForSingleObject(s.process.as_raw_handle(), 0) } == WAIT_OBJECT_0)
     }
+}
+
+/// A terminal's shell process.
+#[cfg(windows)]
+struct Shell {
+    pid: u32,
+    /// Keeps `pid` from going to another process meanwhile.
+    process: std::os::windows::io::OwnedHandle,
+    /// The shell's own, with everything it started (see `detect::own_job`).
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl Drop for EndShell {
     fn drop(&mut self) {
         let ptys = self.ptys.clone();
         #[cfg(windows)]
-        if let Some((pid, process)) = self.shell.take() {
+        if let Some(Shell { pid, process, job }) = self.shell.take() {
             let end = move || {
-                if crate::detect::end_unless_exited(pid, &process, SHELL_EXIT_GRACE) {
+                if crate::detect::end_unless_exited(pid, &process, job.as_ref(), SHELL_EXIT_GRACE) {
                     tracing::info!(pid, "ended a shell that outlived its terminal");
                 }
                 ptys.fetch_sub(1, Ordering::AcqRel);
@@ -85,15 +105,20 @@ impl Drop for EndShell {
     }
 }
 
-/// The PTY's shell, if it started.
+/// The PTY's shell, if it started, put in a job of its own.
 #[cfg(windows)]
-fn shell_process(pty: &Pty) -> Option<(u32, std::os::windows::io::OwnedHandle)> {
+fn shell_process(pty: &Pty) -> Option<Shell> {
     use std::os::windows::io::{BorrowedHandle, RawHandle};
     let watcher = pty.child_watcher();
     let pid = watcher.pid()?.get();
     // SAFETY: the handle is valid while the PTY is; the copy outlives it.
     let process = unsafe { BorrowedHandle::borrow_raw(watcher.raw_handle() as RawHandle) };
-    Some((pid, process.try_clone_to_owned().ok()?))
+    let process = process.try_clone_to_owned().ok()?;
+    let job = crate::detect::own_job(&process);
+    if job.is_none() {
+        tracing::debug!(pid, "the shell has no job of its own; ending it lists the processes below it");
+    }
+    Some(Shell { pid, process, job })
 }
 
 impl Read for TapPty {

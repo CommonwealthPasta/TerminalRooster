@@ -724,23 +724,123 @@ pub fn end_processes(procs: &[FolderProcess]) -> Vec<u32> {
         .collect()
 }
 
-/// Waits up to `grace` for the process `pid` (which `process` is a handle
-/// to) to exit. If it does not, ends it and every process below it, and
-/// returns true.
+/// A job of its own for `process`, a terminal's shell just started: what it
+/// starts from then on is in the job too, so [`end_unless_exited`] can end
+/// them all at once, one being started just then included, and without
+/// listing every process, which takes seconds on a busy computer. What it
+/// started before is moved in (see [`adopt_children`]). Programs that start
+/// theirs away from any job still may. `None` if Windows refuses.
 #[cfg(windows)]
-pub(crate) fn end_unless_exited(pid: u32, process: &std::os::windows::io::OwnedHandle, grace: Duration) -> bool {
+pub(crate) fn own_job(process: &std::os::windows::io::OwnedHandle) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    // SAFETY: no attributes, no name.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return None;
+    }
+    // SAFETY: a new handle, owned from here on.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    // SAFETY: all zeros is a valid value of this plain C struct.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    let size = u32::try_from(std::mem::size_of_val(&limits)).ok()?;
+    // SAFETY: `limits` is the struct this class takes, `size` its size.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size,
+        )
+    };
+    // SAFETY: both handles are open.
+    if set == 0 || unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+        return None;
+    }
+    adopt_children(&job, process);
+    Some(job)
+}
+
+/// Moves into `job` the processes `shell` started before it went in, such as
+/// `more` in `cmd /c "echo x & more"`, which can start within milliseconds.
+#[cfg(windows)]
+fn adopt_children(job: &std::os::windows::io::OwnedHandle, shell: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessId, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: an open process handle.
+    let shell_pid = unsafe { GetProcessId(shell.as_raw_handle()) };
+    let shell_started = created(shell.as_raw_handle());
+    // SAFETY: plain call; an invalid handle is checked for.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: a new handle, owned from here on.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `entry` is sized as the calls require.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    while more {
+        if entry.th32ParentProcessID == shell_pid
+            && let Some(child) =
+                open_process(entry.th32ProcessID, PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+            // An older process is another's whose parent had this id.
+            && created(child.as_raw_handle()) >= shell_started
+        {
+            // SAFETY: both handles are open.
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    }
+}
+
+/// Waits up to `grace` for the process `pid` (which `process` is a handle
+/// to), a closed terminal's shell, to exit. If it does not, ends it and every
+/// process below it (its `job`'s, see [`own_job`]), and returns true. If it
+/// does, what is stuck on its console goes by then (see [`end_stuck`]).
+#[cfg(windows)]
+pub(crate) fn end_unless_exited(
+    pid: u32,
+    process: &std::os::windows::io::OwnedHandle,
+    job: Option<&std::os::windows::io::OwnedHandle>,
+    grace: Duration,
+) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
+    let deadline = std::time::Instant::now() + grace;
     let handle = process.as_raw_handle();
     let millis = u32::try_from(grace.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: `process` is an open process handle.
     if unsafe { WaitForSingleObject(handle, millis) } != WAIT_TIMEOUT {
+        if let Some(job) = job {
+            end_stuck(job, deadline);
+        }
         return false;
     }
-    // While the handle is open, `pid` is still this process.
-    if let Ok(mut sys) = System::new() {
+    if let Some(job) = job {
+        // SAFETY: an open job handle.
+        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+    } else if let Ok(mut sys) = System::new() {
+        // While the handle is open, `pid` is still this process.
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
         let below = tree(&children_of(&sys), pid);
         for p in below.iter().skip(1).filter_map(|p| sys.process(*p)) {
@@ -750,6 +850,184 @@ pub(crate) fn end_unless_exited(pid: u32, process: &std::os::windows::io::OwnedH
     // SAFETY: as above.
     unsafe { TerminateProcess(handle, 1) };
     true
+}
+
+/// Ends what `job` (a closed terminal's shell's, see [`own_job`]) still runs
+/// on a console of this process's at `deadline`. A program being started as
+/// its terminal closed misses the close and waits on the console for good,
+/// keeping it (and the folder it works in) from going. Nothing else stays on
+/// a closed terminal's console: programs that outlive their terminal on
+/// purpose have no console (windows) or one of their own.
+#[cfg(windows)]
+fn end_stuck(job: &std::os::windows::io::OwnedHandle, deadline: std::time::Instant) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    };
+
+    loop {
+        let mut starting = false;
+        let mut stuck = Vec::new();
+        for pid in job_processes(job) {
+            let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) else {
+                continue;
+            };
+            match console_of(&process) {
+                Console::On(host) if started_here(host) => stuck.push((pid, process)),
+                // It may yet end up stuck on the closed console.
+                Console::Starting => starting = true,
+                Console::On(_) | Console::None => {}
+            }
+        }
+        if stuck.is_empty() && !starting {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            for (pid, process) in &stuck {
+                // SAFETY: an open process handle.
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                tracing::info!(pid, "ended a program stuck on a closed terminal");
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The processes in `job` (up to 64, the rest left out).
+#[cfg(windows)]
+fn job_processes(job: &std::os::windows::io::OwnedHandle) -> Vec<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+    };
+
+    const MAX: usize = 64;
+    /// The list's header with room for `MAX` ids, its own first one included.
+    #[repr(C)]
+    struct List {
+        head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        more: [usize; MAX - 1],
+    }
+    // SAFETY: all zeros is a valid value of this plain C data.
+    let mut list: List = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(std::mem::size_of::<List>()).unwrap_or(u32::MAX);
+    // SAFETY: `list` has the room `size` says. With more processes than fit it
+    // fails, having filled in what fits.
+    unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicProcessIdList,
+            (&raw mut list).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    let n = (list.head.NumberOfProcessIdsInList as usize).min(MAX);
+    let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    // SAFETY: the `n` ids lie one after another from `first` on, within `list`.
+    let ids = unsafe { std::slice::from_raw_parts((&raw const list).cast::<u8>().add(first).cast::<usize>(), n) };
+    ids.iter().filter_map(|id| u32::try_from(*id).ok()).collect()
+}
+
+#[cfg(windows)]
+fn open_process(pid: u32, access: u32) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    // SAFETY: plain call; a null handle is checked for.
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    // SAFETY: a new handle, owned from here on.
+    (!handle.is_null()).then(|| unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Which console a process is on.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum Console {
+    /// The one the process with this id hosts.
+    On(u32),
+    /// The one it is being given, not yet set up.
+    Starting,
+    /// None: a window, say.
+    None,
+}
+
+#[cfg(windows)]
+fn console_of(process: &std::os::windows::io::OwnedHandle) -> Console {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    /// `ProcessConsoleHostProcess`, which the SDK leaves unnamed.
+    const CONSOLE_HOST: i32 = 49;
+    let mut value: usize = 0;
+    let size = u32::try_from(std::mem::size_of::<usize>()).unwrap_or(u32::MAX);
+    // SAFETY: this class returns one pointer-sized number, into `value`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            CONSOLE_HOST,
+            (&raw mut value).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Console::None;
+    }
+    // Its low bits say what the rest is: 1, the console's host; 0, the
+    // process it is getting its console from, while that is under way; 2,
+    // the one it would have, having none.
+    match (value & 3, u32::try_from(value & !3)) {
+        (1, Ok(host)) => Console::On(host),
+        (0, _) => Console::Starting,
+        _ => Console::None,
+    }
+}
+
+/// Whether `pid` is a process this one started, as the hosts of its
+/// terminals' consoles are, and still runs.
+#[cfg(windows)]
+fn started_here(pid: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+    // SAFETY: all zeros is a valid value of this plain C struct.
+    let mut info: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(std::mem::size_of_val(&info)).unwrap_or(u32::MAX);
+    // SAFETY: `info` is the struct this class returns.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: plain call.
+    let me = unsafe { GetCurrentProcessId() };
+    // A parent that is gone keeps its id: one older than this process is
+    // not this process.
+    // SAFETY: the current process's pseudo handle needs no closing.
+    let since_me = created(process.as_raw_handle()) >= created(unsafe { GetCurrentProcess() });
+    status == 0 && info.InheritedFromUniqueProcessId == me as usize && since_me
+}
+
+/// When `process` started, in Windows' 100 ns ticks.
+#[cfg(windows)]
+fn created(process: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: four FILETIMEs to fill in.
+    if unsafe { GetProcessTimes(process, created, exited, kernel, user) } == 0 {
+        return 0;
+    }
+    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
 }
 
 /// Lowercased file stem of a program path (`/usr/bin/Codex.exe` -> `codex`).
@@ -1213,6 +1491,106 @@ mod tests {
         let _ = child.wait();
         assert_eq!(found[..2], [child.id(), std::process::id()], "{found:?}");
         assert!(found.len() > 2, "and on up: {found:?}");
+    }
+
+    /// The hosts of this process's consoles are told apart by having been
+    /// started by it; a child on its console is on the same one.
+    #[cfg(windows)]
+    #[test]
+    fn processes_started_here_and_their_console() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mine = started_here(child.id());
+        let console = |pid: u32| {
+            open_process(pid, windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION)
+                .map(|p| console_of(&p))
+        };
+        // Set up a moment after it started.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut its = console(child.id());
+        while its == Some(Console::Starting) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            its = console(child.id());
+        }
+        let ours = console(std::process::id());
+        let parent = ancestors(std::process::id()).get(1).copied();
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(mine);
+        assert!(!started_here(std::process::id()), "not itself");
+        assert!(parent.is_none_or(|p| !started_here(p)), "nor its parent");
+        assert_eq!(its, ours);
+    }
+
+    /// Ending a shell that outlived its terminal ends everything it started,
+    /// even what it started through a program that is gone, which no walk
+    /// down from the shell finds.
+    #[cfg(windows)]
+    #[test]
+    fn ending_a_shell_ends_all_it_started() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // One `ping` left by a `cmd` that ends at once, one below the shell.
+        let line = "cmd /c start /b ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul";
+        let mut shell = Command::new("cmd")
+            .args(["/c", line])
+            // cmd finds nothing on cargo's PATH (see `terminal_path`).
+            .env("PATH", crate::terminal_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = shell.as_handle().try_clone_to_owned().unwrap();
+        let job = own_job(&process).expect("a job of its own");
+        // Nothing outlives the test, should it fail.
+        struct EndAll<'a>(&'a std::os::windows::io::OwnedHandle);
+        impl Drop for EndAll<'_> {
+            fn drop(&mut self) {
+                // SAFETY: an open job handle.
+                unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+            }
+        }
+        let _end_all = EndAll(&job);
+
+        let mut sys = System::new().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let (below, left) = loop {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().without_tasks(),
+            );
+            let walked = tree(&children_of(&sys), shell.id());
+            let pings: Vec<Pid> = job_processes(&job)
+                .into_iter()
+                .map(Pid::from_u32)
+                .filter(|pid| sys.process(*pid).is_some_and(|p| stem(p.name()) == "ping"))
+                .collect();
+            // Once the `cmd` that started the first is gone.
+            let (below, left): (Vec<Pid>, Vec<Pid>) = pings.iter().partition(|pid| walked.contains(pid));
+            if let ([below], [left]) = (&below[..], &left[..]) {
+                break (*below, *left);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pings didn't start: {pings:?}, below the shell: {walked:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        assert!(end_unless_exited(shell.id(), &process, Some(&job), Duration::ZERO));
+        assert!(
+            wait_for_exit(&[left.as_u32(), below.as_u32()], Duration::from_secs(10)),
+            "both pings end with the shell"
+        );
+        let _ = shell.wait();
     }
 
     #[test]

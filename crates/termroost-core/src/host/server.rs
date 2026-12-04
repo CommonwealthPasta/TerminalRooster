@@ -666,6 +666,9 @@ struct ShellProcess {
     pid: u32,
     #[cfg(windows)]
     handle: Option<std::os::windows::io::OwnedHandle>,
+    /// Its own, with everything it started (see `detect::own_job`).
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl ShellProcess {
@@ -676,7 +679,9 @@ impl ShellProcess {
         let pid = watcher.pid().map_or(0, |p| p.get());
         // SAFETY: the handle is valid while the PTY is; the copy outlives it.
         let handle = unsafe { BorrowedHandle::borrow_raw(watcher.raw_handle() as RawHandle) };
-        Self { pid, handle: handle.try_clone_to_owned().ok() }
+        let handle = handle.try_clone_to_owned().ok();
+        let job = handle.as_ref().and_then(crate::detect::own_job);
+        Self { pid, handle, job }
     }
 
     #[cfg(not(windows))]
@@ -689,7 +694,7 @@ impl ShellProcess {
     fn end_if_running(&self) {
         #[cfg(windows)]
         if let Some(handle) = &self.handle
-            && crate::detect::end_unless_exited(self.pid, handle, Duration::from_secs(5))
+            && crate::detect::end_unless_exited(self.pid, handle, self.job.as_ref(), Duration::from_secs(5))
         {
             tracing::info!(pid = self.pid, "ended a program that outlived its terminal");
         }
