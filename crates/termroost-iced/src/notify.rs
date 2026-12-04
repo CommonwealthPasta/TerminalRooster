@@ -392,6 +392,12 @@ mod tests {
             message: None,
         });
         assert_eq!((n.category, n.headline.as_str()), (Category::Agent, "Codex needs your approval"));
+        let n = Notice::from_alert(&Alert::Agent {
+            agent: Some(AgentKind::Claude),
+            event: AgentEvent::WaitingOnSubagents,
+            message: None,
+        });
+        assert_eq!((n.category, n.headline.as_str()), (Category::Agent, "Claude Code is waiting for its sub-agents"));
     }
 
     #[test]
