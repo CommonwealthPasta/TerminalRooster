@@ -27,20 +27,20 @@ use crate::ui::{self, icon_button};
 /// How many commits the log shows.
 const LOG_LIMIT: usize = 200;
 
-/// What the Git tab does with the remote.
+/// What the Git tab does to its repository, one at a time.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SyncOp {
+pub enum GitOp {
     Pull,
     Push,
     /// Make the checked-out branch pull from and push to this remote.
     UseRemote(String),
 }
 
-/// A pull, push or change of remote: running while `result` is `None`.
+/// What the Git tab does (see [`GitOp`]): running while `result` is `None`.
 #[derive(Clone, Debug)]
-pub struct GitSync {
+pub struct GitRun {
     pub worktree: PathBuf,
-    pub op: SyncOp,
+    pub op: GitOp,
     /// What happened, in a sentence, or what git said went wrong.
     pub result: Option<Result<String, String>>,
 }
@@ -288,7 +288,7 @@ impl App {
         if let Some(t) = tracking.filter(|t| t.remote.is_some()) {
             title = title.push(self.sync_buttons(t, head));
         }
-        if let Some(note) = self.sync_note() {
+        if let Some(note) = self.op_note() {
             title = title.push(note);
         }
 
@@ -313,9 +313,9 @@ impl App {
         column![title, body].spacing(10).into()
     }
 
-    /// The pull, push or change of remote that is running, if any.
-    fn running_sync(&self) -> Option<&SyncOp> {
-        self.git_sync.as_ref().filter(|s| s.result.is_none()).map(|s| &s.op)
+    /// The operation on a repository that is running, if any.
+    fn running_op(&self) -> Option<&GitOp> {
+        self.git_run.as_ref().filter(|r| r.result.is_none()).map(|r| &r.op)
     }
 
     /// The remote the branch pulls from and pushes to, and its URLs. With
@@ -329,17 +329,17 @@ impl App {
                 .align_y(Alignment::Center)
                 .into();
         };
-        let switching = match self.running_sync() {
-            Some(SyncOp::UseRemote(r)) => Some(r.as_str()),
+        let switching = match self.running_op() {
+            Some(GitOp::UseRemote(r)) => Some(r.as_str()),
             _ => None,
         };
         let shown = switching.unwrap_or(current);
-        let can_pick = self.running_sync().is_none() && matches!(head, Some(Head::Branch(_))) && t.remotes.len() > 1;
+        let can_pick = self.running_op().is_none() && matches!(head, Some(Head::Branch(_))) && t.remotes.len() > 1;
         let name: Element<'_, Message> = if can_pick {
             let names: Vec<String> = t.remotes.iter().map(|r| r.name.clone()).collect();
             let chosen = current.to_owned();
             pick_list(names, Some(chosen.clone()), move |r: String| {
-                if r == chosen { Message::Noop } else { Message::GitSync(SyncOp::UseRemote(r)) }
+                if r == chosen { Message::Noop } else { Message::GitOp(GitOp::UseRemote(r)) }
             })
             .text_size(12)
             .padding([2, 8])
@@ -373,81 +373,83 @@ impl App {
 
     /// Pull (rebasing or not) and Push, for a repository with a remote.
     fn sync_buttons<'a>(&'a self, t: &Tracking, head: Option<&Head>) -> Element<'a, Message> {
-        let running = self.running_sync();
+        let running = self.running_op();
         let on_branch = matches!(head, Some(Head::Branch(_)));
         let idle = running.is_none() && on_branch;
-        let action = |glyph: Icon, label: &'a str, busy: &'a str, op: SyncOp, enabled: bool| {
+        let action = |glyph: Icon, label: &'a str, busy: &'a str, op: GitOp, enabled: bool| {
             let label = if running == Some(&op) { busy } else { label };
             ui::small_with_icon(glyph, label, theme::button_secondary)
-                .on_press_maybe((idle && enabled).then_some(Message::GitSync(op)))
+                .on_press_maybe((idle && enabled).then_some(Message::GitOp(op)))
         };
         row![
             // Pulling needs a remote branch to pull from.
-            action(Icon::ArrowDown, "Pull", "Pulling…", SyncOp::Pull, t.upstream.is_some()),
+            action(Icon::ArrowDown, "Pull", "Pulling…", GitOp::Pull, t.upstream.is_some()),
             ui::check(self.prefs.pull_rebase).label("Rebase").on_toggle(Message::PullRebase).text_size(12),
             space::horizontal(),
-            action(Icon::ArrowUp, "Push", "Pushing…", SyncOp::Push, true),
+            action(Icon::ArrowUp, "Push", "Pushing…", GitOp::Push, true),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
         .into()
     }
 
-    /// What the last pull or push of this repository did, or why changing
-    /// its remote failed, until dismissed.
-    fn sync_note(&self) -> Option<Element<'_, Message>> {
-        let sync = self.git_sync.as_ref()?;
-        let shown = self.active_repo().is_some_and(|r| r.worktree == sync.worktree);
-        let result = sync.result.as_ref().filter(|_| shown)?;
+    /// What the last operation on this repository did (a pull or push), or
+    /// why it failed, until dismissed.
+    fn op_note(&self) -> Option<Element<'_, Message>> {
+        let run = self.git_run.as_ref()?;
+        let shown = self.active_repo().is_some_and(|r| r.worktree == run.worktree);
+        let result = run.result.as_ref().filter(|_| shown)?;
         let (message, tone) = match result {
             Ok(done) => (done, Tone::Neutral),
             Err(e) => (e, Tone::Danger),
         };
-        let line =
-            row![text(message).size(12).width(Length::Fill), icon_button(Icon::Close, Message::DismissSync, "Dismiss")]
-                .spacing(4)
-                .align_y(Alignment::Start);
+        let line = row![
+            text(message).size(12).width(Length::Fill),
+            icon_button(Icon::Close, Message::DismissGitNote, "Dismiss")
+        ]
+        .spacing(4)
+        .align_y(Alignment::Start);
         Some(ui::note(tone, line))
     }
 
-    /// Pulls, pushes or changes the remote of the Git tab's repository on a
-    /// thread.
-    pub(crate) fn start_sync(&mut self, op: SyncOp) -> Task<Message> {
-        if self.running_sync().is_some() {
+    /// Does `op` to the Git tab's repository on a thread, unless another one
+    /// is running.
+    pub(crate) fn start_op(&mut self, op: GitOp) -> Task<Message> {
+        if self.running_op().is_some() {
             return Task::none();
         }
         let Some(repo) = self.active_repo().cloned() else { return Task::none() };
         let rebase = self.prefs.pull_rebase;
-        tracing::info!(repo = %repo.worktree.display(), ?op, rebase, "git sync started");
-        self.git_sync = Some(GitSync { worktree: repo.worktree.clone(), op: op.clone(), result: None });
+        tracing::info!(repo = %repo.worktree.display(), ?op, rebase, "git operation started");
+        self.git_run = Some(GitRun { worktree: repo.worktree.clone(), op: op.clone(), result: None });
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let result = match op {
-                SyncOp::Pull => repo.pull(rebase),
-                SyncOp::Push => repo.push(),
-                SyncOp::UseRemote(remote) => repo.use_remote(&remote),
+                GitOp::Pull => repo.pull(rebase),
+                GitOp::Push => repo.push(),
+                GitOp::UseRemote(remote) => repo.use_remote(&remote),
             };
             let _ = tx.send_blocking((repo.worktree, result));
         });
         Task::perform(async move { rx.recv().await.ok() }, |done| match done {
-            Some((worktree, result)) => Message::GitSynced(worktree, result),
+            Some((worktree, result)) => Message::GitOpDone(worktree, result),
             None => Message::Noop,
         })
     }
 
-    /// Shows how a pull or push went, or why a change of remote failed, and
+    /// Shows how an operation went (a pull or push), or why it failed, and
     /// reads the log again right away.
-    pub(crate) fn sync_done(&mut self, worktree: PathBuf, result: Result<String, String>) -> Task<Message> {
+    pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<String, String>) -> Task<Message> {
         match &result {
             Ok(done) => tracing::info!(repo = %worktree.display(), "{done}"),
-            Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git sync failed"),
+            Err(e) => tracing::warn!(repo = %worktree.display(), error = %e, "git operation failed"),
         }
-        if let Some(sync) = self.git_sync.as_mut().filter(|s| s.worktree == worktree) {
-            sync.result = Some(result);
+        if let Some(run) = self.git_run.as_mut().filter(|r| r.worktree == worktree) {
+            run.result = Some(result);
         }
         // The remote line shows the new remote; only a failure needs a note.
-        if matches!(&self.git_sync, Some(GitSync { op: SyncOp::UseRemote(_), result: Some(Ok(_)), .. })) {
-            self.git_sync = None;
+        if matches!(&self.git_run, Some(GitRun { op: GitOp::UseRemote(_), result: Some(Ok(_)), .. })) {
+            self.git_run = None;
         }
         // A pull that brought nothing leaves the refs as they were; read anyway.
         if let Some(log) = self.git_logs.get_mut(&worktree) {

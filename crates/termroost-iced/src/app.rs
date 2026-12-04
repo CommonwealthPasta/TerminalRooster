@@ -21,7 +21,7 @@ use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
-use crate::git_panel::{GitLog, GitSync, LogRead, SyncOp};
+use crate::git_panel::{GitLog, GitOp, GitRun, LogRead};
 use crate::git_view::{GitViewMsg, LineAt};
 use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
@@ -535,11 +535,13 @@ pub enum Message {
     RemoveWorktree(RemoveMsg),
     LogRead(LogRead),
     LogAllBranches(bool),
-    /// Pull, push or change the remote of the Git tab's repository.
-    GitSync(SyncOp),
-    GitSynced(PathBuf, Result<String, String>),
+    /// Do something to the Git tab's repository: pull, push or change its
+    /// remote.
+    GitOp(GitOp),
+    /// It was done (what happened, in a sentence), or why not.
+    GitOpDone(PathBuf, Result<String, String>),
     PullRebase(bool),
-    DismissSync,
+    DismissGitNote,
     Remotes(RemotesMsg),
     Branches(BranchesMsg),
     /// Commits shown in place of the terminals.
@@ -616,8 +618,8 @@ pub struct App {
     pub(crate) git_logs: HashMap<PathBuf, GitLog>,
     /// Whole versions of the files whose changes are open, for coloring.
     pub(crate) sources: crate::git_view::Sources,
-    /// The Git tab's last pull, push or change of remote.
-    pub(crate) git_sync: Option<GitSync>,
+    /// What the Git tab did last to a repository, or is doing.
+    pub(crate) git_run: Option<GitRun>,
     /// Working trees whose log is being read.
     pub(crate) log_reads: HashSet<PathBuf>,
     /// Logs of other sessions to read ahead (see `read_ahead`).
@@ -748,7 +750,7 @@ impl App {
             branch_reads: 0,
             git_logs: HashMap::new(),
             sources: Default::default(),
-            git_sync: None,
+            git_run: None,
             log_reads: HashSet::new(),
             ahead_queue: VecDeque::new(),
             reading_ahead: None,
@@ -2104,13 +2106,13 @@ impl App {
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(read),
-            Message::GitSync(op) => return self.start_sync(op),
-            Message::GitSynced(worktree, result) => return self.sync_done(worktree, result),
+            Message::GitOp(op) => return self.start_op(op),
+            Message::GitOpDone(worktree, result) => return self.op_done(worktree, result),
             Message::PullRebase(on) => {
                 self.prefs.pull_rebase = on;
                 self.mark_prefs();
             }
-            Message::DismissSync => self.git_sync = None,
+            Message::DismissGitNote => self.git_run = None,
             Message::Remotes(msg) => return self.update_remotes(msg),
             Message::Branches(msg) => return self.update_branches(msg),
             Message::GitView(msg) => return self.update_git_view(msg),
