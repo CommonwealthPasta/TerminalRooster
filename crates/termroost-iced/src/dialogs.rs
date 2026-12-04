@@ -409,6 +409,7 @@ impl App {
             Dialog::Notes => return self.view_notes_popup(),
             Dialog::ConfirmRevert(q) => self.view_confirm_revert(q),
             Dialog::ConfirmDropStash(q) => self.view_confirm_drop_stash(q),
+            Dialog::ConfirmLeave(q) => self.view_confirm_leave(q),
             Dialog::CodexTrust(handle) => {
                 return codex_window(
                     handle,

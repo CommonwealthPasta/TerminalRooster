@@ -24,21 +24,49 @@ pub struct Detached {
     /// The newest commits `behind` counts, as many as asked for, newest
     /// first. HEAD's log leaves them out.
     pub later: Vec<Commit>,
+    /// Commits at HEAD that no branch, tag or other ref has: checking out
+    /// anything else leaves them to git's reflog only.
+    pub orphaned: usize,
 }
 
 impl Repo {
     /// Checks out commit `id`, leaving HEAD detached at it. Uncommitted
     /// changes come along, unless git would have to overwrite them; then
-    /// nothing changes. Returns what happened, in a sentence.
-    pub fn check_out_commit(&self, id: &str) -> Result<String, String> {
+    /// nothing changes. From a detached HEAD with commits no ref has,
+    /// nothing changes either unless `leave_behind`. Returns what
+    /// happened, in a sentence.
+    pub fn check_out_commit(&self, id: &str, leave_behind: bool) -> Result<String, String> {
+        self.may_leave(leave_behind, short(id))?;
         git(&self.worktree, &["switch", "--detach", id])?;
         Ok(format!("Checked out {}.", short(id)))
     }
 
     /// Checks out `branch`, as [`Repo::check_out_commit`] does a commit.
-    pub fn check_out_branch(&self, branch: &str) -> Result<String, String> {
+    pub fn check_out_branch(&self, branch: &str, leave_behind: bool) -> Result<String, String> {
+        self.may_leave(leave_behind, branch)?;
         git(&self.worktree, &["switch", branch])?;
         Ok(format!("Switched to {branch}."))
+    }
+
+    /// Whether checking out `target` may go ahead: it would leave no commit
+    /// behind, or that was agreed to.
+    fn may_leave(&self, leave_behind: bool, target: &str) -> Result<(), String> {
+        match if leave_behind { 0 } else { self.orphaned()? } {
+            0 => Ok(()),
+            1 => Err(format!("The commit at HEAD is on no branch: checking out {target} would leave it behind.")),
+            n => Err(format!("{n} commits at HEAD are on no branch: checking out {target} would leave them behind.")),
+        }
+    }
+
+    /// How many commits at a detached HEAD no ref has (none on a branch):
+    /// git warns of leaving them behind, and only its reflog keeps them.
+    fn orphaned(&self) -> Result<usize, String> {
+        if !matches!(self.head(), Some(Head::Detached(_))) {
+            return Ok(0);
+        }
+        // Every ref but HEAD.
+        let count = git(&self.worktree, &["rev-list", "--count", "HEAD", "--not", "--glob=*"])?;
+        Ok(count.trim().parse().unwrap_or(0))
     }
 
     /// Commits the opposite of commit `id` (of HEAD's history) on top of
@@ -178,17 +206,26 @@ impl Repo {
         if !matches!(self.head(), Some(Head::Detached(_))) {
             return Ok(None);
         }
-        let Some(branch) = left.map(str::to_owned) else { return Ok(Some(Detached::default())) };
-        let tip = format!("refs/heads/{branch}");
-        let (both, after) = (format!("HEAD...{tip}"), format!("HEAD..{tip}"));
-        let (counts, later) = std::thread::scope(|s| {
-            let later = s.spawn(|| self.commits(&[&after], limit));
-            (git(&self.worktree, &["rev-list", "--left-right", "--count", &both, "--"]), joined(later))
+        let tip = left.map(|branch| format!("refs/heads/{branch}"));
+        let (orphaned, counts, later) = std::thread::scope(|s| {
+            let against = tip.as_ref().map(|tip| {
+                let (both, after) = (format!("HEAD...{tip}"), format!("HEAD..{tip}"));
+                let later = s.spawn(move || self.commits(&[&after], limit));
+                let counts =
+                    s.spawn(move || git(&self.worktree, &["rev-list", "--left-right", "--count", &both, "--"]));
+                (counts, later)
+            });
+            let orphaned = self.orphaned();
+            let (counts, later) = against.map(|(c, l)| (joined(c), joined(l))).unzip();
+            (orphaned, counts, later)
         });
-        let counts = counts?;
+        let orphaned = orphaned?;
+        let Some(branch) = left else { return Ok(Some(Detached { orphaned, ..Detached::default() })) };
+        let counts = counts.transpose()?.unwrap_or_default();
         let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
         let (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
-        Ok(Some(Detached { branch: Some(branch), behind, ahead, later: later? }))
+        let later = later.transpose()?.unwrap_or_default();
+        Ok(Some(Detached { branch: Some(branch.to_owned()), behind, ahead, later, orphaned }))
     }
 }
 
@@ -253,7 +290,7 @@ mod tests {
         assert_eq!(repo.detached_from(), None);
 
         // Two commits back: those two are after it.
-        assert_eq!(repo.check_out_commit(&ids[1]).unwrap(), format!("Checked out {}.", &ids[1][..7]));
+        assert_eq!(repo.check_out_commit(&ids[1], false).unwrap(), format!("Checked out {}.", &ids[1][..7]));
         assert_eq!(repo.head(), Some(Head::Detached(ids[1][..7].to_owned())));
         assert_eq!(repo.detached_from().as_deref(), Some("main"));
         let d = detached(50).unwrap().unwrap();
@@ -272,27 +309,33 @@ mod tests {
         assert_eq!(repo.log(true, 50).unwrap().len(), 4);
 
         // Another commit from there, and one made there.
-        repo.check_out_commit(&ids[0]).unwrap();
+        assert_eq!(d.orphaned, 0, "every commit at HEAD is on main");
+        repo.check_out_commit(&ids[0], false).unwrap();
         assert_eq!(repo.detached_from().as_deref(), Some("main"), "past the last detached checkout");
         let made = commit(5);
         let d = detached(50).unwrap().unwrap();
-        assert_eq!((d.behind, d.ahead), (3, 1));
+        assert_eq!((d.behind, d.ahead, d.orphaned), (3, 1, 1));
         assert!(repo.log(false, 50).unwrap().iter().any(|c| c.id == made && c.head));
 
         // Uncommitted changes git would overwrite keep it where it is.
         write(&repo, "4.txt", "mine\n");
-        assert!(repo.check_out_commit(&ids[3]).is_err());
+        assert!(repo.check_out_commit(&ids[3], true).is_err());
         assert_eq!(repo.head(), Some(Head::Detached(made[..7].to_owned())));
         std::fs::remove_file(repo.worktree.join("4.txt")).unwrap();
 
-        assert_eq!(repo.check_out_branch("main").unwrap(), "Switched to main.");
+        // The commit made there is on no branch: leaving it behind is asked.
+        let err = repo.check_out_branch("main", false).unwrap_err();
+        assert_eq!(err, "The commit at HEAD is on no branch: checking out main would leave it behind.");
+        assert_eq!(repo.head(), Some(Head::Detached(made[..7].to_owned())));
+        assert!(repo.check_out_commit(&ids[3], false).is_err(), "nor another commit");
+        assert_eq!(repo.check_out_branch("main", true).unwrap(), "Switched to main.");
         assert_eq!(repo.head(), Some(Head::Branch("main".into())));
         assert_eq!(detached(50).unwrap(), None);
 
         // A branch since deleted is not where HEAD came from (made last, as
         // it leaves HEAD detached).
         run(&repo, &["switch", "-q", "-c", "gone"]);
-        repo.check_out_commit(&ids[0]).unwrap();
+        repo.check_out_commit(&ids[0], false).unwrap();
         run(&repo, &["branch", "-q", "-D", "gone"]);
         assert_eq!(repo.detached_from().as_deref(), Some("main"));
     }

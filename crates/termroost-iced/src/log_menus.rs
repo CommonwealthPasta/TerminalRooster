@@ -4,7 +4,7 @@
 //! deletes it once that is confirmed.
 
 use iced::widget::{Column, button, column, container, text};
-use iced::{Element, Length};
+use iced::{Element, Length, Task};
 use termroost_core::git::{Commit, Detached, Head, Repo, Stash};
 
 use crate::app::{App, Dialog, Message};
@@ -43,6 +43,27 @@ pub struct DropStashQuestion {
     pub stash: Stash,
 }
 
+/// A checkout that leaves commits behind (on no branch, at a detached
+/// HEAD), waiting to be confirmed, as [`RevertQuestion`].
+#[derive(Clone, Debug)]
+pub struct LeaveQuestion {
+    pub repo: Repo,
+    pub op: GitOp,
+    /// The branch, or the abbreviated commit, checked out.
+    pub target: String,
+    /// How many commits are left behind.
+    pub count: usize,
+}
+
+/// Checkout `op`, told to leave commits behind; any other op as it is.
+pub(crate) fn leaving_behind(op: GitOp) -> GitOp {
+    match op {
+        GitOp::CheckOutCommit { id, .. } => GitOp::CheckOutCommit { id, leave_behind: true },
+        GitOp::CheckOutBranch { branch, .. } => GitOp::CheckOutBranch { branch, leave_behind: true },
+        other => other,
+    }
+}
+
 /// An item of a menu, greyed out without `press`.
 fn item<'a>(label: String, press: Option<Message>) -> Element<'a, Message> {
     button(text(label).size(13))
@@ -71,13 +92,51 @@ impl App {
             .branches
             .iter()
             .filter(|b| !matches!(head, Some(Head::Branch(h)) if h == *b))
-            .map(|b| item(format!("Check out {}", shorten(b, 22)), when_idle(GitOp::CheckOutBranch(b.clone()))))
+            .map(|b| {
+                let op = GitOp::CheckOutBranch { branch: b.clone(), leave_behind: false };
+                item(format!("Check out {}", shorten(b, 22)), when_idle(op))
+            })
             .collect();
-        let detach = (!c.head).then(|| GitOp::CheckOutCommit(c.id.clone())).and_then(when_idle);
+        let detach = GitOp::CheckOutCommit { id: c.id.clone(), leave_behind: false };
+        let detach = (!c.head).then_some(detach).and_then(when_idle);
         items.push(item("Check out this commit".into(), detach));
         let revert = (idle && !later).then(|| Message::AskRevert(c.id.clone()));
         items.push(item("Revert…".into(), revert));
         Some(menu(items))
+    }
+
+    /// Does `op` to the Git tab's repository (from a menu of its log, or a
+    /// button), but asks first when a checkout would leave commits behind.
+    pub(crate) fn git_op(&mut self, op: GitOp) -> Task<Message> {
+        self.log_menu = None;
+        let count = self.git_log().and_then(|l| l.detached.as_ref()).map_or(0, |d| d.orphaned);
+        let target = match &op {
+            GitOp::CheckOutCommit { id, leave_behind: false } => Some(id.get(..7).unwrap_or(id).to_owned()),
+            GitOp::CheckOutBranch { branch, leave_behind: false } => Some(branch.clone()),
+            _ => None,
+        };
+        if count > 0
+            && let Some(target) = target
+            && let Some(repo) = self.active_repo().cloned()
+        {
+            self.dialog = Some(Dialog::ConfirmLeave(Box::new(LeaveQuestion { repo, op, target, count })));
+            return Task::none();
+        }
+        self.start_op(op)
+    }
+
+    /// The question before a checkout leaves commits behind.
+    pub(crate) fn view_confirm_leave<'a>(&'a self, q: &'a LeaveQuestion) -> DialogParts<'a> {
+        let (commits, they, them) = match q.count {
+            1 => ("1 commit".to_owned(), "It is", "it"),
+            n => (format!("{n} commits"), "They are", "them"),
+        };
+        let body = para(format!(
+            "{they} on no branch: once {} is checked out, only git's reflog has {them}. Make a branch at HEAD \
+             first to keep {them}.",
+            q.target
+        ));
+        DialogParts::new(format!("Leave {commits} behind?"), body).confirm("Check out", true)
     }
 
     /// Asks before reverting commit `id` of the log on screen.
@@ -284,6 +343,34 @@ mod tests {
         let subject = |repo: &Repo| git(&repo.worktree, &["log", "-1", "--format=%s"]).unwrap_or_default();
         wait_for("reverting", || subject(&asked) == "Revert \"second\"");
         assert_eq!(subject(&on_screen), "second", "the one on screen is left alone");
+    }
+
+    /// Checking out a branch from a detached HEAD with a commit on no
+    /// branch asks first.
+    #[test]
+    fn leaving_a_commit_behind_is_asked_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, repo)) = app_in_a_repo(dir.path()) else { return eprintln!("git not available; skipping") };
+        git(&repo.worktree, &["switch", "-q", "--detach", "HEAD~1"]).unwrap();
+        git(&repo.worktree, &["commit", "-q", "--allow-empty", "-m", "made here"]).unwrap();
+        let left = repo.detached_from();
+        let detached = repo.detached(left.as_deref(), 50).unwrap();
+        assert_eq!(detached.as_ref().map(|d| d.orphaned), Some(1));
+        app.git_logs.get_mut(&repo.worktree).unwrap().detached = detached;
+        let back = || Message::GitOp(GitOp::CheckOutBranch { branch: "main".into(), leave_behind: false });
+        let head = || git(&repo.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+
+        let _ = app.update(back());
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmLeave(q)) if q.count == 1 && q.target == "main"));
+        assert!(app.git_run.is_none(), "not yet");
+        let _ = app.update(Message::DialogCancel);
+        assert_eq!(head(), "HEAD", "still detached");
+
+        let _ = app.update(back());
+        let _ = app.update(Message::Enter);
+        let leave = GitOp::CheckOutBranch { branch: "main".into(), leave_behind: true };
+        assert_eq!(app.running_op(), Some(&leave));
+        wait_for("checking out", || head() == "main");
     }
 
     /// Waits until `done` holds, for git working on a thread.

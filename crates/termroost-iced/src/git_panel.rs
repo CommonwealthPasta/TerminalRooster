@@ -44,9 +44,17 @@ pub enum GitOp {
     Push,
     /// Make the checked-out branch pull from and push to this remote.
     UseRemote(String),
-    /// Check out a commit (by id), leaving HEAD detached at it.
-    CheckOutCommit(String),
-    CheckOutBranch(String),
+    /// Check out a commit (by id), leaving HEAD detached at it. Commits on
+    /// no branch at a detached HEAD are left behind only if `leave_behind`
+    /// (once that is confirmed).
+    CheckOutCommit {
+        id: String,
+        leave_behind: bool,
+    },
+    CheckOutBranch {
+        branch: String,
+        leave_behind: bool,
+    },
     /// Commit the opposite of a commit (by id) on top of HEAD.
     Revert(String),
     /// Set the uncommitted changes aside in the stash.
@@ -460,7 +468,8 @@ impl App {
         let mut line =
             row![text(detached_status(detached)).size(12).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
         if let Some(branch) = detached.and_then(|d| d.branch.as_ref()) {
-            let back = self.running_op().is_none().then(|| Message::GitOp(GitOp::CheckOutBranch(branch.clone())));
+            let back = GitOp::CheckOutBranch { branch: branch.clone(), leave_behind: false };
+            let back = self.running_op().is_none().then_some(Message::GitOp(back));
             let back = ui::small(format!("Back to {}", shorten(branch, 20)), theme::button_secondary)
                 .padding([2, 10])
                 .on_press_maybe(back);
@@ -651,8 +660,10 @@ impl App {
                 GitOp::Pull => repo.pull(rebase).map(noted),
                 GitOp::Push => repo.push().map(noted),
                 GitOp::UseRemote(remote) => repo.use_remote(&remote).map(quiet),
-                GitOp::CheckOutCommit(id) => repo.check_out_commit(&id).map(quiet),
-                GitOp::CheckOutBranch(branch) => repo.check_out_branch(&branch).map(quiet),
+                GitOp::CheckOutCommit { id, leave_behind } => repo.check_out_commit(&id, leave_behind).map(quiet),
+                GitOp::CheckOutBranch { branch, leave_behind } => {
+                    repo.check_out_branch(&branch, leave_behind).map(quiet)
+                }
                 GitOp::Revert(id) => repo.revert(&id).map(noted),
                 GitOp::Stash => repo.stash().map(quiet),
                 // Staged changes that came back unstaged are not in the log.

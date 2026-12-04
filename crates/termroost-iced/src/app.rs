@@ -27,7 +27,7 @@ use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
-use crate::log_menus::{DropStashQuestion, LogMenu, RevertQuestion};
+use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -279,6 +279,8 @@ pub enum Dialog {
     ConfirmRevert(Box<RevertQuestion>),
     /// Deleting a stash of the Git tab's log.
     ConfirmDropStash(Box<DropStashQuestion>),
+    /// A checkout from the Git tab that leaves commits behind.
+    ConfirmLeave(Box<LeaveQuestion>),
     /// The selected project's notes, over everything else.
     Notes,
 }
@@ -1353,6 +1355,7 @@ impl App {
                             | Dialog::CloseAllNotes { .. }
                             | Dialog::ConfirmRevert(_)
                             | Dialog::ConfirmDropStash(_)
+                            | Dialog::ConfirmLeave(_)
                     )
                 ) {
                     return self.submit_dialog();
@@ -2124,11 +2127,7 @@ impl App {
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(*read),
-            Message::GitOp(op) => {
-                // (From a menu of the log, too.)
-                self.log_menu = None;
-                return self.start_op(op);
-            }
+            Message::GitOp(op) => return self.git_op(op),
             Message::LogMenu(menu) => self.log_menu = menu,
             Message::AskRevert(id) => self.ask_revert(&id),
             Message::AskDropStash(id) => self.ask_drop_stash(&id),
@@ -2269,6 +2268,10 @@ impl App {
             Dialog::ConfirmDropStash(q) => {
                 let DropStashQuestion { repo, stash } = *q;
                 return Task::batch([self.run_op(repo, GitOp::DropStash(stash.id)), self.focus_active()]);
+            }
+            Dialog::ConfirmLeave(q) => {
+                let LeaveQuestion { repo, op, .. } = *q;
+                return Task::batch([self.run_op(repo, leaving_behind(op)), self.focus_active()]);
             }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
