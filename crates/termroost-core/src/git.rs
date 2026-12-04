@@ -421,8 +421,9 @@ impl Repo {
     pub fn log(&self, all: bool, limit: usize) -> Result<Vec<Commit>, String> {
         let max = format!("--max-count={limit}");
         // Unit and record separators keep subjects and names unambiguous.
-        let format = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%s%x1e";
-        let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", &max, format];
+        // Full ref names tell local branches from remote ones.
+        let format = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%P%x1f%s%x1e";
+        let mut args = vec!["-c", "log.showSignature=false", "log", "--no-color", "--decorate=full", &max, format];
         if all {
             args.push("--all");
         }
@@ -539,13 +540,19 @@ pub struct Commit {
     /// When it was authored, in seconds since the epoch.
     pub time: i64,
     pub subject: String,
-    /// Branches and tags pointing at it (tags as `tag: v1.0`).
+    /// Branches and tags pointing at it (tags as `tag: v1.0`, remote
+    /// branches as `origin/main`).
     pub refs: Vec<String>,
+    /// The local branches among `refs`.
+    pub branches: Vec<String>,
     /// The working tree's HEAD points at it.
     pub head: bool,
+    /// It has more than one parent.
+    pub merge: bool,
 }
 
-/// Parses `git log` output in the format [`Repo::log`] asks for.
+/// Parses `git log --decorate=full` output in the format [`Repo::log`]
+/// asks for.
 fn parse_log(out: &str) -> Vec<Commit> {
     out.split('\u{1e}')
         .filter_map(|record| {
@@ -555,21 +562,36 @@ fn parse_log(out: &str) -> Vec<Commit> {
             let author = f.next()?.to_owned();
             let time = f.next()?.parse().unwrap_or(0);
             let decorations = f.next()?;
+            let merge = f.next()?.split_whitespace().count() > 1;
             let subject = f.next()?.trim_end().to_owned();
             let mut head = false;
-            let mut refs = Vec::new();
+            let (mut refs, mut branches) = (Vec::new(), Vec::new());
             for d in decorations.split(", ").filter(|d| !d.is_empty()) {
-                if let Some(branch) = d.strip_prefix("HEAD -> ") {
-                    head = true;
+                let d = match d.strip_prefix("HEAD -> ") {
+                    Some(branch) => {
+                        head = true;
+                        branch
+                    }
+                    None if d == "HEAD" => {
+                        head = true;
+                        continue;
+                    }
+                    None => d,
+                };
+                // `origin/HEAD` only repeats the remote's default branch.
+                if d.ends_with("/HEAD") {
+                    continue;
+                }
+                if let Some(branch) = d.strip_prefix("refs/heads/") {
+                    branches.push(branch.to_owned());
                     refs.push(branch.to_owned());
-                } else if d == "HEAD" {
-                    head = true;
-                } else if !d.ends_with("/HEAD") {
-                    // `origin/HEAD` only repeats the remote's default branch.
-                    refs.push(d.to_owned());
+                } else if let Some(tag) = d.strip_prefix("tag: refs/tags/") {
+                    refs.push(format!("tag: {tag}"));
+                } else {
+                    refs.push(d.strip_prefix("refs/remotes/").unwrap_or(d).to_owned());
                 }
             }
-            Some(Commit { id, short, author, time, subject, refs, head })
+            Some(Commit { id, short, author, time, subject, refs, branches, head, merge })
         })
         .collect()
 }
@@ -1111,16 +1133,22 @@ mod tests {
 
     #[test]
     fn parses_the_log() {
-        let out = "aaaa1111\u{1f}aaaa1\u{1f}Ann\u{1f}1700000000\u{1f}HEAD -> main, origin/main, origin/HEAD, tag: v1\
-                   \u{1f}Add: a thing\u{1e}\n\
-                   bbbb2222\u{1f}bbbb2\u{1f}Bo B\u{1f}1690000000\u{1f}\u{1f}Fix: x, y\u{1e}\n";
+        let out = "aaaa1111\u{1f}aaaa1\u{1f}Ann\u{1f}1700000000\u{1f}HEAD -> refs/heads/main, \
+                   refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1, refs/heads/fix/a\
+                   \u{1f}bbbb2222 cccc3333\u{1f}Add: a thing\u{1e}\n\
+                   bbbb2222\u{1f}bbbb2\u{1f}Bo B\u{1f}1690000000\u{1f}\u{1f}cccc3333\u{1f}Fix: x, y\u{1e}\n\
+                   cccc3333\u{1f}cccc3\u{1f}Cy\u{1f}1680000000\u{1f}HEAD, refs/stash\u{1f}\u{1f}First\u{1e}\n";
         let log = parse_log(out);
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].refs, vec!["main", "origin/main", "tag: v1"]);
-        assert!(log[0].head);
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].refs, vec!["main", "origin/main", "tag: v1", "fix/a"]);
+        assert_eq!(log[0].branches, vec!["main", "fix/a"]);
+        assert!(log[0].head && log[0].merge);
         assert_eq!((log[0].short.as_str(), log[0].author.as_str(), log[0].time), ("aaaa1", "Ann", 1_700_000_000));
         assert_eq!(log[1].subject, "Fix: x, y");
-        assert!(log[1].refs.is_empty() && !log[1].head);
+        assert!(log[1].refs.is_empty() && !log[1].head && !log[1].merge);
+        // Detached there.
+        assert!(log[2].head && log[2].branches.is_empty());
+        assert_eq!(log[2].refs, vec!["refs/stash"]);
         assert!(parse_log("").is_empty());
     }
 
@@ -1147,6 +1175,7 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!((log[0].subject.as_str(), log[0].author.as_str()), ("first", "Tess"));
         assert_eq!(log[0].refs, vec!["main"]);
+        assert_eq!(log[0].branches, vec!["main"]);
         assert!(log[0].head);
 
         commit("second");
