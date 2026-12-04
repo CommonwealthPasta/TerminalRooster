@@ -8,6 +8,14 @@ Run from source:
 cargo run --release -p termroost-iced
 ```
 
+Building needs CMake, Clang, and the ALSA headers for [dictation](features.md#dictation) (whisper.cpp and the microphone):
+
+```sh
+sudo apt install cmake clang libclang-dev libasound2-dev pkg-config   # Debian, Ubuntu
+sudo dnf install cmake clang clang-devel alsa-lib-devel                # Fedora
+sudo pacman -S cmake clang alsa-lib                                    # Arch
+```
+
 To build `.deb` and `.rpm` packages, see [Packaging (Linux)](development.md#packaging-linux).
 
 When launched directly from `target/`, Terminal Rooster installs a hidden desktop entry and icons under `~/.local/share` so KDE and GNOME display the window icon on Wayland. It uses a separate app ID (`io.github.Davenport_Physics.TerminalRooster.Devel`) so dev builds never shadow an installed package. Set `TERMINALROOSTER_NO_DESKTOP_ENTRY=1` to skip this.
@@ -27,8 +35,9 @@ Run `TerminalRooster-<version>-x64-setup.exe` (see [Packaging (Windows)](develop
 ### Building from source
 
 1. Install Rust via [rustup](https://rustup.rs) (default MSVC toolchain).
-2. Install Visual Studio Build Tools with the **Desktop development with C++** workload (required to compile SQLite).
-3. Build and run from the repository root:
+2. Install Visual Studio Build Tools with the **Desktop development with C++** workload (required to compile SQLite and whisper.cpp).
+3. Install CMake and LLVM, which build whisper.cpp for [dictation](features.md#dictation): `winget install Kitware.CMake LLVM.LLVM`. CMake must be on `PATH` (open a new terminal after installing); LLVM is found in `C:\Program Files\LLVM` without it.
+4. Build and run from the repository root:
 
    ```powershell
    cargo build --release

@@ -114,3 +114,5 @@ assets = [
 
 [package.metadata.generate-rpm.requires]
 libxkbcommon = "*"
+# The microphone, for dictation.
+alsa-lib = "*"
