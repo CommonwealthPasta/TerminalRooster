@@ -1,4 +1,5 @@
-//! The settings page: appearance (themes), terminal options and shortcuts.
+//! The settings page: appearance (themes), terminal options, dictation and
+//! shortcuts.
 //!
 //! Each section is a heading over a card of rows: what a setting is on the
 //! left, its control on the right, with a hairline between rows.
@@ -142,6 +143,7 @@ impl App {
         let body = column![
             self.appearance_section(st),
             self.terminal_section(st),
+            self.dictation_section(),
             self.editor_section(st),
             section("Languages", self.languages_rows()),
             self.notifications_section(),
@@ -527,6 +529,57 @@ impl App {
             ),
             "Could not install Neovim",
             Message::InstallNvim,
+        )
+    }
+
+    fn dictation_section(&self) -> Element<'_, Message> {
+        use termroost_core::dictation::Model;
+
+        use crate::dictation::{DictationMsg, model_name};
+
+        let p = &self.prefs;
+        let models = Model::ALL.map(|m| {
+            let label = match m {
+                Model::Tiny => "Fast",
+                Model::Base => "Balanced",
+                Model::Small => "Accurate",
+            };
+            (label.to_owned(), p.dictation_model == m, Message::Dictation(DictationMsg::UseModel(m)))
+        });
+        let sizes = Model::ALL
+            .map(|m| {
+                let mb = m.download_size().div_ceil(1_000_000);
+                let have = if m.installed().is_some() { ", downloaded" } else { "" };
+                format!("{} {mb} MB{have}", model_name(m))
+            })
+            .join(" · ");
+        let pauses = [Some(1000), Some(2000), Some(3000), Some(5000), None].map(|ms| {
+            let label = ms.map_or_else(|| "Never".to_owned(), |ms| format!("{} s", ms / 1000));
+            (label, p.dictation_stop_after_ms == ms, Message::Dictation(DictationMsg::StopAfter(ms)))
+        });
+        let shortcut = self.keymap.combos(Action::Dictate).first().map(|c| format!(" or {c}")).unwrap_or_default();
+        section(
+            "Dictation",
+            vec![
+                setting(
+                    "Speech model",
+                    Some(format!(
+                        "Whisper turns what you say into text on this computer. Bigger models make fewer mistakes, \
+                         and take longer. {sizes}."
+                    )),
+                    ui::segmented(models),
+                ),
+                setting(
+                    "Stop listening after a pause",
+                    Some(format!("Never: it listens until you press Send{shortcut}.")),
+                    ui::segmented(pauses),
+                ),
+                setting(
+                    "Press Enter after the text",
+                    Some("Off: the text waits in the terminal for you to check it.".to_owned()),
+                    ui::switch(p.dictation_enter).on_toggle(|on| Message::Dictation(DictationMsg::PressEnter(on))),
+                ),
+            ],
         )
     }
 

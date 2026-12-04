@@ -67,6 +67,12 @@ pub enum DictationMsg {
     Submit(PaneId),
     /// A note's time is up.
     NoteDone(u64),
+    /// Settings: the speech model.
+    UseModel(Model),
+    /// Settings: stop after this many milliseconds of quiet; `None`: don't.
+    StopAfter(Option<u32>),
+    /// Settings: Enter after the text.
+    PressEnter(bool),
 }
 
 impl DictationMsg {
@@ -165,6 +171,18 @@ impl App {
                 if self.dictating.as_ref().is_some_and(|d| d.run == run && matches!(d.phase, Phase::Note { .. })) {
                     self.dictating = None;
                 }
+            }
+            DictationMsg::UseModel(model) => {
+                self.prefs.dictation_model = model;
+                self.mark_prefs();
+            }
+            DictationMsg::StopAfter(ms) => {
+                self.prefs.dictation_stop_after_ms = ms;
+                self.mark_prefs();
+            }
+            DictationMsg::PressEnter(on) => {
+                self.prefs.dictation_enter = on;
+                self.mark_prefs();
             }
         }
         Task::none()
