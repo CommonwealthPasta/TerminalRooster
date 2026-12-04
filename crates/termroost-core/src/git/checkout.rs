@@ -1,9 +1,10 @@
-//! Moving a working tree to another commit or branch, and finding where a
-//! detached HEAD stands against the branch it was checked out from.
+//! Moving a working tree to another commit or branch, finding where a
+//! detached HEAD stands against the branch it was checked out from, and
+//! reverting commits.
 
 use std::collections::HashSet;
 
-use super::{Head, Repo, git, joined};
+use super::{Head, Repo, command, git, joined, let_ask, outcome, spawn_error};
 
 /// How many entries of HEAD's reflog are searched for the branch it left.
 const REFLOG_DEPTH: &str = "--max-count=500";
@@ -39,6 +40,34 @@ impl Repo {
     pub fn check_out_branch(&self, branch: &str) -> Result<String, String> {
         git(&self.worktree, &["switch", branch])?;
         Ok(format!("Switched to {branch}."))
+    }
+
+    /// Commits the opposite of commit `id` on top of HEAD, with git's
+    /// message; a merge is undone against its first parent, the branch it
+    /// was merged into. When that conflicts with changes made since, nothing
+    /// is left changed. Returns what happened, in a sentence.
+    pub fn revert(&self, id: &str) -> Result<String, String> {
+        let merge = git(&self.worktree, &["rev-parse", "-q", "--verify", &format!("{id}^2")]).is_ok();
+        let mut args = vec!["revert", "--no-edit"];
+        if merge {
+            args.extend(["-m", "1"]);
+        }
+        args.push(id);
+        // Signing the commit may need a key's passphrase.
+        let out = let_ask(command(&self.worktree, &args)).output().map_err(spawn_error)?;
+        if let Err(e) = outcome(&args, out.status, &out.stdout, &out.stderr, false) {
+            // Stopped at conflicts, for them to be resolved: back out.
+            if git(&self.worktree, &["rev-parse", "-q", "--verify", "REVERT_HEAD"]).is_ok() {
+                git(&self.worktree, &["revert", "--abort"])?;
+                return Err(format!(
+                    "Reverting {} conflicts with changes made after it, so nothing was changed.",
+                    short(id)
+                ));
+            }
+            return Err(e);
+        }
+        let made = git(&self.worktree, &["log", "-1", "--format=%h"]).unwrap_or_default();
+        Ok(format!("Reverted {} in a new commit, {}.", short(id), made.trim()))
     }
 
     /// The branch the working tree was on before HEAD was detached: the one
@@ -174,10 +203,50 @@ mod tests {
         assert_eq!(repo.head(), Some(Head::Branch("main".into())));
         assert_eq!(repo.detached(50).unwrap(), None);
 
-        // A branch since deleted is not where HEAD came from.
+        // A branch since deleted is not where HEAD came from (made last, as
+        // it leaves HEAD detached).
         run(&repo, &["switch", "-q", "-c", "gone"]);
         repo.check_out_commit(&ids[0]).unwrap();
         run(&repo, &["branch", "-q", "-D", "gone"]);
         assert_eq!(repo.detached_from().as_deref(), Some("main"));
+    }
+
+    /// Reverting commits, merges, and one that conflicts, with git installed.
+    #[test]
+    fn reverts_commits_with_git() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        let commit = |path: &str, text: &str, msg: &str| {
+            write(&repo, path, text);
+            run(&repo, &["add", "-A"]);
+            run(&repo, &["commit", "-q", "-m", msg]);
+            run(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let read = |path: &str| std::fs::read_to_string(repo.worktree.join(path)).ok();
+        let first = commit("a.txt", "one\n", "first");
+        let second = commit("b.txt", "two\n", "second");
+        commit("a.txt", "one, changed\n", "third");
+
+        let done = repo.revert(&second).unwrap();
+        assert!(done.starts_with(&format!("Reverted {} in a new commit, ", &second[..7])), "{done}");
+        assert_eq!(read("b.txt"), None);
+        assert_eq!(run(&repo, &["log", "-1", "--format=%s"]).trim(), "Revert \"second\"");
+
+        // Its change was changed again since: nothing happens.
+        let head = run(&repo, &["rev-parse", "HEAD"]);
+        let err = repo.revert(&first).unwrap_err();
+        assert!(err.contains("conflicts"), "{err}");
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run(&repo, &["status", "--porcelain"]), "");
+        assert_eq!(read("a.txt").as_deref(), Some("one, changed\n"));
+
+        // A merge is undone against the branch it was merged into.
+        run(&repo, &["switch", "-q", "-c", "side"]);
+        commit("c.txt", "side\n", "on side");
+        run(&repo, &["switch", "-q", "main"]);
+        run(&repo, &["merge", "-q", "--no-ff", "--no-edit", "side"]);
+        let merge = run(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        assert_eq!(read("c.txt").as_deref(), Some("side\n"));
+        repo.revert(&merge).unwrap();
+        assert_eq!(read("c.txt"), None);
     }
 }
