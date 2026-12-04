@@ -87,6 +87,7 @@ impl Notice {
                 let name = agent.map(|a| a.label()).unwrap_or("The agent");
                 let headline = match event {
                     AgentEvent::Done => format!("{name} is waiting for you"),
+                    AgentEvent::WaitingOnSubagents => format!("{name} is waiting for its sub-agents"),
                     AgentEvent::Failed => format!("{name} stopped with an error"),
                     AgentEvent::Approval => format!("{name} needs your approval"),
                     AgentEvent::Question => format!("{name} has a question"),

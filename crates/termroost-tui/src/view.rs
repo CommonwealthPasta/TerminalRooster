@@ -202,7 +202,7 @@ impl App {
         let panes = tab.layout.panes();
         if let Some(alert) = panes.iter().filter_map(|p| self.alerts.get(p)).max_by_key(|a| urgency(a)) {
             return Some(match alert {
-                Alert::Agent { event: AgentEvent::Done, .. } => ("✓", ui::good()),
+                Alert::Agent { event: AgentEvent::Done | AgentEvent::WaitingOnSubagents, .. } => ("✓", ui::good()),
                 Alert::Agent { event: AgentEvent::Failed, .. } | Alert::CommandFailed { .. } => ("✗", ui::bad()),
                 Alert::Agent { .. } | Alert::Notification { .. } => ("!", ui::warn().add_modifier(Modifier::BOLD)),
             });
@@ -433,7 +433,7 @@ fn telling(title: &str) -> Option<&str> {
 /// How much an alert asks for the user: needing them beats failing beats being done.
 fn urgency(alert: &Alert) -> u8 {
     match alert {
-        Alert::Agent { event: AgentEvent::Done, .. } => 1,
+        Alert::Agent { event: AgentEvent::Done | AgentEvent::WaitingOnSubagents, .. } => 1,
         Alert::Agent { event: AgentEvent::Failed, .. } | Alert::CommandFailed { .. } => 2,
         Alert::Agent { .. } | Alert::Notification { .. } => 3,
     }
