@@ -27,6 +27,7 @@ use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
+use crate::log_menus::LogMenu;
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -536,8 +537,10 @@ pub enum Message {
     LogRead(LogRead),
     LogAllBranches(bool),
     /// Do something to the Git tab's repository: pull, push or change its
-    /// remote.
+    /// remote, or check out a commit or branch.
     GitOp(GitOp),
+    /// Open the menu of an item of the Git tab's log, or close it (`None`).
+    LogMenu(Option<LogMenu>),
     /// It was done (what happened, in a sentence), or why not.
     GitOpDone(PathBuf, Result<String, String>),
     PullRebase(bool),
@@ -579,6 +582,8 @@ pub struct App {
     pub(crate) strip_menu: Option<MenuOf>,
     /// The line of a commit's or the changes' hunks whose menu is open.
     pub(crate) line_menu: Option<LineAt>,
+    /// The item of the Git tab's log whose menu is open.
+    pub(crate) log_menu: Option<LogMenu>,
     /// The line (from 1) a file not read yet (or its editor not started
     /// yet) goes to once it is.
     pub(crate) go_to: HashMap<DocId, u32>,
@@ -732,6 +737,7 @@ impl App {
             editors: HashMap::new(),
             strip_menu: None,
             line_menu: None,
+            log_menu: None,
             go_to: HashMap::new(),
             next_doc: 0,
             next_version: 0,
@@ -1277,6 +1283,7 @@ impl App {
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
+                    || self.close_log_menu()
                 {
                     return Task::none();
                 }
@@ -2106,7 +2113,12 @@ impl App {
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(read),
-            Message::GitOp(op) => return self.start_op(op),
+            Message::GitOp(op) => {
+                // (From a menu of the log, too.)
+                self.log_menu = None;
+                return self.start_op(op);
+            }
+            Message::LogMenu(menu) => self.log_menu = menu,
             Message::GitOpDone(worktree, result) => return self.op_done(worktree, result),
             Message::PullRebase(on) => {
                 self.prefs.pull_rebase = on;
