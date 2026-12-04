@@ -1155,6 +1155,112 @@ fn restored_terminals_keep_their_own_powershell_history() {
     }
 }
 
+/// The lines on the screen that are a prompt with nothing typed at it.
+#[cfg(windows)]
+fn empty_prompts(core: &Core, pane: PaneId) -> usize {
+    screen_text(core, pane).lines().filter(|l| l.trim_end().ends_with(['$', '>'])).count()
+}
+
+/// Restarts with the terminal's saved output, and waits until the new shell
+/// has drawn its prompt: its output came and then stopped.
+#[cfg(windows)]
+fn restart_to_prompt(dir: &Path, pane: PaneId) -> Core {
+    let mut core = open(dir);
+    let started = Instant::now();
+    let mut last = None;
+    wait_for(&mut core, Duration::from_secs(30), |_, e| {
+        if matches!(e, Some(Event::TerminalDirty(p)) if *p == pane) {
+            last = Some(Instant::now());
+        }
+        started.elapsed() > Duration::from_secs(3) && last.is_some_and(|l| l.elapsed() > Duration::from_secs(2))
+    });
+    core
+}
+
+/// A restored terminal's output ends with the old shell's prompt. The new
+/// shell's prompt takes its place when nothing was typed at it, however
+/// often the terminal is restored. `shell` starts the shell; `history` is the
+/// pane's history file; `command(x)` prints `<x>-42`.
+#[cfg(windows)]
+fn restored_terminals_show_one_prompt(
+    dir: &Path,
+    shell: &str,
+    history: impl Fn(PaneId) -> std::path::PathBuf,
+    command: impl Fn(&str) -> String,
+) {
+    let wait = Duration::from_secs(15);
+    // Typed as by the user (only then is the output saved), once the shell
+    // has its own history file: nothing ends up in the user's.
+    let run = |core: &mut Core, pane: PaneId, x: &str| {
+        wait_for(core, wait, |_, _| history(pane).is_file());
+        core.terminal(pane).unwrap().text(&format!("{}\r", command(x)));
+        wait_for_text(core, pane, &format!("{x}-42"));
+        wait_for(core, wait, |c, _| empty_prompts(c, pane) >= 1);
+    };
+    let pane = {
+        let mut core = open(dir);
+        core.dispatch(Command::SetDefaultShell(Some(shell.to_owned()))).unwrap();
+        core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None }).unwrap();
+        let pane = only_pane(&core);
+        run(&mut core, pane, "first");
+        pane
+    };
+    // Nothing typed, twice over: the saved output stays as it was.
+    for _ in 0..2 {
+        let core = restart_to_prompt(dir, pane);
+        let text = screen_text(&core, pane);
+        assert!(text.contains("first-42"), "{text}");
+        assert_eq!(empty_prompts(&core, pane), 1, "{text}");
+    }
+    // Typed at the restored terminal's prompt: saved without the old one.
+    {
+        let mut core = restart_to_prompt(dir, pane);
+        run(&mut core, pane, "second");
+    }
+    let core = restart_to_prompt(dir, pane);
+    let text = screen_text(&core, pane);
+    assert!(text.contains("first-42") && text.contains("second-42"), "{text}");
+    assert_eq!(empty_prompts(&core, pane), 1, "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn restored_bash_shows_one_prompt() {
+    use termroost_core::session::shell;
+    let Some(bash) = shell::detect_shells().into_iter().find(|o| o.name.to_lowercase().contains("bash")) else {
+        eprintln!("no bash installed; skipping");
+        return;
+    };
+    let bash = shell::split_command_line(&bash.command).unwrap().program;
+    eprintln!("using {bash}");
+    let dir = tempfile::tempdir().unwrap();
+    let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+    // bash's usual history, in the test's folder instead of the user's.
+    let rc = dir.path().join("bashrc");
+    std::fs::write(&rc, format!("HISTFILE='{}'\n", slashes(&dir.path().join("bash_history")))).unwrap();
+    let shell = shell::join_command_line(&[bash.as_str(), "--rcfile", &slashes(&rc), "-i"]);
+    let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.bash_history"));
+    restored_terminals_show_one_prompt(dir.path(), &shell, history, |x| format!("echo {x}-$((6*7))"));
+}
+
+#[cfg(windows)]
+#[test]
+fn restored_powershell_shows_one_prompt() {
+    use termroost_core::session::shell;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for exe in ["powershell", "pwsh"] {
+        let Some(program) = shell::find_program(exe, &path) else {
+            eprintln!("{exe} not installed; skipping it");
+            continue;
+        };
+        eprintln!("using {}", program.display());
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell::join_command_line(&[program.display().to_string().as_str(), "-NoLogo", "-NoProfile"]);
+        let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.ps_history"));
+        restored_terminals_show_one_prompt(dir.path(), &shell, history, |x| format!("echo \"{x}-$(6*7)\""));
+    }
+}
+
 /// Git Bash's `bin\bash.exe` runs the real bash as a child; an idle Git Bash
 /// must still count as idle when its session moves. Skipped without Git Bash.
 #[cfg(windows)]

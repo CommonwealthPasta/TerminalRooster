@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
@@ -221,6 +221,72 @@ pub(crate) fn screen_to_history<T: alacritty_terminal::event::EventListener>(ter
     let empty = (0..grid.screen_lines()).all(|row| grid[Line(row as i32)].is_clear());
     let clear: &[u8] = if empty { b"\x1b[0m\x1b[H" } else { b"\x1b[0m\x1b[2J\x1b[H" };
     replay(term, clear);
+}
+
+/// Takes the old shell's last prompt out of the earlier output when the new
+/// shell's first prompt reads the same: nothing was typed at the old one, so
+/// keeping it would show the prompt twice, once more after every restart.
+///
+/// `earlier`: how long the history was when the new shell's screen started
+/// under it (see [`screen_to_history`]); `None` once this is settled. The
+/// prompt repeats the earlier output when every row down to the cursor's
+/// reads as the history's last rows do and nothing is below. `limit`: the
+/// most lines the term keeps as history. Returns whether lines were removed.
+pub(crate) fn drop_repeated_prompt<T: alacritty_terminal::event::EventListener>(
+    term: &mut Term<T>,
+    earlier: &mut Option<usize>,
+    limit: usize,
+) -> bool {
+    let Some(history) = *earlier else { return false };
+    let grid = term.grid();
+    // A full-screen program, or output that scrolled: no first prompt any more.
+    if term.mode().contains(TermMode::ALT_SCREEN) || grid.history_size() != history {
+        *earlier = None;
+        return false;
+    }
+    let text = |line: i32| -> String {
+        let row = &grid[Line(line)];
+        (0..grid.columns()).map(|c| row[Column(c)].c).collect::<String>().trim_end().to_owned()
+    };
+    let cursor = grid.cursor.point.line.0.max(0);
+    let rows = cursor + 1;
+    // Still being drawn, or more than a prompt.
+    if text(cursor).is_empty() || (rows..grid.screen_lines() as i32).any(|r| !grid[Line(r)].is_clear()) {
+        return false;
+    }
+    let prompt: Vec<String> = (0..rows).map(text).collect();
+    // Older versions kept every one of them: all that are stacked up go.
+    let mut repeats = 0;
+    while (repeats + 1) * rows <= history as i32
+        && (0..rows).all(|r| text(r - (repeats + 1) * rows) == prompt[r as usize])
+    {
+        repeats += 1;
+    }
+    if repeats == 0 {
+        return false;
+    }
+    drop_newest_history(term, (repeats * rows) as usize, limit);
+    *earlier = None;
+    true
+}
+
+/// Removes the `count` newest lines of the history.
+fn drop_newest_history<T>(term: &mut Term<T>, count: usize, limit: usize) {
+    let grid = term.grid_mut();
+    let history = grid.history_size();
+    let count = count.min(history) as i32;
+    // The older lines move down over them, which leaves them at the top.
+    let mut spare = Row::new(grid.columns());
+    for line in (-(history as i32) + count..0).rev() {
+        let (to, from) = (Line(line), Line(line - count));
+        let moved = std::mem::replace(&mut grid[from], spare);
+        let dropped = std::mem::replace(&mut grid[to], moved);
+        spare = std::mem::replace(&mut grid[from], dropped);
+    }
+    // Shortening the history takes its oldest lines.
+    grid.update_history(history - count as usize);
+    grid.update_history(limit);
+    term.selection = None;
 }
 
 const BANNER_EDGE: &str = "───";
@@ -457,6 +523,74 @@ mod tests {
         feed(&mut c, "first line of output\r\n");
         feed(&mut c, prompt);
         assert!(!just_a_prompt(&serialize(&c, 100).unwrap()));
+    }
+
+    /// A restored terminal as a shell on Windows starts in it: the saved
+    /// output in the history, the new shell's output from the top of the screen.
+    fn restarted(saved: &str, new: &str) -> (Term<VoidListener>, Option<usize>) {
+        let mut t = term(30, 8);
+        feed(&mut t, saved);
+        let saved = serialize(&t, 1000).unwrap();
+        let mut t = term(30, 8);
+        replay(&mut t, &saved);
+        screen_to_history(&mut t);
+        let earlier = Some(t.grid().history_size());
+        feed(&mut t, new);
+        (t, earlier)
+    }
+
+    const PROMPT: &str = "\r\n\x1b[32mme@host\x1b[0m ~/proj\r\n$ ";
+
+    #[test]
+    fn a_prompt_nothing_was_typed_at_is_not_shown_twice() {
+        let old = format!("{PROMPT}ls\r\na b\r\n{PROMPT}");
+        let (mut t, mut earlier) = restarted(&old, PROMPT);
+        assert!(drop_repeated_prompt(&mut t, &mut earlier, 100));
+        assert_eq!(earlier, None);
+        assert_eq!(all_rows(&t)[..6], ["", "me@host ~/proj", "$ ls", "a b", "", "me@host ~/proj"]);
+        assert_eq!(visible_text(&t), ["me@host ~/proj", "$ ls", "a b", "me@host ~/proj", "$"]);
+        assert_eq!(t.grid().history_size(), 4);
+        // The history still grows to its limit.
+        for i in 0..200 {
+            feed(&mut t, &format!("{i}\r\n"));
+        }
+        assert_eq!(t.grid().history_size(), 100);
+
+        // Every prompt an older version stacked up goes.
+        let (mut t, mut earlier) = restarted(&format!("{old}\r\n{PROMPT}\r\n{PROMPT}"), PROMPT);
+        assert!(drop_repeated_prompt(&mut t, &mut earlier, 100));
+        assert_eq!(visible_text(&t), ["me@host ~/proj", "$ ls", "a b", "me@host ~/proj", "$"]);
+    }
+
+    #[test]
+    fn a_prompt_that_differs_stays() {
+        let old = format!("{PROMPT}ls\r\na b\r\n{PROMPT}");
+        let kept = |t: &Term<VoidListener>| visible_text(t).iter().filter(|l| l.starts_with('$')).count();
+
+        // Something was typed at the old prompt.
+        let (mut t, mut earlier) = restarted(&format!("{old}git pu"), PROMPT);
+        assert!(!drop_repeated_prompt(&mut t, &mut earlier, 100));
+        assert_eq!(kept(&t), 3);
+        // Not for good: the new prompt may still be on its way.
+        assert!(earlier.is_some());
+
+        // The new prompt is half drawn, then whole.
+        let (mut t, mut earlier) = restarted(&old, "\r\nme@host ~/proj");
+        assert!(!drop_repeated_prompt(&mut t, &mut earlier, 100));
+        feed(&mut t, "\r\n$ ");
+        assert!(drop_repeated_prompt(&mut t, &mut earlier, 100));
+        assert_eq!(kept(&t), 2);
+
+        // The new shell said something first.
+        let (mut t, mut earlier) = restarted(&old, &format!("welcome{PROMPT}"));
+        assert!(!drop_repeated_prompt(&mut t, &mut earlier, 100));
+        assert_eq!(kept(&t), 3);
+
+        // Output that scrolled settles it.
+        let (mut t, mut earlier) = restarted(&old, PROMPT);
+        feed(&mut t, &"x\r\n".repeat(10));
+        assert!(!drop_repeated_prompt(&mut t, &mut earlier, 100));
+        assert_eq!(earlier, None);
     }
 
     #[test]
