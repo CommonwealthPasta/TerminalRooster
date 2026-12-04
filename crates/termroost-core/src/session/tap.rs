@@ -19,7 +19,7 @@ pub(crate) struct TapPty {
     signals: Vec<Signal>,
     shared: Arc<Shared>,
     /// Declared after `inner`, so it drops once the PTY is closed.
-    _end: EndShell,
+    end: EndShell,
 }
 
 impl TapPty {
@@ -30,7 +30,7 @@ impl TapPty {
             #[cfg(windows)]
             shell: shell_process(&inner),
         };
-        Self { inner, scanner: OscScanner::default(), signals: Vec::new(), shared, _end: end }
+        Self { inner, scanner: OscScanner::default(), signals: Vec::new(), shared, end }
     }
 }
 
@@ -48,6 +48,20 @@ struct EndShell {
     /// id from going to another process meanwhile.
     #[cfg(windows)]
     shell: Option<(u32, std::os::windows::io::OwnedHandle)>,
+}
+
+impl EndShell {
+    /// Whether the shell has exited already.
+    #[cfg(windows)]
+    fn shell_exited(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: an open process handle; a zero wait only looks.
+        self.shell
+            .as_ref()
+            .is_some_and(|(_, process)| unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0)
+    }
 }
 
 impl Drop for EndShell {
@@ -101,7 +115,18 @@ impl EventedReadWrite for TapPty {
 
     unsafe fn register(&mut self, poll: &Arc<Poller>, interest: PollEvent, mode: PollMode) -> io::Result<()> {
         // SAFETY: forwarded unchanged; the caller upholds the contract.
-        unsafe { self.inner.register(poll, interest, mode) }
+        unsafe { self.inner.register(poll, interest, mode) }?;
+        // alacritty's watcher wakes the event loop for the shell's exit only
+        // once this registered it: an exit before then (a program that ends
+        // at once, on a busy computer) went unseen, and the terminal ran on.
+        #[cfg(windows)]
+        if self.end.shell_exited() {
+            use polling::os::iocp::{CompletionPacket, PollerIocpExt};
+            let mut exited = interest;
+            exited.key = alacritty_terminal::tty::PTY_CHILD_EVENT_TOKEN;
+            poll.post(CompletionPacket::new(exited))?;
+        }
+        Ok(())
     }
 
     fn reregister(&mut self, poll: &Arc<Poller>, interest: PollEvent, mode: PollMode) -> io::Result<()> {
