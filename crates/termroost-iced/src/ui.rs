@@ -138,6 +138,12 @@ pub fn note_text<'a>(tone: Tone, message: impl text::IntoFragment<'a>) -> Elemen
     note(tone, text(message).size(TEXT))
 }
 
+/// A count beside a header button's icon, such as the bell's.
+pub fn count_label<'a>(n: usize) -> text::Text<'a> {
+    let n = if n > 99 { "99+".to_owned() } else { n.to_string() };
+    text(n).size(11).font(theme::BOLD)
+}
+
 /// A small rounded label.
 pub fn badge<'a>(label: impl text::IntoFragment<'a>, tone: Tone) -> Element<'a, Message> {
     container(text(label).size(11).wrapping(text::Wrapping::None)).padding([1, 7]).style(theme::badge(tone)).into()
