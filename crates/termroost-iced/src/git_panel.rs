@@ -7,9 +7,9 @@
 //! remote are marked, and the branch's distance to its upstream is shown,
 //! with Pull (rebasing by default) and Push. A commit clicked shows what it
 //! changed in place of the terminals (see `git_view`); right-clicked, its
-//! menu checks it out (see `log_menus`). Under the branch is where HEAD is:
-//! at its head, or (detached) how far from the head of the branch it was
-//! checked out from, the commits after it dimmed.
+//! menu checks it out or reverts it (see `log_menus`). Under the branch is
+//! where HEAD is: at its head, or (detached) how far from the head of the
+//! branch it was checked out from, the commits after it dimmed.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -42,6 +42,8 @@ pub enum GitOp {
     /// Check out a commit (by id), leaving HEAD detached at it.
     CheckOutCommit(String),
     CheckOutBranch(String),
+    /// Commit the opposite of a commit (by id) on top of HEAD.
+    Revert(String),
 }
 
 /// What the Git tab does (see [`GitOp`]): running while `result` is `None`.
@@ -369,6 +371,7 @@ impl App {
     ) -> Element<'a, Message> {
         let unpushed = tracking.is_some_and(|t| t.unpushed.contains(&c.id));
         let checked_out_here = c.head && matches!(head, Some(Head::Detached(_)));
+        let later = detached.is_some_and(|d| d.later.contains(&c.id));
         let meta = row![
             text(&c.short)
                 .font(theme::MONO)
@@ -379,7 +382,7 @@ impl App {
         ]
         .spacing(6);
         let mut subject = text(&c.subject).size(13);
-        if detached.is_some_and(|d| d.later.contains(&c.id)) {
+        if later {
             subject = subject.style(ui::muted);
         }
         let mut item = column![subject, meta].spacing(3);
@@ -402,7 +405,7 @@ impl App {
             );
             item = item.push(row(badges).spacing(4).wrap().vertical_spacing(4));
         }
-        let menu = self.commit_menu(c, head);
+        let menu = self.commit_menu(c, head, later);
         let raised = menu.is_some() || self.shown_commit() == Some(&c.id);
         let item = button(item)
             .padding([6, 8])
@@ -488,8 +491,8 @@ impl App {
         .into()
     }
 
-    /// What the last operation on this repository did (a pull or push), or
-    /// why one failed, until dismissed.
+    /// What the last operation on this repository did (a pull, push or
+    /// revert), or why one failed, until dismissed.
     fn op_note(&self) -> Option<Element<'_, Message>> {
         let run = self.git_run.as_ref()?;
         let shown = self.active_repo().is_some_and(|r| r.worktree == run.worktree);
@@ -525,6 +528,7 @@ impl App {
                 GitOp::UseRemote(remote) => repo.use_remote(&remote),
                 GitOp::CheckOutCommit(id) => repo.check_out_commit(&id),
                 GitOp::CheckOutBranch(branch) => repo.check_out_branch(&branch),
+                GitOp::Revert(id) => repo.revert(&id),
             };
             let _ = tx.send_blocking((repo.worktree, result));
         });
@@ -534,7 +538,7 @@ impl App {
         })
     }
 
-    /// Shows how an operation went (a pull or push), or why it failed, and
+    /// Shows how an operation went (a pull, push or revert), or why it failed, and
     /// reads the log (and the changes shown) again right away.
     pub(crate) fn op_done(&mut self, worktree: PathBuf, result: Result<String, String>) -> Task<Message> {
         match &result {

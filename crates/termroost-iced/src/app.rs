@@ -275,6 +275,8 @@ pub enum Dialog {
         /// Asked from the notes popup, which comes back after.
         popup: bool,
     },
+    /// Reverting a commit of the Git tab's log: committing its opposite.
+    ConfirmRevert(Box<git::Commit>),
     /// The selected project's notes, over everything else.
     Notes,
 }
@@ -537,12 +539,14 @@ pub enum Message {
     LogRead(LogRead),
     LogAllBranches(bool),
     /// Do something to the Git tab's repository: pull, push or change its
-    /// remote, or check out a commit or branch.
+    /// remote, check out a commit or branch, or revert a commit.
     GitOp(GitOp),
-    /// Open the menu of an item of the Git tab's log, or close it (`None`).
-    LogMenu(Option<LogMenu>),
     /// It was done (what happened, in a sentence), or why not.
     GitOpDone(PathBuf, Result<String, String>),
+    /// Open the menu of an item of the Git tab's log, or close it (`None`).
+    LogMenu(Option<LogMenu>),
+    /// Ask before reverting a commit of the log (by id).
+    AskRevert(String),
     PullRebase(bool),
     DismissGitNote,
     Remotes(RemotesMsg),
@@ -1342,6 +1346,7 @@ impl App {
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
                             | Dialog::CloseAllNotes { .. }
+                            | Dialog::ConfirmRevert(_)
                     )
                 ) {
                     return self.submit_dialog();
@@ -2119,6 +2124,7 @@ impl App {
                 return self.start_op(op);
             }
             Message::LogMenu(menu) => self.log_menu = menu,
+            Message::AskRevert(id) => self.ask_revert(&id),
             Message::GitOpDone(worktree, result) => return self.op_done(worktree, result),
             Message::PullRebase(on) => {
                 self.prefs.pull_rebase = on;
@@ -2248,6 +2254,9 @@ impl App {
                 return self.update(Message::Notes(NotesMsg::CloseAll(project)));
             }
             Dialog::Notes => {}
+            Dialog::ConfirmRevert(commit) => {
+                return Task::batch([self.start_op(GitOp::Revert(commit.id)), self.focus_active()]);
+            }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
                     self.prefs.confirm_quit = false;

@@ -1,11 +1,12 @@
 //! The right-click menus of the Git tab's log. A commit's checks it out,
-//! or the branch at it.
+//! or the branch at it, or reverts it once that is confirmed.
 
-use iced::widget::{Column, button, container, text};
+use iced::widget::{Column, button, column, container, text};
 use iced::{Element, Length};
 use termroost_core::git::{Commit, Detached, Head};
 
-use crate::app::{App, Message};
+use crate::app::{App, Dialog, Message};
+use crate::dialogs::{DialogParts, para};
 use crate::git_panel::{GitOp, shorten};
 use crate::theme;
 
@@ -35,8 +36,9 @@ fn menu<'a>(items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 
 impl App {
     /// The menu of commit `c` of the log, while it is open: check out a
-    /// branch at it (but the one checked out), or the commit itself.
-    pub(crate) fn commit_menu(&self, c: &Commit, head: Option<&Head>) -> Option<Element<'_, Message>> {
+    /// branch at it (but the one checked out), or the commit itself; or
+    /// revert it, unless it is `later` than a detached HEAD.
+    pub(crate) fn commit_menu(&self, c: &Commit, head: Option<&Head>, later: bool) -> Option<Element<'_, Message>> {
         if self.log_menu.as_ref() != Some(&LogMenu::Commit(c.id.clone())) {
             return None;
         }
@@ -50,7 +52,33 @@ impl App {
             .collect();
         let detach = (!c.head).then(|| GitOp::CheckOutCommit(c.id.clone())).and_then(when_idle);
         items.push(item("Check out this commit".into(), detach));
+        let revert = (idle && !later).then(|| Message::AskRevert(c.id.clone()));
+        items.push(item("Revert…".into(), revert));
         Some(menu(items))
+    }
+
+    /// Asks before reverting commit `id` of the log on screen.
+    pub(crate) fn ask_revert(&mut self, id: &str) {
+        self.log_menu = None;
+        let commits = self.git_log().and_then(|l| l.commits.as_ref()?.as_ref().ok());
+        if let Some(c) = commits.and_then(|cs| cs.iter().find(|c| c.id == id)) {
+            self.dialog = Some(Dialog::ConfirmRevert(Box::new(c.clone())));
+        }
+    }
+
+    /// The question before reverting commit `c`: what it makes, and where.
+    pub(crate) fn view_confirm_revert<'a>(&'a self, c: &'a Commit) -> DialogParts<'a> {
+        let head = self.core.state().active_tab().and_then(|t| self.git_of(t)).and_then(|g| g.head.as_ref());
+        let place = match head {
+            Some(Head::Branch(b)) => format!("on {b}"),
+            _ => "on top of HEAD, on no branch,".into(),
+        };
+        let what = format!("A new commit {place} undoes the changes of {}, which stays in the history.", c.short);
+        let mut body = column![para(what)].spacing(10);
+        if c.merge {
+            body = body.push(para(format!("{} is a merge: what it merged in is undone.", c.short)));
+        }
+        DialogParts::new(format!("Revert “{}”?", shorten(&c.subject, 48)), body).confirm("Revert", false)
     }
 
     /// Closes the menu of an item of the log, if one is open.
@@ -76,7 +104,84 @@ pub(crate) fn detached_status(d: Option<&Detached>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use termroost_core::git::{Repo, Status};
+    use termroost_core::{Command, Outcome};
+
     use super::*;
+    use crate::git_panel::GitLog;
+
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// An app on a database of its own, its one project in a repository
+    /// with two commits, its log read.
+    fn app_in_a_repo(dir: &Path) -> Option<(App, Repo)> {
+        let root = dir.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"])?;
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+            git(&root, &["config", key, value]).unwrap();
+        }
+        for (file, msg) in [("a.txt", "first"), ("b.txt", "second")] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+            git(&root, &["add", "-A"]).unwrap();
+            git(&root, &["commit", "-q", "-m", msg]).unwrap();
+        }
+        let agents = dir.join("agent-homes");
+        let config = termroost_core::Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = termroost_core::Core::open(config).unwrap();
+        let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.clone(), shell: None };
+        let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
+        let mut app = App::new(core, None).0;
+        let s = app.core.state();
+        let place = s.tab_working_dir(s.active_tab().unwrap());
+        let _ = app.update(Message::GitStatus { statuses: vec![(place.clone(), Status::of(&place))], gone: vec![] });
+        let repo = app.active_repo().unwrap().clone();
+        let log = GitLog { commits: Some(repo.log(false, 50)), ..GitLog::default() };
+        app.git_logs.insert(repo.worktree.clone(), log);
+        Some((app, repo))
+    }
+
+    #[test]
+    fn a_commit_is_reverted_once_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, repo)) = app_in_a_repo(dir.path()) else { return eprintln!("git not available; skipping") };
+        let second = git(&repo.worktree, &["rev-parse", "HEAD"]).unwrap();
+
+        let _ = app.update(Message::LogMenu(Some(LogMenu::Commit(second.clone()))));
+        let _ = app.update(Message::AskRevert(second.clone()));
+        assert!(app.log_menu.is_none());
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmRevert(c)) if c.id == second));
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none() && app.git_run.is_none(), "nothing happens");
+
+        let _ = app.update(Message::AskRevert(second.clone()));
+        let _ = app.update(Message::Enter);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.running_op(), Some(&GitOp::Revert(second)));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while git(&repo.worktree, &["log", "-1", "--format=%s"]).as_deref() != Some("Revert \"second\"") {
+            assert!(Instant::now() < deadline, "not reverted");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!repo.worktree.join("b.txt").exists());
+    }
 
     #[test]
     fn detached_statuses() {
