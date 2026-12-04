@@ -104,6 +104,9 @@ pub struct GitLog {
     /// What is in the repository's stash, the newest first; empty until
     /// read, or when git could not tell.
     pub stashes: Vec<Stash>,
+    /// Branches other working trees have (see [`Repo::branches_elsewhere`]):
+    /// git checks none of them out here.
+    pub elsewhere: HashSet<String>,
 }
 
 /// A log read in the background.
@@ -117,6 +120,9 @@ pub struct LogRead {
     pub tracking: Option<Tracking>,
     pub detached: Option<Detached>,
     pub stashes: Vec<Stash>,
+    /// Read every time: another working tree switching branches moves no
+    /// ref of this one.
+    pub elsewhere: HashSet<String>,
     /// `None` when not counted (see `App::read_log`).
     pub changes: Option<Result<usize, String>>,
 }
@@ -272,8 +278,9 @@ impl App {
             let stashes = stashes
                 .and_then(|s| s.map_err(|e| tracing::warn!(error = %e, "reading the stash failed")).ok())
                 .unwrap_or_default();
+            let elsewhere = repo.branches_elsewhere();
             let worktree = repo.worktree;
-            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, changes };
+            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, elsewhere, changes };
             let _ = tx.send_blocking(read);
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {
@@ -298,6 +305,7 @@ impl App {
         if let Some(changes) = read.changes {
             log.changes = changes.ok();
         }
+        log.elsewhere = read.elsewhere;
         match read.commits {
             None => {}
             Some(Ok(commits)) => {
@@ -470,7 +478,9 @@ impl App {
         // git checks nothing out during a rebase.
         if let Some(branch) = detached.filter(|d| !d.rebasing).and_then(|d| d.branch.as_ref()) {
             let back = GitOp::CheckOutBranch { branch: branch.clone(), leave_behind: false };
-            let back = self.running_op().is_none().then_some(Message::GitOp(back));
+            // (Not when another working tree has it now.)
+            let free = self.git_log().is_none_or(|l| !l.elsewhere.contains(branch));
+            let back = (self.running_op().is_none() && free).then_some(Message::GitOp(back));
             let back = ui::small(format!("Back to {}", shorten(branch, 20)), theme::button_secondary)
                 .padding([2, 10])
                 .on_press_maybe(back);

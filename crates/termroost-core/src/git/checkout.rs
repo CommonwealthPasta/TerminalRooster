@@ -2,6 +2,9 @@
 //! detached HEAD stands against the branch it was checked out from, and
 //! reverting commits.
 
+use std::collections::HashSet;
+use std::path::Path;
+
 use super::{Commit, Head, Repo, command, git, joined, let_ask, outcome, spawn_error};
 
 /// How many entries of HEAD's reflog are searched for the branch it left.
@@ -241,6 +244,55 @@ impl Detached {
     }
 }
 
+impl Repo {
+    /// The branches the repository's other working trees have checked out,
+    /// or are rebasing or bisecting: git checks none of them out here. Read
+    /// from their files, without git.
+    pub fn branches_elsewhere(&self) -> HashSet<String> {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let here = canonical(&self.git_dir);
+        let mut dirs = Vec::new();
+        // A bare repository's HEAD has nothing checked out.
+        if !is_bare(&self.common_dir) {
+            dirs.push(self.common_dir.clone());
+        }
+        if let Ok(entries) = std::fs::read_dir(self.common_dir.join("worktrees")) {
+            dirs.extend(entries.flatten().map(|e| e.path()));
+        }
+        dirs.iter().filter(|d| canonical(d) != here).flat_map(|d| branches_used_in(d)).collect()
+    }
+}
+
+/// The branches the working tree of git directory `dir` has checked out,
+/// is rebasing, or is bisecting from.
+fn branches_used_in(dir: &Path) -> Vec<String> {
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let mut used = Vec::new();
+    if let Some(b) = read("HEAD").trim().strip_prefix("ref:").and_then(|r| r.trim().strip_prefix("refs/heads/")) {
+        used.push(b.to_owned());
+    }
+    for name in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Some(b) = read(name).trim().strip_prefix("refs/heads/") {
+            used.push(b.to_owned());
+        }
+    }
+    // The branch a bisect started on, or the commit when detached.
+    let start = read("BISECT_START");
+    if !start.trim().is_empty() && !is_commit_id(start.trim()) {
+        used.push(start.trim().to_owned());
+    }
+    // The reftable backend keeps HEAD elsewhere and leaves this stub.
+    used.retain(|b| b != ".invalid");
+    used
+}
+
+/// Whether the repository of git directory `common_dir` is bare, as its
+/// config says.
+fn is_bare(common_dir: &Path) -> bool {
+    std::fs::read_to_string(common_dir.join("config"))
+        .is_ok_and(|c| c.lines().any(|l| l.replace([' ', '\t'], "").eq_ignore_ascii_case("bare=true")))
+}
+
 /// The branches (or commits) checkouts in a reflog moved away from, newest
 /// first, from `git reflog --format=%gs` output.
 fn left_branches(reflog: &str) -> impl Iterator<Item = &str> {
@@ -414,6 +466,26 @@ mod tests {
         assert_eq!(read("c.txt").as_deref(), Some("side\n"));
         repo.revert(&merge).unwrap();
         assert_eq!(read("c.txt"), None);
+    }
+
+    /// The branch each other working tree has, with git installed.
+    #[test]
+    fn finds_the_branches_other_worktrees_have_with_git() {
+        let Some((dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        write(&repo, "a.txt", "one\n");
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-q", "-m", "first"]);
+        run(&repo, &["branch", "-q", "free"]);
+        assert_eq!(repo.branches_elsewhere(), HashSet::new(), "no other working tree");
+        let linked = dir.path().join("linked");
+        run(&repo, &["worktree", "add", "-q", "-b", "other", &linked.to_string_lossy()]);
+        let linked = Repo::discover(&linked).unwrap();
+
+        assert_eq!(repo.branches_elsewhere(), HashSet::from(["other".to_owned()]));
+        assert_eq!(linked.branches_elsewhere(), HashSet::from(["main".to_owned()]));
+        // Detached, it has no branch.
+        run(&linked, &["switch", "-q", "--detach"]);
+        assert_eq!(repo.branches_elsewhere(), HashSet::new());
     }
 
     /// Where HEAD is during a rebase stopped at a conflict, with git

@@ -90,13 +90,16 @@ impl App {
         let rebasing = self.git_log().and_then(|l| l.detached.as_ref()).is_some_and(|d| d.rebasing);
         let idle = self.running_op().is_none() && !rebasing;
         let when_idle = |op: GitOp| idle.then_some(Message::GitOp(op));
+        // git checks out no branch another working tree has.
+        let elsewhere = |b: &String| self.git_log().is_some_and(|l| l.elsewhere.contains(b));
         let mut items: Vec<Element<'_, Message>> = c
             .branches
             .iter()
             .filter(|b| !matches!(head, Some(Head::Branch(h)) if h == *b))
             .map(|b| {
                 let op = GitOp::CheckOutBranch { branch: b.clone(), leave_behind: false };
-                item(format!("Check out {}", shorten(b, 22)), when_idle(op))
+                let press = if elsewhere(b) { None } else { when_idle(op) };
+                item(format!("Check out {}", shorten(b, 22)), press)
             })
             .collect();
         let detach = GitOp::CheckOutCommit { id: c.id.clone(), leave_behind: false };
