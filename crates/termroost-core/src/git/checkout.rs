@@ -45,13 +45,21 @@ impl Repo {
     /// Commits the opposite of commit `id` on top of HEAD, with git's
     /// message; a merge is undone against its first parent, the branch it
     /// was merged into. Not while a merge, revert, cherry-pick or rebase is
-    /// under way here. When that conflicts with changes made since, nothing
-    /// is left changed. Returns what happened, in a sentence.
+    /// under way here, nor with changes staged. When that conflicts with
+    /// changes made since, or the commit fails (as when it can't be
+    /// signed), nothing is left changed. Returns what happened, in a
+    /// sentence.
     pub fn revert(&self, id: &str) -> Result<String, String> {
         // Its conflicts would be taken for this one's, and aborted.
         if let Some(what) = self.in_progress() {
             return Err(format!("Can't revert during {what}: finish or abort it first."));
         }
+        // git refuses too; and what is staged after it fails is its own.
+        if self.anything_staged()? {
+            return Err("Can't revert with changes staged: commit or unstage them first.".into());
+        }
+        let message_file = self.git_dir.join("MERGE_MSG");
+        let had_message = message_file.exists();
         let merge = git(&self.worktree, &["rev-parse", "-q", "--verify", &format!("{id}^2")]).is_ok();
         let mut args = vec!["revert", "--no-edit"];
         if merge {
@@ -70,10 +78,29 @@ impl Repo {
                     short(id)
                 ));
             }
+            // The commit failed: what it undoes is staged, with its message.
+            if self.anything_staged()? {
+                git(&self.worktree, &["reset", "--merge"])?;
+                if !had_message {
+                    let _ = std::fs::remove_file(&message_file);
+                }
+                return Err(format!("Committing the revert failed, so nothing was changed: {e}"));
+            }
             return Err(e);
         }
         let made = git(&self.worktree, &["log", "-1", "--format=%h"]).unwrap_or_default();
         Ok(format!("Reverted {} in a new commit, {}.", short(id), made.trim()))
+    }
+
+    /// Whether the index differs from HEAD.
+    fn anything_staged(&self) -> Result<bool, String> {
+        let args = ["diff", "--cached", "--quiet"];
+        let out = command(&self.worktree, &args).output().map_err(spawn_error)?;
+        match out.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => outcome(&args, out.status, &out.stdout, &out.stderr, false).map(|_| false),
+        }
     }
 
     /// The operation under way in this working tree, stopped for conflicts
@@ -264,6 +291,26 @@ mod tests {
         assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
         assert_eq!(run(&repo, &["status", "--porcelain"]), "");
         assert_eq!(read("a.txt").as_deref(), Some("one, changed\n"));
+
+        // Changes staged would go into its commit: git refuses, and so does it.
+        write(&repo, "staged.txt", "mine\n");
+        run(&repo, &["add", "staged.txt"]);
+        let err = repo.revert(&second).unwrap_err();
+        assert_eq!(err, "Can't revert with changes staged: commit or unstage them first.");
+        assert_eq!(run(&repo, &["status", "--porcelain"]), "A  staged.txt\n");
+        run(&repo, &["rm", "-q", "--cached", "staged.txt"]);
+        std::fs::remove_file(repo.worktree.join("staged.txt")).unwrap();
+
+        // Its commit fails, as it can't be signed: nothing is left changed.
+        let first_txt = commit("first.txt", "1\n", "add first.txt");
+        run(&repo, &["config", "commit.gpgsign", "true"]);
+        run(&repo, &["config", "gpg.program", "no-such-gpg-program"]);
+        let err = repo.revert(&first_txt).unwrap_err();
+        assert!(err.starts_with("Committing the revert failed, so nothing was changed: "), "{err}");
+        assert_eq!(run(&repo, &["status", "--porcelain"]), "");
+        assert_eq!(read("first.txt").as_deref(), Some("1\n"));
+        assert!(!repo.git_dir.join("MERGE_MSG").exists(), "its message is gone too");
+        run(&repo, &["config", "commit.gpgsign", "false"]);
 
         // A merge is undone against the branch it was merged into.
         run(&repo, &["switch", "-q", "-c", "side"]);
