@@ -13,7 +13,7 @@ use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
 use termroost_core::mcp::{BranchChoice, Call, Listener, Tool, ToolResult};
 use termroost_core::{AppState, Command, Tab, TabId};
 
-use crate::app::{App, Dialog, Message};
+use crate::app::{App, Message};
 use crate::branches::unmerged_label;
 use crate::sidebar::display_dir;
 use crate::worktree_remove::{RemovalPlan, program_list};
@@ -169,7 +169,6 @@ impl App {
         self.grids.remove(&tab);
         self.activity.remove(&tab);
         self.drop_session_files(tab);
-        self.drop_orphaned_dialog();
         self.notice = Some(format!("An agent closed the session {name}."));
         // The agent's own session included: it may be gone before this arrives.
         call.answer(ToolResult::ok(format!("Closed the session {name}.")));
@@ -235,28 +234,10 @@ impl App {
             leftover: false,
             branch: checked.branch,
         };
+        // A dialog about its sessions, or a Git tab question about it, goes
+        // as the update ends (see `App::update`).
         let removed = self.start_removal(plan, Some(McpRemoval { call, closed, kept: checked.kept }));
-        self.drop_orphaned_dialog();
         Task::batch([removed, self.after_select()])
-    }
-
-    /// Closes a dialog about a session that is gone.
-    fn drop_orphaned_dialog(&mut self) {
-        let s = self.core.state();
-        let gone = |tab: TabId| s.tab(tab).is_none();
-        let orphaned = match &self.dialog {
-            Some(Dialog::ConfirmDeleteTab(tab)) => gone(*tab),
-            Some(Dialog::Pane { pane, .. } | Dialog::InstallAgent { pane, .. } | Dialog::DictationModel { pane }) => {
-                s.pane(*pane).is_none()
-            }
-            Some(Dialog::Worktree(f)) => gone(f.tab),
-            Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
-            Some(Dialog::Branches(f)) => gone(f.tab),
-            _ => false,
-        };
-        if orphaned {
-            self.dialog = None;
-        }
     }
 }
 

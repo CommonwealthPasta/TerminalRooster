@@ -477,4 +477,15 @@ mod tests {
         let _ = app.update(Message::Dictation(DictationMsg::Downloading(1, done)));
         assert!(app.dictating.is_none() && app.dialog.is_none());
     }
+
+    #[test]
+    fn its_download_question_goes_with_its_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a"]);
+        let (tab, pane) = session_of(&app, projects[0]);
+        app.dialog = Some(Dialog::DictationModel { pane });
+        let (call, _answered) = Call::new(Tool::CloseSession { session: tab }, Vec::new());
+        let _ = app.update(Message::Mcp(McpMsg::Call(call)));
+        assert!(app.dialog.is_none());
+    }
 }

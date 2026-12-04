@@ -1170,8 +1170,10 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         let revived = self.revive_shown();
-        // Whatever closed a terminal takes along a dictation into it.
+        // Whatever closed a terminal or a session, or started removing a
+        // worktree, takes along what was about it.
         self.drop_orphaned_dictation();
+        let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
         // A shortcut or git can open these with the bell's list open: settings
         // hide the bell, and the list would float over a dialog or git's question.
         if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
@@ -1179,7 +1181,7 @@ impl App {
             self.list_menu = None;
         }
         self.sync_attention();
-        let task = Task::batch([task, revived]);
+        let task = Task::batch([task, revived, refocus]);
         // Lets go of the folders when the Files tab is hidden, and watches
         // another session's when it comes on screen.
         self.watch_files();
@@ -1187,6 +1189,33 @@ impl App {
             Some(read) => Task::batch([task, read]),
             None => task,
         }
+    }
+
+    /// Closes a dialog about something that is gone: a terminal or session
+    /// closed meanwhile (an agent can close one under it), or the worktree a
+    /// Git tab question is about, once git is removing it. Says whether it
+    /// did.
+    fn drop_orphaned_dialog(&mut self) -> bool {
+        let s = self.core.state();
+        let gone = |tab: TabId| s.tab(tab).is_none();
+        let removing = |repo: &git::Repo| self.removal(&repo.worktree).is_some_and(|r| r.failed.is_none());
+        let orphaned = match &self.dialog {
+            Some(Dialog::ConfirmDeleteTab(tab)) => gone(*tab),
+            Some(Dialog::Pane { pane, .. } | Dialog::InstallAgent { pane, .. } | Dialog::DictationModel { pane }) => {
+                s.pane(*pane).is_none()
+            }
+            Some(Dialog::Worktree(f)) => gone(f.tab),
+            Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
+            Some(Dialog::Branches(f)) => gone(f.tab),
+            Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),
+            Some(Dialog::ConfirmDropStash(q)) => removing(&q.repo),
+            Some(Dialog::ConfirmLeave(q)) => removing(&q.repo),
+            _ => false,
+        };
+        if orphaned {
+            self.dialog = None;
+        }
+        orphaned
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -2341,18 +2370,25 @@ impl App {
             Dialog::DictationModel { pane } => {
                 return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
             }
-            // Where it was asked, whichever session is on screen now.
+            // Where it was asked, whichever session is on screen now, if it
+            // is still there.
             Dialog::ConfirmRevert(q) => {
                 let RevertQuestion { repo, commit, .. } = *q;
-                return Task::batch([self.run_op(repo, GitOp::Revert(commit.id)), self.focus_active()]);
+                if self.still_there(&repo, "Not reverted") {
+                    return Task::batch([self.run_op(repo, GitOp::Revert(commit.id)), self.focus_active()]);
+                }
             }
             Dialog::ConfirmDropStash(q) => {
                 let DropStashQuestion { repo, stash } = *q;
-                return Task::batch([self.run_op(repo, GitOp::DropStash(stash.id)), self.focus_active()]);
+                if self.still_there(&repo, "Stash not deleted") {
+                    return Task::batch([self.run_op(repo, GitOp::DropStash(stash.id)), self.focus_active()]);
+                }
             }
             Dialog::ConfirmLeave(q) => {
                 let LeaveQuestion { repo, op, .. } = *q;
-                return Task::batch([self.run_op(repo, leaving_behind(op)), self.focus_active()]);
+                if self.still_there(&repo, "Not checked out") {
+                    return Task::batch([self.run_op(repo, leaving_behind(op)), self.focus_active()]);
+                }
             }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {

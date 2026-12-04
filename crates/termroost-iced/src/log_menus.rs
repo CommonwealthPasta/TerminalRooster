@@ -10,6 +10,7 @@ use termroost_core::git::{Commit, Detached, Head, Repo, Stash};
 use crate::app::{App, Dialog, Message};
 use crate::dialogs::{DialogParts, para};
 use crate::git_panel::{GitOp, ago, shorten};
+use crate::sidebar::display_dir;
 use crate::theme;
 
 /// Width of a menu of the log.
@@ -224,6 +225,19 @@ impl App {
     pub(crate) fn close_log_menu(&mut self) -> bool {
         self.log_menu.take().is_some()
     }
+
+    /// Whether a question about `repo` can still be done as confirmed: its
+    /// worktree may have been removed while it was up, by hand or by git.
+    /// When not, says so (`not_done`, "Not reverted") rather than have git
+    /// fail in a folder that is gone.
+    pub(crate) fn still_there(&mut self, repo: &Repo, not_done: &str) -> bool {
+        let removing = self.removal(&repo.worktree).is_some_and(|r| r.failed.is_none());
+        if !removing && repo.worktree.is_dir() {
+            return true;
+        }
+        self.error = Some(format!("{not_done}: {} was removed.", display_dir(&repo.worktree)));
+        false
+    }
 }
 
 /// Where a detached HEAD stands against the branch it was checked out
@@ -254,6 +268,7 @@ mod tests {
 
     use super::*;
     use crate::git_panel::{Done, GitLog, GitRun};
+    use crate::worktree_remove::Removal;
 
     fn git(dir: &Path, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
@@ -351,6 +366,48 @@ mod tests {
         let subject = |repo: &Repo| git(&repo.worktree, &["log", "-1", "--format=%s"]).unwrap_or_default();
         wait_for("reverting", || subject(&asked) == "Revert \"second\"");
         assert_eq!(subject(&on_screen), "second", "the one on screen is left alone");
+    }
+
+    /// A question about a worktree goes once git is removing it (as an
+    /// agent can ask while it is up), and one confirmed after its folder
+    /// went says so rather than have git fail there.
+    #[test]
+    fn a_question_goes_with_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, _)) = app_in_a_repo(dir.path()) else { return eprintln!("git not available; skipping") };
+        let asked = two_commits(&dir.path().join("asked")).unwrap();
+        let commit = asked.log(false, 5).unwrap().remove(0);
+        let question = || {
+            let q = RevertQuestion { repo: asked.clone(), branch: Some("main".into()), commit: commit.clone() };
+            Some(Dialog::ConfirmRevert(Box::new(q)))
+        };
+        let removal = |failed: Option<&str>| Removal {
+            common_dir: asked.common_dir.clone(),
+            path: asked.worktree.clone(),
+            head: None,
+            failed: failed.map(Into::into),
+            leftover: false,
+            banner: None,
+            asked: None,
+        };
+
+        app.dialog = question();
+        app.removals.push(removal(None));
+        let _ = app.update(Message::Noop);
+        assert!(app.dialog.is_none(), "git is removing it");
+        app.removals = vec![removal(Some("Permission denied"))];
+        app.dialog = question();
+        let _ = app.update(Message::Noop);
+        assert!(app.dialog.is_some(), "git failed to: still there");
+        app.removals.clear();
+
+        // Gone some other way while the question was up.
+        std::fs::rename(&asked.worktree, dir.path().join("moved")).unwrap();
+        let _ = app.update(Message::Enter);
+        assert!(app.dialog.is_none());
+        assert!(app.git_run.is_none(), "git isn't run there");
+        let said = format!("Not reverted: {} was removed.", display_dir(&asked.worktree));
+        assert_eq!(app.error, Some(said));
     }
 
     /// Checking out a branch from a detached HEAD with a commit on no
