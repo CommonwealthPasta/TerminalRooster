@@ -307,8 +307,11 @@ mod tests {
         assert_eq!(app.log_menu, Some(LogMenu::Changes));
         let _ = app.update(Message::GitOp(GitOp::Stash));
         assert!(app.log_menu.is_none());
-        wait_for("stashing", || !stashed().is_empty());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\n");
+        // git takes the stash before it puts the files back, and lets go
+        // of the index last: only then can the next git use it.
+        let lock = repo.git_dir.join("index.lock");
+        let back = || std::fs::read_to_string(&file).unwrap() == "x\n";
+        wait_for("stashing", || !stashed().is_empty() && back() && !lock.exists());
         let _ =
             app.update(Message::GitOpDone(repo.worktree.clone(), Ok(Done { said: "Stashed.".into(), noted: false })));
         assert!(app.git_run.is_none(), "the log shows it: no note");
