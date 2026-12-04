@@ -42,9 +42,9 @@ impl Repo {
         Ok(format!("Switched to {branch}."))
     }
 
-    /// Commits the opposite of commit `id` on top of HEAD, with git's
-    /// message; a merge is undone against its first parent, the branch it
-    /// was merged into. Not while a merge, revert, cherry-pick or rebase is
+    /// Commits the opposite of commit `id` (of HEAD's history) on top of
+    /// HEAD, with git's message; a merge is undone against its first parent,
+    /// the branch it was merged into. Not while a merge, revert, cherry-pick or rebase is
     /// under way here, nor with changes staged. When that conflicts with
     /// changes made since, or the commit fails (as when it can't be
     /// signed), nothing is left changed. Returns what happened, in a
@@ -57,6 +57,10 @@ impl Repo {
         // git refuses too; and what is staged after it fails is its own.
         if self.anything_staged()? {
             return Err("Can't revert with changes staged: commit or unstage them first.".into());
+        }
+        // Such as one of another branch, in the log of every branch.
+        if !self.is_ancestor(id)? {
+            return Err(format!("{} is not in the history of HEAD: there is nothing of it to revert.", short(id)));
         }
         let message_file = self.git_dir.join("MERGE_MSG");
         let had_message = message_file.exists();
@@ -78,6 +82,13 @@ impl Repo {
                     short(id)
                 ));
             }
+            // Undone already: git says so on its output, and fails.
+            if out.status.code() == Some(1) && String::from_utf8_lossy(&out.stdout).contains("nothing to commit") {
+                if !had_message {
+                    let _ = std::fs::remove_file(&message_file);
+                }
+                return Err(format!("Reverting {} changes nothing: its changes are undone already.", short(id)));
+            }
             // The commit failed: what it undoes is staged, with its message.
             if self.anything_staged()? {
                 git(&self.worktree, &["reset", "--merge"])?;
@@ -94,12 +105,22 @@ impl Repo {
 
     /// Whether the index differs from HEAD.
     fn anything_staged(&self) -> Result<bool, String> {
-        let args = ["diff", "--cached", "--quiet"];
-        let out = command(&self.worktree, &args).output().map_err(spawn_error)?;
+        self.yes_or_no(&["diff", "--cached", "--quiet"]).map(|same| !same)
+    }
+
+    /// Whether commit `id` is in HEAD's history (or HEAD itself).
+    fn is_ancestor(&self, id: &str) -> Result<bool, String> {
+        self.yes_or_no(&["merge-base", "--is-ancestor", id, "HEAD"])
+    }
+
+    /// git's answer to a question it answers by succeeding (yes) or
+    /// failing with 1 (no); any other failure is an error.
+    fn yes_or_no(&self, args: &[&str]) -> Result<bool, String> {
+        let out = command(&self.worktree, args).output().map_err(spawn_error)?;
         match out.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => outcome(&args, out.status, &out.stdout, &out.stderr, false).map(|_| false),
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => outcome(args, out.status, &out.stdout, &out.stderr, false).map(|_| false),
         }
     }
 
@@ -283,6 +304,19 @@ mod tests {
         assert!(done.starts_with(&format!("Reverted {} in a new commit, ", &second[..7])), "{done}");
         assert_eq!(read("b.txt"), None);
         assert_eq!(run(&repo, &["log", "-1", "--format=%s"]).trim(), "Revert \"second\"");
+
+        // Again: there is nothing left of it to undo.
+        let err = repo.revert(&second).unwrap_err();
+        assert_eq!(err, format!("Reverting {} changes nothing: its changes are undone already.", &second[..7]));
+        assert!(!repo.git_dir.join("MERGE_MSG").exists());
+        assert_eq!(run(&repo, &["status", "--porcelain"]), "");
+
+        // A commit of another branch is not HEAD's to undo.
+        run(&repo, &["switch", "-q", "-c", "other", &first]);
+        let other = commit("other.txt", "other\n", "on other");
+        run(&repo, &["switch", "-q", "main"]);
+        let err = repo.revert(&other).unwrap_err();
+        assert_eq!(err, format!("{} is not in the history of HEAD: there is nothing of it to revert.", &other[..7]));
 
         // Its change was changed again since: nothing happens.
         let head = run(&repo, &["rev-parse", "HEAD"]);
