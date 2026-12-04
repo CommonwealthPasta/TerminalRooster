@@ -330,7 +330,9 @@ pub fn segment_tray(t: &Theme) -> container::Style {
 /// A line of a list or menu that takes clicks, such as a file in the Files tab.
 pub fn row_button(t: &Theme, status: button::Status) -> button::Style {
     match status {
-        button::Status::Active | button::Status::Disabled => button_style(None, ink(t), RADIUS_SM),
+        button::Status::Active => button_style(None, ink(t), RADIUS_SM),
+        // Such as a menu item that can't be chosen now.
+        button::Status::Disabled => button_style(None, faint(t), RADIUS_SM),
         button::Status::Hovered => button_style(Some(hover_fill(t)), ink(t), RADIUS_SM),
         button::Status::Pressed => button_style(Some(press_fill(t)), ink(t), RADIUS_SM),
     }
