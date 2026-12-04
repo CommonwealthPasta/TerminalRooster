@@ -126,21 +126,17 @@ fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, 
     container(Column::with_children(items)).padding(4).width(MENU_WIDTH).style(theme::menu).into()
 }
 
-/// The entry under the projects list that opens the archive.
-fn archive_entry<'a>(count: usize) -> Element<'a, Message> {
-    let content = row![
-        icon(Icon::Archive, 13.0, theme::muted),
-        text("Archived").size(theme::TEXT).width(Length::Fill),
-        ui::badge(count.to_string(), Tone::Neutral),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    button(content)
-        .width(Length::Fill)
-        .padding([6, 11])
-        .style(theme::add_item_button)
-        .on_press(Message::Archive(ArchiveMsg::Open))
-        .into()
+/// The button over the projects that opens the archive, with how many
+/// projects are in it: counted like the bell's, but quiet, as nothing there
+/// waits for the user.
+fn archive_button<'a>(count: usize) -> Element<'a, Message> {
+    let ink = |t: &iced::Theme| theme::ink(t).scale_alpha(0.78);
+    let content = row![icon(Icon::Archive, 14.0, ink), ui::count_label(count)].spacing(4).align_y(Alignment::Center);
+    let button = button(content)
+        .padding(Padding::new(4.0).right(6.0))
+        .style(theme::button_ghost)
+        .on_press(Message::Archive(ArchiveMsg::Open));
+    tip(button, "Archived projects", tooltip::Position::Bottom)
 }
 
 /// Text size of a list item's name.
@@ -260,16 +256,24 @@ impl App {
 
     pub(crate) fn view_projects(&self) -> Element<'_, Message> {
         let s = self.core.state();
-        let header = row![
-            ui::heading("Projects"),
-            space::horizontal(),
-            self.view_bell(),
-            icon_button(Icon::Settings, Message::OpenSettings, "Settings"),
-            icon_button(Icon::Plus, Message::NewProject, self.keymap.tip("New project", Action::NewProject)),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .padding(HEADER_PADDING);
+        // The heading takes what the buttons leave, and is cut if that's too
+        // little: a row squeezes its last children when it runs out of room.
+        let heading = container(ui::heading("Projects").wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
+        let mut header = row![heading];
+        // The archive, while something is in it. Its button leaves the others
+        // no room to spare, so they lose the space between them: their own
+        // padding parts them.
+        let archived = !s.archived.is_empty();
+        if archived {
+            header = header.push(archive_button(s.archived.len()));
+        }
+        let header = header
+            .push(self.view_bell())
+            .push(icon_button(Icon::Settings, Message::OpenSettings, "Settings"))
+            .push(icon_button(Icon::Plus, Message::NewProject, self.keymap.tip("New project", Action::NewProject)))
+            .spacing(if archived { 0 } else { 2 })
+            .align_y(Alignment::Center)
+            .padding(HEADER_PADDING);
 
         let shown: Vec<&Project> = self.listed_projects().collect();
         // While searching, groups show the projects found in them.
@@ -296,10 +300,7 @@ impl App {
         if shown.is_empty() && !s.projects.is_empty() {
             items = items.push(container(muted_text("No projects match")).padding([6, 10]));
         }
-        let mut items = items.push(add_item(Message::NewProject, "New project"));
-        if !s.archived.is_empty() {
-            items = items.push(archive_entry(s.archived.len()));
-        }
+        let items = items.push(add_item(Message::NewProject, "New project"));
         container(column![header, self.project_search_box(), ui::scroll(items).height(Length::Fill)])
             .width(190)
             .height(Length::Fill)
