@@ -29,6 +29,7 @@ use crate::groups;
 use crate::keymap::{Action, Combo, Keymap};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
+use crate::mcp::{McpMsg, McpServer};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -114,6 +115,8 @@ pub struct Prefs {
     pub dictation_stop_after_ms: Option<u32>,
     /// Dictated text is followed by Enter.
     pub dictation_enter: bool,
+    /// Coding agents act on the app through its MCP server (see `mcp`).
+    pub mcp_server: bool,
 }
 
 impl Default for Prefs {
@@ -147,6 +150,7 @@ impl Default for Prefs {
             dictation_model: dictation::Model::default(),
             dictation_stop_after_ms: Some(2000),
             dictation_enter: true,
+            mcp_server: false,
         }
     }
 }
@@ -437,6 +441,8 @@ pub enum Message {
     AskPassInput(String),
     /// Answer the question on screen, or (`false`) cancel it.
     AskPassAnswer(bool),
+    /// Coding agents calling the MCP server, and its switch.
+    Mcp(McpMsg),
     Noop,
     SystemTheme(iced::theme::Mode),
     FollowSystem(bool),
@@ -684,6 +690,14 @@ pub struct App {
     attended: Option<PaneId>,
     /// Clicks on desktop notifications, by pane.
     clicks: (async_channel::Sender<PaneId>, async_channel::Receiver<PaneId>),
+    /// The MCP server, while it is on (see `mcp`).
+    pub(crate) mcp: Option<McpServer>,
+    /// Why the MCP server is off though turned on.
+    pub(crate) mcp_error: Option<String>,
+    /// What agents run as their MCP server (see `mcp::server_exe`).
+    pub(crate) mcp_exe: Option<PathBuf>,
+    /// How many times the MCP server was started.
+    pub(crate) mcp_runs: u64,
     closing: bool,
 }
 
@@ -802,6 +816,10 @@ impl App {
             window_id: None,
             attended: None,
             clicks: async_channel::unbounded(),
+            mcp: None,
+            mcp_error: None,
+            mcp_exe: None,
+            mcp_runs: 0,
             closing: false,
         };
         notify::init(app.core.data_dir());
@@ -809,6 +827,7 @@ impl App {
         app.ensure_active_grid();
         app.restore_open_files();
         app.codex_hook = app.core.codex_hook_status();
+        app.start_mcp();
         if app.codex_hook.codex_found && app.codex_hook.installed_in.is_none() && !app.prefs.codex_hook_asked {
             app.dialog = Some(Dialog::CodexHook);
         }
@@ -912,6 +931,9 @@ impl App {
         ];
         if let Some(prompts) = &self.askpass {
             subs.push(Subscription::run_with(Prompts(prompts.clone()), |p| p.0.clone()).map(Message::AskPass));
+        }
+        if let Some(mcp) = &self.mcp {
+            subs.push(Subscription::run_with(mcp.calls(), |c| c.0.clone()).map(|c| Message::Mcp(McpMsg::Call(c))));
         }
         if self.files_shown() {
             subs.push(
@@ -1822,6 +1844,7 @@ impl App {
             Message::AskPass(prompt) => return self.ask(prompt),
             Message::AskPassInput(input) => self.ask_input(input),
             Message::AskPassAnswer(ok) => return self.answer_ask(ok),
+            Message::Mcp(m) => return self.update_mcp(m),
             Message::DialogSubmit => return self.submit_dialog(),
             Message::DialogCancel => {
                 // Asking before deleting branches: back to the list.
@@ -2293,6 +2316,8 @@ impl App {
 
     /// Saves everything, stops the terminals and exits.
     fn quit(&mut self) -> Task<Message> {
+        // Agents can't reach it any more.
+        self.mcp = None;
         self.flush_pending();
         self.core.shutdown();
         self.closing = true;

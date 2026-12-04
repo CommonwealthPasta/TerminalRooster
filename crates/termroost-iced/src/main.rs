@@ -33,6 +33,7 @@ mod languages;
 mod layout_conv;
 mod leave_room;
 mod logging;
+mod mcp;
 mod notes;
 mod notify;
 mod on_escape;
@@ -65,6 +66,8 @@ pub const APP_ID: &str = "io.github.Davenport_Physics.TerminalRooster";
 /// The app's name as people read it: window title, dialogs, notifications.
 /// Folders, ids and environment variables keep `TerminalRooster`.
 pub const DISPLAY_NAME: &str = "Terminal Rooster";
+/// Run as an agent's MCP server: `terminalrooster mcp`.
+pub const MCP_ARG: &str = "mcp";
 
 /// The desktop id this build runs under. On Linux a build that wasn't
 /// installed from a package uses a separate id (see `desktop_entry`).
@@ -102,6 +105,15 @@ fn main() -> iced::Result {
                 2
             }
         };
+        drop(log_guard);
+        std::process::exit(code);
+    }
+    // Started by a coding agent as its MCP server: talks with the agent on
+    // standard input and output, and passes its tool calls to the app (see
+    // `termroost_core::mcp`).
+    if args.first().is_some_and(|a| a == MCP_ARG) {
+        let log_guard = logging::init_as(data_dir.as_deref(), "terminalrooster-mcp");
+        let code = termroost_core::mcp::serve_stdio(data_dir);
         drop(log_guard);
         std::process::exit(code);
     }

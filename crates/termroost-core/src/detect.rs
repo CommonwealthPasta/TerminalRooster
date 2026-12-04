@@ -617,6 +617,25 @@ pub(crate) fn process_trees(shells: &[u32]) -> Vec<u32> {
     out
 }
 
+/// `pid` and the processes above it, nearest first: its parent, the
+/// parent's parent, and so on. A parent that started after its child has
+/// taken over the id of the real one, which is gone; the list ends there.
+pub(crate) fn ancestors(pid: u32) -> Vec<u32> {
+    let mut out = vec![pid];
+    let Ok(mut sys) = System::new() else { return out };
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let mut at = Pid::from_u32(pid);
+    while let Some(child) = sys.process(at)
+        && let Some(parent) = child.parent().and_then(|p| sys.process(p))
+        && parent.start_time() <= child.start_time()
+        && !out.contains(&parent.pid().as_u32())
+    {
+        out.push(parent.pid().as_u32());
+        at = parent.pid();
+    }
+    out
+}
+
 /// Waits until none of `pids` runs any more, for at most `timeout`; returns
 /// whether they all exited. A process id taken over by a new process counts
 /// as exited.
@@ -1177,6 +1196,22 @@ fn antigravity_file_time(agy_home: &Path, id: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_finds_its_parents() {
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/c", "pause"]).stdin(std::process::Stdio::piped()).spawn()
+        } else {
+            std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn()
+        }
+        .unwrap();
+        let found = ancestors(child.id());
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found[..2], [child.id(), std::process::id()], "{found:?}");
+        assert!(found.len() > 2, "and on up: {found:?}");
+    }
 
     #[test]
     fn nested_shells_with_a_command_are_busy() {

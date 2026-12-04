@@ -15,6 +15,7 @@ A project-based terminal manager for running coding agents (Claude Code, Codex, 
 - **Smart notifications:** Alerts you when an agent finishes, needs input, or a command fails in an unfocused terminal; a bell keeps the ones you missed.
 - **Built-in side panel:** Browse and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, and manage Git (log, staging, commits, branches, and worktrees).
 - **Dictation:** Speak into any terminal, to an agent or a shell; Whisper turns it into text on your own computer.
+- **Agents can drive it:** An optional MCP server lets agents list and close sessions, and remove a worktree they merged along with its sessions.
 - **Themes:** Built-in light and dark themes that follow your OS, plus a live custom theme editor.
 - **Terminal UI:** Run `terminalrooster-tui` inside an existing terminal or over SSH against the same projects and sessions.
 
@@ -39,6 +40,7 @@ See [Installing and running](docs/installing.md) for build prerequisites, Bash o
 - [Features](docs/features.md) — projects, sessions, files, editors, tasks, notes, dictation, and Git
 - [Restoring](docs/restoring.md) — restart recovery, persistent terminals, and exact agent resume
 - [Notifications](docs/notifications.md) — alerts, agent detection, and shell integration
+- [Agents (MCP)](docs/mcp.md) — the optional MCP server: listing and closing sessions, removing worktrees
 - [Themes](docs/themes.md) — light/dark modes, terminal palettes, and custom themes
 - [Keyboard shortcuts](docs/shortcuts.md) — default bindings and customization
 - [In a terminal](docs/terminal-ui.md) — using `terminalrooster-tui`

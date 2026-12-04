@@ -1,5 +1,5 @@
-//! The settings page: appearance (themes), terminal options, dictation and
-//! shortcuts.
+//! The settings page: appearance (themes), terminal options, dictation,
+//! integrations and shortcuts.
 //!
 //! Each section is a heading over a card of rows: what a setting is on the
 //! left, its control on the right, with a hairline between rows.
@@ -631,7 +631,50 @@ impl App {
             .spacing(24)
             .align_y(Alignment::Center)
             .padding(ROW_PADDING);
-        section("Integrations", vec![line.into()])
+        section("Integrations", vec![line.into(), self.mcp_row()])
+    }
+
+    /// The MCP server's switch and, while it is on, how to add it to an agent.
+    fn mcp_row(&self) -> Element<'_, Message> {
+        use crate::mcp::McpMsg;
+
+        let on = self.prefs.mcp_server;
+        let switch = ui::switch(on).on_toggle(|on| Message::Mcp(McpMsg::Enable(on)));
+        let help = "Lets coding agents list sessions, close them, and remove worktrees with their sessions.";
+        let mut col = column![
+            row![container(about("MCP server", Some(help.to_owned()))).width(Length::Fill), switch]
+                .spacing(24)
+                .align_y(Alignment::Center)
+        ]
+        .spacing(12);
+        if let Some(e) = &self.mcp_error {
+            col = col.push(ui::note_text(Tone::Danger, e));
+        }
+        if on {
+            let exe = self.mcp_exe.as_ref().map_or_else(|| "terminalrooster".to_owned(), |p| p.display().to_string());
+            let commands = [
+                ("Claude Code", format!("claude mcp add --scope user terminalrooster -- \"{exe}\" mcp")),
+                ("Codex", format!("codex mcp add terminalrooster -- \"{exe}\" mcp")),
+            ];
+            let mut lines = column![text("Run once to add it to an agent:").size(TEXT_SM).style(ui::muted)].spacing(6);
+            for (agent, command) in commands {
+                let shown = container(text(command.clone()).size(TEXT_SM).font(MONO))
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(theme::list_box);
+                lines = lines.push(
+                    row![
+                        text(agent).size(TEXT_SM).width(88),
+                        shown,
+                        ui::icon_button(Icon::Copy, Message::CopyText(command), "Copy")
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            col = col.push(lines);
+        }
+        container(col).padding(ROW_PADDING).width(Length::Fill).into()
     }
 
     fn terminal_section<'a>(&'a self, st: &'a SettingsState) -> Element<'a, Message> {

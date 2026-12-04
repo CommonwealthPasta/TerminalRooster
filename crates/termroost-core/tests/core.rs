@@ -1283,6 +1283,71 @@ fn leaving_a_folder_frees_it_for_deletion() {
     std::fs::remove_dir_all(&worktree).unwrap();
 }
 
+/// Closing the sessions of a folder never shows one of them on the way:
+/// a session not started yet would start its terminals there just as the
+/// folder goes, and (on Windows) a shell closed while it starts keeps
+/// running in it.
+#[test]
+fn leaving_a_folder_starts_none_of_its_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    let worktree = dir.path().join("app-wt");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    // Each shell leaves a mark where it starts.
+    let shell = if cfg!(windows) {
+        "cmd /c \"type nul > started-%RANDOM%%RANDOM%.mark & more\""
+    } else {
+        "sh -c \"touch started-$$.mark; exec cat\""
+    };
+    let marks = || {
+        std::fs::read_dir(&worktree)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension() == Some("mark".as_ref()))
+            .count()
+    };
+    let (project, shown, other) = {
+        let mut core = open(dir.path());
+        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        let Outcome::Project(project) = core
+            .dispatch(Command::CreateProject { name: "p".into(), working_dir: project_dir.clone(), shell: None })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut new = || {
+            let cmd = Command::CreateTab { project, title: None, working_dir: Some(worktree.clone()) };
+            let Outcome::Tab(tab) = core.dispatch(cmd).unwrap() else { panic!() };
+            tab
+        };
+        let (shown, other) = (new(), new());
+        core.dispatch(Command::SelectTab(shown)).unwrap();
+        (project, shown, other)
+    };
+    for entry in std::fs::read_dir(&worktree).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    // After a restart only the shown session runs; the one after it in the
+    // list, also in the folder, has not started.
+    let mut core = open(dir.path());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while marks() == 0 {
+        assert!(Instant::now() < deadline, "the shown session's shell starts");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let left = core.leave_dir(&worktree);
+    assert_eq!(left.closed, vec![shown, other]);
+    let s = core.state();
+    assert_eq!(s.project(project).unwrap().active_tab, s.tabs_of(project).next().map(|t| t.id));
+    assert!(left.wait(Duration::from_secs(10)), "the stopped shells exit");
+    // Long enough for a shell started on the way to have left its mark.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(marks(), 1, "only the shown session's shell started");
+    assert_eq!(termroost_core::detect::processes_in(&worktree, &[]), Vec::new());
+    std::fs::remove_dir_all(&worktree).unwrap();
+}
+
 #[test]
 fn programs_run_without_a_shell_and_end_their_terminal() {
     use termroost_core::session::shell::ShellCommand;

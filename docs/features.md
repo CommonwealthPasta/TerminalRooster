@@ -109,6 +109,7 @@ Open **Worktrees** from the session bar or the branch icon in the sessions heade
   - **Branch cleanup:** Local branches fully merged into [main branches](#branches) are deleted by default (uncheck **Delete the branch … too** to keep). Unmerged branches (or when no main branch is set) are deleted only if explicitly checked. Branches marked **Main** or **Keep** are never deleted, and remote branches are left untouched (delete those in **Branches**).
   - **Safety checks:** Uncommitted changes require checking **Delete them too**; external processes holding the folder are listed and require checking **End them**. If a lock leaves files behind, Git still drops the worktree and **Delete the rest** cleans up remaining files.
   - **Background execution:** Removals run in the background (**Removing…**) so you can keep working or queue more. Failures report the reason and offer retry; quitting mid-removal asks first.
+  - **From an agent:** With the [MCP server](mcp.md) on, an agent can remove a worktree the same way, for example after merging its branch.
 
 ### Branches
 

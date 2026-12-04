@@ -1,0 +1,276 @@
+//! An MCP (Model Context Protocol) server, through which coding agents act
+//! on Terminal Rooster: list its sessions, close them, and remove a git
+//! worktree together with its sessions (see [`Tool`]).
+//!
+//! It comes in two halves:
+//!
+//! * [`serve_stdio`] runs in a process the agent starts (`terminalrooster
+//!   mcp`, registered with the agent once). It speaks MCP on its standard
+//!   streams, and passes each tool call on to the app.
+//! * [`Listener`] runs in the app while its MCP server is on. It takes the
+//!   calls on a loopback port and hands each to the front end as a
+//!   [`Call`], which answers it.
+//!
+//! While it listens, the app writes its port and a token to
+//! `<data dir>/mcp.json`, readable by its user only like the rest of the
+//! data directory. Without that file the MCP server is off (or the app is
+//! not running), and tool calls say so.
+
+mod stdio;
+pub mod tools;
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::host::proto::{new_token, token_matches};
+pub use stdio::serve_stdio;
+pub use tools::{BranchChoice, Tool};
+
+/// Longer requests and answers are taken for garbage.
+const MAX_LINE: u64 = 1 << 20;
+/// Says it can't reach the app.
+const OFF: &str = "Terminal Rooster isn't running, or its MCP server is off. It is turned on in Terminal Rooster's \
+                   Settings, under Integrations.";
+
+/// Where a listening app says how to reach it.
+fn info_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("mcp.json")
+}
+
+/// How to reach the app (`<data dir>/mcp.json`).
+#[derive(Debug, Serialize, Deserialize)]
+struct Info {
+    /// The app's process id.
+    pid: u32,
+    port: u16,
+    /// What a call must carry.
+    token: String,
+}
+
+/// A tool call on its way to the app.
+#[derive(Serialize, Deserialize)]
+struct Request {
+    token: String,
+    #[serde(flatten)]
+    tool: Tool,
+    /// See [`Call::ancestors`].
+    ancestors: Vec<u32>,
+}
+
+/// What a tool call came to, as the agent reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub text: String,
+    /// It was not done, or not all of it; `text` says why.
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    pub fn ok(text: impl Into<String>) -> ToolResult {
+        ToolResult { text: text.into(), is_error: false }
+    }
+
+    pub fn error(text: impl Into<String>) -> ToolResult {
+        ToolResult { text: text.into(), is_error: true }
+    }
+}
+
+/// A tool call from an agent, for the front end to carry out. Answer it
+/// with [`Call::answer`]; one dropped unanswered (every copy of it) tells
+/// the agent that nothing was done.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub tool: Tool,
+    /// The MCP server's process and those above it, nearest first: the
+    /// agent, and the shell the agent was started from. A terminal whose
+    /// shell is among them is the agent's.
+    pub ancestors: Vec<u32>,
+    reply: async_channel::Sender<ToolResult>,
+}
+
+impl Call {
+    /// A call made here rather than by an agent (for tests), and where its
+    /// answer arrives.
+    pub fn new(tool: Tool, ancestors: Vec<u32>) -> (Call, async_channel::Receiver<ToolResult>) {
+        let (reply, answered) = async_channel::bounded(1);
+        (Call { tool, ancestors, reply }, answered)
+    }
+
+    pub fn answer(&self, result: ToolResult) {
+        let _ = self.reply.try_send(result);
+    }
+}
+
+/// Takes tool calls while it lives (see the module docs). Dropping it stops
+/// that: calls taken already can still be answered.
+pub struct Listener {
+    addr: SocketAddr,
+    info_file: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
+impl Listener {
+    /// Listens for tool calls, and tells the MCP servers of `data_dir`
+    /// where. They arrive on the returned receiver.
+    pub fn start(data_dir: &Path) -> io::Result<(Listener, async_channel::Receiver<Call>)> {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addr = socket.local_addr()?;
+        let token = new_token();
+        let info_file = info_file(data_dir);
+        write_info(&info_file, &Info { pid: std::process::id(), port: addr.port(), token: token.clone() })?;
+        let stop = Arc::new(AtomicBool::new(false));
+        // From here on, dropping it takes the file away again.
+        let listener = Listener { addr, info_file, stop: stop.clone() };
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::Builder::new().name("mcp".into()).spawn(move || serve(socket, &token, &tx, &stop))?;
+        tracing::info!(%addr, "MCP server on");
+        Ok((listener, rx))
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wakes the thread waiting for a connection, which then ends.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        if read_info(&self.info_file).is_some_and(|info| info.pid == std::process::id()) {
+            let _ = std::fs::remove_file(&self.info_file);
+        }
+        tracing::info!("MCP server off");
+    }
+}
+
+fn serve(socket: TcpListener, token: &str, calls: &async_channel::Sender<Call>, stop: &AtomicBool) {
+    for conn in socket.incoming() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(conn) = conn else { continue };
+        let (token, calls) = (token.to_owned(), calls.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = handle(conn, &token, &calls) {
+                tracing::debug!(error = %e, "MCP connection failed");
+            }
+        });
+    }
+}
+
+/// One call: hands it to the front end, waits for the answer and sends it
+/// back. Connections without the token get nothing.
+fn handle(conn: TcpStream, token: &str, calls: &async_channel::Sender<Call>) -> io::Result<()> {
+    conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut line = String::new();
+    BufReader::new((&conn).take(MAX_LINE)).read_line(&mut line)?;
+    let req: Request = serde_json::from_str(&line)?;
+    if !token_matches(&req.token, token) {
+        tracing::warn!("MCP call with a wrong token");
+        return Ok(());
+    }
+    tracing::info!(tool = ?req.tool, "an agent calls");
+    let (call, answered) = Call::new(req.tool, req.ancestors);
+    let result = match calls.send_blocking(call) {
+        // Every copy of the call dropped unanswered ends the wait too.
+        Ok(()) => answered.recv_blocking().unwrap_or_else(|_| ToolResult::error("Terminal Rooster did not do it.")),
+        Err(_) => ToolResult::error("Terminal Rooster is closing."),
+    };
+    tracing::info!(failed = result.is_error, "answered an agent");
+    let mut out = serde_json::to_vec(&result)?;
+    out.push(b'\n');
+    (&conn).write_all(&out)
+}
+
+/// Makes the call in the app of `data_dir`, and waits for the answer.
+fn call_app(data_dir: Option<&Path>, tool: Tool, ancestors: Vec<u32>) -> ToolResult {
+    let Some(info) = data_dir.and_then(|d| read_info(&info_file(d))) else { return ToolResult::error(OFF) };
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
+    // A file left by an app that crashed names a port nobody listens on.
+    let Ok(conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else { return ToolResult::error(OFF) };
+    let ask = || -> io::Result<ToolResult> {
+        let mut req = serde_json::to_vec(&Request { token: info.token, tool, ancestors })?;
+        req.push(b'\n');
+        (&conn).write_all(&req)?;
+        // No timeout: removing a worktree waits for git.
+        let mut line = String::new();
+        BufReader::new((&conn).take(MAX_LINE)).read_line(&mut line)?;
+        if line.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Terminal Rooster closed the connection"));
+        }
+        Ok(serde_json::from_str(&line)?)
+    };
+    ask().unwrap_or_else(|e| ToolResult::error(format!("Could not reach Terminal Rooster: {e}")))
+}
+
+fn read_info(path: &Path) -> Option<Info> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Writes the file whole or not at all, so a reader never sees half of it.
+fn write_info(path: &Path, info: &Info) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(info)?)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TabId;
+
+    #[test]
+    fn calls_reach_the_front_end_and_answers_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, calls) = Listener::start(dir.path()).unwrap();
+        assert!(dir.path().join("mcp.json").is_file());
+
+        let data = dir.path().to_path_buf();
+        let calling = std::thread::spawn(move || call_app(Some(&data), Tool::ListSessions, vec![42, 7]));
+        let call = calls.recv_blocking().unwrap();
+        assert_eq!((&call.tool, &call.ancestors[..]), (&Tool::ListSessions, &[42, 7][..]));
+        call.answer(ToolResult::ok("two sessions"));
+        assert_eq!(calling.join().unwrap(), ToolResult::ok("two sessions"));
+
+        // Dropped unanswered.
+        let data = dir.path().to_path_buf();
+        let calling =
+            std::thread::spawn(move || call_app(Some(&data), Tool::CloseSession { session: TabId(3) }, vec![]));
+        drop(calls.recv_blocking().unwrap());
+        assert_eq!(calling.join().unwrap(), ToolResult::error("Terminal Rooster did not do it."));
+
+        // Off.
+        drop(listener);
+        assert!(!dir.path().join("mcp.json").exists());
+        assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![]), ToolResult::error(OFF));
+    }
+
+    #[test]
+    fn a_wrong_token_gets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_listener, calls) = Listener::start(dir.path()).unwrap();
+        let path = info_file(dir.path());
+        let mut info = read_info(&path).unwrap();
+        info.token = new_token();
+        write_info(&path, &info).unwrap();
+        let result = call_app(Some(dir.path()), Tool::ListSessions, vec![]);
+        assert!(result.is_error && result.text.starts_with("Could not reach Terminal Rooster"), "{result:?}");
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_crashed_app_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nobody listens on a port just let go of.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        write_info(&info_file(dir.path()), &Info { pid: 1, port, token: new_token() }).unwrap();
+        assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![]), ToolResult::error(OFF));
+        assert_eq!(call_app(None, Tool::ListSessions, vec![]), ToolResult::error(OFF));
+    }
+}

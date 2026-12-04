@@ -20,6 +20,7 @@ use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::branches::unmerged_label;
 use crate::dialogs::DialogParts;
+use crate::mcp::McpRemoval;
 use crate::sidebar::{branch_label, display_dir, muted_text};
 use crate::theme::{self, Tone};
 use crate::ui;
@@ -79,6 +80,23 @@ pub struct Removal {
     pub leftover: bool,
     /// The error banner put up about the failure, taken down on a retry.
     pub banner: Option<String>,
+    /// The agent that asked for it, waiting to hear how it went.
+    pub asked: Option<McpRemoval>,
+}
+
+/// What removing a worktree does, once decided.
+pub(crate) struct RemovalPlan {
+    pub repo: Repo,
+    pub path: PathBuf,
+    pub head: Option<Head>,
+    /// Programs outside the terminals working in it, to end first.
+    pub end: Vec<FolderProcess>,
+    /// Delete uncommitted changes too.
+    pub force: bool,
+    /// git removed it earlier, but left part of its folder: delete that.
+    pub leftover: bool,
+    /// The branch to delete once it is gone, at the commit it was looked up at.
+    pub branch: Option<(Branch, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -304,19 +322,31 @@ impl App {
         }
     }
 
-    /// Closes the worktree's sessions (and ends the other programs working
-    /// there, if asked to), then has git remove it on a thread once their
-    /// processes are gone. After git left part of the folder, deletes the rest.
-    /// Meanwhile the Worktrees dialog is back, unless its own session closed.
+    /// Removes the worktree as the dialog says. Meanwhile the Worktrees
+    /// dialog is back, unless its own session closed.
     fn confirm_remove(&mut self) -> Task<Message> {
         if !self.remove_form().is_some_and(|f| f.can_remove()) {
             return Task::none();
         }
         let Some(Dialog::RemoveWorktree(f)) = self.dialog.take() else { return Task::none() };
         let branch = f.branch_to_delete();
-        let RemoveForm { back, path, head, others, end_others, discard: force, leftover: was_leftover, .. } = *f;
-        let others = if end_others { others.unwrap_or_default() } else { Vec::new() };
-        let repo = back.repo.clone();
+        let RemoveForm { back, path, head, others, end_others, discard: force, leftover, .. } = *f;
+        let end = if end_others { others.unwrap_or_default() } else { Vec::new() };
+        let plan = RemovalPlan { repo: back.repo.clone(), path, head, end, force, leftover, branch };
+        let removed = self.start_removal(plan, None);
+        if self.core.state().tab(back.tab).is_some() {
+            self.dialog = Some(Dialog::Worktree(back));
+        }
+        Task::batch([removed, self.after_select()])
+    }
+
+    /// Closes the worktree's sessions (and ends `plan.end`), then has git
+    /// remove it on a thread once their processes are gone. After git left
+    /// part of the folder, deletes the rest. The agent that asked for it, if
+    /// one did, hears how it went. The sessions closed: follow with
+    /// [`App::after_select`].
+    pub(crate) fn start_removal(&mut self, plan: RemovalPlan, asked: Option<McpRemoval>) -> Task<Message> {
+        let RemovalPlan { repo, path, head, end: others, force, leftover: was_leftover, branch } = plan;
         let mut left = self.core.leave_dir(&path);
         for tab in left.closed.clone() {
             self.grids.remove(&tab);
@@ -324,9 +354,6 @@ impl App {
             // A file open in Neovim keeps it running in the folder.
             let editors = self.drop_session_files(tab);
             left.pids.extend(editors);
-        }
-        if self.core.state().tab(back.tab).is_some() {
-            self.dialog = Some(Dialog::Worktree(back));
         }
         if let Some(earlier) = self.removal(&path)
             && earlier.banner.is_some()
@@ -342,6 +369,7 @@ impl App {
             failed: None,
             leftover: false,
             banner: None,
+            asked,
         });
         let (tx, rx) = async_channel::bounded(1);
         let target = path.clone();
@@ -361,11 +389,10 @@ impl App {
             });
             let _ = tx.send_blocking((result, leftover, branch));
         });
-        let removed = Task::perform(
+        Task::perform(
             async move { rx.recv().await.unwrap_or_else(|e| (Err(e.to_string()), false, None)) },
             move |(result, leftover, branch)| msg(RemoveMsg::Removed { path: path.clone(), result, leftover, branch }),
-        );
-        Task::batch([removed, self.after_select()])
+        )
     }
 
     /// git is done with the worktree at `path`: it is gone, or the Worktrees
@@ -380,6 +407,9 @@ impl App {
     ) -> Task<Message> {
         let Some(i) = self.removals.iter().position(|r| r.path == path) else { return Task::none() };
         let common_dir = self.removals[i].common_dir.clone();
+        if let Some(asked) = self.removals[i].asked.take() {
+            asked.answer(&path, &result, leftover, branch.as_ref());
+        }
         // The banner put up about the worktree.
         let mut banner_up = None;
         match result {
@@ -588,7 +618,7 @@ fn view_branch<'a>(f: &RemoveForm, b: &str) -> Option<Element<'a, Message>> {
 
 /// Program names with how many of each run, most first:
 /// `conhost.exe ×3, cmd.exe ×2, more.com`.
-fn program_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
+pub(crate) fn program_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for name in names {
         match counts.iter_mut().find(|(n, _)| *n == name) {
