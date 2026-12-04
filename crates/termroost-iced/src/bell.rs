@@ -28,8 +28,7 @@ impl App {
         let mut content = row![icon(Icon::Bell, 14.0, theme::bell_ink(new > 0))].spacing(4).align_y(Alignment::Center);
         let mut padding = Padding::new(4.0);
         if new > 0 {
-            let count = if new > 99 { "99+".to_owned() } else { new.to_string() };
-            content = content.push(text(count).size(11).font(BOLD));
+            content = content.push(ui::count_label(new));
             padding = padding.left(7.0).right(8.0);
         }
         let bell = button(content).padding(padding).style(theme::bell(new > 0)).on_press(Message::ToggleInbox);
