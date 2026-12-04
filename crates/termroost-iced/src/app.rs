@@ -39,6 +39,7 @@ use crate::sidebar::ListMenu;
 use crate::terminal_view::{self, KeyboardFocus};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
+use crate::toasts;
 use crate::ui;
 use crate::worktree::{WorktreeForm, WorktreeMsg};
 use crate::worktree_remove::{Removal, RemoveForm, RemoveMsg};
@@ -91,6 +92,8 @@ pub struct Prefs {
     /// Also tell when an agent ends its turn while its sub-agents still run;
     /// it goes on by itself when they report back.
     pub notify_subagent_waits: bool,
+    /// Where in the window pop-ups about alerts show.
+    pub toast_position: toasts::Position,
     /// Ask before quitting while terminals run programs.
     pub confirm_quit: bool,
     /// The git log shows every branch, not just the session's.
@@ -143,6 +146,7 @@ impl Default for Prefs {
             notify_errors: Level::Subtle,
             notify_agents: Level::Prominent,
             notify_subagent_waits: false,
+            toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
             log_all_branches: false,
             pull_rebase: true,
@@ -394,6 +398,7 @@ pub enum Message {
     ClearInbox,
     NotifyLevel(Category, Level),
     NotifySubagentWaits(bool),
+    ToastPosition(toasts::Position),
     ShellIntegration(bool),
     ConfirmQuitPref(bool),
     /// "Don't ask again" in the quit dialog.
@@ -1289,6 +1294,10 @@ impl App {
             }
             Message::NotifySubagentWaits(on) => {
                 self.prefs.notify_subagent_waits = on;
+                self.mark_prefs();
+            }
+            Message::ToastPosition(at) => {
+                self.prefs.toast_position = at;
                 self.mark_prefs();
             }
             Message::ShellIntegration(on) => {
