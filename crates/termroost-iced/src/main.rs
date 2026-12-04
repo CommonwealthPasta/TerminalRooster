@@ -33,6 +33,7 @@ mod languages;
 mod layout_conv;
 mod leave_room;
 mod logging;
+mod mcp;
 mod notes;
 mod notify;
 mod on_escape;
