@@ -34,6 +34,27 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Shift+M` | Show / hide the notes popup |
 | `Ctrl+Shift+=` / `-` / `0` | Increase / decrease / reset font size |
 
+## Built-in editor shortcuts
+
+These apply only while a file open in the built-in editor has the keyboard, where they win over the app's shortcuts above. (`Alt+Left` and `Alt+Right` go back and forward only while there is a place to go to; otherwise they move between terminals, as everywhere else.) Change them under **Settings → Keyboard shortcuts → Editor**, or from **Keyboard shortcuts…** in the editor's right-click menu. On macOS, `Cmd` takes the place of `Ctrl` in the editing shortcuts.
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+S` | Save |
+| `Ctrl+Z` / `Ctrl+Y`, `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+X` / `Ctrl+C` / `Ctrl+V` | Cut / copy / paste |
+| `Ctrl+A` | Select all |
+| `Shift+F10`, menu key | Open the menu at the cursor |
+| `F12` | Go to definition |
+| `Alt+Left` / `Alt+Right` | Go back / forward |
+| `Ctrl+I` | Show type and docs |
+| `F2` | Rename |
+| `Shift+Alt+F` | Format file |
+| `F8` / `Shift+F8` | Next / previous problem |
+| `Shift+Alt+P` | Show / hide problems |
+
+`Ctrl`+click goes to a definition, `Shift`+click extends the selection, and `Tab` / `Shift+Tab` indent; these are fixed.
+
 ## Fixed shortcuts
 
 These bindings cannot be reassigned:
