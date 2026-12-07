@@ -26,7 +26,7 @@ end
 
 vim.diagnostic.config({ virtual_text = true, severity_sort = true })
 
-local servers = dofile(vim.fs.joinpath(here, 'servers.lua'))
+local servers, commands = dofile(vim.fs.joinpath(here, 'servers.lua'))
 
 -- What each server was last started with, to start it again only when
 -- that changes.
@@ -62,12 +62,27 @@ local function enable_installed()
     local key = vim.json.encode(how)
     if servers[name] and enabled[name] ~= key then
       enabled[name] = key
+      commands[name] = how.cmd
       local config = vim.tbl_deep_extend('force', servers[name], { cmd = how.cmd })
       if how.path then
         config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, path_first(how.path))
       end
       if how.env then
         config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, how.env)
+      end
+      -- A server that goes by the folder it starts in starts in its
+      -- project's, not in Neovim's. servers.lua says which do, and may
+      -- choose the command by the folder.
+      local in_root = config.in_root
+      config.in_root = nil
+      if in_root then
+        local env, detached = config.cmd_env, config.detached
+        config.cmd = function(dispatchers, started)
+          -- Without being told what it starts, it starts in Neovim's.
+          local root = started and started.root_dir
+          local cmd = type(in_root) == 'function' and in_root(how.cmd, root) or how.cmd
+          return vim.lsp.rpc.start(cmd, dispatchers, { cwd = root, env = env, detached = detached })
+        end
       end
       if how.settings then
         config.settings = vim.tbl_deep_extend('force', config.settings or {}, how.settings)

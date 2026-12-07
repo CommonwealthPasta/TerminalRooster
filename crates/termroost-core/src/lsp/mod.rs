@@ -5,12 +5,14 @@
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
 //! for Roslyn, rustup for rust-analyzer, `go install` for gopls. Dart's
-//! server comes with the Dart SDK. On Windows, what those need is
+//! server comes with the Dart SDK, and OCaml's is built beside the OCaml it
+//! is for, with opam (see [`ocaml`]). On Windows, what those need is
 //! downloaded too when the computer has none that will do (see
 //! [`runtime`]); otherwise a language says what it needs.
 
 mod install;
 pub mod nvim;
+mod ocaml;
 pub mod runtime;
 
 use std::collections::BTreeMap;
@@ -43,10 +45,12 @@ pub enum Package {
     Python,
     /// gopls, the Go team's server.
     Go,
+    /// `ocamllsp`, from the opam switch it was built in.
+    OCaml,
 }
 
 impl Package {
-    pub const ALL: [Package; 8] = [
+    pub const ALL: [Package; 9] = [
         Package::Rust,
         Package::CSharp,
         Package::TypeScript,
@@ -55,6 +59,7 @@ impl Package {
         Package::Dart,
         Package::Python,
         Package::Go,
+        Package::OCaml,
     ];
 
     /// The languages, for the user.
@@ -68,6 +73,7 @@ impl Package {
             Package::Dart => "Dart",
             Package::Python => "Python",
             Package::Go => "Go",
+            Package::OCaml => "OCaml",
         }
     }
 
@@ -82,6 +88,7 @@ impl Package {
             Package::Dart => "The Dart SDK's analysis server, also Flutter's",
             Package::Python => "Pyright, with npm",
             Package::Go => "gopls, with go",
+            Package::OCaml => "ocaml-lsp-server, with opam",
         }
     }
 
@@ -96,14 +103,15 @@ impl Package {
             Package::Dart => &["dart"],
             Package::Python => &["pyright"],
             Package::Go => &["gopls"],
+            Package::OCaml => &["ocamllsp"],
         }
     }
 
     /// Its folder in [`dir`]; rust-analyzer lives with the Rust toolchain,
-    /// Dart's server with the Dart SDK.
+    /// Dart's server with the Dart SDK, and OCaml's in an opam switch.
     fn folder(self) -> Option<&'static str> {
         match self {
-            Package::Rust | Package::Dart => None,
+            Package::Rust | Package::Dart | Package::OCaml => None,
             Package::CSharp => Some("roslyn"),
             Package::TypeScript => Some("typescript"),
             Package::Web => Some("vscode"),
@@ -114,7 +122,8 @@ impl Package {
     }
 
     /// What is installed: an npm package spec, Roslyn's version, the Dart
-    /// SDK's, or what `go install` is given.
+    /// SDK's, or what `go install` is given. opam chooses OCaml's server to
+    /// go with the switch's OCaml.
     fn pinned(self) -> &'static str {
         match self {
             Package::Rust => "rustup",
@@ -125,6 +134,7 @@ impl Package {
             Package::Dart => Runtime::Dart.version(),
             Package::Python => "pyright@1.1.414",
             Package::Go => "golang.org/x/tools/gopls@v0.24.0",
+            Package::OCaml => "opam",
         }
     }
 
@@ -136,6 +146,7 @@ impl Package {
             Package::CSharp => &[Runtime::Dotnet],
             Package::Dart => &[Runtime::Dart],
             Package::Go => &[Runtime::Go],
+            Package::OCaml => &[Runtime::Opam],
             Package::Rust => &[],
         }
     }
@@ -148,6 +159,8 @@ pub enum Step {
     Runtime(Runtime, Progress),
     /// Installing the servers.
     Servers,
+    /// A part of installing them that takes long enough to say what it is.
+    Slow(&'static str),
 }
 
 impl std::fmt::Display for Step {
@@ -160,6 +173,7 @@ impl std::fmt::Display for Step {
             Step::Runtime(_, Progress::Verifying) => f.write_str("Checking the download…"),
             Step::Runtime(r, Progress::Unpacking) => write!(f, "Unpacking {}…", r.name()),
             Step::Servers => f.write_str("Installing…"),
+            Step::Slow(what) => f.write_str(what),
         }
     }
 }
@@ -212,6 +226,11 @@ pub fn for_file(path: &Path) -> Vec<Package> {
         _ => {}
     }
     let dir = path.parent().unwrap_or(path);
+    let ocaml = matches!(ext.as_str(), "ml" | "mli" | "mll" | "mly")
+        || matches!(name, "dune" | "dune-project" | "dune-workspace");
+    if ocaml && !has_own_ocamllsp(dir, &std::env::var_os("PATH").unwrap_or_default()) {
+        found.push(Package::OCaml);
+    }
     if script && project_has(dir, |d| ESLINT_CONFIGS.iter().any(|f| d.join(f).is_file())) {
         found.push(Package::Web);
     }
@@ -219,6 +238,15 @@ pub fn for_file(path: &Path) -> Vec<Package> {
         found.push(Package::Tailwind);
     }
     found
+}
+
+/// Whether the project of a file in `dir` has an opam switch of its own
+/// (`_opam` at its top) with the language server in it, and the computer an
+/// opam on `path` to run it with: the Neovim setup starts that one, and
+/// there is nothing to offer.
+fn has_own_ocamllsp(dir: &Path, path: &OsStr) -> bool {
+    let exe = format!("ocamllsp{}", std::env::consts::EXE_SUFFIX);
+    project_has(dir, |d| d.join("_opam").join("bin").join(&exe).is_file()) && find_program("opam", path).is_some()
 }
 
 /// ESLint's configuration files (as the setup's `servers.lua` knows them).
@@ -287,6 +315,9 @@ struct Runtimes {
     /// Go: the computer's own when it is new enough, else Terminal
     /// Rooster's.
     go: Option<PathBuf>,
+    /// opam, with the switch OCaml's server goes into: the computer's
+    /// own, else Terminal Rooster's.
+    opam: Option<ocaml::Opam>,
     /// Whether what the computer lacks can be downloaded
     /// ([`runtime::SUPPORTED`]).
     download: bool,
@@ -317,6 +348,7 @@ impl Runtimes {
             rustup: find_program("rustup", &path),
             dart: dart_in(&path),
             go: go(&path),
+            opam: ocaml::Opam::find(&path),
             download: runtime::SUPPORTED,
         }
     }
@@ -331,6 +363,7 @@ impl Runtimes {
             // Its server comes with the SDK: nothing to install with one.
             Package::Dart => self.dart.is_some(),
             Package::Go => self.go.is_some(),
+            Package::OCaml => self.opam.as_ref().is_some_and(ocaml::Opam::has_switch),
         }
     }
 
@@ -340,7 +373,9 @@ impl Runtimes {
 
     /// What to download before installing `p`, when the computer lacks it.
     fn to_download(&self, p: Package) -> Vec<Runtime> {
-        if !self.download || self.can_install(p) {
+        // An opam of the computer's own without a switch to build in is
+        // the user's to give one: a second opam wouldn't be theirs.
+        if !self.download || self.can_install(p) || (p == Package::OCaml && self.opam.is_some()) {
             return Vec::new();
         }
         p.runtimes().to_vec()
@@ -370,6 +405,8 @@ impl Runtimes {
             Package::Web | Package::Tailwind | Package::Python => "Node.js 18 or newer",
             Package::Dart => "the Dart or Flutter SDK",
             Package::Go => "Go 1.21 or newer",
+            Package::OCaml if self.opam.is_some() => "a switch selected in opam",
+            Package::OCaml => "OCaml, installed with opam",
         })
     }
 }
@@ -382,6 +419,7 @@ pub fn status() -> BTreeMap<Package, State> {
         // The computer's own is as good as new.
         Package::Dart if rt.dart.is_some() => Some(p.pinned().to_owned()),
         Package::Dart => Runtime::Dart.installed_version().map(|(_, version)| version),
+        Package::OCaml => rt.opam.as_ref().filter(|o| o.installed()).map(|_| p.pinned().to_owned()),
         _ => installed_spec(p),
     };
     Package::ALL.into_iter().map(|p| (p, rt.state(p, installed(p).as_deref()))).collect()
@@ -529,6 +567,9 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
     if let Some(server) = gopls(&path) {
         found.insert("gopls", server);
     }
+    if let Some(server) = ocaml::Opam::find(&path).as_ref().and_then(ocaml::Opam::server) {
+        found.insert("ocamllsp", server);
+    }
     if let Some(ra) = rust_analyzer() {
         let mut server = cmd(&ra, &[]);
         if toolchain_has("cargo-clippy") {
@@ -579,7 +620,7 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
 fn entry_points(p: Package, dir: &Path) -> Vec<PathBuf> {
     let modules = dir.join("node_modules");
     match p {
-        Package::Rust | Package::Dart => Vec::new(),
+        Package::Rust | Package::Dart | Package::OCaml => Vec::new(),
         Package::CSharp => vec![roslyn_exe(dir)],
         Package::TypeScript => vec![tsc_exe(dir)],
         Package::Python => vec![modules.join("pyright").join("langserver.index.js")],
@@ -660,8 +701,30 @@ mod tests {
         assert_eq!(at("stubs.pyi"), [Package::Python]);
         assert_eq!(at("main.go"), [Package::Go]);
         assert_eq!(at("go.mod"), [Package::Go]);
+        assert_eq!(at("parser.mly"), [Package::OCaml]);
+        assert_eq!(at("dune-project"), [Package::OCaml]);
+        assert_eq!(at("lexer.mll"), [Package::OCaml]);
         assert!(at("notes.txt").is_empty() && at("Makefile").is_empty());
-        assert!(at("a.mod").is_empty(), "only by its whole name");
+        assert!(at("a.mod").is_empty() && at("sand.dune").is_empty(), "only by their whole name");
+    }
+
+    #[test]
+    fn a_project_with_its_own_ocaml_server_is_offered_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        let src = project.join("src");
+        let bin = project.join("_opam").join("bin");
+        let tools = dir.path().join("tools");
+        for d in [&src, &bin, &tools, &project.join(".git")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(tools.join(format!("opam{}", std::env::consts::EXE_SUFFIX)), "").unwrap();
+        let (opam, none) = (tools.as_os_str(), OsStr::new(""));
+        assert!(!has_own_ocamllsp(&src, opam), "its switch has no server");
+        std::fs::write(bin.join(format!("ocamllsp{}", std::env::consts::EXE_SUFFIX)), "").unwrap();
+        assert!(has_own_ocamllsp(&src, opam));
+        assert!(!has_own_ocamllsp(&src, none), "no opam to run it with");
+        assert!(!has_own_ocamllsp(dir.path(), opam), "another project's");
     }
 
     #[test]
@@ -699,6 +762,7 @@ mod tests {
         assert_eq!(none.state(Package::Dart, None), State::Needs("the Dart or Flutter SDK"));
         assert_eq!(none.state(Package::Python, None), State::Needs("Node.js 18 or newer"));
         assert_eq!(none.state(Package::Go, None), State::Needs("Go 1.21 or newer"));
+        assert_eq!(none.state(Package::OCaml, None), State::Needs("OCaml, installed with opam"));
         let old = Runtimes { dotnet_sdk_major: Some(9), node_major: Some(16), ..Runtimes::default() };
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
@@ -788,6 +852,14 @@ mod tests {
         // The next one on PATH isn't looked for: the first is the one in use.
         let both = std::env::join_paths([&old, &new]).unwrap();
         assert_eq!(own_go(&both), None);
+    }
+
+    #[test]
+    fn ocaml_builds_in_a_switch_or_downloads_opam() {
+        let none = Runtimes { download: true, ..Runtimes::default() };
+        assert_eq!(none.state(Package::OCaml, None), State::Missing { download: vec![Runtime::Opam] });
+        let opam = Package::OCaml.pinned();
+        assert_eq!(none.state(Package::OCaml, Some(opam)), State::Installed { outdated: false });
     }
 
     #[test]

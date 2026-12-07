@@ -6,8 +6,8 @@
 //! `tar.exe` into the local data directory. Nothing downloaded runs during
 //! the install.
 //!
-//! Single files (dictation's speech models) are fetched the same way on
-//! every platform, with the system's `curl` outside Windows.
+//! Single files (dictation's speech models, opam) are fetched the same way
+//! on every platform, with the system's `curl` outside Windows.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,6 @@ pub(crate) enum Hash {
 }
 
 impl Hash {
-    #[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
     fn hex(self) -> &'static str {
         match self {
             Hash::Sha256(h) | Hash::Sha512(h) => h,
@@ -53,7 +52,6 @@ impl Hash {
 }
 
 /// `file`'s hash of the kind `like` is, in lowercase hex.
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn hash_file(like: Hash, file: &Path) -> std::io::Result<String> {
     fn digest<D: Digest>(file: &Path) -> std::io::Result<String> {
         let mut f = std::fs::File::open(file)?;
@@ -121,7 +119,6 @@ pub(crate) fn install(asset: &Asset, dir: &Path, layout: Layout, progress: &dyn 
 /// Downloads `asset`, a single file, to `to` and checks it, replacing what
 /// was there. A download that fails or is damaged leaves nothing behind.
 /// Blocks for as long as the download takes, so run it on its own thread.
-#[cfg_attr(not(feature = "dictation"), allow(dead_code))]
 pub(crate) fn fetch(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
     let parent = to.parent().ok_or(crate::Error::NoDataDir)?;
     std::fs::create_dir_all(parent)?;
@@ -140,7 +137,6 @@ pub(crate) fn fetch(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> cr
 
 /// curl: Windows' own, never a same-named program earlier on PATH; the
 /// system's elsewhere.
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn curl() -> crate::Result<Command> {
     #[cfg(windows)]
     {
@@ -153,7 +149,6 @@ fn curl() -> crate::Result<Command> {
     Ok(Command::new("curl"))
 }
 
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn download(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
     let total = asset.size;
     progress(Progress::Downloading { done: 0, total });
@@ -190,7 +185,6 @@ fn download(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Res
     Err(crate::Error::Invalid(format!("download failed: {}", err.trim().trim_start_matches("curl: "))))
 }
 
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
     let got = hash_file(asset.hash, file)?;
     if got == asset.hash.hex() {

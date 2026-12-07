@@ -25,6 +25,8 @@ pub enum Runtime {
     Dart,
     /// Go, which builds gopls and which gopls asks about the code.
     Go,
+    /// opam, which builds OCaml and its language server.
+    Opam,
 }
 
 /// Node.js: the newest long-term support release.
@@ -93,10 +95,20 @@ const GO_ARM64: Asset = Asset {
     size: 75_172_694,
 };
 
+/// opam: the newest release. It is only built for x64, which Windows on
+/// ARM runs too.
+const OPAM_VERSION: &str = "2.6.1";
+
+const OPAM_X64: Asset = Asset {
+    url: "https://github.com/ocaml/opam/releases/download/2.6.1/opam-2.6.1-x86_64-windows.exe",
+    hash: Hash::Sha256("2548f0592abfa728432c85ef6d08bf97c295c1859ddca61876e33884336c130c"),
+    size: 12_548_608,
+};
+
 const ARM: bool = cfg!(target_arch = "aarch64");
 
 impl Runtime {
-    pub(super) const ALL: [Runtime; 4] = [Runtime::Node, Runtime::Dotnet, Runtime::Dart, Runtime::Go];
+    pub(super) const ALL: [Runtime; 5] = [Runtime::Node, Runtime::Dotnet, Runtime::Dart, Runtime::Go, Runtime::Opam];
 
     /// What it is, for a sentence ("Downloads Node.js").
     pub fn name(self) -> &'static str {
@@ -105,6 +117,7 @@ impl Runtime {
             Runtime::Dotnet => "the .NET 10 SDK",
             Runtime::Dart => "the Dart SDK",
             Runtime::Go => "Go",
+            Runtime::Opam => "opam",
         }
     }
 
@@ -115,6 +128,7 @@ impl Runtime {
             Runtime::Dotnet => DOTNET_VERSION,
             Runtime::Dart => DART_VERSION,
             Runtime::Go => GO_VERSION,
+            Runtime::Opam => OPAM_VERSION,
         }
     }
 
@@ -128,14 +142,17 @@ impl Runtime {
             Runtime::Dart => &DART_X64,
             Runtime::Go if ARM => &GO_ARM64,
             Runtime::Go => &GO_X64,
+            Runtime::Opam => &OPAM_X64,
         }
     }
 
-    /// How its archive holds its files.
-    fn layout(self) -> Layout {
+    /// How its archive holds its files; `None` when the download is the
+    /// program itself.
+    fn layout(self) -> Option<Layout> {
         match self {
-            Runtime::Node | Runtime::Dart | Runtime::Go => Layout::SingleFolder,
-            Runtime::Dotnet => Layout::Flat,
+            Runtime::Node | Runtime::Dart | Runtime::Go => Some(Layout::SingleFolder),
+            Runtime::Dotnet => Some(Layout::Flat),
+            Runtime::Opam => None,
         }
     }
 
@@ -151,6 +168,7 @@ impl Runtime {
             Runtime::Dotnet => "dotnet",
             Runtime::Dart => "dart",
             Runtime::Go => "go",
+            Runtime::Opam => "opam",
         };
         Some(super::dir()?.join(folder))
     }
@@ -162,6 +180,7 @@ impl Runtime {
             Runtime::Dotnet => dir.join("dotnet.exe"),
             Runtime::Dart => dir.join("bin").join("dart.exe"),
             Runtime::Go => dir.join("bin").join("go.exe"),
+            Runtime::Opam => dir.join("opam.exe"),
         }
     }
 
@@ -190,7 +209,10 @@ impl Runtime {
             return Ok(program);
         }
         let dir = self.dir().ok_or(Error::NoDataDir)?;
-        bundle::install(self.asset(), &dir, self.layout(), progress)?;
+        match self.layout() {
+            Some(layout) => bundle::install(self.asset(), &dir, layout, progress)?,
+            None => bundle::fetch(self.asset(), &self.program(&dir), progress)?,
+        }
         std::fs::write(dir.join(DONE_FILE), self.version())?;
         tracing::info!(runtime = ?self, version = self.version(), "installed for language servers");
         let name = self.program(&dir).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -211,6 +233,7 @@ mod tests {
             (&DOTNET_ARM64, DOTNET_VERSION, "-win-arm64.zip"),
             (&DART_X64, DART_VERSION, "-windows-x64-release.zip"),
             (&DART_ARM64, DART_VERSION, "-windows-arm64-release.zip"),
+            (&OPAM_X64, OPAM_VERSION, "-x86_64-windows.exe"),
         ];
         for (asset, version, ending) in assets {
             assert!(asset.url.contains(&format!("/v{version}/")) || asset.url.contains(&format!("/{version}/")));

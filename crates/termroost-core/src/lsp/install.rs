@@ -1,5 +1,5 @@
-//! Installing a [`Package`] with the computer's own npm, dotnet, rustup or
-//! go, or with a runtime Terminal Rooster downloads first.
+//! Installing a [`Package`] with the computer's own npm, dotnet, rustup, go
+//! or opam, or with a runtime Terminal Rooster downloads first.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -62,6 +62,7 @@ pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
             result?;
             finish(p, &dir)?;
         }
+        Package::OCaml => rt.opam.as_ref().ok_or(Error::NotFound("opam"))?.install(progress)?,
     }
     if let Err(e) = super::nvim::write_servers() {
         tracing::warn!(error = %e, "could not tell Neovim about the new language servers");
@@ -155,7 +156,13 @@ fn finish(p: Package, dir: &Path) -> crate::Result<()> {
 }
 
 /// Runs `cmd`; an error carries the end of what `tool` said.
-fn run(cmd: &mut Command, tool: &str) -> crate::Result<()> {
+pub(super) fn run(cmd: &mut Command, tool: &str) -> crate::Result<()> {
+    run_with(cmd, tool, |_| None)
+}
+
+/// Runs `cmd`; an error carries the line `pick` takes from what `tool`
+/// said, or the last one.
+pub(super) fn run_with(cmd: &mut Command, tool: &str, pick: fn(&str) -> Option<&str>) -> crate::Result<()> {
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
     if out.status.success() {
         return Ok(());
@@ -163,13 +170,18 @@ fn run(cmd: &mut Command, tool: &str) -> crate::Result<()> {
     let said = [&out.stderr, &out.stdout].map(|b| String::from_utf8_lossy(b).trim().to_owned());
     let said = said.iter().find(|s| !s.is_empty()).map_or("", String::as_str);
     tracing::warn!(tool, status = %out.status, output = said, "installing language support failed");
-    let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    Err(Error::Invalid(if last.is_empty() {
+    let last = || said.lines().rev().find(|l| !l.trim().is_empty());
+    // One line of a tool's can be very long (a list of packages, a path).
+    let line: String = pick(said).or_else(last).unwrap_or("").trim().chars().take(MAX_ERROR).collect();
+    Err(Error::Invalid(if line.is_empty() {
         format!("{tool} failed ({})", out.status)
     } else {
-        format!("{tool}: {last}")
+        format!("{tool}: {line}")
     }))
 }
+
+/// How much of a tool's line an error carries, in characters.
+const MAX_ERROR: usize = 240;
 
 /// `program`, started without a console window or input.
 pub(super) fn quiet(program: &Path) -> Command {

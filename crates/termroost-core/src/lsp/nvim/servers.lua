@@ -4,6 +4,10 @@
 
 local servers = {}
 
+-- The command of each installed server, by its name: init.lua fills this
+-- in from installed.json.
+local commands = {}
+
 -- The top of a project: the nearest folder with .git or a lock file. In
 -- one list, so the nearest wins, not a stray lock file further up (in the
 -- home folder, say).
@@ -440,4 +444,52 @@ servers['gopls'] = {
   settings = { gopls = { semanticTokens = true } },
 }
 
-return servers
+-- OCaml -----------------------------------------------------------------
+
+-- What ocamllsp calls the kinds of file that are all `ocaml` to Neovim.
+local ocaml_ids = { mli = 'ocaml.interface', mll = 'ocaml.ocamllex', mly = 'ocaml.menhir' }
+
+-- Whether the project at `root` has an opam switch of its own (`_opam`)
+-- with a server in it, for the computer's own opam to run: the command of
+-- Terminal Rooster's own opam, told by its `--root`, has its one switch.
+local function own_ocamllsp(cmd, root)
+  local exe = vim.fn.has('win32') == 1 and 'ocamllsp.exe' or 'ocamllsp'
+  return root ~= nil and not vim.tbl_contains(cmd, '--root') and is_file(vim.fs.joinpath(root, '_opam', 'bin'), exe)
+end
+
+servers['ocamllsp'] = {
+  filetypes = { 'ocaml', 'dune' },
+  -- It runs through opam, from the switch the command names: the one
+  -- Terminal Rooster found it in. A project with a switch of its own that
+  -- has a server gets that one, since its OCaml is the project's: opam
+  -- takes such a switch by the folder it starts in, when none is named.
+  in_root = function(cmd, root)
+    return own_ocamllsp(cmd, root) and { cmd[1], 'exec', '--', 'ocamllsp' } or cmd
+  end,
+  root_dir = function(bufnr, on_dir)
+    -- A file in an opam switch is a library's: it belongs to the project
+    -- it was reached from. (Its folders hold files a project's top is
+    -- known by, and the user's own switches are in `~/.opam`.)
+    if vim.fs.root(bufnr, '.opam-switch') then
+      return on_dir(running_root('ocamllsp'))
+    end
+    local root = vim.fs.root(bufnr, { 'dune-workspace', 'dune-project' })
+      or vim.fs.root(bufnr, function(name, dir)
+        return name:match('.%.opam$') ~= nil and is_file(dir, name)
+      end)
+      or vim.fs.root(bufnr, '.git')
+    -- The command names no switch where opam has none with a server for
+    -- every project: then only a project with its own has one to start.
+    local cmd = commands['ocamllsp']
+    if cmd and not vim.tbl_contains(cmd, '--switch') and not own_ocamllsp(cmd, root) then
+      return
+    end
+    -- A file with no project above it is checked alone.
+    on_dir(root)
+  end,
+  get_language_id = function(bufnr, filetype)
+    return filetype == 'ocaml' and ocaml_ids[buf_file(bufnr):match('%.(%w+)$')] or filetype
+  end,
+}
+
+return servers, commands
