@@ -1769,7 +1769,7 @@ mod tests {
         ]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
         // As the Files tab read it.
-        let listed = vec![(root.clone(), crate::files::list_dir(&root))];
+        let listed = vec![crate::files::FolderRead::of(root.clone())];
         let _ = app.update(Message::Files(crate::files::FilesMsg::Listed(listed)));
 
         send(&mut app, SearchMsg::OpenIn(root.join("src")));

@@ -28,14 +28,21 @@
 //! What git leaves out (`.gitignore`, `.git/info/exclude`, the global
 //! excludes file) is dimmed, along with everything inside it.
 //!
+//! What is not committed is marked at the end of its line: a file that
+//! changed with a letter for how, its name in the letter's color, and a
+//! folder with how many changes wait in it, however deep, so a closed folder
+//! shows there is work in it. The marks come from what is read of the
+//! working tree on screen for the sessions list (see [`crate::standing`]).
+//!
 //! Each entry has an icon for its kind of file (see [`file_icons`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use iced::widget::{Column, button, column, container, mouse_area, operation, row, space, text, text_input};
-use iced::{Alignment, Element, Length, Task};
+use iced::widget::{Column, button, column, container, mouse_area, operation, row, space, text, text_input, tooltip};
+use iced::{Alignment, Element, Length, Padding, Task};
+use termroost_core::git::{Change, Changed, FileStatus};
 
 use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
@@ -45,14 +52,16 @@ use crate::file_drag::{RowId, Slot, file_tree};
 use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
+use crate::git_view::status_tone;
 use crate::icons::{Icon, icon};
 use crate::keymap::Action;
 use crate::reveal;
 use crate::search::SearchMsg;
 use crate::side_panel::SideTab;
-use crate::sidebar::{muted_text, short_dir};
-use crate::theme::{self, Tone};
-use crate::ui::{self, icon_button};
+use crate::sidebar::{muted_text, short_dir, standing_mark};
+use crate::standing::uncommitted_label;
+use crate::theme::{self, SEMIBOLD, Tone};
+use crate::ui::{self, icon_button, tip};
 
 /// Entries shown per folder; the rest are counted.
 const MAX_ENTRIES: usize = 1000;
@@ -64,6 +73,12 @@ const CHEVRON: f32 = 12.0;
 const ICON: f32 = 14.0;
 /// The space between a chevron, an icon and a name.
 const GAP: f32 = 4.0;
+/// The room for the letter that marks a changed file, so the letters of the
+/// lines are one above the other.
+const LETTER: f32 = 12.0;
+/// The space after a line's mark, which keeps it clear of the scrollbar over
+/// the lines' right edge.
+const MARK_MARGIN: f32 = 6.0;
 /// How often the folders shown are read again when they can't be watched.
 pub const POLL: Duration = Duration::from_secs(3);
 
@@ -85,12 +100,35 @@ pub enum Listing {
     Failed(String),
 }
 
+/// What was read of a folder.
+#[derive(Clone, Debug)]
+pub struct FolderRead {
+    pub dir: PathBuf,
+    pub entries: Result<Vec<Entry>, String>,
+    /// It has a `.git` of its own.
+    pub own_git: bool,
+}
+
+impl FolderRead {
+    /// Reads the folder at `dir`.
+    pub fn of(dir: PathBuf) -> FolderRead {
+        let (entries, own_git) = match list(&dir) {
+            Ok((entries, own_git)) => (Ok(entries), own_git),
+            Err(e) => (Err(e), false),
+        };
+        FolderRead { dir, entries, own_git }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FilesState {
     /// Folders shown open, by full path. The root is always open.
     expanded: HashSet<PathBuf>,
     /// What was read of each folder.
     listings: HashMap<PathBuf, Listing>,
+    /// The folders read that have a `.git` of their own: each is the top of
+    /// a repository or working tree, whose files are that one's to commit.
+    own_git: HashSet<PathBuf>,
     /// Folders being read right now.
     reading: HashSet<PathBuf>,
     /// Folders that changed while being read: read again once that's done.
@@ -171,7 +209,7 @@ pub enum FilesMsg {
     /// Open a file in place of the terminals.
     Open(PathBuf),
     /// Folders were read.
-    Listed(Vec<(PathBuf, Result<Vec<Entry>, String>)>),
+    Listed(Vec<FolderRead>),
     /// Something changed in the folders watched.
     Changed(Changes),
     /// Time to read the folders shown again (they can't all be watched).
@@ -304,9 +342,12 @@ pub fn create_folder(path: &Path) -> Result<(), String> {
 }
 
 /// The files and folders in `dir`: folders first, then by name ignoring case.
-/// `.git` (a folder, or a file in a linked worktree) is left out.
-pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
-    let read = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+/// `.git` (a folder, or a file in a linked worktree) is left out; whether
+/// `dir` has one is returned beside them.
+fn list(dir: &Path) -> Result<(Vec<Entry>, bool), String> {
+    let read: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let own_git = read.iter().any(|e| e.file_name() == ".git");
     // What a walk that follows git's rules (as git does: only inside a
     // repository) still lists; the rest is ignored. Hidden files count too.
     let kept: HashSet<PathBuf> = ignore::WalkBuilder::new(dir)
@@ -320,7 +361,7 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         .map(ignore::DirEntry::into_path)
         .collect();
     let mut entries: Vec<Entry> = read
-        .filter_map(Result::ok)
+        .into_iter()
         .filter(|e| e.file_name() != ".git")
         .map(|e| {
             let path = e.path();
@@ -335,7 +376,16 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         })
         .collect();
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
-    Ok(entries)
+    Ok((entries, own_git))
+}
+
+/// What a line says of the changes that are not committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// The entry is one itself: how it changed.
+    Changed(Change),
+    /// A folder with this many of them in it, however deep.
+    Holds(usize),
 }
 
 /// A line of the tree as shown.
@@ -347,6 +397,8 @@ pub enum Row<'a> {
         open: bool,
         /// Ignored by git, itself or as part of an ignored folder.
         dim: bool,
+        /// What is not committed of it, or in it.
+        mark: Option<Mark>,
         /// Its menu is open.
         menu: bool,
         /// It is being deleted, itself or as part of a folder: nothing can
@@ -362,10 +414,44 @@ pub enum Row<'a> {
 }
 
 /// The tree under `root` as lines: each open folder's listing below it.
-pub fn rows<'a>(root: &Path, state: &'a FilesState) -> Vec<Row<'a>> {
+/// `changed`: what is not committed there, which the lines are marked with.
+pub fn rows<'a>(root: &Path, state: &'a FilesState, changed: Option<&Changed>) -> Vec<Row<'a>> {
     let mut out = Vec::new();
-    push_rows(root, 0, false, false, state, &mut out);
+    // The folder shown may be in a new folder itself.
+    let new = changed.is_some_and(|c| root.ancestors().any(|dir| is_new(c.at(dir))));
+    push_rows(root, 0, Above { new, ..Above::default() }, state, changed, &mut out);
     out
+}
+
+/// What the entries of a folder take from the folders they are in.
+#[derive(Clone, Copy, Default)]
+struct Above {
+    /// Ignored by git. Its rules don't say so of the things inside an
+    /// ignored folder (`target/` doesn't match `target/debug`).
+    dim: bool,
+    /// Being deleted, and all in it with it.
+    leaving: bool,
+    /// New to git, which names a new folder and nothing of what is in it.
+    new: bool,
+}
+
+/// The change is a file or folder git has never had.
+fn is_new(change: Option<Change>) -> bool {
+    change.is_some_and(|c| c.status == FileStatus::Untracked)
+}
+
+/// How `entry` is marked. `dim`: git leaves it out. `new`: it is in a new
+/// folder, and new with it unless git leaves it out.
+fn mark_of(entry: &Entry, dim: bool, new: bool, changed: Option<&Changed>) -> Option<Mark> {
+    let changed = changed?;
+    if let Some(change) = changed.at(&entry.path) {
+        return Some(Mark::Changed(change));
+    }
+    if new {
+        return (!dim).then_some(Mark::Changed(Change { status: FileStatus::Untracked, ignored: false }));
+    }
+    let held = if entry.is_dir { changed.within(&entry.path) } else { 0 };
+    (held > 0).then_some(Mark::Holds(held))
 }
 
 /// What `work` returns, from a thread: folders may be on a slow network
@@ -455,10 +541,15 @@ fn appeared(old: Option<&Listing>, new: &[Entry], expanded: &HashSet<PathBuf>) -
         .collect()
 }
 
-/// `dim`: `dir` is ignored. Git's rules don't say so of the things inside an
-/// ignored folder (`target/` doesn't match `target/debug`), so they inherit it.
-/// `leaving`: `dir` is being deleted, and all in it with it.
-fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, leaving: bool, state: &'a FilesState, out: &mut Vec<Row<'a>>) {
+/// The lines of `dir`, whose entries take `above` from it.
+fn push_rows<'a>(
+    dir: &Path,
+    depth: usize,
+    above: Above,
+    state: &'a FilesState,
+    changed: Option<&Changed>,
+    out: &mut Vec<Row<'a>>,
+) {
     let new = state.new_file.as_ref().filter(|n| n.dir == dir);
     if let Some(new) = new {
         out.push(Row::NewFile { new, depth });
@@ -473,15 +564,21 @@ fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, leaving: bool, state: &'a 
             }
             for entry in entries.iter().take(MAX_ENTRIES) {
                 let open = entry.is_dir && state.expanded.contains(&entry.path);
-                let dim = dim || entry.ignored;
+                let dim = above.dim || entry.ignored;
                 let menu = matches!(&state.menu, Some(Menu::Entry(p)) if *p == entry.path);
-                let leaving = leaving || state.deleting.contains(&entry.path);
+                let leaving = above.leaving || state.deleting.contains(&entry.path);
+                let mark = mark_of(entry, dim, above.new, changed);
                 match state.rename.as_ref().filter(|r| r.path == entry.path) {
                     Some(rename) => out.push(Row::Rename { entry, rename, depth, open }),
-                    None => out.push(Row::Entry { entry, depth, open, dim, menu, leaving }),
+                    None => out.push(Row::Entry { entry, depth, open, dim, mark, menu, leaving }),
                 }
                 if open {
-                    push_rows(&entry.path, depth + 1, dim, leaving, state, out);
+                    // Not through a link: what it shows is new where it
+                    // really is, if it is. Nor into another repository or
+                    // working tree, which git would take as one thing.
+                    let apart = entry.link || state.own_git.contains(&entry.path);
+                    let new = !apart && matches!(mark, Some(Mark::Changed(c)) if is_new(Some(c)));
+                    push_rows(&entry.path, depth + 1, Above { dim, leaving, new }, state, changed, out);
                 }
             }
             if entries.len() > MAX_ENTRIES {
@@ -557,11 +654,7 @@ impl App {
         }
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let listed = dirs.into_iter().map(|d| {
-                let listing = list_dir(&d);
-                (d, listing)
-            });
-            let _ = tx.send_blocking(listed.collect());
+            let _ = tx.send_blocking(dirs.into_iter().map(FolderRead::of).collect());
         });
         Task::perform(async move { rx.recv().await.unwrap_or_default() }, |l| Message::Files(FilesMsg::Listed(l)))
     }
@@ -596,12 +689,17 @@ impl App {
             }
             FilesMsg::Listed(listed) => {
                 let mut next = Vec::new();
-                for (dir, result) in listed {
+                for FolderRead { dir, entries, own_git } in listed {
                     self.files.reading.remove(&dir);
                     if self.files.again.remove(&dir) {
                         next.push(dir.clone());
                     }
-                    let listing = match result {
+                    if own_git {
+                        self.files.own_git.insert(dir.clone());
+                    } else {
+                        self.files.own_git.remove(&dir);
+                    }
+                    let listing = match entries {
                         Ok(entries) => {
                             next.extend(appeared(self.files.listings.get(&dir), &entries, &self.files.expanded));
                             // What was being renamed is gone: nothing to name.
@@ -958,6 +1056,7 @@ impl App {
         let files = &mut self.files;
         files.expanded.retain(|dir| !dir.starts_with(path));
         files.listings.retain(|dir, _| !dir.starts_with(path));
+        files.own_git.retain(|dir| !dir.starts_with(path));
         files.new_file.take_if(|new| new.dir.starts_with(path));
         files.rename.take_if(|rename| rename.path.starts_with(path));
         self.close_deleted_docs(path)
@@ -976,7 +1075,7 @@ impl App {
         // Keys go to a dialog, not to a name field behind it (which keeps
         // the keyboard for when the dialog closes).
         let typing = self.dialog.is_none();
-        let lines = rows(&root, &self.files).into_iter().map(|r| {
+        let lines = rows(&root, &self.files, self.changed_on_screen()).into_iter().map(|r| {
             let slot = slot(&r);
             (file_row(r, hues, typing), slot)
         });
@@ -1011,7 +1110,7 @@ impl App {
 /// A line of the tree. `typing`: a name field takes what is typed into it.
 fn file_row(r: Row<'_>, hues: Hues, typing: bool) -> Element<'_, Message> {
     match r {
-        Row::Entry { entry, depth, open, dim, menu, leaving } => {
+        Row::Entry { entry, depth, open, dim, mark, menu, leaving } => {
             let chevron: Element<'_, Message> = match (entry.is_dir, open) {
                 (true, true) => icon(Icon::ChevronDown, CHEVRON, theme::muted).into(),
                 (true, false) => icon(Icon::ChevronRight, CHEVRON, theme::muted).into(),
@@ -1020,15 +1119,27 @@ fn file_row(r: Row<'_>, hues: Hues, typing: bool) -> Element<'_, Message> {
             let look = if entry.is_dir { file_icons::folder(open) } else { file_icons::file(&entry.name) };
             // On its way out, it looks it.
             let dim = dim || leaving;
-            let style = move |t: &iced::Theme| text::Style { color: dim.then(|| theme::muted(t)) };
+            // A changed file's name is in the color of its letter.
+            let tone = match mark {
+                Some(Mark::Changed(change)) if !dim => letter_tone(change),
+                _ => None,
+            };
+            let style = move |t: &iced::Theme| text::Style {
+                color: if dim { Some(theme::muted(t)) } else { tone.map(|tone| theme::tone_text(t, tone)) },
+            };
+            let name = text(&entry.name).size(13).wrapping(text::Wrapping::None).style(style);
             let label = row![
                 space::horizontal().width(depth as f32 * INDENT),
                 chevron,
                 file_icons::icon(look, hues, dim, ICON),
-                text(&entry.name).size(13).wrapping(text::Wrapping::None).style(style),
             ]
             .spacing(GAP)
             .align_y(Alignment::Center);
+            let label = match mark {
+                // The name gives up the room, and is cut at the mark if still too long.
+                Some(mark) => label.push(container(name).width(Length::Fill).clip(true)).push(mark_view(mark)),
+                None => label.push(name),
+            };
             let press =
                 if entry.is_dir { FilesMsg::Toggle(entry.path.clone()) } else { FilesMsg::Open(entry.path.clone()) };
             let line = button(label)
@@ -1097,6 +1208,50 @@ fn file_row(r: Row<'_>, hues: Hues, typing: bool) -> Element<'_, Message> {
     }
 }
 
+/// The color of a changed file's letter: as the Git tab's badge for it. A
+/// change the user ignored has none, and its letter is muted.
+fn letter_tone(change: Change) -> Option<Tone> {
+    (!change.ignored).then(|| status_tone(change.status))
+}
+
+/// The mark at the end of an entry's line: a changed file's letter, or how
+/// many changes a folder holds, as the sessions list marks them.
+fn mark_view<'a>(mark: Mark) -> Element<'a, Message> {
+    let mark = match mark {
+        Mark::Changed(change) => {
+            let tone = letter_tone(change);
+            let color = move |t: &iced::Theme| tone.map_or_else(|| theme::muted(t), |tone| theme::tone_text(t, tone));
+            let letter = text(change.status.letter().to_string())
+                .size(11)
+                .font(SEMIBOLD)
+                .style(move |t| text::Style { color: Some(color(t)) });
+            tip(container(letter).center_x(LETTER), change_label(change), tooltip::Position::Bottom)
+        }
+        Mark::Holds(n) => standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n)),
+    };
+    container(mark).padding(Padding { right: MARK_MARGIN, ..Padding::ZERO }).into()
+}
+
+/// A changed file's letter in words, and under it what the change waits for.
+fn change_label(change: Change) -> String {
+    let how = match change.status {
+        FileStatus::Modified => "Modified",
+        FileStatus::Added => "Added",
+        // A file that is gone has no line: this one is still in its folder.
+        FileStatus::Deleted => "Removed from Git",
+        FileStatus::Renamed => "Renamed",
+        FileStatus::Copied => "Copied",
+        FileStatus::Untracked => "New",
+        FileStatus::Conflicted => "Conflict",
+    };
+    let waits = match change {
+        Change { ignored: true, .. } => "A change you ignored",
+        Change { status: FileStatus::Conflicted, .. } => "Both sides changed it",
+        _ => "Not committed",
+    };
+    format!("{how}\n{waits}")
+}
+
 /// A line whose name is being typed (`line`), and under the name why it
 /// can't be that, if it can't.
 fn name_line<'a>(line: iced::widget::Row<'a, Message>, error: Option<&'a str>, indent: f32) -> Element<'a, Message> {
@@ -1156,6 +1311,11 @@ mod tests {
         entries.iter().map(|e| e.name.as_str()).collect()
     }
 
+    /// The entries [`list`] reads.
+    fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
+        list(dir).map(|(entries, _)| entries)
+    }
+
     #[test]
     fn folders_come_first_then_names_ignoring_case() {
         let dir = tempfile::tempdir().unwrap();
@@ -1167,6 +1327,8 @@ mod tests {
         }
         let entries = list_dir(dir.path()).unwrap();
         assert_eq!(names(&entries), ["Alpha", "zeta", ".gitignore", "A.txt", "b.txt"], ".git is left out");
+        let own_git = |dir: &Path| FolderRead::of(dir.to_path_buf()).own_git;
+        assert!(own_git(dir.path()) && !own_git(&dir.path().join("Alpha")), "but known to be there");
         assert!(entries[0].is_dir && !entries[2].is_dir);
         assert_eq!(entries[0].path, dir.path().join("Alpha"));
     }
@@ -1177,6 +1339,7 @@ mod tests {
         std::fs::write(dir.path().join(".git"), "gitdir: elsewhere").unwrap();
         std::fs::write(dir.path().join("main.rs"), "").unwrap();
         assert_eq!(names(&list_dir(dir.path()).unwrap()), ["main.rs"]);
+        assert!(FolderRead::of(dir.path().to_path_buf()).own_git);
     }
 
     #[test]
@@ -1254,19 +1417,32 @@ mod tests {
     /// Each line as `depth:text`, `▸`/`▾` marking closed and open folders and
     /// `~` dimmed entries.
     fn lines(root: &str, state: &FilesState) -> Vec<String> {
-        rows(Path::new(root), state)
+        marked_lines(root, state, None)
+    }
+
+    /// [`lines`], each followed by its mark for what is not committed: a
+    /// changed entry's letter (in brackets when the change is ignored), or
+    /// how many changes a folder holds.
+    fn marked_lines(root: &str, state: &FilesState, changed: Option<&Changed>) -> Vec<String> {
+        rows(Path::new(root), state, changed)
             .into_iter()
             .map(|r| match r {
-                Row::Entry { entry, depth, open, dim, menu, leaving } => {
-                    let mark = match (entry.is_dir, open) {
+                Row::Entry { entry, depth, open, dim, mark, menu, leaving } => {
+                    let chevron = match (entry.is_dir, open) {
                         (true, true) => "▾",
                         (true, false) => "▸",
                         _ => "",
                     };
                     let dim = if dim { "~" } else { "" };
+                    let mark = match mark {
+                        Some(Mark::Changed(Change { status, ignored: false })) => format!(" {}", status.letter()),
+                        Some(Mark::Changed(Change { status, ignored: true })) => format!(" [{}]", status.letter()),
+                        Some(Mark::Holds(n)) => format!(" {n}"),
+                        None => String::new(),
+                    };
                     let menu = if menu { "[menu]" } else { "" };
                     let leaving = if leaving { "[leaving]" } else { "" };
-                    format!("{depth}:{mark}{}{dim}{menu}{leaving}", entry.name)
+                    format!("{depth}:{chevron}{}{dim}{mark}{menu}{leaving}", entry.name)
                 }
                 Row::Note { text, depth, .. } => format!("{depth}:({text})"),
                 Row::NewFile { new, depth } => {
@@ -1315,7 +1491,7 @@ mod tests {
         state.rename = renaming("/r/src", "lib");
         assert_eq!(lines("/r", &state), ["0:[rename src \"lib\"]", "1:lib.rs", "0:x.md"]);
 
-        let slots: Vec<Slot> = rows(Path::new("/r"), &state).iter().map(slot).collect();
+        let slots: Vec<Slot> = rows(Path::new("/r"), &state, None).iter().map(slot).collect();
         let src = Slot { id: RowId::Entry("/r/src".into()), entry: None, folder: "/r/src".into() };
         assert_eq!(slots[0], src, "not dragged while it is named; known as the entry it is");
         assert_eq!(slots[1].entry, Some("/r/src/lib.rs".into()));
@@ -1332,7 +1508,7 @@ mod tests {
         let leaving = |path: &str| state.leaving(Path::new(path));
         assert!(leaving("/r/src") && leaving("/r/src/lib.rs") && leaving("/r/src/not/read/yet"));
         assert!(!leaving("/r") && !leaving("/r/x.md") && !leaving("/r/src2"), "a folder named alike stays");
-        let dragged: Vec<bool> = rows(Path::new("/r"), &state).iter().map(|r| slot(r).entry.is_some()).collect();
+        let dragged: Vec<bool> = rows(Path::new("/r"), &state, None).iter().map(|r| slot(r).entry.is_some()).collect();
         assert_eq!(dragged, [false, false, true]);
     }
 
@@ -1455,7 +1631,7 @@ mod tests {
         let mut state = FilesState::default();
         state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true)]));
         state.expanded.insert("/r/src".into());
-        let dirs: Vec<PathBuf> = rows(Path::new("/r"), &state)
+        let dirs: Vec<PathBuf> = rows(Path::new("/r"), &state, None)
             .into_iter()
             .filter_map(|r| match r {
                 Row::Note { dir, .. } => Some(dir),
@@ -1464,7 +1640,7 @@ mod tests {
             .collect();
         assert_eq!(dirs, [PathBuf::from("/r/src")], "src's Loading…");
         state.listings.insert("/r".into(), Listing::Ready(Vec::new()));
-        assert!(matches!(&rows(Path::new("/r"), &state)[..], [Row::Note { dir, .. }] if dir == Path::new("/r")));
+        assert!(matches!(&rows(Path::new("/r"), &state, None)[..], [Row::Note { dir, .. }] if dir == Path::new("/r")));
     }
 
     #[test]
@@ -1476,6 +1652,102 @@ mod tests {
         state.listings.insert("/r/target/debug".into(), Listing::Ready(vec![entry("/r/target/debug/app", false)]));
         state.expanded.extend(["/r/target".into(), "/r/target/debug".into()]);
         assert_eq!(lines("/r", &state), ["0:▸src", "0:▾target~", "1:▾debug~", "2:app~"]);
+    }
+
+    /// A tree whose folders are all open: `/r/src/git`, `/r/docs/guide`
+    /// and `/r/target/debug`, the last ignored by git.
+    fn open_tree() -> FilesState {
+        let mut state = FilesState::default();
+        let ignored = Entry { ignored: true, ..entry("/r/target", true) };
+        let listings = [
+            ("/r", vec![entry("/r/docs", true), entry("/r/src", true), ignored, entry("/r/Cargo.toml", false)]),
+            ("/r/docs", vec![entry("/r/docs/guide", true), entry("/r/docs/index.md", false)]),
+            ("/r/docs/guide", vec![entry("/r/docs/guide/intro.md", false)]),
+            ("/r/src", vec![entry("/r/src/git", true), entry("/r/src/lib.rs", false), entry("/r/src/main.rs", false)]),
+            ("/r/src/git", vec![entry("/r/src/git/app.cfg", false), entry("/r/src/git/log.rs", false)]),
+            ("/r/target", vec![entry("/r/target/debug", true)]),
+            ("/r/target/debug", vec![entry("/r/target/debug/app", false)]),
+        ];
+        for (dir, entries) in listings {
+            state.listings.insert(dir.into(), Listing::Ready(entries));
+            state.expanded.insert(dir.into());
+        }
+        state
+    }
+
+    fn change(status: FileStatus) -> Change {
+        Change { status, ignored: false }
+    }
+
+    #[test]
+    fn changed_files_and_the_folders_they_are_in_are_marked() {
+        let mut state = open_tree();
+        let changes = [
+            ("src/main.rs", change(FileStatus::Modified)),
+            ("src/git/log.rs", change(FileStatus::Added)),
+            ("src/git/gone.rs", change(FileStatus::Deleted)),
+            ("src/git/app.cfg", Change { status: FileStatus::Modified, ignored: true }),
+            ("target/debug/app", change(FileStatus::Modified)),
+        ];
+        let changed = Changed::of(Path::new("/r"), changes);
+        let marked = [
+            "0:▾docs",
+            "1:▾guide",
+            "2:intro.md",
+            "1:index.md",
+            "0:▾src 3",
+            "1:▾git 2",
+            "2:app.cfg [M]",
+            "2:log.rs A",
+            "1:lib.rs",
+            "1:main.rs M",
+            "0:▾target~ 1",
+            "1:▾debug~ 1",
+            "2:app~ M",
+            "0:Cargo.toml",
+        ];
+        assert_eq!(marked_lines("/r", &state, Some(&changed)), marked, "a deleted file counts; an ignored one doesn't");
+        let unmarked = |r: &Row<'_>| matches!(r, Row::Entry { mark: None, .. });
+        assert!(rows(Path::new("/r"), &state, None).iter().all(unmarked), "git could not tell: no marks");
+
+        // A closed folder says what waits in it.
+        state.expanded.remove(Path::new("/r/src"));
+        assert_eq!(marked_lines("/r", &state, Some(&changed))[4..6], ["0:▸src 3", "0:▾target~ 1"]);
+        // A session in a folder of the working tree shows that folder's.
+        assert_eq!(marked_lines("/r/src/git", &state, Some(&changed)), ["0:app.cfg [M]", "0:log.rs A"]);
+    }
+
+    #[test]
+    fn all_in_a_new_folder_is_new_with_it() {
+        let mut state = open_tree();
+        let changed = Changed::of(Path::new("/r"), [("docs/", change(FileStatus::Untracked))]);
+        let docs = ["0:▾docs U", "1:▾guide U", "2:intro.md U", "1:index.md U", "0:▾src"];
+        assert_eq!(marked_lines("/r", &state, Some(&changed))[..5], docs, "git names the folder alone");
+        // As a session in it shows it.
+        assert_eq!(marked_lines("/r/docs/guide", &state, Some(&changed)), ["0:intro.md U"]);
+
+        // What git leaves out of it is not to be committed.
+        let ignored = Entry { ignored: true, ..entry("/r/docs/guide", true) };
+        state.listings.insert("/r/docs".into(), Listing::Ready(vec![ignored, entry("/r/docs/index.md", false)]));
+        let docs = ["0:▾docs U", "1:▾guide~", "2:intro.md~", "1:index.md U"];
+        assert_eq!(marked_lines("/r", &state, Some(&changed))[..4], docs);
+
+        // Another repository in it is one thing to git, which its files are not part of.
+        state.listings.insert("/r/docs".into(), Listing::Ready(vec![entry("/r/docs/guide", true)]));
+        state.own_git.insert("/r/docs/guide".into());
+        assert_eq!(marked_lines("/r", &state, Some(&changed))[..3], ["0:▾docs U", "1:▾guide U", "2:intro.md"]);
+        let ignored = Entry { ignored: true, ..entry("/r/docs/guide", true) };
+        state.listings.insert("/r/docs".into(), Listing::Ready(vec![ignored, entry("/r/docs/index.md", false)]));
+        state.own_git.clear();
+
+        // A new link to a folder shows files that are new where they are, if they are.
+        let link = Entry { link: true, ..entry("/r/docs", true) };
+        let top = vec![link, entry("/r/src", true)];
+        state.listings.insert("/r".into(), Listing::Ready(top));
+        assert_eq!(
+            marked_lines("/r", &state, Some(&changed))[..4],
+            ["0:▾docs U", "1:▾guide~", "2:intro.md~", "1:index.md"]
+        );
     }
 
     #[test]
