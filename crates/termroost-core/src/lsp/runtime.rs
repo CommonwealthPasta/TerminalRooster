@@ -27,6 +27,12 @@ pub enum Runtime {
     Go,
     /// opam, which builds OCaml and its language server.
     Opam,
+    /// GHC, which Haskell Language Server loads a project with.
+    Ghc,
+    /// Cabal, which tells Haskell Language Server how a project is built.
+    Cabal,
+    /// Haskell Language Server itself: one server for each GHC it knows.
+    Hls,
 }
 
 /// Node.js: the newest long-term support release.
@@ -95,8 +101,8 @@ const GO_ARM64: Asset = Asset {
     size: 75_172_694,
 };
 
-/// opam: the newest release. It is only built for x64, which Windows on
-/// ARM runs too.
+/// opam: the newest release. Like Haskell's tools below it is only built
+/// for x64, which Windows on ARM runs too.
 const OPAM_VERSION: &str = "2.6.1";
 
 const OPAM_X64: Asset = Asset {
@@ -105,10 +111,45 @@ const OPAM_X64: Asset = Asset {
     size: 12_548_608,
 };
 
+/// Haskell's tools: the versions GHCup recommends, in the builds it
+/// installs.
+const GHC_VERSION: &str = "9.10.3";
+
+const GHC_X64: Asset = Asset {
+    url: "https://downloads.haskell.org/~ghc/9.10.3/ghc-9.10.3-x86_64-unknown-mingw32.tar.xz",
+    hash: Hash::Sha256("ad17bdbee5f195d50024da1447f458071d9d8a34f90d76907c873abaf95d893f"),
+    size: 348_633_152,
+};
+
+const CABAL_VERSION: &str = "3.16.1.0";
+
+const CABAL_X64: Asset = Asset {
+    url: "https://downloads.haskell.org/~ghcup/unofficial-bindists/cabal/3.16.1.0/cabal-install-3.16.1.0-x86_64-mingw64.zip",
+    hash: Hash::Sha256("6a946242b78ad226c7125d00e8c88c65e0eff2c1522e84c427409779ede1ddaf"),
+    size: 14_861_762,
+};
+
+const HLS_VERSION: &str = "2.14.0.0";
+
+const HLS_X64: Asset = Asset {
+    url: "https://downloads.haskell.org/~ghcup/unofficial-bindists/haskell-language-server/2.14.0.0/haskell-language-server-2.14.0.0-x86_64-mingw64.zip",
+    hash: Hash::Sha256("c7a98de08e00fcd1bcddd6835683d89b744d2a0d64cd1aa2e1e059a5d04477c5"),
+    size: 412_156_326,
+};
+
 const ARM: bool = cfg!(target_arch = "aarch64");
 
 impl Runtime {
-    pub(super) const ALL: [Runtime; 5] = [Runtime::Node, Runtime::Dotnet, Runtime::Dart, Runtime::Go, Runtime::Opam];
+    pub(super) const ALL: [Runtime; 8] = [
+        Runtime::Node,
+        Runtime::Dotnet,
+        Runtime::Dart,
+        Runtime::Go,
+        Runtime::Opam,
+        Runtime::Ghc,
+        Runtime::Cabal,
+        Runtime::Hls,
+    ];
 
     /// What it is, for a sentence ("Downloads Node.js").
     pub fn name(self) -> &'static str {
@@ -118,6 +159,9 @@ impl Runtime {
             Runtime::Dart => "the Dart SDK",
             Runtime::Go => "Go",
             Runtime::Opam => "opam",
+            Runtime::Ghc => "GHC",
+            Runtime::Cabal => "Cabal",
+            Runtime::Hls => "Haskell Language Server",
         }
     }
 
@@ -129,6 +173,9 @@ impl Runtime {
             Runtime::Dart => DART_VERSION,
             Runtime::Go => GO_VERSION,
             Runtime::Opam => OPAM_VERSION,
+            Runtime::Ghc => GHC_VERSION,
+            Runtime::Cabal => CABAL_VERSION,
+            Runtime::Hls => HLS_VERSION,
         }
     }
 
@@ -143,6 +190,9 @@ impl Runtime {
             Runtime::Go if ARM => &GO_ARM64,
             Runtime::Go => &GO_X64,
             Runtime::Opam => &OPAM_X64,
+            Runtime::Ghc => &GHC_X64,
+            Runtime::Cabal => &CABAL_X64,
+            Runtime::Hls => &HLS_X64,
         }
     }
 
@@ -150,8 +200,8 @@ impl Runtime {
     /// program itself.
     fn layout(self) -> Option<Layout> {
         match self {
-            Runtime::Node | Runtime::Dart | Runtime::Go => Some(Layout::SingleFolder),
-            Runtime::Dotnet => Some(Layout::Flat),
+            Runtime::Node | Runtime::Dart | Runtime::Go | Runtime::Ghc => Some(Layout::SingleFolder),
+            Runtime::Dotnet | Runtime::Cabal | Runtime::Hls => Some(Layout::Flat),
             Runtime::Opam => None,
         }
     }
@@ -169,6 +219,9 @@ impl Runtime {
             Runtime::Dart => "dart",
             Runtime::Go => "go",
             Runtime::Opam => "opam",
+            Runtime::Ghc => "ghc",
+            Runtime::Cabal => "cabal",
+            Runtime::Hls => "hls",
         };
         Some(super::dir()?.join(folder))
     }
@@ -181,6 +234,9 @@ impl Runtime {
             Runtime::Dart => dir.join("bin").join("dart.exe"),
             Runtime::Go => dir.join("bin").join("go.exe"),
             Runtime::Opam => dir.join("opam.exe"),
+            Runtime::Ghc => dir.join("bin").join("ghc.exe"),
+            Runtime::Cabal => dir.join("cabal.exe"),
+            Runtime::Hls => dir.join("haskell-language-server-wrapper.exe"),
         }
     }
 
@@ -196,6 +252,11 @@ impl Runtime {
         let program = self.program(&dir);
         let version = std::fs::read_to_string(dir.join(DONE_FILE)).ok()?;
         program.is_file().then(|| (program, version.trim().to_owned()))
+    }
+
+    /// Whether Terminal Rooster has it, at the version it installs now.
+    pub(super) fn current(self) -> bool {
+        self.installed_version().is_some_and(|(_, version)| version == self.version())
     }
 
     /// Downloads and unpacks it, unless this version is installed already,
@@ -234,6 +295,9 @@ mod tests {
             (&DART_X64, DART_VERSION, "-windows-x64-release.zip"),
             (&DART_ARM64, DART_VERSION, "-windows-arm64-release.zip"),
             (&OPAM_X64, OPAM_VERSION, "-x86_64-windows.exe"),
+            (&GHC_X64, GHC_VERSION, "-x86_64-unknown-mingw32.tar.xz"),
+            (&CABAL_X64, CABAL_VERSION, "-x86_64-mingw64.zip"),
+            (&HLS_X64, HLS_VERSION, "-x86_64-mingw64.zip"),
         ];
         for (asset, version, ending) in assets {
             assert!(asset.url.contains(&format!("/v{version}/")) || asset.url.contains(&format!("/{version}/")));

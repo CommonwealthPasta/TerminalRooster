@@ -492,4 +492,19 @@ servers['ocamllsp'] = {
   end,
 }
 
+-- Haskell ---------------------------------------------------------------
+
+servers['hls'] = {
+  filetypes = { 'haskell', 'lhaskell', 'cabal' },
+  -- It picks the server for a project's GHC by the folder it starts in.
+  in_root = true,
+  -- Where the project says how it is built: for all its packages first,
+  -- then for one. A file with none of that is checked alone.
+  root_dir = function(bufnr, on_dir)
+    on_dir(vim.fs.root(bufnr, { 'hie.yaml', 'stack.yaml', 'cabal.project' }) or vim.fs.root(bufnr, function(name, dir)
+      return (name == 'package.yaml' or name:match('.%.cabal$') ~= nil) and is_file(dir, name)
+    end))
+  end,
+}
+
 return servers, commands

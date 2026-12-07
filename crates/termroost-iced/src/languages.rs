@@ -374,5 +374,10 @@ mod tests {
     fn downloads_say_their_size() {
         let mb = Runtime::Node.download_size().div_ceil(1_000_000);
         assert_eq!(downloads_sentence(&BTreeSet::from([Runtime::Node])), format!("Downloads Node.js ({mb} MB)."));
+        // Haskell's three downloads are one sentence, with one size.
+        let haskell = BTreeSet::from([Runtime::Ghc, Runtime::Cabal, Runtime::Hls]);
+        let mb = haskell.iter().map(|r| r.download_size()).sum::<u64>().div_ceil(1_000_000);
+        let sentence = format!("Downloads GHC, Cabal, and Haskell Language Server ({mb} MB).");
+        assert_eq!(downloads_sentence(&haskell), sentence);
     }
 }

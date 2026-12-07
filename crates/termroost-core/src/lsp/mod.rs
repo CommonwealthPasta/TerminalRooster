@@ -5,10 +5,11 @@
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
 //! for Roslyn, rustup for rust-analyzer, `go install` for gopls. Dart's
-//! server comes with the Dart SDK, and OCaml's is built beside the OCaml it
-//! is for, with opam (see [`ocaml`]). On Windows, what those need is
-//! downloaded too when the computer has none that will do (see
-//! [`runtime`]); otherwise a language says what it needs.
+//! server comes with the Dart SDK, Haskell's is downloaded as it is, and
+//! OCaml's is built beside the OCaml it is for, with opam (see [`ocaml`]).
+//! On Windows, what those need is downloaded too when the computer has
+//! none that will do (see [`runtime`]); otherwise a language says what it
+//! needs.
 
 mod install;
 pub mod nvim;
@@ -47,10 +48,12 @@ pub enum Package {
     Go,
     /// `ocamllsp`, from the opam switch it was built in.
     OCaml,
+    /// Haskell Language Server.
+    Haskell,
 }
 
 impl Package {
-    pub const ALL: [Package; 9] = [
+    pub const ALL: [Package; 10] = [
         Package::Rust,
         Package::CSharp,
         Package::TypeScript,
@@ -60,6 +63,7 @@ impl Package {
         Package::Python,
         Package::Go,
         Package::OCaml,
+        Package::Haskell,
     ];
 
     /// The languages, for the user.
@@ -74,6 +78,7 @@ impl Package {
             Package::Python => "Python",
             Package::Go => "Go",
             Package::OCaml => "OCaml",
+            Package::Haskell => "Haskell",
         }
     }
 
@@ -89,6 +94,7 @@ impl Package {
             Package::Python => "Pyright, with npm",
             Package::Go => "gopls, with go",
             Package::OCaml => "ocaml-lsp-server, with opam",
+            Package::Haskell => "Haskell Language Server, with GHC and Cabal",
         }
     }
 
@@ -104,14 +110,16 @@ impl Package {
             Package::Python => &["pyright"],
             Package::Go => &["gopls"],
             Package::OCaml => &["ocamllsp"],
+            Package::Haskell => &["hls"],
         }
     }
 
     /// Its folder in [`dir`]; rust-analyzer lives with the Rust toolchain,
-    /// Dart's server with the Dart SDK, and OCaml's in an opam switch.
+    /// Dart's server with the Dart SDK, OCaml's in an opam switch, and
+    /// Haskell's is a download of its own ([`Runtime::Hls`]).
     fn folder(self) -> Option<&'static str> {
         match self {
-            Package::Rust | Package::Dart | Package::OCaml => None,
+            Package::Rust | Package::Dart | Package::OCaml | Package::Haskell => None,
             Package::CSharp => Some("roslyn"),
             Package::TypeScript => Some("typescript"),
             Package::Web => Some("vscode"),
@@ -122,8 +130,8 @@ impl Package {
     }
 
     /// What is installed: an npm package spec, Roslyn's version, the Dart
-    /// SDK's, or what `go install` is given. opam chooses OCaml's server to
-    /// go with the switch's OCaml.
+    /// SDK's, what `go install` is given, or Haskell Language Server's
+    /// version. opam chooses OCaml's server to go with the switch's OCaml.
     fn pinned(self) -> &'static str {
         match self {
             Package::Rust => "rustup",
@@ -135,6 +143,7 @@ impl Package {
             Package::Python => "pyright@1.1.414",
             Package::Go => "golang.org/x/tools/gopls@v0.24.0",
             Package::OCaml => "opam",
+            Package::Haskell => Runtime::Hls.version(),
         }
     }
 
@@ -147,6 +156,7 @@ impl Package {
             Package::Dart => &[Runtime::Dart],
             Package::Go => &[Runtime::Go],
             Package::OCaml => &[Runtime::Opam],
+            Package::Haskell => &[Runtime::Ghc, Runtime::Cabal, Runtime::Hls],
             Package::Rust => &[],
         }
     }
@@ -220,6 +230,7 @@ pub fn for_file(path: &Path) -> Vec<Package> {
         "html" | "htm" | "css" | "scss" | "less" | "json" | "jsonc" => found.push(Package::Web),
         "py" | "pyi" | "pyw" => found.push(Package::Python),
         "go" => found.push(Package::Go),
+        "hs" | "lhs" | "hsc" | "cabal" => found.push(Package::Haskell),
         _ if script => found.push(Package::TypeScript),
         // Files known by their whole name.
         _ if matches!(name, "go.mod" | "go.work") => found.push(Package::Go),
@@ -318,6 +329,15 @@ struct Runtimes {
     /// opam, with the switch OCaml's server goes into: the computer's
     /// own, else Terminal Rooster's.
     opam: Option<ocaml::Opam>,
+    /// The computer's own GHC, Cabal and Haskell Language Server, and
+    /// GHCup, which installs them.
+    ghc: Option<PathBuf>,
+    cabal: Option<PathBuf>,
+    hls: Option<PathBuf>,
+    ghcup: Option<PathBuf>,
+    /// What Terminal Rooster downloaded and has at the version it
+    /// downloads now.
+    ours: Vec<Runtime>,
     /// Whether what the computer lacks can be downloaded
     /// ([`runtime::SUPPORTED`]).
     download: bool,
@@ -349,6 +369,11 @@ impl Runtimes {
             dart: dart_in(&path),
             go: go(&path),
             opam: ocaml::Opam::find(&path),
+            ghc: find_program("ghc", &path),
+            cabal: find_program("cabal", &path),
+            hls: find_program(HLS_WRAPPER, &path),
+            ghcup: find_program("ghcup", &path),
+            ours: Runtime::ALL.into_iter().filter(|r| r.current()).collect(),
             download: runtime::SUPPORTED,
         }
     }
@@ -364,21 +389,38 @@ impl Runtimes {
             Package::Dart => self.dart.is_some(),
             Package::Go => self.go.is_some(),
             Package::OCaml => self.opam.as_ref().is_some_and(ocaml::Opam::has_switch),
+            // GHCup installs the server where the computer has GHCup; and
+            // with all it takes at hand, there is only setting up left.
+            Package::Haskell => self.ghcup.is_some() || p.runtimes().iter().all(|r| self.has(*r)),
         }
+    }
+
+    /// Whether `r` is at hand: the computer's own (Haskell's tools are
+    /// taken from PATH), or downloaded already.
+    fn has(&self, r: Runtime) -> bool {
+        let own = match r {
+            Runtime::Ghc => self.ghc.is_some(),
+            Runtime::Cabal => self.cabal.is_some(),
+            Runtime::Hls => self.hls.is_some(),
+            _ => false,
+        };
+        own || self.ours.contains(&r)
     }
 
     fn node_ok(&self) -> bool {
         self.node.is_some() && self.node_major.is_some_and(|m| m >= NODE_MAJOR)
     }
 
-    /// What to download before installing `p`, when the computer lacks it.
+    /// What to download before installing `p`, when the computer lacks it:
+    /// not what Terminal Rooster has already. Haskell's server runs with
+    /// the computer's own GHC and Cabal where it has them.
     fn to_download(&self, p: Package) -> Vec<Runtime> {
         // An opam of the computer's own without a switch to build in is
         // the user's to give one: a second opam wouldn't be theirs.
         if !self.download || self.can_install(p) || (p == Package::OCaml && self.opam.is_some()) {
             return Vec::new();
         }
-        p.runtimes().to_vec()
+        p.runtimes().iter().copied().filter(|r| !self.has(*r)).collect()
     }
 
     /// Where `p` stands, `installed` being what is installed of it
@@ -407,6 +449,7 @@ impl Runtimes {
             Package::Go => "Go 1.21 or newer",
             Package::OCaml if self.opam.is_some() => "a switch selected in opam",
             Package::OCaml => "OCaml, installed with opam",
+            Package::Haskell => "Haskell, installed with GHCup",
         })
     }
 }
@@ -420,6 +463,14 @@ pub fn status() -> BTreeMap<Package, State> {
         Package::Dart if rt.dart.is_some() => Some(p.pinned().to_owned()),
         Package::Dart => Runtime::Dart.installed_version().map(|(_, version)| version),
         Package::OCaml => rt.opam.as_ref().filter(|o| o.installed()).map(|_| p.pinned().to_owned()),
+        Package::Haskell if rt.hls.is_some() => Some(p.pinned().to_owned()),
+        // Terminal Rooster's own, once GHC and Cabal are there to run it,
+        // and its Cabal knows the packages there are.
+        Package::Haskell => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let ready = hls(&path).is_some() && !lacks_cabal_index(&path);
+            Runtime::Hls.installed_version().filter(|_| ready).map(|(_, version)| version)
+        }
         _ => installed_spec(p),
     };
     Package::ALL.into_iter().map(|p| (p, rt.state(p, installed(p).as_deref()))).collect()
@@ -523,6 +574,43 @@ fn gopls_exe(dir: &Path) -> PathBuf {
     dir.join(format!("gopls{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// What starts Haskell Language Server: it looks at a project's GHC and
+/// runs the server built for that one.
+const HLS_WRAPPER: &str = "haskell-language-server-wrapper";
+
+/// How Haskell Language Server runs: the computer's own on PATH (GHCup's,
+/// say), else Terminal Rooster's, once there is a GHC and a Cabal for it.
+/// It finds those on PATH, so Terminal Rooster's own are put there.
+fn hls(path: &OsStr) -> Option<Server> {
+    if let Some(own) = find_program(HLS_WRAPPER, path) {
+        return Some(Server::new(&own, &["--lsp"]));
+    }
+    let mut server = Server::new(&Runtime::Hls.installed()?, &["--lsp"]);
+    for (program, ours) in [("ghc", Runtime::Ghc), ("cabal", Runtime::Cabal)] {
+        if find_program(program, path).is_none() {
+            server.path.push(ours.installed()?.parent()?.display().to_string());
+        }
+    }
+    if find_program("cabal", path).is_none() {
+        server.env.insert("CABAL_DIR", cabal_home()?.display().to_string());
+    }
+    Some(server)
+}
+
+/// Where Terminal Rooster's own Cabal keeps its settings, its list of
+/// packages and the ones it builds: in [`dir`], not in the user's folder
+/// as a Cabal of the computer's own does.
+fn cabal_home() -> Option<PathBuf> {
+    Some(dir()?.join("cabal-home"))
+}
+
+/// Whether Terminal Rooster's own Cabal is the one in use (none is on
+/// `path`) and has yet to download the list of Hackage's packages, which a
+/// project with dependencies can't be loaded without.
+fn lacks_cabal_index(path: &OsStr) -> bool {
+    find_program("cabal", path).is_none() && !cabal_home().is_some_and(|home| home.join("packages").is_dir())
+}
+
 /// Whether a rustup toolchain has program `name` (a component's).
 fn toolchain_has(name: &str) -> bool {
     let home = std::env::var_os("RUSTUP_HOME")
@@ -569,6 +657,9 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
     }
     if let Some(server) = ocaml::Opam::find(&path).as_ref().and_then(ocaml::Opam::server) {
         found.insert("ocamllsp", server);
+    }
+    if let Some(server) = hls(&path) {
+        found.insert("hls", server);
     }
     if let Some(ra) = rust_analyzer() {
         let mut server = cmd(&ra, &[]);
@@ -620,7 +711,7 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
 fn entry_points(p: Package, dir: &Path) -> Vec<PathBuf> {
     let modules = dir.join("node_modules");
     match p {
-        Package::Rust | Package::Dart | Package::OCaml => Vec::new(),
+        Package::Rust | Package::Dart | Package::OCaml | Package::Haskell => Vec::new(),
         Package::CSharp => vec![roslyn_exe(dir)],
         Package::TypeScript => vec![tsc_exe(dir)],
         Package::Python => vec![modules.join("pyright").join("langserver.index.js")],
@@ -703,7 +794,10 @@ mod tests {
         assert_eq!(at("go.mod"), [Package::Go]);
         assert_eq!(at("parser.mly"), [Package::OCaml]);
         assert_eq!(at("dune-project"), [Package::OCaml]);
+        assert_eq!(at("Main.hs"), [Package::Haskell]);
+        assert_eq!(at("Bindings.hsc"), [Package::Haskell]);
         assert_eq!(at("lexer.mll"), [Package::OCaml]);
+        assert_eq!(at("app.cabal"), [Package::Haskell]);
         assert!(at("notes.txt").is_empty() && at("Makefile").is_empty());
         assert!(at("a.mod").is_empty() && at("sand.dune").is_empty(), "only by their whole name");
     }
@@ -763,6 +857,7 @@ mod tests {
         assert_eq!(none.state(Package::Python, None), State::Needs("Node.js 18 or newer"));
         assert_eq!(none.state(Package::Go, None), State::Needs("Go 1.21 or newer"));
         assert_eq!(none.state(Package::OCaml, None), State::Needs("OCaml, installed with opam"));
+        assert_eq!(none.state(Package::Haskell, None), State::Needs("Haskell, installed with GHCup"));
         let old = Runtimes { dotnet_sdk_major: Some(9), node_major: Some(16), ..Runtimes::default() };
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
@@ -852,6 +947,32 @@ mod tests {
         // The next one on PATH isn't looked for: the first is the one in use.
         let both = std::env::join_paths([&old, &new]).unwrap();
         assert_eq!(own_go(&both), None);
+    }
+
+    #[test]
+    fn haskell_downloads_what_the_computer_lacks_of_it() {
+        let none = Runtimes { download: true, ..Runtimes::default() };
+        let all = vec![Runtime::Ghc, Runtime::Cabal, Runtime::Hls];
+        assert_eq!(none.state(Package::Haskell, None), State::Missing { download: all });
+        // GHC and Cabal of the computer's own are the ones its projects use.
+        let ghc = Runtimes { ghc: Some("ghc".into()), cabal: Some("cabal".into()), ..none.clone() };
+        assert_eq!(ghc.to_download(Package::Haskell), [Runtime::Hls]);
+        let hls = Package::Haskell.pinned();
+        assert_eq!(ghc.state(Package::Haskell, Some(hls)), State::Installed { outdated: false });
+        assert_eq!(ghc.state(Package::Haskell, Some("2.0.0.0")), State::Installed { outdated: true });
+        // What Terminal Rooster has already isn't downloaded again.
+        let kept = Runtimes { ours: vec![Runtime::Ghc, Runtime::Cabal], ..none.clone() };
+        assert_eq!(kept.state(Package::Haskell, None), State::Missing { download: vec![Runtime::Hls] });
+        let whole = Runtimes { ours: vec![Runtime::Ghc, Runtime::Cabal, Runtime::Hls], ..none.clone() };
+        assert_eq!(whole.state(Package::Haskell, Some(hls)), State::Installed { outdated: false });
+        // All downloaded, but not set up to the end (Cabal's list of
+        // packages): installing goes on from there.
+        assert_eq!(whole.state(Package::Haskell, None), State::Missing { download: Vec::new() });
+        // GHCup installs the server where the computer has GHCup.
+        let ghcup = Runtimes { ghcup: Some("ghcup".into()), ..none };
+        assert_eq!(ghcup.state(Package::Haskell, None), State::Missing { download: Vec::new() });
+        let linux = Runtimes { ghcup: Some("ghcup".into()), ..Runtimes::default() };
+        assert_eq!(linux.state(Package::Haskell, None), State::Missing { download: Vec::new() });
     }
 
     #[test]

@@ -197,7 +197,7 @@ fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
 
 /// The archive's file name ending, which also says how to unpack it.
 fn archive_ext(url: &str) -> Option<&'static str> {
-    [".tar.bz2", ".zip"].into_iter().find(|ext| url.ends_with(ext))
+    [".tar.bz2", ".tar.xz", ".zip"].into_iter().find(|ext| url.ends_with(ext))
 }
 
 /// Moves what was unpacked into `staging` to `dir`, replacing `dir`.
@@ -243,6 +243,10 @@ mod imp {
         let parent = dir.parent().ok_or(Error::NoDataDir)?;
         let name = dir.file_name().ok_or(Error::NoDataDir)?.to_string_lossy();
         let ext = archive_ext(asset.url).ok_or_else(|| Error::Invalid(format!("unknown archive: {}", asset.url)))?;
+        // Found out before the download, not after it.
+        if ext == ".tar.xz" && !reads_xz(&tar_version()?) {
+            return Err(Error::Invalid("Windows' tar here can't unpack this download (a .tar.xz file)".into()));
+        }
         std::fs::create_dir_all(parent)?;
         let archive = parent.join(format!("{name}-download{ext}"));
         let staging = parent.join(format!("{name}-unpacking"));
@@ -276,8 +280,27 @@ mod imp {
         }
     }
 
+    /// What Windows' tar says of itself: its version, and the libraries
+    /// it was built with.
+    fn tar_version() -> crate::Result<String> {
+        let out = Command::new(system_tool("tar.exe")?)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Whether a tar that says `version` of itself reads `.tar.xz` files:
+    /// it does when built with the library for them, which not every
+    /// Windows' tar is.
+    pub(super) fn reads_xz(version: &str) -> bool {
+        version.contains("liblzma")
+    }
+
     fn unpack(archive: &Path, ext: &str, into: &Path) -> crate::Result<()> {
-        // Windows' tar (bsdtar) also reads zip files.
+        // Windows' tar (bsdtar) also reads zip files, and finds out itself
+        // how a tar file is compressed.
         let mode = if ext == ".tar.bz2" { "-xjf" } else { "-xf" };
         let out = Command::new(system_tool("tar.exe")?)
             .arg(mode)
@@ -333,10 +356,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "abc");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_tar_without_xz_is_told_from_one_with_it() {
+        let with = "bsdtar 3.8.9 - libarchive 3.8.9 zlib/1.2.13.1-motley liblzma/5.8.3 bz2lib/1.0.8 libzstd/1.5.7";
+        assert!(imp::reads_xz(with));
+        assert!(!imp::reads_xz("bsdtar 3.5.2 - libarchive 3.5.2 zlib/1.2.5.f-ipp"));
+        assert!(!imp::reads_xz(""));
+    }
+
     #[test]
     fn archives_are_known_by_their_ending() {
         assert_eq!(archive_ext("https://x/Git-2.56.1-64-bit.tar.bz2"), Some(".tar.bz2"));
         assert_eq!(archive_ext("https://x/nvim-win64.zip"), Some(".zip"));
+        assert_eq!(archive_ext("https://x/ghc-9.10.3-x86_64-unknown-mingw32.tar.xz"), Some(".tar.xz"));
         assert_eq!(archive_ext("https://x/setup.exe"), None);
     }
 

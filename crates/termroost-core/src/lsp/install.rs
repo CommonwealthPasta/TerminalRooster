@@ -63,6 +63,26 @@ pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
             finish(p, &dir)?;
         }
         Package::OCaml => rt.opam.as_ref().ok_or(Error::NotFound("opam"))?.install(progress)?,
+        Package::Haskell => {
+            // The server was downloaded above, unless GHCup is to get it.
+            if !servers().contains_key("hls") {
+                let missing = "Haskell Language Server is there, but GHC or Cabal is missing";
+                let ghcup = rt.ghcup.as_deref().ok_or_else(|| Error::Invalid(missing.into()))?;
+                // The version GHCup recommends, made the one on PATH.
+                run(quiet(ghcup).args(["install", "hls", "recommended"]), "ghcup")?;
+                run(quiet(ghcup).args(["set", "hls", "recommended"]), "ghcup")?;
+                if !servers().contains_key("hls") {
+                    let unseen = format!("GHCup installed it, but {} isn't on PATH", super::HLS_WRAPPER);
+                    return Err(Error::Invalid(unseen));
+                }
+            }
+            // Whenever it is missing, not only right after the download:
+            // an install can stop before this, or this can fail.
+            if super::lacks_cabal_index(&std::env::var_os("PATH").unwrap_or_default()) {
+                progress(Step::Slow("Getting Cabal's list of packages…"));
+                update_cabal()?;
+            }
+        }
     }
     if let Err(e) = super::nvim::write_servers() {
         tracing::warn!(error = %e, "could not tell Neovim about the new language servers");
@@ -133,6 +153,14 @@ fn build_gopls(go: &Path, work: &Path, dir: &Path) -> crate::Result<()> {
         cmd.env("GOROOT", goroot);
     }
     run(&mut cmd, "go")
+}
+
+/// Downloads the list of Hackage's packages for Terminal Rooster's own
+/// Cabal, which a project with dependencies can't be loaded without.
+fn update_cabal() -> crate::Result<()> {
+    let cabal = Runtime::Cabal.installed().ok_or(Error::NotFound("cabal"))?;
+    let home = super::cabal_home().ok_or(Error::NoDataDir)?;
+    run(quiet(&cabal).arg("update").env("CABAL_DIR", home), "cabal")
 }
 
 /// `p`'s folder, emptied of an earlier install.
