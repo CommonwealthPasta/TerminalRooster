@@ -82,10 +82,12 @@ By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u
 
 Manage per-project tasks in the right panel's **Tasks** tab (`Ctrl+Shift+K`). Mark items complete and link tasks to sessions via the dropdown or by dragging a task onto a session in the sidebar or onto a terminal pane. Sessions show a badge with their open task count. Each task has buttons that copy its text, edit it, and delete it.
 
+Editing a task (the pencil, or double-click its text) opens its text in a box that grows to show all of it: `Enter` saves, `Shift+Enter` starts a new line, and `Esc` cancels. While a task of several lines is dragged, its label shows the first.
+
 **All tasks**, under the projects list, opens every project's tasks in one dialog, grouped by project; the button shows how many are open.
 
 - **Adding:** Type a task and press `Enter`. It goes to the project in the dropdown beside the field: the selected project, until you pick another there or click **+** beside a project's name.
-- **Per task:** Check it off, copy its text, edit it (the pencil, or double-click the text; `Enter` saves, `Esc` cancels), or delete it.
+- **Per task:** Check it off, copy its text, edit it (as in the **Tasks** tab), or delete it.
 - **Show done** lists finished tasks too. Projects without tasks to show aren't listed.
 - Linking a task to a session is done in the **Tasks** tab.
 
