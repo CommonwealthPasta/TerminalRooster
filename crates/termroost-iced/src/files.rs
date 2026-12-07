@@ -10,9 +10,9 @@
 //! every few seconds instead.
 //!
 //! Right-clicking an entry (or the folder at the top) opens a small menu that
-//! floats under it, for a new file there, to rename or delete the entry, or
-//! to show it in the system's file manager. Right-clicking empty space opens
-//! the menu of the folder it is in, at the pointer.
+//! floats under it, for a new file or folder there, to rename or delete the
+//! entry, or to show it in the system's file manager. Right-clicking empty
+//! space opens the menu of the folder it is in, at the pointer.
 //!
 //! An entry is renamed where it is shown: its name becomes a field. A
 //! deleted entry goes to the system's bin (see [`file_delete`]), after a
@@ -93,7 +93,7 @@ pub struct FilesState {
     again: HashSet<PathBuf>,
     /// The menu that is open.
     menu: Option<Menu>,
-    /// A file being named, shown at the top of its folder.
+    /// A file or folder being named, shown at the top of its folder.
     new_file: Option<NewFile>,
     /// An entry being renamed, in place of its line.
     rename: Option<Rename>,
@@ -122,6 +122,8 @@ pub struct NewFile {
     error: Option<String>,
     /// It is being created.
     creating: bool,
+    /// It is a folder.
+    folder: bool,
 }
 
 /// An entry, until it has its new name.
@@ -163,13 +165,17 @@ pub enum FilesMsg {
     Revealed(Result<(), String>),
     /// Name a new file in this folder.
     NewFile(PathBuf),
+    /// Name a new folder in this folder.
+    NewFolder(PathBuf),
     NewFileName(String),
     /// Enter in the name.
     CreateFile,
-    /// The file was created in `dir` (and opens), or why not.
+    /// The file was created in `dir` (and opens), or the `folder` was, or
+    /// why not.
     Created {
         dir: PathBuf,
         path: PathBuf,
+        folder: bool,
         result: Result<(), String>,
     },
     /// Type a new name for an entry, where it is shown.
@@ -257,6 +263,16 @@ pub fn create_file(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(exists()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Creates the folder at `path`, and the folders it goes in. What is there
+/// already is left alone.
+pub fn create_folder(path: &Path) -> Result<(), String> {
+    // `create_dir_all` is content with a folder that is there.
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    std::fs::create_dir_all(path).map_err(|e| e.to_string())
 }
 
 /// The files and folders in `dir`: folders first, then by name ignoring case.
@@ -594,20 +610,8 @@ impl App {
                 self.error = Some(format!("Could not open the file manager: {e}"));
                 Task::none()
             }
-            FilesMsg::NewFile(dir) => {
-                self.files.menu = None;
-                // The folder opens, so the name is typed where the file will show.
-                let read = match self.files_root() {
-                    Some(root) if dir != root && self.files.expanded.insert(dir.clone()) => {
-                        self.read_dirs(shown_dirs(&dir, &self.files))
-                    }
-                    _ => Task::none(),
-                };
-                self.files.new_file = Some(NewFile { dir, name: String::new(), error: None, creating: false });
-                // One name is typed at a time.
-                self.files.rename = None;
-                Task::batch([read, operation::focus(NEW_FILE_INPUT)])
-            }
+            FilesMsg::NewFile(dir) => self.name_new(dir, false),
+            FilesMsg::NewFolder(dir) => self.name_new(dir, true),
             FilesMsg::NewFileName(name) => {
                 if let Some(new) = &mut self.files.new_file {
                     new.name = name;
@@ -620,10 +624,11 @@ impl App {
                 else {
                     return Task::none();
                 };
+                let folder = new.folder;
                 let path = match new_file_path(&new.dir, &new.name) {
                     Ok(path) => path,
                     Err(e) => {
-                        new.error = Some(e);
+                        new.error = Some(if folder { "Not a folder name".into() } else { e });
                         return Task::none();
                     }
                 };
@@ -633,24 +638,25 @@ impl App {
                 let (tx, rx) = async_channel::bounded(1);
                 let target = path.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(create_file(&target));
+                    let _ = tx.send_blocking(if folder { create_folder(&target) } else { create_file(&target) });
                 });
                 Task::perform(
                     async move {
                         let result = rx.recv().await.unwrap_or_else(|_| Err("creating it stopped".into()));
                         (dir, path, result)
                     },
-                    |(dir, path, result)| Message::Files(FilesMsg::Created { dir, path, result }),
+                    move |(dir, path, result)| Message::Files(FilesMsg::Created { dir, path, folder, result }),
                 )
             }
-            FilesMsg::Created { dir, path, result: Ok(()) } => {
+            FilesMsg::Created { dir, path, folder, result: Ok(()) } => {
                 self.files.new_file = None;
                 // Folders made on the way to it (`docs/` of `docs/notes.md`) open too.
                 for folder in path.ancestors().skip(1).take_while(|f| *f != dir) {
                     self.files.expanded.insert(folder.to_path_buf());
                 }
                 let read = self.read_dirs(vec![dir]);
-                Task::batch([read, self.open_file(path)])
+                // A file opens; a folder has nothing in it to show.
+                Task::batch([read, if folder { self.focus_active() } else { self.open_file(path) }])
             }
             FilesMsg::Created { result: Err(e), .. } => {
                 if let Some(new) = &mut self.files.new_file {
@@ -841,6 +847,22 @@ impl App {
         self.follow_moved_docs(from, to);
     }
 
+    /// Starts naming a new file, or a new `folder`, in `dir`.
+    fn name_new(&mut self, dir: PathBuf, folder: bool) -> Task<Message> {
+        self.files.menu = None;
+        // The folder opens, so the name is typed where the file will show.
+        let read = match self.files_root() {
+            Some(root) if dir != root && self.files.expanded.insert(dir.clone()) => {
+                self.read_dirs(shown_dirs(&dir, &self.files))
+            }
+            _ => Task::none(),
+        };
+        self.files.new_file = Some(NewFile { dir, name: String::new(), error: None, creating: false, folder });
+        // One name is typed at a time.
+        self.files.rename = None;
+        Task::batch([read, operation::focus(NEW_FILE_INPUT)])
+    }
+
     /// Moves an entry to the system's bin, or deletes it `for_good`, on a
     /// thread: a big folder takes a while. Until it is gone, nothing else
     /// can be done with it.
@@ -952,17 +974,18 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
         .into(),
         Row::NewFile { new, depth } => {
             let indent = depth as f32 * INDENT;
-            let name = ui::input("File name", &new.name)
+            let name = ui::input(if new.folder { "Folder name" } else { "File name" }, &new.name)
                 .id(NEW_FILE_INPUT)
                 .size(13)
                 .padding([2, 6])
                 .on_input(|name| Message::Files(FilesMsg::NewFileName(name)))
                 .on_submit(Message::Files(FilesMsg::CreateFile));
-            // Where the file will be, with the icon its name gives it.
+            // Where it will be: a file with the icon its name gives it.
+            let look = if new.folder { file_icons::folder(false) } else { file_icons::file(&new.name) };
             let line = row![
                 space::horizontal().width(indent),
                 space::horizontal().width(CHEVRON),
-                file_icons::icon(file_icons::file(&new.name), hues, false, ICON),
+                file_icons::icon(look, hues, false, ICON),
                 name,
             ]
             .spacing(GAP)
@@ -1004,10 +1027,10 @@ fn name_line<'a>(line: iced::widget::Row<'a, Message>, error: Option<&'a str>, i
     container(lines).padding([2, 6]).into()
 }
 
-/// The menu of an entry: a new file in it (or next to it), renaming it, or
-/// showing it in the system's file manager. `own`: it is the entry's own
-/// menu, not that of the folder shown or of empty space in a folder, which
-/// is about what is in the folder.
+/// The menu of an entry: a new file or folder in it (or next to it), renaming
+/// or deleting it, or showing it in the system's file manager. `own`: it is
+/// the entry's own menu, not that of the folder shown or of empty space in a
+/// folder, which is about what is in the folder.
 fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message> {
     let item = |label: &'static str, msg: FilesMsg| -> Element<'a, Message> {
         button(text(label).size(13))
@@ -1020,7 +1043,8 @@ fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message>
     // Between what makes something, what changes the entry, and the way out of the app.
     let rule = || container(ui::divider()).padding([4, 0]).into();
     let dir = if is_dir { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
-    let mut items = vec![item("New file", FilesMsg::NewFile(dir)), rule()];
+    let mut items =
+        vec![item("New file", FilesMsg::NewFile(dir.clone())), item("New folder", FilesMsg::NewFolder(dir)), rule()];
     if own {
         items.extend([
             item("Rename", FilesMsg::Rename { path: path.clone(), is_dir }),
@@ -1128,7 +1152,9 @@ mod tests {
                     format!("{depth}:{mark}{}{dim}{menu}{leaving}", entry.name)
                 }
                 Row::Note { text, depth, .. } => format!("{depth}:({text})"),
-                Row::NewFile { new, depth } => format!("{depth}:[new file {:?}]", new.name),
+                Row::NewFile { new, depth } => {
+                    format!("{depth}:[new {} {:?}]", if new.folder { "folder" } else { "file" }, new.name)
+                }
                 Row::Rename { entry, rename, depth, .. } => {
                     format!("{depth}:[rename {} {:?}]", entry.name, rename.name)
                 }
@@ -1137,7 +1163,7 @@ mod tests {
     }
 
     fn naming(dir: &str, name: &str) -> Option<NewFile> {
-        Some(NewFile { dir: dir.into(), name: name.into(), error: None, creating: false })
+        Some(NewFile { dir: dir.into(), name: name.into(), error: None, creating: false, folder: false })
     }
 
     #[test]
@@ -1153,6 +1179,8 @@ mod tests {
         // Not "This folder is empty." under it.
         state.listings.insert("/r".into(), Listing::Ready(Vec::new()));
         assert_eq!(lines("/r", &state), ["0:[new file \"\"]"]);
+        state.new_file = Some(NewFile { folder: true, ..naming("/r", "docs").unwrap() });
+        assert_eq!(lines("/r", &state), ["0:[new folder \"docs\"]"]);
     }
 
     #[test]
@@ -1226,6 +1254,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "kept");
         assert_eq!(create_file(&root.join("docs")), Err("docs already exists".into()), "a folder");
         assert!(create_file(&root.join("a.txt/c.txt")).is_err(), "a file in the way of a folder");
+    }
+
+    #[test]
+    fn creating_a_folder_makes_the_folders_on_the_way_and_keeps_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        create_folder(&root.join("docs")).unwrap();
+        create_folder(&root.join("src/deep/er")).unwrap();
+        assert!(root.join("docs").is_dir() && root.join("src/deep/er").is_dir());
+
+        std::fs::write(root.join("docs/kept.md"), "kept").unwrap();
+        assert_eq!(create_folder(&root.join("docs")), Err("docs already exists".into()));
+        assert_eq!(create_folder(&root.join("docs/kept.md")), Err("kept.md already exists".into()), "a file");
+        assert_eq!(std::fs::read_to_string(root.join("docs/kept.md")).unwrap(), "kept");
+        assert!(create_folder(&root.join("docs/kept.md/x")).is_err(), "a file in the way");
     }
 
     #[test]
