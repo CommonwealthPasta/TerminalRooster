@@ -374,4 +374,33 @@ servers['dart'] = {
   settings = { dart = { completeFunctionCalls = true } },
 }
 
+-- Python ----------------------------------------------------------------
+
+servers['pyright'] = {
+  filetypes = { 'python' },
+  root_markers = {
+    { 'pyrightconfig.json', 'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt', 'Pipfile', '.git' },
+  },
+  settings = {
+    -- Unused and unreachable code is only greyed out in other editors;
+    -- here each would be a diagnostic of its own.
+    pyright = { disableTaggedHints = true },
+    python = {
+      analysis = { autoSearchPaths = true, useLibraryCodeForTypes = true, diagnosticMode = 'openFilesOnly' },
+    },
+  },
+  -- The project's own environment, where it keeps one in the usual
+  -- folder: its packages are the ones to complete from and check against.
+  before_init = function(_, config)
+    local python = vim.fn.has('win32') == 1 and 'Scripts/python.exe' or 'bin/python'
+    for _, env in ipairs({ '.venv', 'venv' }) do
+      local path = config.root_dir and vim.fs.joinpath(config.root_dir, env, python)
+      if path and vim.uv.fs_stat(path) then
+        config.settings.python.pythonPath = path
+        return
+      end
+    end
+  end,
+}
+
 return servers

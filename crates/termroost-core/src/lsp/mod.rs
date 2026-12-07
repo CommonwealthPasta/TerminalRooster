@@ -39,11 +39,20 @@ pub enum Package {
     Tailwind,
     /// The Dart SDK's analysis server, also for Flutter.
     Dart,
+    /// Pyright, the type checker VS Code's Python support is built on.
+    Python,
 }
 
 impl Package {
-    pub const ALL: [Package; 6] =
-        [Package::Rust, Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind, Package::Dart];
+    pub const ALL: [Package; 7] = [
+        Package::Rust,
+        Package::CSharp,
+        Package::TypeScript,
+        Package::Web,
+        Package::Tailwind,
+        Package::Dart,
+        Package::Python,
+    ];
 
     /// The languages, for the user.
     pub fn name(self) -> &'static str {
@@ -54,6 +63,7 @@ impl Package {
             Package::Web => "HTML, CSS, JSON and ESLint",
             Package::Tailwind => "Tailwind CSS",
             Package::Dart => "Dart",
+            Package::Python => "Python",
         }
     }
 
@@ -66,6 +76,7 @@ impl Package {
             Package::Web => "VS Code's language servers, with npm",
             Package::Tailwind => "Tailwind CSS IntelliSense, with npm",
             Package::Dart => "The Dart SDK's analysis server, also Flutter's",
+            Package::Python => "Pyright, with npm",
         }
     }
 
@@ -78,6 +89,7 @@ impl Package {
             Package::Web => &["html", "css", "json", "eslint"],
             Package::Tailwind => &["tailwind"],
             Package::Dart => &["dart"],
+            Package::Python => &["pyright"],
         }
     }
 
@@ -90,6 +102,7 @@ impl Package {
             Package::TypeScript => Some("typescript"),
             Package::Web => Some("vscode"),
             Package::Tailwind => Some("tailwind"),
+            Package::Python => Some("pyright"),
         }
     }
 
@@ -103,6 +116,7 @@ impl Package {
             Package::Web => "vscode-langservers-extracted@4.10.0",
             Package::Tailwind => "@tailwindcss/language-server@0.16.0",
             Package::Dart => Runtime::Dart.version(),
+            Package::Python => "pyright@1.1.414",
         }
     }
 
@@ -110,7 +124,7 @@ impl Package {
     /// can download.
     fn runtimes(self) -> &'static [Runtime] {
         match self {
-            Package::TypeScript | Package::Web | Package::Tailwind => &[Runtime::Node],
+            Package::TypeScript | Package::Web | Package::Tailwind | Package::Python => &[Runtime::Node],
             Package::CSharp => &[Runtime::Dotnet],
             Package::Dart => &[Runtime::Dart],
             Package::Rust => &[],
@@ -180,6 +194,7 @@ pub fn for_file(path: &Path) -> Vec<Package> {
         "cs" | "csx" => found.push(Package::CSharp),
         "dart" => found.push(Package::Dart),
         "html" | "htm" | "css" | "scss" | "less" | "json" | "jsonc" => found.push(Package::Web),
+        "py" | "pyi" | "pyw" => found.push(Package::Python),
         _ if script => found.push(Package::TypeScript),
         _ => {}
     }
@@ -295,7 +310,7 @@ impl Runtimes {
             Package::Rust => self.rustup.is_some(),
             Package::CSharp => self.dotnet_sdk_major.is_some_and(|m| m >= DOTNET_MAJOR),
             Package::TypeScript => self.npm.is_some(),
-            Package::Web | Package::Tailwind => self.npm.is_some() && self.node_ok(),
+            Package::Web | Package::Tailwind | Package::Python => self.npm.is_some() && self.node_ok(),
             // Its server comes with the SDK: nothing to install with one.
             Package::Dart => self.dart.is_some(),
         }
@@ -319,7 +334,7 @@ impl Runtimes {
         let can_install = self.can_install(p);
         let download = self.to_download(p);
         let runs = match p {
-            Package::Web | Package::Tailwind => self.node_ok(),
+            Package::Web | Package::Tailwind | Package::Python => self.node_ok(),
             _ => true,
         };
         if let Some(installed) = installed.filter(|_| runs) {
@@ -332,7 +347,7 @@ impl Runtimes {
             Package::Rust => "Rust, installed with rustup",
             Package::CSharp => "the .NET 10 SDK",
             Package::TypeScript => "Node.js",
-            Package::Web | Package::Tailwind => "Node.js 18 or newer",
+            Package::Web | Package::Tailwind | Package::Python => "Node.js 18 or newer",
             Package::Dart => "the Dart or Flutter SDK",
         })
     }
@@ -443,7 +458,7 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
     // Roslyn needs .NET 10, which Terminal Rooster's own .NET is, for want
     // of one installed.
     let own_dotnet = Runtime::Dotnet.installed();
-    for p in [Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind] {
+    for p in [Package::CSharp, Package::TypeScript, Package::Web, Package::Tailwind, Package::Python] {
         let Some(dir) = installed_spec(p).and(package_dir(p)) else { continue };
         for (name, file) in p.server_names().iter().zip(entry_points(p, &dir)) {
             let server = match p {
@@ -482,6 +497,7 @@ fn entry_points(p: Package, dir: &Path) -> Vec<PathBuf> {
         Package::Rust | Package::Dart => Vec::new(),
         Package::CSharp => vec![roslyn_exe(dir)],
         Package::TypeScript => vec![tsc_exe(dir)],
+        Package::Python => vec![modules.join("pyright").join("langserver.index.js")],
         Package::Web => ["html", "css", "json", "eslint"]
             .map(|s| {
                 modules.join("vscode-langservers-extracted").join("bin").join(format!("vscode-{s}-language-server"))
@@ -554,6 +570,8 @@ mod tests {
         assert_eq!(at("App.tsx"), [Package::TypeScript]);
         assert_eq!(at("index.HTML"), [Package::Web]);
         assert_eq!(at("package.json"), [Package::Web]);
+        assert_eq!(at("app.py"), [Package::Python]);
+        assert_eq!(at("stubs.pyi"), [Package::Python]);
         assert!(at("notes.txt").is_empty() && at("Makefile").is_empty());
     }
 
@@ -590,6 +608,7 @@ mod tests {
         assert_eq!(none.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));
         assert_eq!(none.state(Package::Dart, None), State::Needs("the Dart or Flutter SDK"));
+        assert_eq!(none.state(Package::Python, None), State::Needs("Node.js 18 or newer"));
         let old = Runtimes { dotnet_sdk_major: Some(9), node_major: Some(16), ..Runtimes::default() };
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
@@ -604,7 +623,7 @@ mod tests {
     fn what_a_computer_lacks_can_be_downloaded() {
         let none = Runtimes { download: true, ..Runtimes::default() };
         let node = State::Missing { download: vec![Runtime::Node] };
-        for p in [Package::TypeScript, Package::Web, Package::Tailwind] {
+        for p in [Package::TypeScript, Package::Web, Package::Tailwind, Package::Python] {
             assert_eq!(none.state(p, None), node, "{p:?}");
         }
         assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));

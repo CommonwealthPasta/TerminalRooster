@@ -37,7 +37,7 @@ pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
             result?;
             finish(p, &dir)?;
         }
-        Package::TypeScript | Package::Web | Package::Tailwind => {
+        Package::TypeScript | Package::Web | Package::Tailwind | Package::Python => {
             let npm = rt.npm.as_deref().ok_or(Error::NotFound("npm"))?;
             let dir = fresh_dir(p)?;
             // No install scripts: none of these packages needs one.
