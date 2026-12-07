@@ -131,6 +131,7 @@ impl App {
                     .id(FILE_EDITOR)
                     .size(self.prefs.font_size)
                     .line_numbers(self.prefs.line_numbers)
+                    .changes(&t.compared.lines)
                     .key_binding(move |press| keys::binding(&keymap, id, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).

@@ -4,6 +4,7 @@
 //! open in a viewer instead of the editor; an SVG can be switched between
 //! the two.
 
+mod changes;
 pub(crate) mod code;
 mod disk;
 mod external;
@@ -23,6 +24,7 @@ use iced::Task;
 use iced::widget::operation;
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use serde::{Deserialize, Serialize};
+use termroost_core::git::{Committed, LineChange};
 use termroost_core::{GridSize, PaneId, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
@@ -179,6 +181,8 @@ pub struct TextDoc {
     disk: Stamp,
     /// The file changed on disk in a way that needs the user to choose.
     pub conflict: Option<Conflict>,
+    /// What differs from the last commit.
+    pub compared: changes::Compared,
 }
 
 /// How the file on disk went its own way.
@@ -285,6 +289,12 @@ pub enum EditorMsg {
     AsPicture(DocId),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
+    /// Files were read as the last commit has them (`None` outside a
+    /// repository).
+    Bases(Vec<(DocId, Option<Committed>)>),
+    /// The lines of a file that differ from a commit, for its text at a
+    /// version.
+    Compared(DocId, u64, String, Vec<(usize, LineChange)>),
 }
 
 impl EditorMsg {
@@ -300,6 +310,8 @@ impl EditorMsg {
                 | EditorMsg::PictureLoaded(..)
                 | EditorMsg::PictureReloaded(..)
                 | EditorMsg::Zoom(..)
+                | EditorMsg::Bases(..)
+                | EditorMsg::Compared(..)
         )
     }
 }
@@ -828,9 +840,15 @@ impl App {
             });
             let _ = tx.send_blocking(checked.collect());
         });
-        Task::perform(async move { rx.recv().await.unwrap_or_default() }, |c| {
+        let checked = Task::perform(async move { rx.recv().await.unwrap_or_default() }, |c| {
             Message::Editor(EditorMsg::DiskChecked(c))
-        })
+        });
+        Task::batch([checked, self.poll_bases()])
+    }
+
+    /// The text of a file in the built-in editor changed, in whatever way.
+    fn text_changed(&mut self, id: DocId) -> Task<Message> {
+        self.compare(id)
     }
 
     /// Closes a file; its session shows the file next to it, else its terminals.
@@ -1001,10 +1019,11 @@ impl App {
                         history: History::default(),
                         disk: stamp,
                         conflict: None,
+                        compared: changes::Compared::default(),
                     }));
                 }
                 let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
-                Task::batch([self.focus_active(), go])
+                Task::batch([self.focus_active(), go, self.read_base(id)])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
@@ -1023,6 +1042,7 @@ impl App {
                         doc.keep_for_undo(kind);
                         doc.content.perform(action);
                         doc.version = version;
+                        return self.text_changed(id);
                     }
                     // Scrolling doesn't end what is being typed; moving the cursor does.
                     Action::Scroll { .. } => doc.content.perform(action),
@@ -1063,7 +1083,7 @@ impl App {
                         doc.version = version;
                     }
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Undo(id) | EditorMsg::Redo(id) => {
                 let undo = matches!(msg, EditorMsg::Undo(_));
@@ -1076,7 +1096,7 @@ impl App {
                         doc.version = target.version;
                     }
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Save(id) | EditorMsg::SaveAnyway(id) => {
                 let force = matches!(msg, EditorMsg::SaveAnyway(_));
@@ -1174,7 +1194,7 @@ impl App {
                 if let Some(doc) = self.text_mut(id) {
                     doc.replace_text(file, version);
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Reloaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path)).unwrap_or_default();
@@ -1235,6 +1255,10 @@ impl App {
                 self.mark_prefs();
                 Task::none()
             }
+            EditorMsg::Bases(bases) => {
+                Task::batch(bases.into_iter().map(|(id, base)| self.set_base(id, base)).collect::<Vec<_>>())
+            }
+            EditorMsg::Compared(id, version, commit, lines) => self.compared(id, version, commit, lines),
         }
     }
 }

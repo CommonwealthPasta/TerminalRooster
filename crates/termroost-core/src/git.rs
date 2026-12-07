@@ -5,7 +5,8 @@
 //! `branch_list` module lists branches with how far they are merged, and
 //! deletes them; the `checkout` module moves the working tree to another
 //! commit or branch, and reverts commits; the `stash` module sets changes
-//! aside and brings them back.
+//! aside and brings them back; the `line_changes` module says which lines
+//! of a file being edited differ from the last commit.
 //!
 //! [`Repo::discover`] and [`Repo::head`] only read files under `.git`, so a
 //! front end can poll them for every visible session. Everything else runs
@@ -15,6 +16,7 @@ mod branch_list;
 mod checkout;
 mod diff;
 mod ignored;
+mod line_changes;
 mod stash;
 
 use std::collections::HashSet;
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
 pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
+pub use line_changes::{Committed, LineChange, line_changes};
 pub use stash::{Stash, Unstashed};
 
 /// The working tree a directory belongs to.

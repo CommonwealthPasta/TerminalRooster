@@ -26,7 +26,9 @@ use iced::theme::Base as _;
 use iced::widget::text_editor::{
     Action, Binding, Cursor, Edit, KeyPress, Line, Motion, Position, Selection, Status, Style,
 };
-use iced::{Color, Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, Theme, Vector, alignment};
+use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, Theme, Vector, alignment};
+
+use termroost_core::git::LineChange;
 
 use super::highlight::{self, DocHighlighter};
 use crate::context_menu::MenuOverlay;
@@ -38,6 +40,9 @@ const NUMBER_GAP: f32 = 6.0;
 const STRIP: f32 = 3.0;
 /// Space between the strip and the text.
 const TEXT_GAP: f32 = 9.0;
+/// How far the mark of removed lines reaches from the strip's left edge, and
+/// how thick it is: a dash across where the lines were.
+const REMOVED: Size = Size::new(9.0, 2.0);
 /// Line numbers are as wide as this many digits at least, so the text
 /// doesn't shift as a short file grows.
 const MIN_DIGITS: usize = 3;
@@ -102,17 +107,6 @@ impl std::fmt::Debug for Content {
     }
 }
 
-/// How a line differs from the last commit, for the strip beside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Change {
-    Added,
-    Changed,
-    /// Lines were removed above this one.
-    RemovedAbove,
-    /// Lines were removed after this one, the last of the file.
-    RemovedBelow,
-}
-
 /// What a mark under text says of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MarkKind {
@@ -167,7 +161,7 @@ pub struct CodeEditor<'a, Message> {
     on_command_click: Option<Box<dyn Fn(Position) -> Message + 'a>>,
     highlighter_settings: highlight::Settings,
     line_numbers: bool,
-    changes: &'a [(usize, Change)],
+    changes: &'a [(usize, LineChange)],
     marks: &'a [Mark],
     popup: Option<(Element<'a, Message>, PopupAt, Message)>,
     last_status: Option<Status>,
@@ -239,7 +233,7 @@ impl<'a, Message> CodeEditor<'a, Message> {
     }
 
     /// The lines that differ from the last commit, in order.
-    pub fn changes(mut self, changes: &'a [(usize, Change)]) -> Self {
+    pub fn changes(mut self, changes: &'a [(usize, LineChange)]) -> Self {
         self.changes = changes;
         self
     }
@@ -406,14 +400,17 @@ impl<Message: Clone> CodeEditor<'_, Message> {
         let cursor_line = editor.cursor().position.line;
         let last_line = editor.line_count().saturating_sub(1);
         let strip_x = inner.x + numbers;
-        let strip = |renderer: &mut iced::Renderer, y: f32, height: f32, color: Color| {
-            let mark = Rectangle { x: strip_x, y, width: STRIP, height };
+        let mark = |renderer: &mut iced::Renderer, y: f32, size: Size, tone: theme::Tone| {
+            let mark = Rectangle::new(Point::new(strip_x, y), size);
             if let Some(bounds) = clip.intersection(&mark) {
+                let color = theme::tone_color(theme, tone);
                 renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, color);
             }
         };
-        for run in editor.buffer().layout_runs() {
+        let mut runs = editor.buffer().layout_runs().peekable();
+        while let Some(run) = runs.next() {
             let top = text_bounds.y + run.line_top;
+            let last_row = runs.peek().is_none_or(|next| next.line_i != run.line_i);
             // A long line takes several rows: its number goes beside the first.
             let first_row = run.glyphs.first().is_none_or(|glyph| glyph.start == 0);
             if self.line_numbers && first_row {
@@ -433,20 +430,18 @@ impl<Message: Clone> CodeEditor<'_, Message> {
             }
             let at = self.changes.partition_point(|(line, _)| *line < run.line_i);
             for (_, change) in self.changes[at..].iter().take_while(|(line, _)| *line == run.line_i) {
-                let removed = theme::tone_color(theme, theme::Tone::Danger);
+                let beside = Size::new(STRIP, run.line_height);
                 match change {
-                    Change::Added => {
-                        strip(renderer, top, run.line_height, theme::tone_color(theme, theme::Tone::Success))
+                    LineChange::Added => mark(renderer, top, beside, theme::Tone::Success),
+                    LineChange::Changed => mark(renderer, top, beside, theme::Tone::Accent),
+                    // Between two lines: a dash across where they meet.
+                    LineChange::RemovedAbove if first_row => {
+                        mark(renderer, top - REMOVED.height / 2.0, REMOVED, theme::Tone::Danger);
                     }
-                    Change::Changed => {
-                        strip(renderer, top, run.line_height, theme::tone_color(theme, theme::Tone::Accent))
+                    LineChange::RemovedBelow if last_row && run.line_i == last_line => {
+                        mark(renderer, top + run.line_height - REMOVED.height, REMOVED, theme::Tone::Danger);
                     }
-                    // Between two lines: a short mark across where they meet.
-                    Change::RemovedAbove if first_row => strip(renderer, top - 2.0, 4.0, removed),
-                    Change::RemovedBelow if run.line_i == last_line => {
-                        strip(renderer, top + run.line_height - 3.0, 4.0, removed);
-                    }
-                    Change::RemovedAbove | Change::RemovedBelow => {}
+                    LineChange::RemovedAbove | LineChange::RemovedBelow => {}
                 }
             }
         }
