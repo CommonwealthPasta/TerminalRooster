@@ -1,6 +1,8 @@
 //! The per-project task panel. A task can be dragged onto a session (in the
 //! sessions list, or the terminals on screen) to link it to that session.
 
+use std::borrow::Cow;
+
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
 use iced::widget::text_editor::{Binding, KeyPress, Status};
@@ -35,7 +37,7 @@ impl App {
             None => "Drop on a session to link it".to_owned(),
         };
         let label = column![
-            text(&task.title).size(13).font(SEMIBOLD).wrapping(text::Wrapping::None),
+            text(one_line(&task.title)).size(13).font(SEMIBOLD).wrapping(text::Wrapping::None),
             muted_text(hint).wrapping(text::Wrapping::None),
         ]
         .spacing(2);
@@ -60,9 +62,9 @@ impl App {
             && let Some(tab) = s.active_tab()
         {
             Some(if task.tab == Some(tab.id) {
-                format!("“{}” is already linked to {}", task.title, tab.title)
+                format!("“{}” is already linked to {}", one_line(&task.title), tab.title)
             } else {
-                format!("Link “{}” to {}", task.title, tab.title)
+                format!("Link “{}” to {}", one_line(&task.title), tab.title)
             })
         } else {
             None
@@ -216,6 +218,15 @@ impl App {
     }
 }
 
+/// A task's text where there is room for one line of it: its first line,
+/// with … when more follow.
+fn one_line(title: &str) -> Cow<'_, str> {
+    match title.split_once('\n') {
+        Some((first, _)) => Cow::Owned(format!("{}…", first.trim_end())),
+        None => Cow::Borrowed(title),
+    }
+}
+
 /// What a key press does in the box a task's text is changed in, on top of
 /// iced's own keys: Enter saves, Shift+Enter starts a line, and the app's
 /// shortcuts reach the app.
@@ -295,6 +306,13 @@ mod tests {
         assert_eq!(b(letter("a", Code::KeyA, none)), "insert 'a'");
         assert_eq!(b(letter("v", Code::KeyV, ctrl)), "paste");
         assert_eq!(b(letter("k", Code::KeyK, ctrl_shift)), "none", "Show / hide tasks reaches the app");
+    }
+
+    #[test]
+    fn a_task_of_several_lines_is_named_by_its_first() {
+        assert_eq!(one_line("Fix the build"), "Fix the build");
+        assert_eq!(one_line("Fix the build\n\n- on Windows\n- on Linux"), "Fix the build…");
+        assert_eq!(one_line("Fix the build:  \nfirst this"), "Fix the build:…");
     }
 
     #[test]
