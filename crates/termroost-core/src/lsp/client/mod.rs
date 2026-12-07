@@ -256,6 +256,11 @@ struct Doc {
     /// What its server finds in it, by kind (the identifier it is asked
     /// by; "" for what it sends unasked), as the server counts.
     found: BTreeMap<String, Vec<(Range, Diagnostic)>>,
+    /// The server's name for its last answer of each kind it is asked for:
+    /// given back when asking again, so it can say that nothing changed.
+    answers: BTreeMap<String, String>,
+    /// What was last said to be found in it ([`Event::Diagnostics`]).
+    told: Vec<Diagnostic>,
 }
 
 /// How to run each installed server, by name.
@@ -375,6 +380,8 @@ impl Hub {
             text,
             with,
             found: BTreeMap::new(),
+            answers: BTreeMap::new(),
+            told: Vec::new(),
         };
         if let With::Server(id) = with
             && let Some(server) = self.server_mut(id)
@@ -635,9 +642,9 @@ impl Hub {
         }
         for doc in self.docs.values_mut().filter(|d| d.with == With::Server(server.id)) {
             doc.with = With::Failed;
-            if !std::mem::take(&mut doc.found).is_empty() {
-                events.push(Event::Diagnostics { path: doc.path.clone(), items: Vec::new() });
-            }
+            doc.found.clear();
+            doc.answers.clear();
+            events.extend(tell(doc, server.encoding));
         }
         events
     }
@@ -692,9 +699,13 @@ impl Hub {
                 if error.is_some() || result.get("kind").and_then(Value::as_str) != Some("full") {
                     return Vec::new();
                 }
-                let found = diagnostics(result.get("items").unwrap_or(&Value::Null));
-                doc.found.insert(format!("asked:{}", identifier.unwrap_or_default()), found);
-                vec![Event::Diagnostics { path: doc.path.clone(), items: found_in(doc, server.encoding) }]
+                let kind = asked_kind(identifier.as_deref());
+                match result.get("resultId").and_then(Value::as_str) {
+                    Some(name) => doc.answers.insert(kind.clone(), name.to_owned()),
+                    None => doc.answers.remove(&kind),
+                };
+                doc.found.insert(kind, diagnostics(result.get("items").unwrap_or(&Value::Null)));
+                tell(doc, server.encoding)
             }
         }
     }
@@ -775,7 +786,7 @@ impl Hub {
                     return Vec::new();
                 }
                 doc.found.insert(String::new(), diagnostics(params.get("diagnostics").unwrap_or(&Value::Null)));
-                vec![Event::Diagnostics { path: doc.path.clone(), items: found_in(doc, server.encoding) }]
+                tell(doc, server.encoding)
             }
             "$/progress" => {
                 let token = match params.get("token") {
@@ -873,9 +884,29 @@ fn pull(server: &mut Server, key: &str, doc: &Doc) {
         if let Some(identifier) = &identifier {
             params["identifier"] = json!(identifier);
         }
+        if let Some(last) = doc.answers.get(&asked_kind(identifier.as_deref())) {
+            params["previousResultId"] = json!(last);
+        }
         let pending = Pending::Pull { doc: key.to_owned(), identifier, version: doc.version };
         server.request("textDocument/diagnostic", params, pending);
     }
+}
+
+/// The kind of what a server finds when asked by `identifier`, among a
+/// file's findings.
+fn asked_kind(identifier: Option<&str>) -> String {
+    format!("asked:{}", identifier.unwrap_or_default())
+}
+
+/// Says what a server now finds in a file, if that isn't what was last
+/// said: servers answer the same again and again.
+fn tell(doc: &mut Doc, encoding: Encoding) -> Vec<Event> {
+    let items = found_in(doc, encoding);
+    if items == doc.told {
+        return Vec::new();
+    }
+    doc.told = items.clone();
+    vec![Event::Diagnostics { path: doc.path.clone(), items }]
 }
 
 /// The text of each line of `text`, without its line break.

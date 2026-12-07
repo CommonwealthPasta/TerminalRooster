@@ -189,6 +189,8 @@ fn answers_are_read_in_each_of_their_forms() {
         text: "fn mäin() {}\n".into(),
         with: With::Failed,
         found: BTreeMap::new(),
+        answers: BTreeMap::new(),
+        told: Vec::new(),
     };
     let hover = |contents: Value| match answer(Kind::Hover, &json!({ "contents": contents }), Encoding::Utf16, None) {
         Answer::Hover(text) => text,
@@ -299,7 +301,7 @@ fn what_a_server_finds_comes_with_each_change() {
     assert_eq!(to.try_recv().unwrap(), json!({ "jsonrpc": "2.0", "id": "r1", "result": null }));
     let asked = sent(&to, "textDocument/diagnostic");
     assert_eq!(asked, json!({ "textDocument": { "uri": uri }, "identifier": "syntax" }));
-    let full = json!({ "kind": "full", "items": [found(0, 0, 3, 3, "a note")] });
+    let full = json!({ "kind": "full", "resultId": "first", "items": [found(0, 0, 3, 3, "a note")] });
     let events = hub.handle(from(id, json!({ "jsonrpc": "2.0", "id": 2, "result": full })));
     let note =
         Diagnostic { start: (0, 0), end: (0, 3), severity: Severity::Info, message: "a note".into(), ..unused.clone() };
@@ -309,9 +311,18 @@ fn what_a_server_finds_comes_with_each_change() {
         "with what was sent unasked"
     );
 
+    // The same again, as servers send it: nothing new to say.
+    let again = json!({ "uri": uri, "version": 2, "diagnostics": [found(0, 4, 5, 2, "unused")] });
+    assert_eq!(
+        hub.handle(from(id, json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": again }))),
+        []
+    );
+
     hub.change(&p.file, "let é = 2;\n".into());
     sent(&to, "textDocument/didChange");
-    sent(&to, "textDocument/diagnostic");
+    // Asked again with the name of its last answer, so it can say "unchanged".
+    let asked = sent(&to, "textDocument/diagnostic");
+    assert_eq!(asked["previousResultId"], "first");
     // "Nothing changed" keeps what was found; so does an answer for a text
     // that has changed since.
     assert_eq!(hub.handle(from(id, json!({ "jsonrpc": "2.0", "id": 3, "result": { "kind": "unchanged" } }))), []);
