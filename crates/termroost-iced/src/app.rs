@@ -42,7 +42,7 @@ use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
 use crate::toasts;
 use crate::ui;
-use crate::usages::UsagesMsg;
+use crate::usages::{Listed, UsagesMsg};
 use crate::worktree::{WorktreeForm, WorktreeMsg};
 use crate::worktree_remove::{Removal, RemoveForm, RemoveMsg};
 
@@ -573,7 +573,7 @@ pub enum Message {
     EditorCommand(String),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
-    /// Where Neovim shows usages (settings).
+    /// Usages listed by Neovim, in the right panel.
     Usages(UsagesMsg),
     Languages(LangMsg),
     NewTaskInput(String),
@@ -681,6 +681,14 @@ pub struct App {
     /// The line (from 1) a file not read yet (or its editor not started
     /// yet) goes to once it is.
     pub(crate) go_to: HashMap<DocId, u32>,
+    /// The usages a Neovim of each session last listed for the right panel.
+    pub(crate) usages: HashMap<TabId, Listed>,
+    /// How many files for usages were given to Neovims (see `usages`).
+    pub(crate) usages_files: u64,
+    /// Whether Neovim runs with Terminal Rooster's setup, as
+    /// [`App::nvim_setup_on`] last found: that looks at the disk, which the
+    /// view can't do each time it is drawn.
+    pub(crate) nvim_setup_now: bool,
     /// The last id given to an open file.
     pub(crate) next_doc: u64,
     /// The last version number given to the text of an open file.
@@ -847,6 +855,9 @@ impl App {
             line_menu: None,
             log_menu: None,
             go_to: HashMap::new(),
+            usages: HashMap::new(),
+            usages_files: 0,
+            nvim_setup_now: false,
             next_doc: 0,
             next_version: 0,
             open_files_dirty: false,
@@ -899,6 +910,8 @@ impl App {
         notify::init(app.core.data_dir());
         app.apply_theme();
         app.ensure_active_grid();
+        app.nvim_setup_now = app.nvim_setup_on();
+        App::remove_usages_files();
         app.restore_open_files();
         app.codex_hook = app.core.codex_hook_status();
         app.start_mcp();
@@ -1283,6 +1296,7 @@ impl App {
             Message::Dictation(msg) => !msg.loggable(),
             Message::GitView(msg) => !msg.loggable(),
             Message::AllTasks(msg) => !msg.loggable(),
+            Message::Usages(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -1311,6 +1325,7 @@ impl App {
                         };
                     }
                     Event::ClipboardStore(text) => return iced::clipboard::write(text),
+                    Event::UsagesListed(pane) => return self.usages_listed(pane),
                     // It goes on by itself when its sub-agents report back.
                     Event::Alert { alert: Alert::Agent { event: AgentEvent::WaitingOnSubagents, .. }, .. }
                         if !self.prefs.notify_subagent_waits => {}
@@ -1643,6 +1658,7 @@ impl App {
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 let nvim_on_path = shell::find_program("nvim", &path);
                 let nvim_setup = self.nvim_setup_on();
+                self.nvim_setup_now = nvim_setup;
                 self.settings = Some(SettingsState {
                     shell_input,
                     editor_found,
@@ -2165,6 +2181,7 @@ impl App {
                     // keyboard from the terminal.
                     SideTab::Git => Task::batch([self.refresh_log(), self.focus_active()]),
                     SideTab::Files => Task::batch([self.refresh_files(), self.focus_active()]),
+                    SideTab::Usages => self.focus_active(),
                     // Opened to type or paste into.
                     SideTab::Notes => operation::focus(NOTE_EDITOR),
                 };
@@ -2188,6 +2205,7 @@ impl App {
             }
             Message::NvimSetup(on) => {
                 self.prefs.nvim_setup = Some(on);
+                self.nvim_setup_now = on;
                 self.mark_prefs();
                 if let Some(st) = &mut self.settings {
                     st.nvim_setup = on;
@@ -2478,6 +2496,7 @@ impl App {
         self.mcp = None;
         self.flush_pending();
         self.core.shutdown();
+        App::remove_usages_files();
         self.closing = true;
         iced::exit()
     }

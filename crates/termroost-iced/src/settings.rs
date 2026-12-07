@@ -528,13 +528,13 @@ impl App {
         // The setup's: Neovim with another configuration shows them its own way.
         if st.nvim_setup {
             let shown = self.prefs.usages;
-            let views = [(View::List, "List below"), (View::Popup, "Popup")]
+            let views = [(View::List, "List below"), (View::Popup, "Popup"), (View::Panel, "Right panel")]
                 .map(|(view, label)| (label.to_owned(), shown == view, Message::Usages(UsagesMsg::Show(view))));
             rows.push(setting(
                 "Show usages in",
                 Some(
                     "What refers to the name under the cursor: grr in Neovim, or Show usages in its right-click \
-                     menu. In a list below the file, or a popup at the cursor."
+                     menu. In a list below the file, a popup at the cursor, or the right panel here."
                         .to_owned(),
                 ),
                 ui::segmented(views),
