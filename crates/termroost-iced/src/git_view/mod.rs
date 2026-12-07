@@ -22,7 +22,7 @@ pub use sources::Sources;
 
 use crate::app::{App, Message};
 use crate::diff_lines::Source;
-use crate::editor::{DocId, DocKind, OpenFile};
+use crate::editor::{DocId, DocKind, EditorApp, OpenFile};
 
 /// Widget id of the scrollable a commit is shown in, so a commit picked
 /// next starts at its top.
@@ -244,6 +244,9 @@ pub enum GitViewMsg {
     OpenLine(LineAt),
     /// Where the line is in the file now; `None` when the file is gone.
     LineFound(PathBuf, Option<u32>),
+    /// The editor app set for lines of diffs was started on a line's file
+    /// (named as in an error), or why not.
+    AppStarted(String, Result<(), String>),
 }
 
 impl GitViewMsg {
@@ -386,11 +389,18 @@ impl App {
                 self.line_menu = None;
                 return self.revert_pick(doc, pick);
             }
-            GitViewMsg::LineFound(path, Some(line)) => return self.open_file_at(path, Some(line)),
+            GitViewMsg::LineFound(path, Some(line)) => {
+                return match self.prefs.diff_editor {
+                    Some(app) => self.open_in_app(app, path, line),
+                    None => self.open_file_at(path, Some(line)),
+                };
+            }
             GitViewMsg::LineFound(path, None) => {
                 let name = self.file_label(self.active_tab_id(), &path);
                 self.error = Some(format!("Can't open {name}: it was moved or deleted since."));
             }
+            GitViewMsg::AppStarted(name, Err(e)) => self.error = Some(format!("Can't open {name}: {e}")),
+            GitViewMsg::AppStarted(_, Ok(())) => {}
             other => return self.update_changes(other),
         }
         Task::none()
@@ -427,6 +437,20 @@ impl App {
         Task::perform(async move { rx.recv().await.ok().flatten() }, move |found| {
             Message::GitView(GitViewMsg::LineFound(path.clone(), found))
         })
+    }
+
+    /// Opens `path` at `line` (from 1) in editor app `app`, which is looked
+    /// for and started on a thread, once the task runs.
+    fn open_in_app(&self, app: EditorApp, path: PathBuf, line: u32) -> Task<Message> {
+        let name = self.file_label(self.active_tab_id(), &path);
+        let started = async move {
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(app.open(&path, line));
+            });
+            rx.recv().await.unwrap_or_else(|_| Err(format!("starting {} stopped.", app.name())))
+        };
+        Task::perform(started, move |result| Message::GitView(GitViewMsg::AppStarted(name.clone(), result)))
     }
 }
 

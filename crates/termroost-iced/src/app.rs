@@ -22,7 +22,7 @@ use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::dictation::{Dictating, DictationMsg};
-use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
+use crate::editor::{DocId, EditorApp, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
 use crate::git_view::{GitViewMsg, LineAt};
@@ -109,6 +109,10 @@ pub struct Prefs {
     /// The terminal editor's command line (the file is added at the end);
     /// empty finds Neovim or Vim.
     pub editor_command: String,
+    /// The app a line of a diff opens in ("Open at this line"); `None` opens
+    /// it as files open.
+    #[serde(deserialize_with = "crate::editor::apps::known")]
+    pub diff_editor: Option<EditorApp>,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
@@ -156,6 +160,7 @@ impl Default for Prefs {
             pull_rebase: true,
             file_editor: FileEditor::Builtin,
             editor_command: String::new(),
+            diff_editor: None,
             nvim_setup: None,
             install_languages: InstallMode::Ask,
             shown_notes: BTreeMap::new(),
@@ -352,6 +357,9 @@ pub struct SettingsState {
     /// The terminal editor files open in when no command is set (looked
     /// for when settings open).
     pub editor_found: Option<PathBuf>,
+    /// The editor apps installed, looked for when settings open; `None`
+    /// until that is known.
+    pub editor_apps: Option<Vec<EditorApp>>,
     /// The user's own Neovim, on PATH.
     pub nvim_on_path: Option<PathBuf>,
     /// Whether Neovim runs with Terminal Rooster's setup (see
@@ -567,6 +575,10 @@ pub enum Message {
     FileEditor(FileEditor),
     /// The terminal editor's command line changed (settings).
     EditorCommand(String),
+    /// Open lines of diffs in this app, or as files open (settings).
+    DiffEditor(Option<EditorApp>),
+    /// The editor apps installed, looked for as settings opened.
+    EditorAppsFound(Vec<EditorApp>),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
     Languages(LangMsg),
@@ -1645,8 +1657,9 @@ impl App {
                     ..SettingsState::default()
                 });
                 self.codex_hook = self.core.codex_hook_status();
-                // Pick up shells, Node or .NET installed since the last look.
-                return Task::batch([detect_shells(), self.detect_languages()]);
+                // Pick up shells, editor apps, Node or .NET installed since the
+                // last look.
+                return Task::batch([detect_shells(), detect_editor_apps(), self.detect_languages()]);
             }
             Message::AddCodexHook => {
                 self.prefs.codex_hook_asked = true;
@@ -1673,6 +1686,11 @@ impl App {
                 return focus;
             }
             Message::ShellsDetected(list) => self.shells = list,
+            Message::EditorAppsFound(apps) => {
+                if let Some(st) = &mut self.settings {
+                    st.editor_apps = Some(apps);
+                }
+            }
             Message::PickDefaultShell(option) => {
                 if let Some(st) = &mut self.settings {
                     st.shell_input = option.command.clone();
@@ -2178,6 +2196,10 @@ impl App {
             }
             Message::EditorCommand(command) => {
                 self.prefs.editor_command = command;
+                self.mark_prefs();
+            }
+            Message::DiffEditor(app) => {
+                self.prefs.diff_editor = app;
                 self.mark_prefs();
             }
             Message::NvimSetup(on) => {
@@ -2887,6 +2909,16 @@ fn detect_shells() -> Task<Message> {
         let _ = tx.send_blocking(shell::detect_shells());
     });
     Task::perform(async move { rx.recv().await.unwrap_or_default() }, Message::ShellsDetected)
+}
+
+/// Looks for installed editor apps on a thread (every folder on `PATH` is
+/// looked into, and one may be slow to answer).
+fn detect_editor_apps() -> Task<Message> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(EditorApp::installed());
+    });
+    Task::perform(async move { rx.recv().await.unwrap_or_default() }, Message::EditorAppsFound)
 }
 
 /// The entry of `shells` whose command line is `command`, for showing the
