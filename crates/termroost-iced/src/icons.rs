@@ -31,10 +31,14 @@ pub enum Icon {
     Mic,
     Tasks,
     Refresh,
+    /// A file with changes: uncommitted ones are counted beside it.
+    Modified,
+    /// A commit on its line of history.
+    Commit,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 23] = [
+const SOURCES: [&[u8]; 25] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -58,6 +62,8 @@ const SOURCES: [&[u8]; 23] = [
     include_bytes!("../icons/ui/mic.svg"),
     include_bytes!("../icons/ui/tasks.svg"),
     include_bytes!("../icons/ui/refresh.svg"),
+    include_bytes!("../icons/ui/modified.svg"),
+    include_bytes!("../icons/ui/commit.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized

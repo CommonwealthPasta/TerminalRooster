@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use super::Repo;
 use super::diff::{FileDiff, FileStatus, WorkingChanges};
+use super::{Repo, StatusEntry};
 
 /// The file in a working tree's git directory.
 const FILE: &str = "terminalrooster-ignored.json";
@@ -65,6 +65,21 @@ impl Repo {
         }
     }
 
+    /// How many of git's status `entries` are a change ignored, exactly as
+    /// it is, and nothing else: with something staged too, the file still
+    /// has a change to commit. A list that can't be read ignores nothing
+    /// here; the changes themselves say what is wrong with it.
+    pub(super) fn ignored_among(&self, entries: &[StatusEntry<'_>]) -> usize {
+        let Ok(ignored) = self.ignored() else { return 0 };
+        let listed = |e: &&StatusEntry<'_>| e.staged == ' ' && e.unstaged != ' ' && ignored.contains_key(e.path);
+        let paths: Vec<&str> = entries.iter().filter(listed).map(|e| e.path).collect();
+        if paths.is_empty() {
+            return 0;
+        }
+        let files = self.unstaged_of(&paths).unwrap_or_default();
+        files.iter().filter(|f| holds(&ignored, f)).count()
+    }
+
     fn save_ignored(&self, ignored: &Ignored) -> Result<(), String> {
         let path = self.ignored_file();
         let failed = |e: std::io::Error| format!("Could not save the ignored changes in {}: {e}", path.display());
@@ -82,6 +97,11 @@ impl Repo {
     }
 }
 
+/// Whether `file`, a change not staged, is ignored exactly as it is.
+fn holds(ignored: &Ignored, file: &FileDiff) -> bool {
+    file.status != FileStatus::Conflicted && file.fingerprint().is_some_and(|p| ignored.get(&file.path) == Some(&p))
+}
+
 /// Moves the unstaged changes that are ignored, exactly as they are, into
 /// `changes.ignored`, and marks the other staged or unstaged files that
 /// were ignored.
@@ -89,10 +109,7 @@ pub(super) fn set_aside(changes: &mut WorkingChanges, ignored: &Ignored) {
     if ignored.is_empty() {
         return;
     }
-    let holds = |f: &FileDiff| {
-        f.status != FileStatus::Conflicted && f.fingerprint().is_some_and(|p| ignored.get(&f.path) == Some(&p))
-    };
-    let (aside, kept) = std::mem::take(&mut changes.unstaged).into_iter().partition(holds);
+    let (aside, kept) = std::mem::take(&mut changes.unstaged).into_iter().partition(|f| holds(ignored, f));
     changes.unstaged = kept;
     changes.ignored = aside;
     let still = |path: &String| changes.ignored.iter().any(|f| &f.path == path);
@@ -184,6 +201,51 @@ mod tests {
         let changes = repo.working_changes().unwrap();
         assert!(changes.ignored.is_empty());
         assert!(changes.was_ignored.contains("app.cfg"));
+    }
+
+    #[test]
+    fn ignored_changes_are_counted_apart_with_git() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        let counts = |repo: &Repo| {
+            let n = repo.uncommitted().unwrap();
+            (n.changes, n.ignored, n.waiting())
+        };
+        write(&repo, "app.cfg", "url = prod\n");
+        write(&repo, "main.rs", "fn main() {}\n");
+        repo.stage_paths(["app.cfg", "main.rs"]).unwrap();
+        repo.commit("first", false).unwrap();
+        assert_eq!(counts(&repo), (0, 0, 0));
+
+        write(&repo, "app.cfg", "url = local\n");
+        write(&repo, "main.rs", "fn main() { run() }\n");
+        write(&repo, "new folder/notes.txt", "a note\n");
+        assert_eq!(counts(&repo), (3, 0, 3));
+        assert_eq!(Repo::changes(&repo.worktree), Ok(3), "counted as the other count does");
+
+        let ignore = |repo: &Repo| {
+            let changes = repo.working_changes().unwrap();
+            let cfg = changes.unstaged.iter().chain(&changes.ignored).find(|f| f.path == "app.cfg").unwrap();
+            repo.ignore_change(cfg).unwrap();
+        };
+        ignore(&repo);
+        assert_eq!(counts(&repo), (3, 1, 2));
+
+        // Changed again: another change, which waits like the rest.
+        write(&repo, "app.cfg", "url = local2\n");
+        assert_eq!(counts(&repo), (3, 0, 3));
+
+        // Some of the file staged, the rest ignored: it has a change to commit.
+        run(&repo, &["add", "app.cfg"]);
+        write(&repo, "app.cfg", "url = local2\nlocal = 1\n");
+        ignore(&repo);
+        assert_eq!(paths(&repo.working_changes().unwrap().ignored), vec!["app.cfg"]);
+        assert_eq!(counts(&repo), (3, 0, 3));
+
+        // Everything else committed: only the ignored change is left.
+        repo.stage_paths(["main.rs", "new folder/notes.txt"]).unwrap();
+        repo.commit("second", false).unwrap();
+        ignore(&repo);
+        assert_eq!(counts(&repo), (1, 1, 0));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use termroost_core::{AgentKind, PaneId, Project, ProjectGroup, Tab, TabId};
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, DropTarget, Message, PROJECT_SEARCH, RENAME_INPUT, RenameTarget};
 use crate::archive::ArchiveMsg;
+use crate::branches::unmerged_label;
 use crate::busy::busy_mark;
 use crate::context_menu::context_menu;
 use crate::groups::{self, Row};
@@ -19,6 +20,7 @@ use crate::keymap::Action;
 use crate::notify::{Category, Notice};
 use crate::on_escape::on_escape;
 use crate::reorder::reorder;
+use crate::standing::{count_text, uncommitted_label};
 use crate::theme::{self, BOLD, SEMIBOLD, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 use crate::worktree::WorktreeMsg;
@@ -231,6 +233,20 @@ fn marker<'a>(notice: Option<&Notice>, activity: bool) -> Element<'a, Message> {
         tooltip::Position::Bottom,
     )
 }
+
+/// A mark at the end of a session's branch line: an icon and how many of
+/// what it stands for, in the color of `tone`; `label` says it in words.
+fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> Element<'a, Message> {
+    let color = move |t: &iced::Theme| theme::tone_text(t, tone);
+    let count =
+        text(count_text(n)).size(MUTED_SIZE).font(SEMIBOLD).style(move |t| text::Style { color: Some(color(t)) });
+    let mark = row![icon(glyph, 12.0, color), count].spacing(2).align_y(Alignment::Center);
+    tip(mark, label, tooltip::Position::Bottom)
+}
+
+/// How many characters of a branch's name show beside one of those marks,
+/// and beside two.
+const BRANCH_BESIDE_MARKS: [usize; 2] = [19, 14];
 
 impl App {
     /// The alert to show for a set of terminals: a failure before an agent.
@@ -484,6 +500,28 @@ impl App {
             .into()
     }
 
+    /// A session's branch, and at the end of its line what its work still
+    /// waits for: changes to be committed, then commits to be merged into
+    /// a main branch. There the marks of the sessions line up.
+    fn branch_line<'a>(&self, tab: &Tab, head: &Head) -> Element<'a, Message> {
+        let standing = self.standing_of(tab);
+        let uncommitted = standing.and_then(|s| s.uncommitted).map(|n| n.waiting()).filter(|n| *n > 0);
+        let unmerged = standing.and_then(|s| s.unmerged.as_ref()).filter(|u| u.commits > 0);
+        let marks: Vec<Element<'a, Message>> = [
+            uncommitted.map(|n| standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n))),
+            unmerged.map(|u| standing_mark(Icon::Commit, u.commits, Tone::Accent, unmerged_label(u.commits, &u.mains))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let Some(max) = marks.len().checked_sub(1).map(|i| BRANCH_BESIDE_MARKS[i]) else {
+            return branch_label(head, 11.0, 24);
+        };
+        // The branch gives up the room, and is cut at the marks if still too long.
+        let branch = container(branch_label(head, 11.0, max)).width(Length::Fill).clip(true);
+        row![branch, row(marks).spacing(6)].spacing(6).align_y(Alignment::Center).into()
+    }
+
     fn tab_item<'a>(&'a self, project: &'a Project, tab: &'a Tab) -> Element<'a, Message> {
         if let Some(input) = self.rename_input(RenameTarget::Tab(tab.id)) {
             return input;
@@ -527,7 +565,7 @@ impl App {
         if let Some(badge) = self.gone_badge(tab) {
             label = label.push(badge);
         } else if let Some(head) = self.git_of(tab).and_then(|g| g.head.as_ref()) {
-            label = label.push(branch_label(head, 11.0, 24));
+            label = label.push(self.branch_line(tab, head));
         }
         let label = label.push(muted_text(subtitle));
         let target = DropTarget::Session(tab.id);

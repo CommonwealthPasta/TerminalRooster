@@ -152,6 +152,13 @@ Speak instead of typing, into any terminal, whatever runs in it: a shell, Claude
 
 Each session displays its current branch in the header.
 
+In the sessions list, two marks follow a session's branch while its work still waits for something, each with a count (hover for the words):
+
+- **Uncommitted changes** (a square with a dot, amber): files changed or new in the session's working tree. Changes you [ignored](#commits-and-changes) are not counted.
+- **Unmerged commits** (a commit on its line, in the accent color): commits of what is checked out that are in no [main branch](#branches). A main branch itself shows none; commits merged by squashing or rebasing still count, as Git sees other commits.
+
+The marks follow the files and the repository on their own: within ~2 seconds for the session on screen, a few seconds more for the others.
+
 ### Worktrees
 
 Open **Worktrees** from the session bar or the branch icon in the sessions header to manage repository worktrees:
@@ -192,4 +199,4 @@ Repositories display a **Git** tab in the right panel (between **Tasks** and **F
   - Enter a commit message and click **Commit** (`Ctrl+Enter`), or check **Amend last commit** to revise the previous commit.
 - **Jump to line:** Right-click any diff line and choose **Open at this line** to open the file at its current line position in the built-in editor, Neovim, or Vim (adjusted for edits since the commit; custom editor commands open the file without line jumping).
 - **Jump to line in another editor:** To have **Open at this line** open the file in an app of its own instead, pick one in **Settings → Editor → Open lines of diffs with**: VS Code, Sublime Text, Notepad++, or Notepad (the last two on Windows), whichever are installed. **Same as files**, the default, follows **Edit files with**. Notepad opens the file at its top, as it can't go to a line.
-- **Ignoring local changes:** Click **Ignore** on an unstaged change (such as a local dev config tweak) to move it to **Ignored changes** at the bottom, excluded from **Stage all**. Only that exact diff is ignored—if the file or baseline changes, it reappears under unstaged changes marked **Was ignored** (with **Ignore again** or **×** to dismiss). **Stop ignoring** restores it immediately. Stored per worktree in `.git`; Git itself still sees the change.
+- **Ignoring local changes:** Click **Ignore** on an unstaged change (such as a local dev config tweak) to move it to **Ignored changes** at the bottom, excluded from **Stage all**. Only that exact diff is ignored—if the file or baseline changes, it reappears under unstaged changes marked **Was ignored** (with **Ignore again** or **×** to dismiss). **Stop ignoring** restores it immediately. Stored per worktree in `.git`; Git itself still sees the change. Ignored changes are counted apart under **Uncommitted changes** (`2 changes · 1 ignored`).

@@ -207,7 +207,7 @@ pub fn tone_color(t: &Theme, tone: Tone) -> Color {
 }
 
 /// Text in a tone's color, nudged toward the text color so it reads on a tint of itself.
-fn tone_text(t: &Theme, tone: Tone) -> Color {
+pub fn tone_text(t: &Theme, tone: Tone) -> Color {
     let c = tone_color(t, tone);
     if tone == Tone::Neutral { c } else { mix(c, ink(t), by_tone(t, 0.25, 0.15)) }
 }

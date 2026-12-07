@@ -38,6 +38,7 @@ use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
 use crate::sidebar::ListMenu;
+use crate::standing::{StandingRead, Standings};
 use crate::terminal_view::{self, KeyboardFocus};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
@@ -687,6 +688,9 @@ pub enum Message {
         /// The directories of all sessions that no longer exist.
         gone: Vec<PathBuf>,
     },
+    /// Where the work in some working trees stands was read: what is not
+    /// committed there, and the commits in no main branch.
+    Standings(Vec<StandingRead>),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
     LogRead(Box<LogRead>),
@@ -812,6 +816,9 @@ pub struct App {
     pub(crate) ahead_queue: VecDeque<git::Repo>,
     /// The working tree whose log is read ahead now.
     pub(crate) reading_ahead: Option<PathBuf>,
+    /// Where the work of the listed sessions stands: what is not committed
+    /// in their working trees, and their commits in no main branch.
+    pub(crate) standings: Standings,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,
     pub(crate) settings: Option<SettingsState>,
@@ -968,6 +975,7 @@ impl App {
             log_reads: HashSet::new(),
             ahead_queue: VecDeque::new(),
             reading_ahead: None,
+            standings: Standings::default(),
             themes,
             themes_dirty: false,
             settings: None,
@@ -2444,8 +2452,9 @@ impl App {
                 self.git.extend(statuses);
                 self.forget_logs();
                 // The session on screen may be in another repository now.
-                return Task::batch([self.refresh_log(), self.read_ahead()]);
+                return Task::batch([self.refresh_log(), self.read_ahead(), self.read_standings()]);
             }
+            Message::Standings(reads) => return self.standings_read(reads),
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(*read),

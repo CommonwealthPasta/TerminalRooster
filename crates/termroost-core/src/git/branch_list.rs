@@ -103,6 +103,16 @@ pub struct BranchStanding {
     pub mains: Vec<String>,
 }
 
+/// How the commits checked out in a working tree stand against the main
+/// branches (see [`Repo::unmerged`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unmerged {
+    /// How many of them are in no main branch.
+    pub commits: usize,
+    /// The main branches they were measured against.
+    pub mains: Vec<String>,
+}
+
 /// A repository's branches, for the Branches dialog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BranchList {
@@ -218,15 +228,44 @@ impl Repo {
         let mains = marks.main.unwrap_or_else(|| default_mains(&defaults, &refs));
         let kept = mains.iter().chain(&marks.keep).any(|m| m == name);
         let main_refs = main_refs(&mains, &refs);
-        let unmerged = if main_refs.is_empty() {
-            None
-        } else {
-            let mut args = vec!["rev-list", "--count", tip.commit.as_str(), "--not"];
-            args.extend(main_refs.iter().map(|(_, refname)| refname.as_str()));
-            let count = git(dir, &args)?;
-            Some(count.trim().parse().map_err(|_| format!("git counted the commits of {name} as {count:?}"))?)
-        };
+        let unmerged =
+            if main_refs.is_empty() { None } else { Some(count_outside(dir, name, &tip.commit, &main_refs)?) };
         Ok(BranchStanding { commit: tip.commit.clone(), kept, unmerged, mains })
+    }
+
+    /// How many of the commits checked out here are in no main branch (the
+    /// marked ones, else the default), measured as [`Repo::branch_list`]
+    /// does. `None` when there is no main branch to measure them against,
+    /// or no commit yet.
+    pub fn unmerged(&self) -> Result<Option<Unmerged>, String> {
+        let marks = self.branch_marks()?;
+        let dir = &self.worktree;
+        let (refs, defaults) = read_refs(dir)?;
+        let mains = marks.main.unwrap_or_else(|| default_mains(&defaults, &refs));
+        let main_refs = main_refs(&mains, &refs);
+        // A branch without a commit yet (a new one, made with nothing on it)
+        // is no ref.
+        let unborn = match self.head() {
+            Some(Head::Branch(name)) => !refs.iter().any(|r| r.branch.remote.is_none() && r.branch.name == name),
+            Some(Head::Detached(_)) => false,
+            None => true,
+        };
+        if main_refs.is_empty() || unborn {
+            return Ok(None);
+        }
+        let commits = count_outside(dir, "HEAD", "HEAD", &main_refs)?;
+        Ok(Some(Unmerged { commits, mains }))
+    }
+
+    /// A fingerprint of what [`Repo::unmerged`] goes by: where the refs
+    /// point (see [`Repo::ref_stamp`]), and which branches are marked main.
+    /// While it stays the same, so does the answer. It only reads files.
+    pub fn unmerged_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.ref_stamp().hash(&mut h);
+        std::fs::read(self.marks_file()).ok().hash(&mut h);
+        h.finish()
     }
 
     fn marks_file(&self) -> PathBuf {
@@ -414,6 +453,14 @@ fn batches<T>(items: &[T], len: impl Fn(&T) -> usize) -> Vec<&[T]> {
         out.push(&items[start..]);
     }
     out
+}
+
+/// How many commits of `rev` (called `name`) are behind none of `main_refs`.
+fn count_outside(dir: &Path, name: &str, rev: &str, main_refs: &[(String, String)]) -> Result<usize, String> {
+    let mut args = vec!["rev-list", "--count", rev, "--not"];
+    args.extend(main_refs.iter().map(|(_, refname)| refname.as_str()));
+    let count = git(dir, &args)?;
+    count.trim().parse().map_err(|_| format!("git counted the commits of {name} as {count:?}"))
 }
 
 /// The refs that measure the others for each main branch: the main branch
@@ -733,6 +780,58 @@ mod tests {
         // Marks that can't be read.
         std::fs::write(repo.marks_file(), "{").unwrap();
         assert!(wip.branch_standing("wip").is_err());
+    }
+
+    /// What a working tree has checked out, against the main branches: its
+    /// branch, a commit alone, and a branch with no commit yet.
+    #[test]
+    fn counts_the_commits_checked_out_that_are_in_no_main_branch_with_git() {
+        let Some((dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let other = dir.path().join("app-wip");
+        run(&repo, &["worktree", "add", "-q", "-b", "wip", &other.to_string_lossy()]);
+        let wip = Repo::discover(&other).unwrap();
+        let commits = |repo: &Repo| repo.unmerged().unwrap().map(|u| u.commits);
+        assert_eq!(repo.unmerged().unwrap(), Some(Unmerged { commits: 0, mains: vec!["main".into()] }));
+        assert_eq!(commits(&wip), Some(0), "nothing of its own yet");
+
+        let before = wip.unmerged_stamp();
+        assert_eq!(before, wip.unmerged_stamp(), "the same while nothing moves");
+        run(&wip, &["commit", "-q", "--allow-empty", "-m", "wip 1"]);
+        run(&wip, &["commit", "-q", "--allow-empty", "-m", "wip 2"]);
+        assert_ne!(before, wip.unmerged_stamp(), "a commit moves the stamp");
+        assert_eq!(commits(&wip), Some(2));
+        assert_eq!(commits(&repo), Some(0), "the main branch itself");
+
+        // A commit alone, with no branch.
+        run(&wip, &["switch", "-q", "--detach", "HEAD~1"]);
+        assert_eq!(commits(&wip), Some(1));
+        run(&wip, &["switch", "-q", "wip"]);
+
+        // Merged into another main branch, once it is marked one.
+        run(&repo, &["branch", "testing", "wip"]);
+        assert_eq!(commits(&wip), Some(2));
+        let before = wip.unmerged_stamp();
+        let mains = vec!["main".to_owned(), "testing".to_owned()];
+        repo.set_branch_marks(&BranchMarks { main: Some(mains.clone()), keep: Vec::new() }).unwrap();
+        assert_ne!(before, wip.unmerged_stamp(), "marking a main branch moves the stamp");
+        assert_eq!(wip.unmerged().unwrap(), Some(Unmerged { commits: 0, mains }));
+
+        // Merged into main.
+        repo.set_branch_marks(&BranchMarks::default()).unwrap();
+        assert_eq!(commits(&wip), Some(2));
+        run(&repo, &["merge", "-q", "--ff-only", "wip"]);
+        assert_eq!(commits(&wip), Some(0));
+
+        // A branch with no commit yet, and no main branch to measure against.
+        run(&wip, &["switch", "-q", "--orphan", "empty"]);
+        assert_eq!(wip.unmerged().unwrap(), None);
+        run(&wip, &["switch", "-q", "wip"]);
+        repo.set_branch_marks(&BranchMarks { main: Some(Vec::new()), keep: Vec::new() }).unwrap();
+        assert_eq!(wip.unmerged().unwrap(), None);
+        // Marks that can't be read.
+        std::fs::write(repo.marks_file(), "{").unwrap();
+        assert!(wip.unmerged().is_err());
     }
 
     /// A branch merged only into a fork's main branch is not merged.
