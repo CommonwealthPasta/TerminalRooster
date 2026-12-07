@@ -1068,6 +1068,31 @@ mod tests {
     }
 
     #[test]
+    fn dragging_along_the_line_numbers_selects_whole_lines() {
+        let mut content = Content::with_text("one\ntwo\nthree\nfour");
+        let said: Vec<Said> = {
+            let settings = highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), true);
+            let editor = CodeEditor::new(&content, settings).on_action(Said::Did);
+            let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+            let mut ui =
+                iced_test::Simulator::with_settings(iced::Settings { fonts, ..iced::Settings::default() }, editor);
+            // Pressed on the second line's number, and moved down to the third's.
+            ui.point_at(Point::new(IN_NUMBERS, row(1)));
+            let _ = ui.simulate([press(mouse::Button::Left)]);
+            let to = Point::new(IN_NUMBERS, row(2));
+            ui.point_at(to);
+            let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position: to })]);
+            ui.into_messages().collect()
+        };
+        for said in &said {
+            if let Said::Did(action) = said {
+                content.perform(action.clone());
+            }
+        }
+        assert_eq!(content.selection().as_deref(), Some("two\nthree"), "{said:?}");
+    }
+
+    #[test]
     fn a_click_with_shift_selects_from_the_cursor() {
         let mut content = Content::with_text("one\ntwo\nthree");
         to_start(&mut content);
