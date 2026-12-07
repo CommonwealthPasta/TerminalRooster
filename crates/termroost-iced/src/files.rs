@@ -369,7 +369,7 @@ fn on_thread<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
 
 /// [`on_thread`] for work that can fail: a thread that ends without saying
 /// how it went failed too.
-fn try_on_thread<T: Send + 'static>(
+pub(crate) fn try_on_thread<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Task<Result<T, String>> {
     on_thread(move || Some(work())).map(|done| done.unwrap_or_else(|| Err("it stopped".into())))

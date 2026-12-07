@@ -4543,6 +4543,7 @@ dependencies = [
  "image",
  "notify",
  "notify-rust",
+ "regex",
  "rfd",
  "serde",
  "serde_json",

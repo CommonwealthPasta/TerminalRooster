@@ -422,6 +422,7 @@ impl App {
             }
             Dialog::Notes => return self.view_notes_popup(),
             Dialog::AllTasks => self.view_all_tasks(),
+            Dialog::Search => return self.view_search(),
             Dialog::ConfirmRevert(q) => self.view_confirm_revert(q),
             Dialog::ConfirmDropStash(q) => self.view_confirm_drop_stash(q),
             Dialog::ConfirmLeave(q) => self.view_confirm_leave(q),
