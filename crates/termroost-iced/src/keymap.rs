@@ -4,12 +4,26 @@
 //! The default shortcuts only use Ctrl+Shift, Ctrl+Tab/PageUp/PageDown,
 //! Alt+Arrows and Shift/Ctrl+Insert, so plain Ctrl+letter combinations keep
 //! reaching the programs in terminals.
+//!
+//! The built-in file editor has shortcuts of its own (Ctrl+S, Ctrl+C...),
+//! which only apply while a file has the keyboard, and there win over the
+//! others: see [`Scope`].
 
 use std::collections::{BTreeMap, HashMap};
 
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use termroost_core as core;
+
+/// Where a shortcut applies. The same keys can do one thing in each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// Everywhere; terminals handle some of these themselves
+    /// ([`Action::in_terminal`]).
+    App,
+    /// While a file in the built-in editor has the keyboard.
+    Editor,
+}
 
 /// Something a shortcut does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,6 +62,23 @@ pub enum Action {
     FontBigger,
     FontSmaller,
     FontReset,
+    EditorSave,
+    EditorUndo,
+    EditorRedo,
+    EditorCut,
+    EditorCopy,
+    EditorPaste,
+    EditorSelectAll,
+    EditorMenu,
+    GoToDefinition,
+    GoBack,
+    GoForward,
+    ShowInfo,
+    RenameSymbol,
+    FormatFile,
+    NextProblem,
+    PrevProblem,
+    ToggleProblems,
 }
 
 /// Static description of an action.
@@ -61,7 +92,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 34] = [
+    pub const ALL: [Action; 51] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -96,12 +127,30 @@ impl Action {
         Action::FontBigger,
         Action::FontSmaller,
         Action::FontReset,
+        Action::EditorSave,
+        Action::EditorUndo,
+        Action::EditorRedo,
+        Action::EditorCut,
+        Action::EditorCopy,
+        Action::EditorPaste,
+        Action::EditorSelectAll,
+        Action::EditorMenu,
+        Action::GoToDefinition,
+        Action::GoBack,
+        Action::GoForward,
+        Action::ShowInfo,
+        Action::RenameSymbol,
+        Action::FormatFile,
+        Action::NextProblem,
+        Action::PrevProblem,
+        Action::ToggleProblems,
     ];
 
     fn info(self) -> Info {
         const GENERAL: &str = "Projects and sessions";
         const TERMINALS: &str = "Terminals";
         const TEXT: &str = "Text size";
+        const EDITOR: &str = EDITOR_GROUP;
         let (id, label, group, defaults): (_, _, _, &'static [&'static str]) = match self {
             Action::NewProject => ("new_project", "New project", GENERAL, &["Ctrl+Shift+N"]),
             Action::NewSession => ("new_session", "New session", GENERAL, &["Ctrl+Shift+T"]),
@@ -141,8 +190,30 @@ impl Action {
             Action::FontBigger => ("font_bigger", "Bigger", TEXT, &["Ctrl+Shift+="]),
             Action::FontSmaller => ("font_smaller", "Smaller", TEXT, &["Ctrl+Shift+-"]),
             Action::FontReset => ("font_reset", "Default size", TEXT, &["Ctrl+Shift+0"]),
+            Action::EditorSave => ("editor_save", "Save", EDITOR, &["Mod+S"]),
+            Action::EditorUndo => ("editor_undo", "Undo", EDITOR, &["Mod+Z"]),
+            Action::EditorRedo => ("editor_redo", "Redo", EDITOR, &["Mod+Y", "Mod+Shift+Z"]),
+            Action::EditorCut => ("editor_cut", "Cut", EDITOR, &["Mod+X"]),
+            Action::EditorCopy => ("editor_copy", "Copy", EDITOR, &["Mod+C"]),
+            Action::EditorPaste => ("editor_paste", "Paste", EDITOR, &["Mod+V"]),
+            Action::EditorSelectAll => ("editor_select_all", "Select all", EDITOR, &["Mod+A"]),
+            Action::EditorMenu => ("editor_menu", "Open the menu", EDITOR, &["Shift+F10", "Menu"]),
+            Action::GoToDefinition => ("go_to_definition", "Go to definition", EDITOR, &["F12"]),
+            Action::GoBack => ("go_back", "Go back", EDITOR, &["Alt+Left"]),
+            Action::GoForward => ("go_forward", "Go forward", EDITOR, &["Alt+Right"]),
+            Action::ShowInfo => ("show_info", "Show type and docs", EDITOR, &["Mod+I"]),
+            Action::RenameSymbol => ("rename_symbol", "Rename", EDITOR, &["F2"]),
+            Action::FormatFile => ("format_file", "Format file", EDITOR, &["Shift+Alt+F"]),
+            Action::NextProblem => ("next_problem", "Next problem", EDITOR, &["F8"]),
+            Action::PrevProblem => ("previous_problem", "Previous problem", EDITOR, &["Shift+F8"]),
+            Action::ToggleProblems => ("toggle_problems", "Show / hide problems", EDITOR, &["Shift+Alt+P"]),
         };
         Info { id, label, group, defaults }
+    }
+
+    /// Where its shortcuts apply.
+    pub fn scope(self) -> Scope {
+        if self.group() == EDITOR_GROUP { Scope::Editor } else { Scope::App }
     }
 
     pub fn id(self) -> &'static str {
@@ -176,6 +247,9 @@ impl Action {
     }
 }
 
+/// The heading the built-in editor's shortcuts are listed under.
+pub const EDITOR_GROUP: &str = "Editor";
+
 /// The key of a shortcut, without modifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComboKey {
@@ -186,7 +260,7 @@ pub enum ComboKey {
 
 /// Keys without text that shortcuts can use, and their names. Escape is
 /// missing on purpose: it cancels recording a shortcut.
-const NAMED: [(Named, &str); 26] = [
+const NAMED: [(Named, &str); 27] = [
     (Named::Tab, "Tab"),
     (Named::Enter, "Enter"),
     (Named::Space, "Space"),
@@ -213,6 +287,7 @@ const NAMED: [(Named, &str); 26] = [
     (Named::F10, "F10"),
     (Named::F11, "F11"),
     (Named::F12, "F12"),
+    (Named::ContextMenu, "Menu"),
 ];
 
 /// Name of the logo key on this platform.
@@ -305,6 +380,9 @@ impl Combo {
                 "shift" => combo.shift = true,
                 "alt" | "option" => combo.alt = true,
                 "win" | "super" | "cmd" | "meta" | "logo" => combo.logo = true,
+                // The key editing shortcuts are held with: Cmd on a Mac, Ctrl elsewhere.
+                "mod" if cfg!(target_os = "macos") => combo.logo = true,
+                "mod" => combo.ctrl = true,
                 _ => return None,
             }
         }
@@ -322,7 +400,7 @@ impl Combo {
 
     /// Whether the shortcut leaves normal typing alone: letters and symbols
     /// need Ctrl, Alt or the logo key, and keys like Enter or the arrows need
-    /// some modifier. Function keys are fine on their own.
+    /// some modifier. Function keys and the menu key are fine on their own.
     pub fn leaves_typing_alone(&self) -> bool {
         let strong = self.ctrl || self.alt || self.logo;
         match self.key {
@@ -339,7 +417,8 @@ impl Combo {
                 | Named::F9
                 | Named::F10
                 | Named::F11
-                | Named::F12,
+                | Named::F12
+                | Named::ContextMenu,
             ) => true,
             ComboKey::Named(_) => strong || self.shift,
         }
@@ -364,14 +443,15 @@ impl std::fmt::Display for Combo {
 /// for the actions they changed.
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
-    by_combo: HashMap<Combo, Action>,
+    by_combo: HashMap<(Scope, Combo), Action>,
     by_action: HashMap<Action, Vec<Combo>>,
 }
 
 impl Keymap {
     /// `custom` maps action ids to the user's shortcuts for them (as text).
     /// Unknown actions and unreadable shortcuts are skipped; when two actions
-    /// claim the same keys, the user's own setting wins over a default.
+    /// of one [`Scope`] claim the same keys, the user's own setting wins
+    /// over a default.
     pub fn new(custom: &BTreeMap<String, Vec<String>>) -> Keymap {
         let mut map = Keymap::default();
         let custom_of = |a: Action| custom.get(a.id()).map(|list| list.iter().filter_map(|s| Combo::parse(s)));
@@ -389,28 +469,47 @@ impl Keymap {
     }
 
     fn add(&mut self, action: Action, combo: Combo) {
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.by_combo.entry(combo) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.by_combo.entry((action.scope(), combo)) {
             slot.insert(action);
             self.by_action.entry(action).or_default().push(combo);
         }
     }
 
-    /// The action of a key press, if it is a shortcut.
+    /// The action of a key press, if it is a shortcut of the app's (not
+    /// one of the editor's).
     pub fn action(&self, key: &Key, physical: Physical, mods: Modifiers) -> Option<Action> {
-        self.owner(&Combo::from_event(key, physical, mods)?)
+        self.owner(Scope::App, &Combo::from_event(key, physical, mods)?)
     }
 
-    pub fn owner(&self, combo: &Combo) -> Option<Action> {
-        self.by_combo.get(combo).copied()
+    /// The action of a key press in the built-in editor, if it is one of
+    /// the editor's shortcuts.
+    pub fn editor_action(&self, key: &Key, physical: Physical, mods: Modifiers) -> Option<Action> {
+        self.owner(Scope::Editor, &Combo::from_event(key, physical, mods)?)
+    }
+
+    /// The action `combo` is the shortcut of in `scope`.
+    pub fn owner(&self, scope: Scope, combo: &Combo) -> Option<Action> {
+        self.by_combo.get(&(scope, *combo)).copied()
     }
 
     pub fn combos(&self, action: Action) -> &[Combo] {
         self.by_action.get(&action).map_or(&[], Vec::as_slice)
     }
 
+    /// What `combo` does where `action` doesn't apply: the app's action
+    /// with the keys of one of the editor's, or the other way around.
+    pub fn elsewhere(&self, action: Action, combo: &Combo) -> Option<Action> {
+        let other = match action.scope() {
+            Scope::App => Scope::Editor,
+            Scope::Editor => Scope::App,
+        };
+        self.owner(other, combo)
+    }
+
     /// Changes the user's settings (`custom`, as for [`Keymap::new`]) so
-    /// `action` has exactly `combos`, taking any of them away from other
-    /// actions. Returns each shortcut taken away and the action that had it.
+    /// `action` has exactly `combos`, taking any of them away from the
+    /// other actions of its [`Scope`]. Returns each shortcut taken away and
+    /// the action that had it.
     pub fn assign(
         &self,
         custom: &mut BTreeMap<String, Vec<String>>,
@@ -418,7 +517,7 @@ impl Keymap {
         combos: Vec<Combo>,
     ) -> Vec<(Combo, Action)> {
         let mut taken = Vec::new();
-        for other in Action::ALL.into_iter().filter(|a| *a != action) {
+        for other in Action::ALL.into_iter().filter(|a| *a != action && a.scope() == action.scope()) {
             let theirs = self.combos(other);
             if theirs.iter().any(|c| combos.contains(c)) {
                 taken.extend(theirs.iter().filter(|c| combos.contains(c)).map(|c| (*c, other)));
@@ -554,6 +653,7 @@ mod tests {
         assert!(combo("Alt+Left").leaves_typing_alone());
         assert!(combo("Shift+PageUp").leaves_typing_alone());
         assert!(combo("F5").leaves_typing_alone());
+        assert!(combo("Menu").leaves_typing_alone());
         assert!(!combo("T").leaves_typing_alone());
         assert!(!combo("Shift+T").leaves_typing_alone());
         assert!(!combo("Enter").leaves_typing_alone());
@@ -566,9 +666,9 @@ mod tests {
         for a in Action::ALL {
             assert!(!a.defaults().is_empty(), "{a:?} has a default");
             for c in a.defaults() {
-                assert!(seen.insert(c), "{c} is the default of two actions");
+                assert!(seen.insert((a.scope(), c)), "{c} is the default of two actions");
                 assert!(c.leaves_typing_alone(), "{c}");
-                assert_eq!(map.owner(&c), Some(a));
+                assert_eq!(map.owner(a.scope(), &c), Some(a));
             }
         }
         let ids: std::collections::HashSet<_> = Action::ALL.iter().map(|a| a.id()).collect();
@@ -593,12 +693,12 @@ mod tests {
         // Add F2 to "New project".
         let (map, taken) = assign(&mut custom, Action::NewProject, vec![combo("Ctrl+Shift+N"), f2]);
         assert!(taken.is_empty());
-        assert_eq!(map.owner(&f2), Some(Action::NewProject));
+        assert_eq!(map.owner(Scope::App, &f2), Some(Action::NewProject));
 
         // Giving F2 to "Show / hide tasks" takes it from "New project", which is back to its default.
         let (map, taken) = assign(&mut custom, Action::ToggleTasks, vec![combo("Ctrl+Shift+K"), f2]);
         assert_eq!(taken, [(f2, Action::NewProject)]);
-        assert_eq!(map.owner(&f2), Some(Action::ToggleTasks));
+        assert_eq!(map.owner(Scope::App, &f2), Some(Action::ToggleTasks));
         assert_eq!(map.combos(Action::NewProject), [combo("Ctrl+Shift+N")]);
         assert!(!custom.contains_key("new_project"), "defaults again, so not stored");
 
@@ -610,13 +710,13 @@ mod tests {
 
         // Removing one (✕) keeps the rest.
         let (map, _) = assign(&mut custom, Action::ToggleTasks, vec![combo("Ctrl+Shift+K")]);
-        assert_eq!(map.owner(&f2), None);
+        assert_eq!(map.owner(Scope::App, &f2), None);
         assert!(!custom.contains_key("toggle_tasks"));
 
         // Reset takes the defaults back from whoever has them now.
         let (map, taken) = assign(&mut custom, Action::NewSession, Action::NewSession.defaults());
         assert_eq!(taken, [(combo("Ctrl+Shift+T"), Action::NewProject)]);
-        assert_eq!(map.owner(&combo("Ctrl+Shift+T")), Some(Action::NewSession));
+        assert_eq!(map.owner(Scope::App, &combo("Ctrl+Shift+T")), Some(Action::NewSession));
         assert!(custom.is_empty(), "everything is back to the defaults: {custom:?}");
     }
 
@@ -629,11 +729,49 @@ mod tests {
         ]);
         let map = Keymap::new(&custom);
         assert_eq!(map.combos(Action::NewProject), [combo("Ctrl+Shift+T")]);
-        assert_eq!(map.owner(&combo("Ctrl+Shift+N")), None, "the old default is gone");
+        assert_eq!(map.owner(Scope::App, &combo("Ctrl+Shift+N")), None, "the old default is gone");
         assert!(map.combos(Action::NewSession).is_empty(), "its default was taken");
         assert!(map.combos(Action::ToggleTasks).is_empty(), "explicitly no shortcut");
         assert_eq!(map.combos(Action::Copy).len(), 2, "untouched actions keep their defaults");
         assert_eq!(map.hint("Tasks", Action::ToggleTasks), "Tasks");
         assert_eq!(map.hint("New project", Action::NewProject), "New project (Ctrl+Shift+T)");
+    }
+
+    #[test]
+    fn the_editor_has_shortcuts_of_its_own() {
+        let map = Keymap::new(&BTreeMap::new());
+        let held = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let copy = combo(&format!("{held}+C"));
+        assert_eq!(combo("Mod+C"), copy, "the key editing shortcuts are held with");
+        assert_eq!(map.owner(Scope::Editor, &copy), Some(Action::EditorCopy));
+        assert_eq!(map.owner(Scope::App, &copy), None, "terminals keep Ctrl+C");
+        assert_eq!(map.owner(Scope::Editor, &combo("Ctrl+Shift+C")), None, "the app's, as it is in terminals");
+        assert_eq!(Action::EditorCopy.scope(), Scope::Editor);
+        assert_eq!(Action::Copy.scope(), Scope::App);
+        let ctrl_c = iced::keyboard::key::Code::KeyC;
+        let key = Key::Character("c".into());
+        let mods = if cfg!(target_os = "macos") { Modifiers::LOGO } else { Modifiers::CTRL };
+        assert_eq!(map.editor_action(&key, Physical::Code(ctrl_c), mods), Some(Action::EditorCopy));
+        assert_eq!(map.action(&key, Physical::Code(ctrl_c), mods), None);
+    }
+
+    #[test]
+    fn the_same_keys_can_do_one_thing_in_the_editor_and_another_outside() {
+        let mut custom = BTreeMap::new();
+        let files = combo("Ctrl+Shift+F");
+
+        // Given to an editor action, the app's action keeps them.
+        let (map, taken) = assign(&mut custom, Action::EditorSave, vec![files]);
+        assert!(taken.is_empty());
+        assert_eq!(map.owner(Scope::Editor, &files), Some(Action::EditorSave));
+        assert_eq!(map.owner(Scope::App, &files), Some(Action::ToggleFiles));
+        assert_eq!(map.elsewhere(Action::EditorSave, &files), Some(Action::ToggleFiles));
+        assert_eq!(map.elsewhere(Action::ToggleFiles, &files), Some(Action::EditorSave));
+
+        // Among the editor's own they still move from one action to another.
+        let (map, taken) = assign(&mut custom, Action::EditorUndo, vec![files]);
+        assert_eq!(taken, [(files, Action::EditorSave)]);
+        assert!(map.combos(Action::EditorSave).is_empty());
+        assert_eq!(map.owner(Scope::App, &files), Some(Action::ToggleFiles));
     }
 }

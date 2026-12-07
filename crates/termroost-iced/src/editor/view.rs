@@ -1,10 +1,9 @@
 //! The strip of open files above the terminals, and the file shown.
 
-use iced::widget::{
-    Button, Row, button, center, column, container, mouse_area, row, space, text, text_editor, tooltip,
-};
+use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Theme};
 
+use super::code::CodeEditor;
 use super::picture::{self, PictureDoc, Zoom};
 use super::text::char_column;
 use super::{Conflict, DocId, DocKind, EditorMsg, FILE_EDITOR, MenuOf, OpenFile, Side, TextDoc, highlight, keys};
@@ -12,10 +11,11 @@ use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::file_icons::{self, Hues, Look};
 use crate::icons::{self, Icon};
+use crate::keymap::Action;
 use crate::picture_view::PictureView;
 use crate::sidebar::{display_dir, muted_text};
 use crate::terminal_view::TerminalView;
-use crate::theme::{self, MONO, SEMIBOLD, TEXT_SM, Tone};
+use crate::theme::{self, SEMIBOLD, TEXT_SM, Tone};
 use crate::ui::{self, tip};
 
 /// Size of a tab's name in the strip of open files. Its line is 1.3 times
@@ -127,30 +127,53 @@ impl App {
             DocKind::Text(t) => {
                 let id = doc.id;
                 let keymap = self.keymap.clone();
-                let mut editor = text_editor(&t.content)
+                let ways = keys::Ways { back: self.lsp.can_go_back(), forward: self.lsp.can_go_forward() };
+                let dark = self.theme().extended_palette().is_dark;
+                let mut editor = CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, dark))
                     .id(FILE_EDITOR)
-                    .font(MONO)
                     .size(self.prefs.font_size)
-                    .padding(8)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .height(Length::Fill)
-                    .key_binding(move |press| keys::binding(&keymap, id, press))
-                    .style(theme::file_editor);
+                    .line_numbers(self.prefs.line_numbers)
+                    .changes(&t.compared.lines)
+                    .marks(&t.problems.marks)
+                    .key_binding(move |press| keys::binding(&keymap, id, ways, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
                 if self.dialog.is_none() {
-                    editor = editor.on_action(move |a| Message::Editor(EditorMsg::Action(id, a)));
+                    editor = editor
+                        .on_action(move |a| Message::Editor(EditorMsg::Action(id, a)))
+                        .on_right_press(move |at| Message::Editor(EditorMsg::RightPress(id, at)))
+                        .on_command_click(move |_| Message::Editor(EditorMsg::Run(id, Action::GoToDefinition)));
                 }
-                let dark = self.theme().extended_palette().is_dark;
-                let editor = editor.highlight_with::<highlight::DocHighlighter>(
-                    highlight::Settings::new(id, &doc.path, dark),
-                    highlight::format,
-                );
+                if let Some((popup, at)) = self.editor_popup_view(id, t) {
+                    editor = editor.popup(popup, at, Message::Editor(EditorMsg::ClosePopup));
+                }
                 // The banner goes below the text: above it, appearing moves the
                 // editor, which then loses the keyboard (seen with iced 0.14;
                 // cause not found). The text doesn't jump this way either.
-                column![editor, conflict_banner(id, t.conflict), self.status_line(doc, t)].into()
+                column![
+                    editor,
+                    conflict_banner(id, t.conflict),
+                    self.language_note(doc),
+                    self.problems_panel(id, t),
+                    self.status_line(doc, t)
+                ]
+                .into()
             }
+        }
+    }
+}
+
+impl App {
+    /// Under the text of a file: what came of something asked of its
+    /// language server, or an offer to install its language's support.
+    fn language_note<'a>(&'a self, doc: &'a OpenFile) -> Element<'a, Message> {
+        if let Some((_, note)) = self.lsp.note.as_ref().filter(|(id, _)| *id == doc.id) {
+            let line = text(note).size(13).width(Length::Fill);
+            return container(ui::note(Tone::Neutral, line)).padding([6, 0]).into();
+        }
+        match self.lsp.hub.missing(&doc.path) {
+            Some(package) => self.language_banner(&[package]),
+            None => space::vertical().height(0).into(),
         }
     }
 }
@@ -270,23 +293,24 @@ impl App {
     }
 
     /// Under the editor: the file, where the cursor is, and how the file is stored.
-    fn status_line(&self, doc: &OpenFile, t: &TextDoc) -> Element<'_, Message> {
+    fn status_line<'a>(&'a self, doc: &'a OpenFile, t: &'a TextDoc) -> Element<'a, Message> {
         let at = t.content.cursor().position;
         let column = t.content.line(at.line).map_or(0, |l| char_column(&l.text, at.column));
         let mut info = vec![format!("Ln {}, Col {}", at.line + 1, column + 1), t.format.eol.label().to_owned()];
         info.push(if t.format.bom { "UTF-8 with BOM" } else { "UTF-8" }.to_owned());
         info.push(t.indent.label());
+        info.extend(self.lsp_status(&doc.path));
         if t.saving {
             info.push("Saving…".to_owned());
         }
-        let mut line = row![
-            container(muted_text(self.doc_label(&doc.path)).wrapping(text::Wrapping::None))
-                .width(Length::Fill)
-                .clip(true),
-            muted_text(info.join("  ·  ")).wrapping(text::Wrapping::None),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+        // What is wrong where the cursor is, if anything; else the file.
+        let about: Element<'_, Message> = match self.problem_at_cursor(t) {
+            Some(problem) => problem,
+            None => muted_text(self.doc_label(&doc.path)).wrapping(text::Wrapping::None).into(),
+        };
+        let mut line = row![container(about).width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
+        line = line.push(self.problems_button(t));
+        line = line.push(muted_text(info.join("  ·  ")).wrapping(text::Wrapping::None));
         // An SVG's picture is drawn from the file, so it shows once saved.
         if picture::has_text(&doc.path) {
             let show = status_button("Show picture", theme::button_ghost);

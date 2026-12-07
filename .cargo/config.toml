@@ -10,3 +10,6 @@ xtask = "run --quiet --package xtask --"
 # GCC/Clang all read them.
 CMAKE_C_FLAGS_RELEASE = "-O2 -DNDEBUG"
 CMAKE_CXX_FLAGS_RELEASE = "-O2 -DNDEBUG"
+# Widget tests (iced_test) draw in software: no graphics card is needed, or
+# waited for.
+ICED_TEST_BACKEND = "tiny-skia"

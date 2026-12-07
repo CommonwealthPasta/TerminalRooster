@@ -195,7 +195,7 @@ pub enum Tone {
     Danger,
 }
 
-fn tone_color(t: &Theme, tone: Tone) -> Color {
+pub fn tone_color(t: &Theme, tone: Tone) -> Color {
     let p = t.extended_palette();
     match tone {
         Tone::Neutral => ink(t),
@@ -210,6 +210,11 @@ fn tone_color(t: &Theme, tone: Tone) -> Color {
 fn tone_text(t: &Theme, tone: Tone) -> Color {
     let c = tone_color(t, tone);
     if tone == Tone::Neutral { c } else { mix(c, ink(t), by_tone(t, 0.25, 0.15)) }
+}
+
+/// Text in a tone's color, readable on the window's background.
+pub fn tone_text_style(tone: Tone) -> impl Fn(&Theme) -> iced::widget::text::Style {
+    move |t| iced::widget::text::Style { color: Some(tone_text(t, tone)) }
 }
 
 // Buttons

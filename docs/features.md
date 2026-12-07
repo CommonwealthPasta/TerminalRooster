@@ -47,6 +47,22 @@ Files opened from **Files** can be edited directly in place:
 - **Editing & formatting:** `Ctrl+S` saves, `Ctrl+Z` undoes, `Ctrl+Y` / `Ctrl+Shift+Z` redoes, and `Tab` / `Shift+Tab` matches the file's existing indentation style. Syntax highlighting is automatic by file extension, and saving preserves line endings (`LF` / `CRLF`) and UTF-8 BOMs.
 - **Unsaved changes & limits:** A `●` indicator marks dirty tabs; closing a file, deleting its session, or quitting asks first. Open tabs reopen after restart (unsaved edits do not). Binary, non-UTF-8, and >5 MB files do not open.
 - **External edits:** Changes made on disk (e.g., by an agent) are detected within a few seconds and on window focus. Clean files reload automatically (preserving undo to the previous content); dirty files show a **Reload** / **Keep mine** banner, and deleted files offer to re-save. Saving over an externally modified file asks first.
+- **Line numbers:** Shown in a gutter beside the text, never part of it, so selecting and copying lines takes only their text. Click a number to select its line, or drag down the numbers to select several. `Shift`+click selects from the cursor to the click. Turn them off in **Settings → Editor → Line numbers**.
+- **Changes since the last commit:** A strip beside the line numbers marks lines you added (green) or changed (accent color), and a red dash marks where lines were removed. It compares the text as it is now, saved or not, with the file in `HEAD`, and follows commits and checkouts within a few seconds. Files git doesn't track yet show no marks.
+- **Menu:** Right-click the text (or press `Shift+F10` / the menu key) for Undo, Redo, Cut, Copy, Paste, Select all, and the language features below, each with its shortcut. A right-click on the selection keeps it; elsewhere it moves the cursor there.
+- **Shortcuts:** The editor's shortcuts are its own: they apply while a file has the keyboard, and there win over the app's. Change them under **Settings → Keyboard shortcuts → Editor**, or without leaving the file through **Keyboard shortcuts…** at the bottom of the menu.
+
+#### Language features
+
+With a language's server installed (see [Language support](#language-support-in-neovim); the same servers, offered below the editor when missing), the built-in editor can:
+
+- **Go to definition** (`F12`, or `Ctrl`+click): jumps to where the symbol at the cursor is defined, opening its file if needed. **Go back** (`Alt+Left`) and **Go forward** (`Alt+Right`) return along the way you came. With several definitions, a list lets you pick.
+- **Show type and docs** (`Ctrl+I`): a card with the symbol's signature and documentation.
+- **Rename** (`F2`): type the new name in the box that opens on the symbol. Open files are changed in the editor (one undo step each, saved when you save); other files are rewritten on disk.
+- **Format file** (`Shift+Alt+F`): formats with the language's formatter (rustfmt, for Rust) as one undo step.
+- **Errors and warnings:** underlined in the text as the server finds them. The line under the editor counts them (click the count, or press `Shift+Alt+P`, for the list; click a problem to go to it) and shows the message of the one the cursor is on. `F8` / `Shift+F8` step through them.
+
+The line under the editor names the server and what it is busy with; one still loading a project has no answers yet. A server starts with the first file of a project and is ended a few minutes after its last file closes. ESLint and Tailwind CSS run in Neovim only, for now.
 
 ### Image viewer
 

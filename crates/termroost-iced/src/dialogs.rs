@@ -423,6 +423,7 @@ impl App {
             Dialog::Notes => return self.view_notes_popup(),
             Dialog::AllTasks => self.view_all_tasks(),
             Dialog::Search => return self.view_search(),
+            Dialog::EditorShortcuts => self.view_editor_shortcuts(),
             Dialog::ConfirmRevert(q) => self.view_confirm_revert(q),
             Dialog::ConfirmDropStash(q) => self.view_confirm_drop_stash(q),
             Dialog::ConfirmLeave(q) => self.view_confirm_leave(q),
@@ -556,7 +557,7 @@ impl App {
         // The worktree, remote and branch lists need room for a path, URL or
         // branch and its buttons.
         let width = match dialog {
-            Dialog::Worktree(_) | Dialog::Remotes(_) => 620.0,
+            Dialog::Worktree(_) | Dialog::Remotes(_) | Dialog::EditorShortcuts => 620.0,
             Dialog::Archive { .. } | Dialog::AllTasks => 560.0,
             Dialog::Branches(_) => 680.0,
             _ => 500.0,

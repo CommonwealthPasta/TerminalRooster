@@ -1,6 +1,7 @@
-//! Language support: the language servers Terminal Rooster installs for
-//! Neovim (`termroost_core::lsp`). Settings lists them; a file opened in
-//! Neovim offers its language's, unless the user chose to install them all.
+//! Language support: the language servers Terminal Rooster installs, for
+//! Neovim and for the built-in editor (`termroost_core::lsp`). Settings
+//! lists them; a file opened in either offers its language's, unless the
+//! user chose to install them all.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -88,6 +89,8 @@ impl App {
             }
             LangMsg::Installed(p, Ok(())) => {
                 self.languages.installs.remove(&p);
+                // Files of the built-in editor that waited for it get their server.
+                self.lsp.hub.installed_changed();
                 return self.detect_languages();
             }
             LangMsg::Installed(p, Err(e)) => {
@@ -120,7 +123,7 @@ impl App {
         Task::perform(async move { rx.recv().await.unwrap_or_default() }, |s| Message::Languages(LangMsg::Detected(s)))
     }
 
-    /// A file of `packages`' languages opened in Neovim: what they stand at
+    /// A file of `packages`' languages opened in an editor: what they stand at
     /// is needed for its offer, and with everything to be installed, any
     /// that's missing installs now.
     pub(crate) fn languages_wanted(&mut self, packages: &[Package]) -> Task<Message> {
@@ -151,7 +154,7 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Under a file open in Neovim: an offer to install its languages'
+    /// Under a file open in an editor: an offer to install its languages'
     /// support, or what installing it needs, or how it goes.
     pub(crate) fn language_banner<'a>(&'a self, packages: &[Package]) -> Element<'a, Message> {
         let l = &self.languages;
@@ -215,7 +218,8 @@ impl App {
             .map(|(label, m)| (label.to_owned(), mode == m, Message::Languages(LangMsg::Mode(m))));
         let mut rows = vec![language_row(
             "Language servers",
-            "Completion, errors and go to definition in Neovim, installed into Terminal Rooster's own folder.",
+            "Errors, go to definition and more, in the built-in editor and Neovim. Installed into Terminal Rooster's \
+             own folder.",
             ui::segmented(choices),
         )];
         for p in Package::ALL {

@@ -14,9 +14,10 @@ use termroost_core::session::{bundled_bash, bundled_nvim};
 
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
-use crate::editor::{EditorApp, FileEditor};
+use crate::dialogs::DialogParts;
+use crate::editor::{EditorApp, EditorMsg, FileEditor};
 use crate::icons::{Icon, icon};
-use crate::keymap::{Action, Combo};
+use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
 use crate::notify::{Category, Level};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
@@ -168,7 +169,7 @@ impl App {
             section("Languages", self.languages_rows()),
             self.notifications_section(),
             self.integrations_section(),
-            self.shortcuts_section(st),
+            self.shortcuts_section(),
             self.folder_buttons(st),
         ]
         .spacing(32)
@@ -529,6 +530,14 @@ impl App {
                 ui::input(&placeholder, &self.prefs.editor_command).on_input(Message::EditorCommand),
             ),
         ];
+        rows.insert(
+            1,
+            setting(
+                "Line numbers",
+                Some("In the built-in editor.".to_owned()),
+                ui::switch(self.prefs.line_numbers).on_toggle(|on| Message::Editor(EditorMsg::LineNumbers(on))),
+            ),
+        );
         rows.push(self.neovim_row(st));
         rows.push(setting(
             "Terminal Rooster's Neovim setup",
@@ -1006,7 +1015,7 @@ fn key_cap<'a>(content: impl Into<Element<'a, Message>>, right: f32) -> Element<
 }
 
 impl App {
-    fn shortcuts_section<'a>(&'a self, st: &'a SettingsState) -> Element<'a, Message> {
+    fn shortcuts_section(&self) -> Element<'_, Message> {
         let changed = !self.prefs.shortcuts.is_empty();
         let mut intro = column![
             row![
@@ -1024,7 +1033,7 @@ impl App {
             .align_y(Alignment::Center),
         ]
         .spacing(10);
-        if let Some(note) = &st.shortcut_note {
+        if let Some(note) = &self.shortcut_edit.note {
             intro = intro.push(ui::note(Tone::Accent, text(note).size(TEXT_SM)));
         }
         let mut rows = vec![block(intro)];
@@ -1037,9 +1046,17 @@ impl App {
                     list = column![].spacing(2);
                 }
                 group = action.group();
-                list = list.push(container(subheading(group)).padding(Padding { bottom: 6.0, ..Padding::ZERO }));
+                let mut heading = column![subheading(group)].spacing(3);
+                if group == EDITOR_GROUP {
+                    heading = heading.push(
+                        text("While a file has the keyboard. There these win over the ones above.")
+                            .size(TEXT_SM)
+                            .style(ui::muted),
+                    );
+                }
+                list = list.push(container(heading).padding(Padding { bottom: 6.0, ..Padding::ZERO }));
             }
-            list = list.push(self.shortcut_row(st, action));
+            list = list.push(self.shortcut_row(action));
         }
         rows.push(block(list));
         let mut fixed =
@@ -1058,11 +1075,28 @@ impl App {
         section("Keyboard shortcuts", rows)
     }
 
-    fn shortcut_row<'a>(&'a self, st: &'a SettingsState, action: Action) -> Element<'a, Message> {
+    /// The dialog of the built-in editor's shortcuts, which its menu opens.
+    pub(crate) fn view_editor_shortcuts(&self) -> DialogParts<'_> {
+        let rows = Action::ALL.into_iter().filter(|a| a.scope() == Scope::Editor).map(|a| self.shortcut_row(a));
+        let mut body = column![
+            text("While a file has the keyboard. Click + and press the keys for a new shortcut, or ✕ to remove one.")
+                .size(TEXT_SM)
+                .style(ui::muted),
+        ]
+        .spacing(12);
+        if let Some(note) = &self.shortcut_edit.note {
+            body = body.push(ui::note(Tone::Accent, text(note).size(TEXT_SM)));
+        }
+        let list = Column::with_children(rows).spacing(2).padding(Padding { right: 10.0, ..Padding::ZERO });
+        body = body.push(container(ui::scroll(list)).max_height(420));
+        DialogParts::new("Editor shortcuts", body).button(ui::primary("Done").on_press(Message::DialogCancel))
+    }
+
+    fn shortcut_row(&self, action: Action) -> Element<'_, Message> {
         let mut keys = row(self.keymap.combos(action).iter().map(|&c| key_chip(c, Message::RemoveShortcut(action, c))))
             .spacing(6)
             .align_y(Alignment::Center);
-        keys = keys.push(if st.recording == Some(action) {
+        keys = keys.push(if self.shortcut_edit.recording == Some(action) {
             ui::small("Press the keys… (Esc cancels)", theme::button_primary)
                 .on_press(Message::RecordShortcut(None))
                 .into()
@@ -1076,7 +1110,7 @@ impl App {
                 tooltip::Position::Bottom,
             )
         });
-        let reset: Element<'a, Message> = if self.prefs.shortcuts.contains_key(action.id()) {
+        let reset: Element<'_, Message> = if self.prefs.shortcuts.contains_key(action.id()) {
             ui::small("Reset", theme::button_link(Tone::Neutral)).on_press(Message::ResetShortcuts(Some(action))).into()
         } else {
             space().into()

@@ -5,12 +5,19 @@
 //! the two.
 
 pub(crate) mod apps;
+mod changes;
+pub(crate) mod code;
 pub(crate) mod disk;
+mod edits;
 mod external;
 pub(crate) mod highlight;
 pub(crate) mod history;
+mod info;
 mod keys;
+mod language;
+mod menu;
 pub(crate) mod picture;
+mod problems;
 mod saved;
 mod text;
 mod view;
@@ -23,6 +30,7 @@ use iced::Task;
 use iced::widget::operation;
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use serde::{Deserialize, Serialize};
+use termroost_core::git::{Committed, LineChange};
 use termroost_core::{GridSize, PaneId, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
@@ -30,6 +38,8 @@ use crate::git_view::{ChangesDoc, CommitDoc};
 pub use apps::EditorApp;
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 use history::{History, Snapshot};
+pub use language::Lsp;
+pub use menu::Popup;
 use picture::{FilePicture, PictureDoc, Zoom};
 pub use text::{Format, Indent};
 
@@ -167,7 +177,7 @@ pub enum OpenAs {
 
 /// A text file in the built-in editor.
 pub struct TextDoc {
-    pub content: text_editor::Content,
+    pub content: code::Content,
     pub format: Format,
     pub indent: Indent,
     /// Changes the text so far, as a number unique to this state of it.
@@ -183,6 +193,13 @@ pub struct TextDoc {
     disk: Stamp,
     /// The file changed on disk in a way that needs the user to choose.
     pub conflict: Option<Conflict>,
+    /// What differs from the last commit.
+    pub compared: changes::Compared,
+    /// The `version` its language server last heard of; `None` until it has
+    /// heard of the file at all.
+    synced: Option<u64>,
+    /// What its language server finds wrong in it.
+    pub problems: problems::Problems,
 }
 
 /// How the file on disk went its own way.
@@ -287,6 +304,42 @@ pub enum EditorMsg {
     AsText(DocId),
     /// Show an SVG's picture instead of its text.
     AsPicture(DocId),
+    /// Number the lines of files, or don't (from Settings).
+    LineNumbers(bool),
+    /// What a language server sent.
+    Server(termroost_core::lsp::client::Incoming),
+    /// Time to tell the language servers of what was typed.
+    SyncServers,
+    /// Time to end the language servers no file needs any more.
+    ServersTick,
+    /// Go to one of the places a menu lists, by its number.
+    JumpTo(DocId, usize),
+    /// Go to one of a file's problems, by its number.
+    GoToProblem(DocId, usize),
+    /// Show the list of problems under the text, or hide it.
+    ToggleProblems,
+    /// A symbol's new name, as typed so far.
+    RenameInput(String),
+    /// The new name is typed: rename.
+    RenameSubmit,
+    /// Say something under the text of a file.
+    Said(DocId, String),
+    /// The text of a file was right-clicked.
+    RightPress(DocId, code::Pointed),
+    /// Close what floats over the text.
+    ClosePopup,
+    /// Do one of the editor's actions, from its menu or a shortcut.
+    Run(DocId, crate::keymap::Action),
+    /// What the clipboard holds, to go in at a file's cursor.
+    Pasted(DocId, Option<String>),
+    /// Open the dialog of the editor's shortcuts.
+    Shortcuts,
+    /// Files were read as the last commit has them (`None` outside a
+    /// repository).
+    Bases(Vec<(DocId, Option<Committed>)>),
+    /// The lines of a file that differ from a commit, for its text at a
+    /// version.
+    Compared(DocId, u64, String, Vec<(usize, LineChange)>),
 }
 
 impl EditorMsg {
@@ -302,6 +355,13 @@ impl EditorMsg {
                 | EditorMsg::PictureLoaded(..)
                 | EditorMsg::PictureReloaded(..)
                 | EditorMsg::Zoom(..)
+                | EditorMsg::Bases(..)
+                | EditorMsg::Compared(..)
+                | EditorMsg::Pasted(..)
+                | EditorMsg::Server(..)
+                | EditorMsg::SyncServers
+                | EditorMsg::RenameInput(..)
+                | EditorMsg::Said(..)
         )
     }
 }
@@ -344,14 +404,24 @@ impl App {
     /// open from it go with it. Not those in a terminal editor, which keeps
     /// the file it opened.
     pub(crate) fn follow_moved_docs(&mut self, from: &Path, to: &Path) {
+        let mut moved = Vec::new();
         for doc in self.editors.values_mut().flat_map(|f| &mut f.open) {
             if !doc.is_file() || matches!(doc.kind, DocKind::Terminal { .. }) {
                 continue;
             }
             if let Some(path) = crate::file_moves::moved_path(&doc.path, from, to) {
-                doc.path = path;
+                let old = std::mem::replace(&mut doc.path, path);
                 self.open_files_dirty = true;
+                if matches!(doc.kind, DocKind::Text(_)) {
+                    moved.push((doc.id, old));
+                }
             }
+        }
+        // Its language server knows a file by where it is: as one closed,
+        // and another opened.
+        for (id, old) in moved {
+            self.lsp.hub.close(&old);
+            let _ = self.lsp_open(id);
         }
     }
 
@@ -549,10 +619,15 @@ impl App {
         self.open_files_dirty = true;
         let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
-            if let DocKind::Terminal { handle, usages, .. } = doc.kind {
-                ended.extend(handle.shell_pid());
-                self.core.close_scratch_terminal(handle.pane());
-                self.forget_usages(doc.id, usages.as_deref());
+            self.lsp.forget(doc.id);
+            match doc.kind {
+                DocKind::Terminal { handle, usages, .. } => {
+                    ended.extend(handle.shell_pid());
+                    self.core.close_scratch_terminal(handle.pane());
+                    self.forget_usages(doc.id, usages.as_deref());
+                }
+                DocKind::Text(_) => self.lsp_close(&doc.path),
+                _ => {}
             }
         }
         ended
@@ -838,9 +913,15 @@ impl App {
             });
             let _ = tx.send_blocking(checked.collect());
         });
-        Task::perform(async move { rx.recv().await.unwrap_or_default() }, |c| {
+        let checked = Task::perform(async move { rx.recv().await.unwrap_or_default() }, |c| {
             Message::Editor(EditorMsg::DiskChecked(c))
-        })
+        });
+        Task::batch([checked, self.poll_bases()])
+    }
+
+    /// The text of a file in the built-in editor changed, in whatever way.
+    fn text_changed(&mut self, id: DocId) -> Task<Message> {
+        self.compare(id)
     }
 
     /// Closes a file; its session shows the file next to it, else its terminals.
@@ -854,6 +935,9 @@ impl App {
         if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
             self.line_menu = None;
         }
+        if self.editor_popup.as_ref().is_some_and(|p| p.doc == id) {
+            self.editor_popup = None;
+        }
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
@@ -863,9 +947,14 @@ impl App {
             }
             break;
         }
-        if let Some(OpenFile { kind: DocKind::Terminal { handle, usages, .. }, .. }) = closed {
-            self.core.close_scratch_terminal(handle.pane());
-            self.forget_usages(id, usages.as_deref());
+        self.lsp.forget(id);
+        match closed {
+            Some(OpenFile { kind: DocKind::Terminal { handle, usages, .. }, .. }) => {
+                self.core.close_scratch_terminal(handle.pane());
+                self.forget_usages(id, usages.as_deref());
+            }
+            Some(OpenFile { path, kind: DocKind::Text(_), .. }) => self.lsp_close(&path),
+            _ => {}
         }
     }
 
@@ -954,6 +1043,7 @@ impl App {
     pub(crate) fn update_editor(&mut self, msg: EditorMsg) -> Task<Message> {
         match msg {
             EditorMsg::Show(id) => {
+                self.editor_popup = None;
                 if let Some(files) = self.session_files_mut() {
                     files.shown = id.filter(|id| files.open.iter().any(|d| d.id == *id));
                     self.open_files_dirty = true;
@@ -998,9 +1088,9 @@ impl App {
             EditorMsg::Loaded(id, Ok(FileText { decoded, stamp })) => {
                 let version = self.next_version();
                 if let Some(doc) = self.doc_mut(id) {
-                    let mut content = text_editor::Content::with_text(&decoded.text);
+                    let mut content = code::Content::with_text(&decoded.text);
                     // It starts at the end of the text; files are read from the top.
-                    content.perform(Action::Move(text_editor::Motion::DocumentStart));
+                    code::to_start(&mut content);
                     doc.kind = DocKind::Text(Box::new(TextDoc {
                         content,
                         format: decoded.format,
@@ -1012,10 +1102,13 @@ impl App {
                         history: History::default(),
                         disk: stamp,
                         conflict: None,
+                        compared: changes::Compared::default(),
+                        synced: None,
+                        problems: problems::Problems::default(),
                     }));
                 }
                 let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
-                Task::batch([self.focus_active(), go])
+                Task::batch([self.focus_active(), go, self.read_base(id), self.lsp_open(id)])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
@@ -1026,6 +1119,12 @@ impl App {
                 self.focus_active()
             }
             EditorMsg::Action(id, action) => {
+                // Whatever floats over the text is about where the cursor was,
+                // and so is what is said under it.
+                self.editor_popup = None;
+                if !matches!(action, Action::Scroll { .. }) {
+                    self.lsp.note = None;
+                }
                 let version = self.next_version();
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 match &action {
@@ -1034,6 +1133,7 @@ impl App {
                         doc.keep_for_undo(kind);
                         doc.content.perform(action);
                         doc.version = version;
+                        return self.text_changed(id);
                     }
                     // Scrolling doesn't end what is being typed; moving the cursor does.
                     Action::Scroll { .. } => doc.content.perform(action),
@@ -1053,13 +1153,20 @@ impl App {
                     GoStep::Above => (line.saturating_sub(LINES_ABOVE), Some(GoStep::On)),
                     GoStep::On => (line, None),
                 };
-                // At the start of its text, past the indent, when on it.
+                // On it: where a language server said, else at the start of
+                // its text, past the indent.
                 let column = match next {
-                    None => doc.content.line(at).map_or(0, |l| l.text.len() - l.text.trim_start().len()),
+                    None => {
+                        let text = self.text_mut(id).and_then(|d| d.content.line(at)).map(|l| l.text.into_owned());
+                        let text = text.unwrap_or_default();
+                        let named = self.lsp.take_column(id, &text);
+                        named.unwrap_or(text.len() - text.trim_start().len())
+                    }
                     Some(_) => 0,
                 };
+                let Some(doc) = self.text_mut(id) else { return Task::none() };
                 doc.history.close_step();
-                doc.content.move_to(Cursor { position: Position { line: at, column }, selection: None });
+                doc.content.set_cursor(Position { line: at, column });
                 // The next step once this one is laid out, which happens
                 // before the next message.
                 next.map_or_else(Task::none, |next| Task::done(Message::Editor(EditorMsg::GoTo(id, line, next))))
@@ -1074,7 +1181,7 @@ impl App {
                         doc.version = version;
                     }
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Undo(id) | EditorMsg::Redo(id) => {
                 let undo = matches!(msg, EditorMsg::Undo(_));
@@ -1087,7 +1194,7 @@ impl App {
                         doc.version = target.version;
                     }
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Save(id) | EditorMsg::SaveAnyway(id) => {
                 let force = matches!(msg, EditorMsg::SaveAnyway(_));
@@ -1108,7 +1215,9 @@ impl App {
                         doc.saved_version = version;
                         doc.disk = stamp;
                         doc.conflict = None;
-                        if doc.close_after_save {
+                        let close = doc.close_after_save;
+                        self.lsp_saved(id);
+                        if close {
                             self.close_doc(id);
                             return self.focus_active();
                         }
@@ -1185,7 +1294,7 @@ impl App {
                 if let Some(doc) = self.text_mut(id) {
                     doc.replace_text(file, version);
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Reloaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path)).unwrap_or_default();
@@ -1241,6 +1350,56 @@ impl App {
             }
             EditorMsg::AsText(id) => self.show_as_text(id),
             EditorMsg::AsPicture(id) => self.show_as_picture(id),
+            EditorMsg::LineNumbers(on) => {
+                self.prefs.line_numbers = on;
+                self.mark_prefs();
+                Task::none()
+            }
+            EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
+            EditorMsg::SyncServers => {
+                self.lsp_sync();
+                Task::none()
+            }
+            EditorMsg::ServersTick => {
+                self.lsp.hub.tick();
+                Task::none()
+            }
+            EditorMsg::JumpTo(id, index) => {
+                let place = match &self.editor_popup {
+                    Some(Popup { doc, kind: menu::PopupKind::Places(places), .. }) if *doc == id => {
+                        places.get(index).cloned()
+                    }
+                    _ => None,
+                };
+                place.map_or_else(Task::none, |place| self.jump_to(id, place))
+            }
+            EditorMsg::RenameInput(typed) => {
+                if let Some(Popup { kind: menu::PopupKind::Rename { name, .. }, .. }) = &mut self.editor_popup {
+                    *name = typed;
+                }
+                Task::none()
+            }
+            EditorMsg::RenameSubmit => self.submit_rename(),
+            EditorMsg::GoToProblem(id, index) => Task::batch([self.go_to_problem(id, index), self.focus_active()]),
+            EditorMsg::ToggleProblems => self.toggle_problems(),
+            EditorMsg::Said(id, said) => {
+                if self.doc(id).is_some() {
+                    self.lsp.note = Some((id, said));
+                }
+                Task::none()
+            }
+            EditorMsg::RightPress(id, pointed) => self.editor_right_press(id, pointed),
+            EditorMsg::ClosePopup => {
+                self.editor_popup = None;
+                Task::none()
+            }
+            EditorMsg::Run(id, action) => self.run_editor_action(id, action),
+            EditorMsg::Pasted(id, text) => self.editor_pasted(id, text),
+            EditorMsg::Shortcuts => self.open_editor_shortcuts(),
+            EditorMsg::Bases(bases) => {
+                Task::batch(bases.into_iter().map(|(id, base)| self.set_base(id, base)).collect::<Vec<_>>())
+            }
+            EditorMsg::Compared(id, version, commit, lines) => self.compared(id, version, commit, lines),
         }
     }
 }
@@ -1307,7 +1466,7 @@ mod tests {
 
     /// An app on a database of its own in `dir`, with one project selected,
     /// in the folder `root`, whose terminal runs a program that only waits.
-    fn app_with_a_project(dir: &Path, root: &Path) -> App {
+    pub(crate) fn app_with_a_project(dir: &Path, root: &Path) -> App {
         let agents = dir.join("agent-homes");
         let config = termroost_core::Config {
             data_dir: Some(dir.join("data")),
@@ -1325,6 +1484,14 @@ mod tests {
         let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         App::new(core, None).0
+    }
+
+    /// Opens file `path` in the visible session, read as from the Files tab.
+    pub(crate) fn open(app: &mut App, path: &Path) -> DocId {
+        let _ = app.open_file(path.to_path_buf());
+        let id = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(path))));
+        id
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! too when the computer has none that will do (see [`runtime`]); otherwise
 //! a language says what it needs.
 
+pub mod client;
 mod install;
 pub mod nvim;
 pub mod runtime;
