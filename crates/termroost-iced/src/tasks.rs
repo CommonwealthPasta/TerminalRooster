@@ -144,6 +144,8 @@ impl App {
                     text(&task.title)
                         .size(13)
                         .width(Length::Fill)
+                        // A long word, such as a path, breaks rather than running under the buttons.
+                        .wrapping(text::Wrapping::WordOrGlyph)
                         .style(move |t: &iced::Theme| text::Style { color: done.then(|| theme::muted(t)) }),
                 )
                 .on_press(Message::TaskGrab(id))
