@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use iced::widget::{button, column, container, mouse_area, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
-use termroost_core::git::{Commit, Detached, Head, Repo, Stash, Tracking};
+use termroost_core::git::{Commit, Detached, Head, Repo, Stash, Tracking, Uncommitted};
 
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
@@ -95,9 +95,6 @@ pub struct GitLog {
     /// How the commits stand against the remotes; `None` until read, or
     /// when git could not tell.
     pub tracking: Option<Tracking>,
-    /// How many files (or new folders) changed since the last commit;
-    /// `None` until read.
-    pub changes: Option<usize>,
     /// Where a detached HEAD stands; `None` on a branch, until read, or
     /// when git could not tell.
     pub detached: Option<Detached>,
@@ -123,8 +120,6 @@ pub struct LogRead {
     /// Read every time: another working tree switching branches moves no
     /// ref of this one.
     pub elsewhere: HashSet<String>,
-    /// `None` when not counted (see `App::read_log`).
-    pub changes: Option<Result<usize, String>>,
 }
 
 /// The commits after a detached HEAD listed over it, at most `LATER_SHOWN`
@@ -136,6 +131,17 @@ fn later_listed(detached: Option<&Detached>, all: bool) -> (&[Commit], Option<(u
     let more = d.behind.saturating_sub(later.len());
     let branch = d.branch.as_deref().filter(|_| more > 0 && !later.is_empty());
     (later, branch.map(|b| (more, b)))
+}
+
+/// How much is not committed, under "Uncommitted changes": what waits to be
+/// committed, as the sessions list counts it, then what the user ignored.
+fn changes_line(n: Uncommitted) -> String {
+    let waiting = match n.waiting() {
+        0 => "Nothing to commit".to_owned(),
+        1 => "1 change".to_owned(),
+        n => format!("{n} changes"),
+    };
+    if n.ignored == 0 { waiting } else { format!("{waiting} · {} ignored", n.ignored) }
 }
 
 /// What a thread that ran git returned; one that panicked counts as failing.
@@ -191,13 +197,14 @@ impl App {
     }
 
     /// Checks the log the Git tab shows: reads it when it was never read or
-    /// its refs moved since, and counts the uncommitted changes again.
+    /// its refs moved since. (The uncommitted changes over it are counted
+    /// with those of the sessions list, see `standing`.)
     pub(crate) fn refresh_log(&mut self) -> Task<Message> {
         if !self.git_tab_shown() {
             return Task::none();
         }
         let Some(repo) = self.active_repo().cloned() else { return Task::none() };
-        self.read_log(repo, false)
+        self.read_log(repo)
     }
 
     /// Reads ahead the logs of the other sessions followed (the selected
@@ -235,23 +242,18 @@ impl App {
                 continue;
             }
             self.reading_ahead = Some(repo.worktree.clone());
-            return self.read_log(repo, true);
+            return self.read_log(repo);
         }
         Task::none()
     }
 
     /// Reads the log of `repo` on a thread, unless that is running already.
-    /// The uncommitted changes are counted too; read `ahead`, only when the
-    /// log changed or they never were (the count shown follows the files
-    /// only for the session on screen).
-    fn read_log(&mut self, repo: Repo, ahead: bool) -> Task<Message> {
+    fn read_log(&mut self, repo: Repo) -> Task<Message> {
         if !self.log_reads.insert(repo.worktree.clone()) {
             return Task::none();
         }
         let all = self.prefs.log_all_branches;
-        let kept = self.git_logs.get(&repo.worktree);
-        let known = kept.and_then(|l| l.stamp);
-        let count = !ahead || kept.is_none_or(|l| l.changes.is_none());
+        let known = self.git_logs.get(&repo.worktree).and_then(|l| l.stamp);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // The stamp first: a commit landing in between is caught next time.
@@ -262,13 +264,12 @@ impl App {
             let left = if changed { repo.detached_from() } else { None };
             let left = left.as_deref();
             // They run at once: starting git is most of what each costs.
-            let (commits, tracking, detached, stashes, changes) = std::thread::scope(|s| {
+            let (commits, tracking, detached, stashes) = std::thread::scope(|s| {
                 let commits = changed.then(|| s.spawn(|| repo.log(all, LOG_LIMIT)));
                 let tracking = changed.then(|| s.spawn(|| repo.tracking(all, LOG_LIMIT, left)));
                 let detached = changed.then(|| s.spawn(|| repo.detached(left, LOG_LIMIT)));
                 let stashes = changed.then(|| s.spawn(|| repo.stashes()));
-                let changes = (count || changed).then(|| Repo::changes(&repo.worktree));
-                (commits.map(joined), tracking.map(joined), detached.map(joined), stashes.map(joined), changes)
+                (commits.map(joined), tracking.map(joined), detached.map(joined), stashes.map(joined))
             });
             let tracking =
                 tracking.and_then(|t| t.map_err(|e| tracing::warn!(error = %e, "reading the git remotes failed")).ok());
@@ -280,7 +281,7 @@ impl App {
                 .unwrap_or_default();
             let elsewhere = repo.branches_elsewhere();
             let worktree = repo.worktree;
-            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, elsewhere, changes };
+            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, elsewhere };
             let _ = tx.send_blocking(read);
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {
@@ -301,10 +302,6 @@ impl App {
         }
         let on_screen = self.active_repo().is_some_and(|r| r.worktree == read.worktree);
         let log = self.git_logs.entry(read.worktree.clone()).or_default();
-        let counted = read.changes.is_some();
-        if let Some(changes) = read.changes {
-            log.changes = changes.ok();
-        }
         log.elsewhere = read.elsewhere;
         match read.commits {
             None => {}
@@ -322,9 +319,8 @@ impl App {
                 log.stamp = None;
             }
         }
-        // Switched to while read ahead, which may not have counted the
-        // changes; or the log was dropped while its refs had not moved.
-        if on_screen && (!counted || log.commits.is_none()) {
+        // The log was dropped while its refs had not moved.
+        if on_screen && log.commits.is_none() {
             return Task::batch([next, self.refresh_log()]);
         }
         next
@@ -420,16 +416,13 @@ impl App {
     /// Pressed, it shows the changes, to stage and commit them;
     /// right-clicked, its menu stashes them.
     fn changes_item(&self) -> Element<'_, Message> {
-        let count = self.git_log().and_then(|l| l.changes);
+        let count = self.active_repo().and_then(|r| self.standings.of(&r.worktree)).and_then(|s| s.uncommitted);
         let mut item = column![text("Uncommitted changes").size(13)].spacing(3);
         if let Some(n) = count {
-            item = item.push(muted_text(match n {
-                0 => "Nothing to commit".to_owned(),
-                1 => "1 change".to_owned(),
-                n => format!("{n} changes"),
-            }));
+            item = item.push(muted_text(changes_line(n)));
         }
-        let menu = self.changes_menu(count);
+        // Ignored changes are stashed with the rest.
+        let menu = self.changes_menu(count.map(|n| n.changes));
         let item = button(item)
             .padding([6, 8])
             .width(Length::Fill)
