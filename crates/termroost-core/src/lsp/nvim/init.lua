@@ -16,6 +16,14 @@ if vim.fn.has('clipboard') == 1 then
   vim.o.clipboard = 'unnamedplus'
 end
 
+-- No plugins written in other languages run here. Left on, Neovim looks
+-- for a Python to run such plugins with when a Python file opens, and one
+-- it can't start (pyenv's `python3` on Windows) stops the file's setup
+-- with an error, before its language server starts.
+for _, language in ipairs({ 'python3', 'ruby', 'node', 'perl' }) do
+  vim.g['loaded_' .. language .. '_provider'] = 0
+end
+
 vim.diagnostic.config({ virtual_text = true, severity_sort = true })
 
 local servers = dofile(vim.fs.joinpath(here, 'servers.lua'))
