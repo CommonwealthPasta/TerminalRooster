@@ -23,6 +23,8 @@ pub enum Runtime {
     Dotnet,
     /// The Dart SDK, whose analysis server is Dart's language server.
     Dart,
+    /// Go, which builds gopls and which gopls asks about the code.
+    Go,
 }
 
 /// Node.js: the newest long-term support release.
@@ -76,15 +78,33 @@ const DART_ARM64: Asset = Asset {
     size: 167_031_518,
 };
 
+/// Go: the newest stable release.
+const GO_VERSION: &str = "1.27.4";
+
+const GO_X64: Asset = Asset {
+    url: "https://go.dev/dl/go1.27.4.windows-amd64.zip",
+    hash: Hash::Sha256("178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"),
+    size: 79_077_744,
+};
+
+const GO_ARM64: Asset = Asset {
+    url: "https://go.dev/dl/go1.27.4.windows-arm64.zip",
+    hash: Hash::Sha256("9e7a72565792b8ab370b37ac9ac109799237abacb39ff2f541c438b963c0cc64"),
+    size: 75_172_694,
+};
+
 const ARM: bool = cfg!(target_arch = "aarch64");
 
 impl Runtime {
+    pub(super) const ALL: [Runtime; 4] = [Runtime::Node, Runtime::Dotnet, Runtime::Dart, Runtime::Go];
+
     /// What it is, for a sentence ("Downloads Node.js").
     pub fn name(self) -> &'static str {
         match self {
             Runtime::Node => "Node.js",
             Runtime::Dotnet => "the .NET 10 SDK",
             Runtime::Dart => "the Dart SDK",
+            Runtime::Go => "Go",
         }
     }
 
@@ -94,6 +114,7 @@ impl Runtime {
             Runtime::Node => NODE_VERSION,
             Runtime::Dotnet => DOTNET_VERSION,
             Runtime::Dart => DART_VERSION,
+            Runtime::Go => GO_VERSION,
         }
     }
 
@@ -105,13 +126,15 @@ impl Runtime {
             Runtime::Dotnet => &DOTNET_X64,
             Runtime::Dart if ARM => &DART_ARM64,
             Runtime::Dart => &DART_X64,
+            Runtime::Go if ARM => &GO_ARM64,
+            Runtime::Go => &GO_X64,
         }
     }
 
     /// How its archive holds its files.
     fn layout(self) -> Layout {
         match self {
-            Runtime::Node | Runtime::Dart => Layout::SingleFolder,
+            Runtime::Node | Runtime::Dart | Runtime::Go => Layout::SingleFolder,
             Runtime::Dotnet => Layout::Flat,
         }
     }
@@ -127,6 +150,7 @@ impl Runtime {
             Runtime::Node => "node",
             Runtime::Dotnet => "dotnet",
             Runtime::Dart => "dart",
+            Runtime::Go => "go",
         };
         Some(super::dir()?.join(folder))
     }
@@ -137,6 +161,7 @@ impl Runtime {
             Runtime::Node => dir.join("node.exe"),
             Runtime::Dotnet => dir.join("dotnet.exe"),
             Runtime::Dart => dir.join("bin").join("dart.exe"),
+            Runtime::Go => dir.join("bin").join("go.exe"),
         }
     }
 
@@ -159,7 +184,7 @@ impl Runtime {
     /// for as long as the download takes: run it on a thread. Languages
     /// wanting the same runtime at once share one download.
     pub fn install(self, progress: &dyn Fn(Progress)) -> crate::Result<PathBuf> {
-        static INSTALLING: [Mutex<()>; 3] = [Mutex::new(()), Mutex::new(()), Mutex::new(())];
+        static INSTALLING: [Mutex<()>; Runtime::ALL.len()] = [const { Mutex::new(()) }; Runtime::ALL.len()];
         let _one = INSTALLING[self as usize].lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((program, _)) = self.installed_version().filter(|(_, v)| v == self.version()) {
             return Ok(program);
@@ -191,6 +216,19 @@ mod tests {
             assert!(asset.url.contains(&format!("/v{version}/")) || asset.url.contains(&format!("/{version}/")));
             assert!(asset.url.ends_with(ending), "{}", asset.url);
             assert!(asset.hash.well_formed(), "{}", asset.url);
+        }
+        // Go's has no folder for its version.
+        for (asset, ending) in [(&GO_X64, ".windows-amd64.zip"), (&GO_ARM64, ".windows-arm64.zip")] {
+            assert!(asset.url.ends_with(&format!("/go{GO_VERSION}{ending}")), "{}", asset.url);
+            assert!(asset.hash.well_formed(), "{}", asset.url);
+        }
+    }
+
+    #[test]
+    fn every_runtime_is_listed_in_its_place() {
+        // Each has a lock of its own while it installs, found by its place.
+        for (place, runtime) in Runtime::ALL.into_iter().enumerate() {
+            assert_eq!(runtime as usize, place, "{runtime:?}");
         }
     }
 }

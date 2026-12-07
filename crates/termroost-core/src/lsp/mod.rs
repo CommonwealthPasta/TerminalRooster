@@ -4,10 +4,10 @@
 //!
 //! Servers are installed into Terminal Rooster's own folder with what the
 //! computer already has: npm for the ones written for Node, `dotnet tool`
-//! for Roslyn, rustup for rust-analyzer. Dart's server comes with the Dart
-//! SDK. On Windows, Node.js, the .NET SDK and the Dart SDK are downloaded
-//! too when the computer has none that will do (see [`runtime`]); otherwise
-//! a language says what it needs.
+//! for Roslyn, rustup for rust-analyzer, `go install` for gopls. Dart's
+//! server comes with the Dart SDK. On Windows, what those need is
+//! downloaded too when the computer has none that will do (see
+//! [`runtime`]); otherwise a language says what it needs.
 
 mod install;
 pub mod nvim;
@@ -41,10 +41,12 @@ pub enum Package {
     Dart,
     /// Pyright, the type checker VS Code's Python support is built on.
     Python,
+    /// gopls, the Go team's server.
+    Go,
 }
 
 impl Package {
-    pub const ALL: [Package; 7] = [
+    pub const ALL: [Package; 8] = [
         Package::Rust,
         Package::CSharp,
         Package::TypeScript,
@@ -52,6 +54,7 @@ impl Package {
         Package::Tailwind,
         Package::Dart,
         Package::Python,
+        Package::Go,
     ];
 
     /// The languages, for the user.
@@ -64,6 +67,7 @@ impl Package {
             Package::Tailwind => "Tailwind CSS",
             Package::Dart => "Dart",
             Package::Python => "Python",
+            Package::Go => "Go",
         }
     }
 
@@ -77,6 +81,7 @@ impl Package {
             Package::Tailwind => "Tailwind CSS IntelliSense, with npm",
             Package::Dart => "The Dart SDK's analysis server, also Flutter's",
             Package::Python => "Pyright, with npm",
+            Package::Go => "gopls, with go",
         }
     }
 
@@ -90,6 +95,7 @@ impl Package {
             Package::Tailwind => &["tailwind"],
             Package::Dart => &["dart"],
             Package::Python => &["pyright"],
+            Package::Go => &["gopls"],
         }
     }
 
@@ -103,11 +109,12 @@ impl Package {
             Package::Web => Some("vscode"),
             Package::Tailwind => Some("tailwind"),
             Package::Python => Some("pyright"),
+            Package::Go => Some("gopls"),
         }
     }
 
-    /// What is installed: an npm package spec, Roslyn's version, or the
-    /// Dart SDK's.
+    /// What is installed: an npm package spec, Roslyn's version, the Dart
+    /// SDK's, or what `go install` is given.
     fn pinned(self) -> &'static str {
         match self {
             Package::Rust => "rustup",
@@ -117,6 +124,7 @@ impl Package {
             Package::Tailwind => "@tailwindcss/language-server@0.16.0",
             Package::Dart => Runtime::Dart.version(),
             Package::Python => "pyright@1.1.414",
+            Package::Go => "golang.org/x/tools/gopls@v0.24.0",
         }
     }
 
@@ -127,6 +135,7 @@ impl Package {
             Package::TypeScript | Package::Web | Package::Tailwind | Package::Python => &[Runtime::Node],
             Package::CSharp => &[Runtime::Dotnet],
             Package::Dart => &[Runtime::Dart],
+            Package::Go => &[Runtime::Go],
             Package::Rust => &[],
         }
     }
@@ -188,6 +197,7 @@ pub fn for_file(path: &Path) -> Vec<Package> {
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).unwrap_or_default();
     let script = matches!(ext.as_str(), "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts");
     let markup = matches!(ext.as_str(), "html" | "htm" | "css" | "scss" | "less" | "vue" | "svelte" | "astro");
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
     let mut found = Vec::new();
     match ext.as_str() {
         "rs" => found.push(Package::Rust),
@@ -195,7 +205,10 @@ pub fn for_file(path: &Path) -> Vec<Package> {
         "dart" => found.push(Package::Dart),
         "html" | "htm" | "css" | "scss" | "less" | "json" | "jsonc" => found.push(Package::Web),
         "py" | "pyi" | "pyw" => found.push(Package::Python),
+        "go" => found.push(Package::Go),
         _ if script => found.push(Package::TypeScript),
+        // Files known by their whole name.
+        _ if matches!(name, "go.mod" | "go.work") => found.push(Package::Go),
         _ => {}
     }
     let dir = path.parent().unwrap_or(path);
@@ -271,6 +284,9 @@ struct Runtimes {
     rustup: Option<PathBuf>,
     /// The computer's own Dart SDK (not Terminal Rooster's).
     dart: Option<PathBuf>,
+    /// Go: the computer's own when it is new enough, else Terminal
+    /// Rooster's.
+    go: Option<PathBuf>,
     /// Whether what the computer lacks can be downloaded
     /// ([`runtime::SUPPORTED`]).
     download: bool,
@@ -300,6 +316,7 @@ impl Runtimes {
             dotnet_sdk_major,
             rustup: find_program("rustup", &path),
             dart: dart_in(&path),
+            go: go(&path),
             download: runtime::SUPPORTED,
         }
     }
@@ -313,6 +330,7 @@ impl Runtimes {
             Package::Web | Package::Tailwind | Package::Python => self.npm.is_some() && self.node_ok(),
             // Its server comes with the SDK: nothing to install with one.
             Package::Dart => self.dart.is_some(),
+            Package::Go => self.go.is_some(),
         }
     }
 
@@ -335,6 +353,8 @@ impl Runtimes {
         let download = self.to_download(p);
         let runs = match p {
             Package::Web | Package::Tailwind | Package::Python => self.node_ok(),
+            // gopls asks `go` about the code.
+            Package::Go => self.go.is_some(),
             _ => true,
         };
         if let Some(installed) = installed.filter(|_| runs) {
@@ -349,6 +369,7 @@ impl Runtimes {
             Package::TypeScript => "Node.js",
             Package::Web | Package::Tailwind | Package::Python => "Node.js 18 or newer",
             Package::Dart => "the Dart or Flutter SDK",
+            Package::Go => "Go 1.21 or newer",
         })
     }
 }
@@ -411,6 +432,59 @@ fn dart_in(path: &OsStr) -> Option<PathBuf> {
     })
 }
 
+/// Go's `go` program: the computer's own on PATH, which its projects are
+/// built with, else Terminal Rooster's.
+fn go(path: &OsStr) -> Option<PathBuf> {
+    own_go(path).or_else(|| Runtime::Go.installed())
+}
+
+/// Since Go 1.21, `go` fetches the newer Go a module asks for, as gopls
+/// does. An older one can't build gopls.
+const GO_MINOR: u32 = 21;
+
+/// The computer's own `go` on PATH, unless it is too old ([`GO_MINOR`]).
+/// One whose version can't be read (a stand-in for a Go kept elsewhere) is
+/// taken to be new enough.
+fn own_go(path: &OsStr) -> Option<PathBuf> {
+    let go = find_program("go", path)?;
+    go_minor(&go).is_none_or(|minor| minor >= GO_MINOR).then_some(go)
+}
+
+/// The minor version of the Go that program `go` is part of: 21 for Go
+/// 1.21.4. Read from the `VERSION` file Go keeps above its `bin` (`go1.21.4`
+/// on its first line), without running anything.
+fn go_minor(go: &Path) -> Option<u32> {
+    let real = std::fs::canonicalize(go).ok()?;
+    let version = std::fs::read_to_string(real.parent()?.parent()?.join("VERSION")).ok()?;
+    let minor = version.lines().next()?.trim().strip_prefix("go1.")?;
+    minor.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// How gopls runs, once installed and with a `go` to ask about the code.
+/// It finds `go` on PATH, so Terminal Rooster's own is put there, and
+/// keeps the modules it downloads and what it compiles in [`dir`], not in
+/// the user's folder as a Go of the computer's own does.
+fn gopls(path: &OsStr) -> Option<Server> {
+    let dir = installed_spec(Package::Go).and(package_dir(Package::Go))?;
+    let mut server = Server::new(&gopls_exe(&dir), &[]);
+    if own_go(path).is_none() {
+        let bin = Runtime::Go.installed()?.parent()?.to_path_buf();
+        server.path.push(bin.display().to_string());
+        // A GOROOT left in the environment (by an older Go, say) would
+        // send this Go to another's files.
+        server.env.insert("GOROOT", bin.parent()?.display().to_string());
+        let files = dir.with_file_name("go-files");
+        server.env.insert("GOPATH", files.join("path").display().to_string());
+        server.env.insert("GOCACHE", files.join("cache").display().to_string());
+    }
+    Some(server)
+}
+
+/// gopls in its folder `dir`, where `go install` puts it.
+fn gopls_exe(dir: &Path) -> PathBuf {
+    dir.join(format!("gopls{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// Whether a rustup toolchain has program `name` (a component's).
 fn toolchain_has(name: &str) -> bool {
     let home = std::env::var_os("RUSTUP_HOME")
@@ -429,9 +503,20 @@ pub struct Server {
     /// starts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
+    /// Variables to set in the server's environment.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<&'static str, String>,
     /// Settings Terminal Rooster chooses, merged into the server's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<serde_json::Value>,
+}
+
+impl Server {
+    /// `program args`, with nothing more.
+    fn new(program: &Path, args: &[&str]) -> Server {
+        let cmd = std::iter::once(program.display().to_string()).chain(args.iter().map(|a| (*a).to_owned())).collect();
+        Server { cmd, path: Vec::new(), env: BTreeMap::new(), settings: None }
+    }
 }
 
 /// The installed servers that can run, by the names the setup's
@@ -440,10 +525,10 @@ pub fn servers() -> BTreeMap<&'static str, Server> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let node = Runtime::Node.installed().or_else(|| find_program("node", &path));
     let mut found = BTreeMap::new();
-    let cmd = |program: &Path, args: &[&str]| -> Server {
-        let cmd = std::iter::once(program.display().to_string()).chain(args.iter().map(|a| (*a).to_owned())).collect();
-        Server { cmd, path: Vec::new(), settings: None }
-    };
+    let cmd = Server::new;
+    if let Some(server) = gopls(&path) {
+        found.insert("gopls", server);
+    }
     if let Some(ra) = rust_analyzer() {
         let mut server = cmd(&ra, &[]);
         if toolchain_has("cargo-clippy") {
@@ -498,6 +583,7 @@ fn entry_points(p: Package, dir: &Path) -> Vec<PathBuf> {
         Package::CSharp => vec![roslyn_exe(dir)],
         Package::TypeScript => vec![tsc_exe(dir)],
         Package::Python => vec![modules.join("pyright").join("langserver.index.js")],
+        Package::Go => vec![gopls_exe(dir)],
         Package::Web => ["html", "css", "json", "eslint"]
             .map(|s| {
                 modules.join("vscode-langservers-extracted").join("bin").join(format!("vscode-{s}-language-server"))
@@ -572,7 +658,10 @@ mod tests {
         assert_eq!(at("package.json"), [Package::Web]);
         assert_eq!(at("app.py"), [Package::Python]);
         assert_eq!(at("stubs.pyi"), [Package::Python]);
+        assert_eq!(at("main.go"), [Package::Go]);
+        assert_eq!(at("go.mod"), [Package::Go]);
         assert!(at("notes.txt").is_empty() && at("Makefile").is_empty());
+        assert!(at("a.mod").is_empty(), "only by its whole name");
     }
 
     #[test]
@@ -609,6 +698,7 @@ mod tests {
         assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));
         assert_eq!(none.state(Package::Dart, None), State::Needs("the Dart or Flutter SDK"));
         assert_eq!(none.state(Package::Python, None), State::Needs("Node.js 18 or newer"));
+        assert_eq!(none.state(Package::Go, None), State::Needs("Go 1.21 or newer"));
         let old = Runtimes { dotnet_sdk_major: Some(9), node_major: Some(16), ..Runtimes::default() };
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
@@ -657,6 +747,47 @@ mod tests {
         let no_sdk = Runtimes::default();
         assert_eq!(no_sdk.state(Package::CSharp, Some("5.0.0")), State::Installed { outdated: false }, "can't update");
         assert_eq!(rt.state(Package::CSharp, None), State::Missing { download: Vec::new() });
+    }
+
+    #[test]
+    fn go_is_the_computers_own_or_downloaded() {
+        let none = Runtimes { download: true, ..Runtimes::default() };
+        assert_eq!(none.state(Package::Go, None), State::Missing { download: vec![Runtime::Go] });
+        let gopls = Package::Go.pinned();
+        let missing = State::Missing { download: vec![Runtime::Go] };
+        assert_eq!(none.state(Package::Go, Some(gopls)), missing, "gopls can't run without go");
+        let go = Runtimes { go: Some("go".into()), ..Runtimes::default() };
+        assert_eq!(go.state(Package::Go, None), State::Missing { download: Vec::new() });
+        assert_eq!(go.state(Package::Go, Some(gopls)), State::Installed { outdated: false });
+        let older = "golang.org/x/tools/gopls@v0.1.0";
+        assert_eq!(go.state(Package::Go, Some(older)), State::Installed { outdated: true });
+    }
+
+    #[test]
+    fn a_go_too_old_to_build_gopls_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = format!("go{}", std::env::consts::EXE_SUFFIX);
+        let install = |name: &str, version: Option<&str>| {
+            let bin = dir.path().join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join(&exe), "").unwrap();
+            if let Some(version) = version {
+                std::fs::write(dir.path().join(name).join("VERSION"), version).unwrap();
+            }
+            bin
+        };
+        let old = install("old", Some("go1.19.8\ntime 2023-04-04T18:00:00Z\n"));
+        let new = install("new", Some("go1.27.4\ntime 2026-11-03T18:00:00Z\n"));
+        let shim = install("shim", None);
+        assert_eq!(go_minor(&old.join(&exe)), Some(19));
+        assert_eq!(go_minor(&new.join(&exe)), Some(27));
+        assert_eq!(go_minor(&shim.join(&exe)), None);
+        assert_eq!(own_go(old.as_os_str()), None);
+        assert_eq!(own_go(new.as_os_str()), Some(new.join(&exe)));
+        assert_eq!(own_go(shim.as_os_str()), Some(shim.join(&exe)), "taken to be new enough");
+        // The next one on PATH isn't looked for: the first is the one in use.
+        let both = std::env::join_paths([&old, &new]).unwrap();
+        assert_eq!(own_go(&both), None);
     }
 
     #[test]

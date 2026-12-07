@@ -1,10 +1,10 @@
-//! Installing a [`Package`] with the computer's own npm, dotnet or rustup,
-//! or with a runtime Terminal Rooster downloads first.
+//! Installing a [`Package`] with the computer's own npm, dotnet, rustup or
+//! go, or with a runtime Terminal Rooster downloads first.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::{DONE_FILE, Package, Runtimes, Step, entry_points, package_dir, servers};
+use super::{DONE_FILE, Package, Runtime, Runtimes, Step, entry_points, package_dir, servers};
 use crate::Error;
 
 /// Installs `p` (again, if it was), reporting each step to `progress` and
@@ -53,6 +53,15 @@ pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
         Package::Dart => {
             super::dart().ok_or(Error::NotFound("dart"))?;
         }
+        Package::Go => {
+            let go = rt.go.as_deref().ok_or(Error::NotFound("go"))?;
+            let dir = fresh_dir(p)?;
+            let work = dir.with_file_name("gopls-build");
+            let result = build_gopls(go, &work, &dir);
+            let _ = std::fs::remove_dir_all(&work);
+            result?;
+            finish(p, &dir)?;
+        }
     }
     if let Err(e) = super::nvim::write_servers() {
         tracing::warn!(error = %e, "could not tell Neovim about the new language servers");
@@ -91,6 +100,38 @@ fn install_roslyn(dotnet: &Path, tool: &Path, dir: &Path) -> crate::Result<()> {
     let server = server.ok_or_else(|| Error::Invalid(format!("the dotnet tool has no {exe}")))?;
     std::fs::rename(server, dir)?;
     Ok(())
+}
+
+/// Builds gopls into `dir` with `go install`. What Go downloads and
+/// compiles for that goes into `work`, to be deleted, not into Go's own
+/// folders in the user's.
+fn build_gopls(go: &Path, work: &Path, dir: &Path) -> crate::Result<()> {
+    if work.exists() {
+        std::fs::remove_dir_all(work)?;
+    }
+    std::fs::create_dir_all(work)?;
+    let mut cmd = quiet(go);
+    cmd.args(["install", Package::Go.pinned()])
+        // Not in a project, whose go.mod could ask for another Go.
+        .current_dir(work)
+        .env("GOBIN", dir)
+        .env("GOPATH", work.join("path"))
+        .env("GOCACHE", work.join("cache"))
+        // Go keeps the modules it downloads read-only; these can be deleted.
+        .env("GOFLAGS", "-modcacherw")
+        // Go refuses to install for another system than this one.
+        .env_remove("GOOS")
+        .env_remove("GOARCH")
+        // gopls is all Go: no C compiler is looked for.
+        .env("CGO_ENABLED", "0");
+    // A GOROOT left in the environment (by an older Go, say) would send
+    // Terminal Rooster's own Go to another's files.
+    if let Some(ours) = Runtime::Go.installed().filter(|ours| ours == go)
+        && let Some(goroot) = ours.parent().and_then(Path::parent)
+    {
+        cmd.env("GOROOT", goroot);
+    }
+    run(&mut cmd, "go")
 }
 
 /// `p`'s folder, emptied of an earlier install.

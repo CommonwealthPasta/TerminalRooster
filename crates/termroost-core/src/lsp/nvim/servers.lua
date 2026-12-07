@@ -24,6 +24,13 @@ local function is_under(dir, file)
   return vim.fs.relpath(vim.fs.normalize(dir), file) ~= nil
 end
 
+-- Whether `name` in folder `dir` is a file. A project is looked for by
+-- names, and a folder can have the name of a project's file (`~/.cabal`).
+local function is_file(dir, name)
+  local stat = vim.uv.fs_stat(vim.fs.joinpath(dir, name))
+  return stat ~= nil and stat.type == 'file'
+end
+
 -- Rust ----------------------------------------------------------------
 
 local workspaces = {}
@@ -401,6 +408,36 @@ servers['pyright'] = {
       end
     end
   end,
+}
+
+-- Go --------------------------------------------------------------------
+
+-- Whether `file` is one of Go's own sources or of a module Go downloaded,
+-- told by what Go keeps beside them: `go.env` and `VERSION` above its own
+-- `src`, and `cache/download` in the `pkg/mod` it downloads modules to. (A
+-- project may well have a `pkg/mod` folder of its own.)
+local function go_library(bufnr, file)
+  local go = vim.fs.root(bufnr, 'go.env')
+  if go and is_file(go, 'VERSION') and is_under(go .. '/src', file) then
+    return true
+  end
+  local modules = file:match('^(.-/pkg/mod)/')
+  return modules ~= nil and vim.fn.isdirectory(modules .. '/cache/download') == 1
+end
+
+servers['gopls'] = {
+  filetypes = { 'go', 'gomod', 'gowork', 'gotmpl' },
+  root_dir = function(bufnr, on_dir)
+    -- Go's own sources and the modules it downloaded belong to the
+    -- project they were reached from.
+    local root = go_library(bufnr, buf_file(bufnr)) and running_root('gopls')
+    if root then
+      return on_dir(root)
+    end
+    on_dir(vim.fs.root(bufnr, 'go.work') or vim.fs.root(bufnr, 'go.mod') or vim.fs.root(bufnr, '.git'))
+  end,
+  -- gopls names what each word is only when asked to.
+  settings = { gopls = { semanticTokens = true } },
 }
 
 return servers

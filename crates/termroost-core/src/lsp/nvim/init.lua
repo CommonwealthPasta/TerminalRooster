@@ -47,7 +47,7 @@ end
 
 -- Starts the servers installed.json lists. It says how to run each one
 -- Terminal Rooster installed:
--- `{ "<name>": { "cmd": [...], "path": [...], "settings": {...} } }`.
+-- `{ "<name>": { "cmd": [...], "path": [...], "env": {...}, "settings": {...} } }`.
 local function enable_installed()
   local file = io.open(vim.fs.joinpath(here, 'installed.json'), 'r')
   if not file then
@@ -65,6 +65,9 @@ local function enable_installed()
       local config = vim.tbl_deep_extend('force', servers[name], { cmd = how.cmd })
       if how.path then
         config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, path_first(how.path))
+      end
+      if how.env then
+        config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, how.env)
       end
       if how.settings then
         config.settings = vim.tbl_deep_extend('force', config.settings or {}, how.settings)
