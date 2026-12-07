@@ -72,7 +72,9 @@ local function enable_installed()
       if how.settings then
         config.settings = vim.tbl_deep_extend('force', config.settings or {}, how.settings)
       end
-      vim.lsp.config(name, config)
+      -- In place of what it was given before: joined to it, a path or a
+      -- variable the server no longer gets would stay.
+      vim.lsp.config[name] = config
       vim.lsp.enable(name)
     end
   end
