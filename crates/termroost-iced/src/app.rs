@@ -673,7 +673,7 @@ pub enum Message {
         gone: Vec<PathBuf>,
     },
     /// Where the work in some working trees stands was read: what is not
-    /// committed there.
+    /// committed there, and the commits in no main branch.
     Standings(Vec<StandingRead>),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
@@ -795,7 +795,7 @@ pub struct App {
     /// The working tree whose log is read ahead now.
     pub(crate) reading_ahead: Option<PathBuf>,
     /// Where the work of the listed sessions stands: what is not committed
-    /// in their working trees.
+    /// in their working trees, and their commits in no main branch.
     pub(crate) standings: Standings,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,

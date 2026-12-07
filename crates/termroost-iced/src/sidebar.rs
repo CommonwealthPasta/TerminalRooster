@@ -11,6 +11,7 @@ use termroost_core::{AgentKind, PaneId, Project, ProjectGroup, Tab, TabId};
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, DropTarget, Message, PROJECT_SEARCH, RENAME_INPUT, RenameTarget};
 use crate::archive::ArchiveMsg;
+use crate::branches::unmerged_label;
 use crate::busy::busy_mark;
 use crate::context_menu::context_menu;
 use crate::groups::{self, Row};
@@ -233,7 +234,7 @@ fn marker<'a>(notice: Option<&Notice>, activity: bool) -> Element<'a, Message> {
     )
 }
 
-/// The mark at the end of a session's branch line: an icon and how many of
+/// A mark at the end of a session's branch line: an icon and how many of
 /// what it stands for, in the color of `tone`; `label` says it in words.
 fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> Element<'a, Message> {
     let color = move |t: &iced::Theme| theme::tone_text(t, tone);
@@ -243,8 +244,9 @@ fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> Elemen
     tip(mark, label, tooltip::Position::Bottom)
 }
 
-/// How many characters of a branch's name show beside that mark.
-const BRANCH_BESIDE_MARK: usize = 19;
+/// How many characters of a branch's name show beside one of those marks,
+/// and beside two.
+const BRANCH_BESIDE_MARKS: [usize; 2] = [19, 14];
 
 impl App {
     /// The alert to show for a set of terminals: a failure before an agent.
@@ -499,18 +501,25 @@ impl App {
     }
 
     /// A session's branch, and at the end of its line what its work still
-    /// waits for: changes to be committed. There the marks of the sessions
-    /// line up.
+    /// waits for: changes to be committed, then commits to be merged into
+    /// a main branch. There the marks of the sessions line up.
     fn branch_line<'a>(&self, tab: &Tab, head: &Head) -> Element<'a, Message> {
         let standing = self.standing_of(tab);
         let uncommitted = standing.and_then(|s| s.uncommitted).map(|n| n.waiting()).filter(|n| *n > 0);
-        let Some(n) = uncommitted else {
+        let unmerged = standing.and_then(|s| s.unmerged.as_ref()).filter(|u| u.commits > 0);
+        let marks: Vec<Element<'a, Message>> = [
+            uncommitted.map(|n| standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n))),
+            unmerged.map(|u| standing_mark(Icon::Commit, u.commits, Tone::Accent, unmerged_label(u.commits, &u.mains))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let Some(max) = marks.len().checked_sub(1).map(|i| BRANCH_BESIDE_MARKS[i]) else {
             return branch_label(head, 11.0, 24);
         };
-        let mark = standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n));
-        // The branch gives up the room, and is cut at the mark if still too long.
-        let branch = container(branch_label(head, 11.0, BRANCH_BESIDE_MARK)).width(Length::Fill).clip(true);
-        row![branch, mark].spacing(6).align_y(Alignment::Center).into()
+        // The branch gives up the room, and is cut at the marks if still too long.
+        let branch = container(branch_label(head, 11.0, max)).width(Length::Fill).clip(true);
+        row![branch, row(marks).spacing(6)].spacing(6).align_y(Alignment::Center).into()
     }
 
     fn tab_item<'a>(&'a self, project: &'a Project, tab: &'a Tab) -> Element<'a, Message> {

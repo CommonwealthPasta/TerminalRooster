@@ -1,10 +1,12 @@
 //! Where the work in each listed session stands: how many changes are not
-//! committed in its working tree. For the mark beside a session's branch.
-//! They are read in the background at every git poll, a few working trees
-//! at a time: the one on screen, those never read, and of the others the
-//! one read longest ago. So a project of many working trees starts no more
-//! git than one of two, and what shows for a session out of view is a few
-//! polls old at most.
+//! committed in its working tree, and how many of its commits are in no
+//! main branch. For the marks beside a session's branch, and the Git tab's
+//! count of changes. They are read in the background at every git poll, a
+//! few working trees at a time: the one on screen, those never read, and of
+//! the others the one read longest ago. So a project of many working trees
+//! starts no more git than one of two, and what shows for a session out of
+//! view is a few polls old at most. The commits are only measured again
+//! when a ref moved, or the branches marked main changed.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::time::Instant;
 
 use iced::Task;
 use termroost_core::Tab;
-use termroost_core::git::{Repo, Uncommitted};
+use termroost_core::git::{Repo, Uncommitted, Unmerged};
 
 use crate::app::{App, Message};
 
@@ -21,11 +23,17 @@ use crate::app::{App, Message};
 pub struct Standing {
     /// What is not committed; `None` when git could not tell.
     pub uncommitted: Option<Uncommitted>,
+    /// The commits checked out that are in no main branch; `None` without
+    /// a main branch to measure them against, or when git could not tell.
+    pub unmerged: Option<Unmerged>,
 }
 
-/// A working tree's [`Standing`], and when it was read.
+/// A working tree's [`Standing`], and what says when to read it again.
 struct Kept {
     standing: Standing,
+    /// [`Repo::unmerged_stamp`] as the commits were measured; `None` when
+    /// they have to be measured again whatever it is.
+    stamp: Option<u64>,
     read: Instant,
 }
 
@@ -34,6 +42,10 @@ struct Kept {
 pub struct StandingRead {
     worktree: PathBuf,
     uncommitted: Option<Uncommitted>,
+    /// As [`Kept::stamp`].
+    stamp: Option<u64>,
+    /// `None` when not measured: the stamp was the one kept.
+    unmerged: Option<Option<Unmerged>>,
 }
 
 /// The standings kept, by working tree.
@@ -59,18 +71,43 @@ impl Standings {
 
     /// Takes in what a round read.
     fn take(&mut self, read: StandingRead, now: Instant) {
-        let StandingRead { worktree, uncommitted } = read;
-        self.known.insert(worktree, Kept { standing: Standing { uncommitted }, read: now });
+        let StandingRead { worktree, uncommitted, stamp, unmerged } = read;
+        // Forgotten while it was read: what was not measured is not known.
+        let known = self.known.contains_key(&worktree);
+        let kept = self.known.entry(worktree).or_insert(Kept { standing: Standing::default(), stamp: None, read: now });
+        kept.standing.uncommitted = uncommitted;
+        kept.stamp = stamp.filter(|_| known || unmerged.is_some());
+        if let Some(unmerged) = unmerged {
+            kept.standing.unmerged = unmerged;
+        }
+        kept.read = now;
     }
 }
 
-/// Reads where the work in `repo` stands.
-fn read(repo: &Repo) -> StandingRead {
+/// Reads where the work in `repo` stands; the commits only when its stamp
+/// is not the one `known`.
+fn read(repo: &Repo, known: Option<u64>) -> StandingRead {
     let failed = |e: String| tracing::debug!(repo = %repo.worktree.display(), error = %e, "reading a standing failed");
-    StandingRead { worktree: repo.worktree.clone(), uncommitted: repo.uncommitted().map_err(failed).ok() }
+    // The stamp first: a commit landing in between is caught next time.
+    let stamp = repo.unmerged_stamp();
+    // At once: starting git is most of what each costs.
+    let (uncommitted, unmerged) = std::thread::scope(|s| {
+        let unmerged = (known != Some(stamp)).then(|| s.spawn(|| repo.unmerged()));
+        let uncommitted = repo.uncommitted();
+        (uncommitted, unmerged.map(|t| t.join().unwrap_or_else(|_| Err("measuring the commits failed".to_owned()))))
+    });
+    let (stamp, unmerged) = match unmerged {
+        None => (Some(stamp), None),
+        Some(Ok(unmerged)) => (Some(stamp), Some(unmerged)),
+        Some(Err(e)) => {
+            failed(e);
+            (None, Some(None))
+        }
+    };
+    StandingRead { worktree: repo.worktree.clone(), uncommitted: uncommitted.map_err(failed).ok(), stamp, unmerged }
 }
 
-/// The count shown for `n` changes: three figures at most.
+/// The count shown for `n` changes or commits: three figures at most.
 pub fn count_text(n: usize) -> String {
     if n > 99 { "99+".to_owned() } else { n.to_string() }
 }
@@ -87,8 +124,8 @@ impl App {
     }
 
     /// The working trees the next round reads (see the module), of those
-    /// the sessions list shows.
-    fn standing_round(&self) -> Vec<Repo> {
+    /// the sessions list shows, each with the stamp kept for it.
+    fn standing_round(&self) -> Vec<(Repo, Option<u64>)> {
         let s = self.core.state();
         let Some(project) = s.selected_project else { return Vec::new() };
         let on_screen = self.active_repo().map(|r| &r.worktree);
@@ -107,7 +144,7 @@ impl App {
             .min_by_key(|(read, _)| *read)
             .map(|(_, worktree)| worktree);
         let due = |r: &Repo| Some(&r.worktree) == on_screen || Some(&r.worktree) == oldest || kept(r).is_none();
-        listed.into_iter().filter(|r| due(r)).cloned().collect()
+        listed.into_iter().filter(|r| due(r)).map(|r| (r.clone(), kept(r).and_then(|k| k.stamp))).collect()
     }
 
     /// Reads a round of standings, unless one is being read still. The
@@ -124,9 +161,10 @@ impl App {
         let reads = async move {
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                // Every working tree at once: starting git is most of what each costs.
+                // Every working tree at once, too.
                 let reads: Vec<StandingRead> = std::thread::scope(|s| {
-                    let threads: Vec<_> = round.iter().map(|repo| s.spawn(move || read(repo))).collect();
+                    let threads: Vec<_> =
+                        round.iter().map(|(repo, known)| s.spawn(move || read(repo, *known))).collect();
                     threads.into_iter().filter_map(|t| t.join().ok()).collect()
                 });
                 let _ = tx.send_blocking(reads);
@@ -152,5 +190,50 @@ impl App {
         }
         self.standings.reading = false;
         if std::mem::take(&mut self.standings.again) { self.read_standings() } else { Task::none() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_of(worktree: &str, changes: usize, stamp: Option<u64>, unmerged: Option<Option<usize>>) -> StandingRead {
+        let unmerged = unmerged.map(|n| n.map(|commits| Unmerged { commits, mains: vec!["main".into()] }));
+        let uncommitted = Some(Uncommitted { changes, ignored: 0 });
+        StandingRead { worktree: worktree.into(), uncommitted, stamp, unmerged }
+    }
+
+    #[test]
+    fn commits_not_measured_again_stay_as_they_were() {
+        let mut all = Standings::default();
+        let now = Instant::now();
+        let shown = |all: &Standings| {
+            let s = all.of(Path::new("/w")).unwrap();
+            (s.uncommitted.map(|n| n.changes), s.unmerged.as_ref().map(|u| u.commits))
+        };
+        all.take(read_of("/w", 2, Some(7), Some(Some(3))), now);
+        assert_eq!(shown(&all), (Some(2), Some(3)));
+        assert_eq!(all.known[Path::new("/w")].stamp, Some(7));
+
+        // The refs as they were: only the changes were counted.
+        all.take(read_of("/w", 0, Some(7), None), now);
+        assert_eq!(shown(&all), (Some(0), Some(3)));
+
+        // git failed to measure: nothing shown, and no stamp, so it tries again.
+        all.take(read_of("/w", 0, None, Some(None)), now);
+        assert_eq!(shown(&all), (Some(0), None));
+        assert_eq!(all.known[Path::new("/w")].stamp, None);
+    }
+
+    #[test]
+    fn a_working_tree_forgotten_while_read_is_measured_again() {
+        let mut all = Standings::default();
+        all.take(read_of("/w", 1, Some(7), Some(Some(3))), Instant::now());
+        all.keep(&HashSet::new());
+        assert!(all.of(Path::new("/w")).is_none());
+        // Read with the stamp it had, so its commits were not measured.
+        all.take(read_of("/w", 1, Some(7), None), Instant::now());
+        assert_eq!(all.known[Path::new("/w")].stamp, None, "the commits are not known");
+        assert_eq!(all.of(Path::new("/w")).unwrap().unmerged, None);
     }
 }
