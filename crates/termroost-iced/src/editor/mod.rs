@@ -4,7 +4,7 @@
 //! open in a viewer instead of the editor; an SVG can be switched between
 //! the two.
 
-mod disk;
+pub(crate) mod disk;
 mod external;
 pub(crate) mod highlight;
 pub(crate) mod history;

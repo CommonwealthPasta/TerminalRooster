@@ -15,13 +15,14 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme, mouse};
 
 use super::engine::{ContextLine, Hit};
 use super::{
-    AROUND_HEADER, AROUND_MATCH, Field, Flag, Folder, LINE, LINE_TEXT, RESULTS, ROW, RowRef, SEARCH_INPUT, Search,
-    SearchMsg,
+    AROUND_HEADER, AROUND_MATCH, Field, Flag, Folder, LINE, LINE_TEXT, REPLACE_INPUT, RESULTS, ROW, RowRef,
+    SEARCH_INPUT, Search, SearchMsg, Target,
 };
 use crate::app::{App, Message};
 use crate::dialogs::{DialogParts, modal};
 use crate::file_icons::{self, Hues};
 use crate::icons::{Icon, icon};
+use crate::keymap::Action;
 use crate::sidebar::{muted_text, short_dir};
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::ui::{self, icon_button, tip};
@@ -31,7 +32,8 @@ use crate::ui::{self, icon_button, tip};
 const SPARE: usize = 8;
 /// The width of the line numbers of the list.
 const NUMBERS: f32 = 44.0;
-/// How far in a match's line starts, under its file's name.
+/// What a switch or a fold button takes left of the fields, which the
+/// fields below the first leave empty.
 const LEFT: f32 = 22.0;
 
 fn msg(m: SearchMsg) -> Message {
@@ -42,11 +44,14 @@ fn msg(m: SearchMsg) -> Message {
 #[derive(Clone, Copy)]
 struct Inks {
     found: Color,
+    added: Color,
+    removed: Color,
 }
 
 impl Inks {
     fn of(t: &Theme) -> Inks {
-        Inks { found: theme::found(t) }
+        let diff = theme::diff_colors(t);
+        Inks { found: theme::found(t), added: diff.added, removed: diff.removed }
     }
 }
 
@@ -59,6 +64,15 @@ fn flag_button<'a>(label: &'a str, on: bool, flag: Flag, what: &'a str) -> Eleme
     let face = text(label).size(TEXT_SM).font(MONO).wrapping(Wrapping::None);
     let switch = button(face).padding([5, 8]).style(theme::choice_button(on)).on_press(msg(SearchMsg::Toggle(flag)));
     tip(switch, what, Position::Bottom)
+}
+
+/// A button small enough for a line of the list.
+fn line_button<'a>(label: &'a str, press: Option<SearchMsg>) -> Element<'a, Message> {
+    button(text(label).size(TEXT_SM).wrapping(Wrapping::None))
+        .padding([2, 8])
+        .style(theme::button_ghost)
+        .on_press_maybe(press.map(msg))
+        .into()
 }
 
 /// The searches of the folder, each on a tab.
@@ -86,6 +100,18 @@ fn tabs(folder: &Folder) -> Element<'_, Message> {
     line.into()
 }
 
+/// Asks before every listed match is replaced.
+fn question(search: &Search) -> Element<'_, Message> {
+    let line = row![
+        text(search.question()).size(TEXT).width(Length::Fill),
+        ui::small("Cancel", theme::button_secondary).on_press(msg(SearchMsg::KeepAll)),
+        ui::small("Replace all", theme::button_danger).on_press(msg(SearchMsg::ReplaceAll)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    ui::note(Tone::Warning, line)
+}
+
 /// What the search found, in a line, and what is done to the whole list.
 fn status(search: &Search) -> Element<'_, Message> {
     let mut line = row![muted_text(search.status()).width(Length::Fill)].spacing(6).align_y(Alignment::Center);
@@ -100,17 +126,24 @@ fn status(search: &Search) -> Element<'_, Message> {
     line.into()
 }
 
-/// The pieces of a listed match's line: what was found is marked.
-fn hit_spans<'a>(hit: &'a Hit, inks: Inks) -> Vec<Span<'a>> {
+/// The pieces of a listed match's line: what was found is marked, or, when
+/// something is typed to replace it, struck out and followed by that.
+fn hit_spans<'a>(search: &Search, hit: &'a Hit, inks: Inks) -> Vec<Span<'a>> {
     // A tab would jump to the next stop of a line that starts elsewhere.
     let piece = |text: &'a str| -> Cow<'a, str> {
         if text.contains('\t') { text.replace('\t', " ").into() } else { text.into() }
     };
-    vec![
-        span(piece(&hit.preview[..hit.span.start])),
-        span(piece(&hit.preview[hit.span.clone()])).background(inks.found),
-        span(piece(&hit.preview[hit.span.end..])),
-    ]
+    let found = piece(&hit.preview[hit.span.clone()]);
+    let mut spans = vec![span(piece(&hit.preview[..hit.span.start]))];
+    match search.shown_replacement(hit) {
+        Some(new) => {
+            spans.push(span(found).background(inks.removed).strikethrough(true));
+            spans.push(span(new).background(inks.added));
+        }
+        None => spans.push(span(found).background(inks.found)),
+    }
+    spans.push(span(piece(&hit.preview[hit.span.end..])));
+    spans
 }
 
 /// A match in the list: its line's number and text.
@@ -124,12 +157,16 @@ fn hit_line(search: &Search, (file, at): (usize, usize), inks: Inks) -> Element<
         .align_x(Horizontal::Right)
         .wrapping(Wrapping::None)
         .style(faint);
-    let found = rich_text(hit_spans(hit, inks)).size(TEXT_SM).font(MONO).wrapping(Wrapping::None);
+    let found = rich_text(hit_spans(search, hit, inks)).size(TEXT_SM).font(MONO).wrapping(Wrapping::None);
     let mut line = row![space::horizontal().width(LEFT - 6.0), number, container(found).width(Length::Fill).clip(true)]
         .spacing(10)
         .align_y(Alignment::Center);
     // What can be done with a match is offered on the selected one.
     if selected {
+        if search.replacing {
+            let replace = search.can_replace(file).then_some(SearchMsg::Replace(Target::Hit(file, at)));
+            line = line.push(line_button("Replace", replace));
+        }
         line = line.push(icon_button(Icon::Close, msg(SearchMsg::Dismiss(file, Some(at))), "Dismiss"));
     }
     let line = container(line).center_y(ROW).width(Length::Fill).style(theme::picked_line(selected));
@@ -164,11 +201,12 @@ fn file_line(search: &Search, at: usize, hues: Hues) -> Element<'_, Message> {
         .padding([0, 6])
         .style(theme::row_button)
         .on_press(msg(SearchMsg::Fold(at)));
-    row![fold, icon_button(Icon::Close, msg(SearchMsg::Dismiss(at, None)), "Dismiss")]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .height(ROW)
-        .into()
+    let mut line = row![fold].spacing(2).align_y(Alignment::Center);
+    if search.replacing {
+        let replace = search.can_replace(at).then_some(SearchMsg::Replace(Target::File(at)));
+        line = line.push(line_button("Replace", replace));
+    }
+    line.push(icon_button(Icon::Close, msg(SearchMsg::Dismiss(at, None)), "Dismiss")).height(ROW).into()
 }
 
 /// The pieces of a line around a match: what matches in it is marked.
@@ -243,8 +281,14 @@ impl App {
         let inks = Inks::of(&self.theme());
         let (list, around) = self.search_heights();
         let mut body = column![tabs(folder), self.search_fields(search)].spacing(10);
+        // One thing is said at a time (see `search_heights`).
         if let Some(why) = search.why_not() {
             body = body.push(ui::note_text(Tone::Danger, why));
+        } else if search.asking {
+            body = body.push(question(search));
+        } else if let Some(said) = &search.said {
+            let tone = if said.failed { Tone::Warning } else { Tone::Success };
+            body = body.push(ui::note_text(tone, &said.text));
         }
         let hints = muted_text("↑ ↓ select  ·  Enter open  ·  Esc close");
         body = body
@@ -259,7 +303,14 @@ impl App {
     fn search_fields<'a>(&'a self, search: &'a Search) -> Element<'a, Message> {
         let typed = |field: Field| move |text: String| msg(SearchMsg::Typed(field, text));
         let query = &search.query;
+        let (chevron, label) =
+            if search.replacing { (Icon::ChevronDown, "Hide replace") } else { (Icon::ChevronRight, "Replace") };
+        let replacing = button(icon(chevron, 14.0, theme::muted))
+            .padding(4)
+            .style(theme::button_ghost)
+            .on_press(msg(SearchMsg::Toggle(Flag::Replacing)));
         let find = row![
+            tip(replacing, self.keymap.tip(label, Action::ReplaceInFiles), Position::Bottom),
             ui::input("Search", &query.text).id(SEARCH_INPUT).on_input(typed(Field::Text)),
             flag_button("Aa", query.match_case, Flag::MatchCase, "Match case"),
             flag_button("W", query.whole_word, Flag::WholeWord, "Whole word"),
@@ -267,16 +318,31 @@ impl App {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+        let mut fields = column![find].spacing(8);
+        if search.replacing {
+            let all = search.can_replace_all().then(|| msg(SearchMsg::Replace(Target::All)));
+            fields = fields.push(
+                row![
+                    space::horizontal().width(LEFT),
+                    ui::input("Replace with", &search.with.text).id(REPLACE_INPUT).on_input(typed(Field::Replace)),
+                    flag_button("AB", search.with.preserve_case, Flag::PreserveCase, "Preserve case"),
+                    ui::secondary("Replace all").on_press_maybe(all),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
         let ignored =
             ui::check(query.ignored_too).label("Ignored files").on_toggle(|_| msg(SearchMsg::Toggle(Flag::IgnoredToo)));
         let files = row![
+            space::horizontal().width(LEFT),
             ui::input("Only in: src, *.rs", &query.include).on_input(typed(Field::Include)),
             ui::input("Not in: dist, *.lock", &query.exclude).on_input(typed(Field::Exclude)),
             tip(ignored, "Also search what git ignores", Position::Bottom),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        column![find, files].spacing(8).into()
+        fields.push(files).into()
     }
 
     /// The list of matches, `height` tall: the files, each over its matches.

@@ -982,7 +982,7 @@ impl App {
         let search = self.keymap.tip("Search in files", Action::SearchFiles);
         let top = row![
             path,
-            icon_button(Icon::Search, Message::Search(SearchMsg::Open), search),
+            icon_button(Icon::Search, Message::Search(SearchMsg::Open { replace: false }), search),
             icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file"),
         ]
         .align_y(Alignment::Center);

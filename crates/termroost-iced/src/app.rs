@@ -1222,7 +1222,8 @@ impl App {
         self.drop_orphaned_dictation();
         self.drop_hidden_task_edit();
         let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
-        // Whatever took the search dialog's place closed it.
+        // Whatever took the search dialog's place closed it: it doesn't come
+        // back still asking what it asked.
         if !matches!(self.dialog, Some(Dialog::Search)) {
             self.searches.closed();
         }
@@ -1478,6 +1479,10 @@ impl App {
                 // The same for a task being changed among every project's.
                 if matches!(self.dialog, Some(Dialog::AllTasks)) && self.task_edit.is_some() {
                     return self.update(Message::TaskEditCancel);
+                }
+                // The search dialog asking before replacing everything: not that, then.
+                if matches!(self.dialog, Some(Dialog::Search)) && self.searches.stop_asking() {
+                    return Task::none();
                 }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
@@ -2505,6 +2510,8 @@ impl App {
     fn quit(&mut self) -> Task<Message> {
         // Agents can't reach it any more.
         self.mcp = None;
+        // A file half rewritten by the search dialog would be left cut short.
+        search::wait_for_writing();
         self.flush_pending();
         self.core.shutdown();
         self.closing = true;
@@ -2748,9 +2755,12 @@ impl App {
         if action == Action::NotesPopup && matches!(self.dialog, Some(Dialog::Notes)) && !self.asks.open() {
             return self.update(Message::DialogCancel);
         }
-        // So does the search dialog's.
-        if action == Action::SearchFiles && matches!(self.dialog, Some(Dialog::Search)) && !self.asks.open() {
-            return self.update_search(SearchMsg::Open);
+        // So do the search dialog's; the one for replacing first shows its field.
+        if matches!(action, Action::SearchFiles | Action::ReplaceInFiles)
+            && matches!(self.dialog, Some(Dialog::Search))
+            && !self.asks.open()
+        {
+            return self.update_search(SearchMsg::Open { replace: action == Action::ReplaceInFiles });
         }
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
@@ -2850,7 +2860,8 @@ impl App {
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
             Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
-            Action::SearchFiles => return self.update_search(SearchMsg::Open),
+            Action::SearchFiles => return self.update_search(SearchMsg::Open { replace: false }),
+            Action::ReplaceInFiles => return self.update_search(SearchMsg::Open { replace: true }),
             Action::Dictate => return self.dictation_shortcut(focused),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {
                 self.prefs.font_size = match action {

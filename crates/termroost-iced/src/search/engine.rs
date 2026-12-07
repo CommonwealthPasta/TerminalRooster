@@ -65,6 +65,8 @@ pub struct Matcher {
     pub(super) re: Regex,
     /// Matches may run over line breaks: a file's text is matched whole.
     pub(super) whole: bool,
+    /// The query is a pattern: what replaces a match can use its groups.
+    pub(super) pattern: bool,
     /// A file without a match in its whole text has none on a line either,
     /// which is quicker to find out.
     prefilter: bool,
@@ -174,7 +176,7 @@ impl Matcher {
             .crlf(true)
             .build()
             .map_err(|e| why(&e))?;
-        Ok(Matcher { re, whole: read.line_break, prefilter: !read.tells_text_from_line })
+        Ok(Matcher { re, whole: read.line_break, pattern: query.regex, prefilter: !read.tells_text_from_line })
     }
 
     /// The matches in `text`, a file's, from its start: at most `max`.
@@ -391,7 +393,7 @@ pub fn read_context(
     column: usize,
     around: usize,
 ) -> Result<Context, String> {
-    let text = read(path).ok_or("It can't be read any more.")?;
+    let (text, _) = read(path).ok_or("It can't be read any more.")?;
     Ok(matcher.context(&text, line, column, around))
 }
 
@@ -400,6 +402,9 @@ pub fn read_context(
 pub struct FileHits {
     pub path: PathBuf,
     pub hits: Vec<Hit>,
+    /// The file is UTF-8, so what was matched is what is in it, byte for
+    /// byte, and can be replaced.
+    pub exact: bool,
 }
 
 /// How a search ended.
@@ -543,24 +548,24 @@ fn utf16(bytes: &[u8]) -> Option<String> {
     Some(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
 }
 
-/// A file's bytes as text, what isn't UTF-8 in it marked as such. `None`
-/// for a binary file.
-fn decode(bytes: Vec<u8>) -> Option<String> {
+/// A file's bytes as text, and whether that is exactly what the bytes say
+/// (UTF-8). `None` for a binary file.
+fn decode(bytes: Vec<u8>) -> Option<(String, bool)> {
     // Full of NUL bytes, and text all the same.
     if let Some(text) = utf16(&bytes) {
-        return Some(text);
+        return Some((text, false));
     }
     if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
         return None;
     }
     match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
-        Err(e) => Some(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        Ok(text) => Some((text, true)),
+        Err(e) => Some((String::from_utf8_lossy(e.as_bytes()).into_owned(), false)),
     }
 }
 
 /// The text of the file at `path`, if it is one to search.
-fn read(path: &Path) -> Option<String> {
+fn read(path: &Path) -> Option<(String, bool)> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len > MAX_FILE {
@@ -574,6 +579,17 @@ fn read(path: &Path) -> Option<String> {
     }
     file.read_to_end(&mut bytes).ok()?;
     decode(bytes)
+}
+
+/// The text of the file at `path` exactly as it is stored, to change it;
+/// or why it can't be changed.
+pub(super) fn read_exact(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_FILE {
+        return Err(format!("it is larger than {} MB", MAX_FILE / (1024 * 1024)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())
 }
 
 /// Searches the files under `root` for `matcher`'s text, each folder's
@@ -622,14 +638,14 @@ pub fn run(
         if !entry.file_type().is_some_and(|t| t.is_file()) || !filters.includes(entry.path()) {
             continue;
         }
-        let Some(text) = read(entry.path()) else { continue };
+        let Some((text, exact)) = read(entry.path()) else { continue };
         summary.files += 1;
         let hits = matcher.find(&text, MAX_HITS - found);
         if hits.is_empty() {
             continue;
         }
         found += hits.len();
-        batch.push(FileHits { path: entry.into_path(), hits });
+        batch.push(FileHits { path: entry.into_path(), hits, exact });
         if found >= MAX_HITS {
             summary.capped = true;
             break;
@@ -988,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn text_that_is_not_utf8_is_searched_too() {
+    fn text_that_is_not_utf8_is_searched_but_not_exact() {
         let dir = tempfile::tempdir().unwrap();
         let utf16: Vec<u8> =
             [0xFF, 0xFE].into_iter().chain("wide x\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
@@ -1004,7 +1020,9 @@ mod tests {
             }
             true
         });
-        let seen: Vec<_> = files.iter().map(|f| f.hits[0].preview.as_str()).collect();
-        assert_eq!(seen, ["caf\u{fffd} x", "plain x", "wide x"]);
+        let seen: Vec<_> = files.iter().map(|f| (f.hits[0].preview.as_str(), f.exact)).collect();
+        assert_eq!(seen, [("caf\u{fffd} x", false), ("plain x", true), ("wide x", false)]);
+        assert!(read_exact(&dir.path().join("latin.txt")).unwrap_err().contains("UTF-8"));
+        assert_eq!(read_exact(&dir.path().join("plain.txt")).unwrap(), "plain x\n");
     }
 }

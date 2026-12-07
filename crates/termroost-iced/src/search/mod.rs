@@ -1,4 +1,5 @@
-//! The search dialog: finds text in the files of the session's folder.
+//! The search dialog: finds text in the files of the session's folder, and
+//! replaces it.
 //!
 //! It opens over everything else, from a shortcut or from the Files tab.
 //! Searches are kept in tabs, with what they found, until their tab is
@@ -9,16 +10,23 @@
 //! [`engine`]) and lists what it finds as it goes: the matches, under their
 //! files. One of them is selected, with the arrow keys or a click, and the
 //! lines around it are shown below the list. Enter or a double click opens
-//! its file at that line. What is searched is what is on disk.
+//! its file at that line.
+//!
+//! Matches are replaced one at a time, a file at a time, or all at once
+//! after a question (see [`replace`]). What is searched and replaced is what
+//! is on disk: a file with changes that aren't saved in the built-in editor
+//! is left alone.
 
 mod engine;
+mod replace;
 mod view;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::keyboard::key::Named;
@@ -26,11 +34,15 @@ use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation::{self, AbsoluteOffset};
 
 use crate::app::{App, Dialog, Message};
+use crate::editor::{DocKind, EditorMsg};
 use crate::files::try_on_thread;
 use engine::{Context, Event, FileHits, Filters, Hit, Matcher, Query, Summary};
+use replace::Replacement;
 
-/// Widget id of the field searched for, for focusing it.
+/// Widget ids of the field searched for and of what replaces it, for
+/// focusing them.
 pub const SEARCH_INPUT: &str = "search-input";
+const REPLACE_INPUT: &str = "search-replace-input";
 /// Widget ids of the list of matches and of the lines around one, for
 /// scrolling them.
 const RESULTS: &str = "search-results";
@@ -67,12 +79,16 @@ pub enum Flag {
     Regex,
     /// Also search what git ignores.
     IgnoredToo,
+    /// Show the field for what replaces matches.
+    Replacing,
+    PreserveCase,
 }
 
 /// A field of a search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Text,
+    Replace,
     Include,
     Exclude,
 }
@@ -100,6 +116,103 @@ pub fn step_of(key: &Key, mods: Modifiers) -> Option<Step> {
     }
 }
 
+/// Which of the listed matches to replace: one (of a file, by their places
+/// in the list), a file's, or all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Hit(usize, usize),
+    File(usize),
+    All,
+}
+
+/// What to replace in a file, and which of its listed matches stay.
+struct Job {
+    path: PathBuf,
+    replace: Vec<Range<usize>>,
+    keep: Vec<Range<usize>>,
+}
+
+/// How many replacings are rewriting files, or about to.
+static WRITING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// How long quitting waits for them: a file on a drive that went away is
+/// not waited for forever.
+const WRITING_WAIT: Duration = Duration::from_secs(10);
+
+/// Files being rewritten, from when that is planned until it is over.
+struct Writing;
+
+impl Writing {
+    fn begin() -> Writing {
+        *WRITING.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Writing
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        *WRITING.0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        WRITING.1.notify_all();
+    }
+}
+
+/// Waits until no file is being rewritten: quitting in the middle of that
+/// would leave a file cut short.
+pub fn wait_for_writing() {
+    let until = Instant::now() + WRITING_WAIT;
+    let mut writing = WRITING.0.lock().unwrap_or_else(PoisonError::into_inner);
+    while *writing > 0 {
+        let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else { return };
+        writing = WRITING.1.wait_timeout(writing, left).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
+/// Matches to replace, in the files of a search.
+struct Plan {
+    id: SearchId,
+    /// The search that listed them (see [`Search::started`]).
+    started: u64,
+    matcher: Matcher,
+    with: Replacement,
+    jobs: Vec<Job>,
+    /// Files that are left alone, and why.
+    left: Vec<Written>,
+    /// Held until the files are rewritten, or it is given up.
+    writing: Writing,
+}
+
+impl Plan {
+    /// Rewrites the files, and says how it went for each.
+    fn run(self) -> Vec<Written> {
+        let Plan { matcher, with, jobs, mut left, writing, .. } = self;
+        left.extend(jobs.into_iter().map(|Job { path, replace, keep }| Written {
+            asked: replace.len(),
+            result: replace::replace_in_file(&path, &matcher, &with, &replace, &keep),
+            path,
+        }));
+        drop(writing);
+        left
+    }
+}
+
+/// How replacing went for a file.
+#[derive(Clone, Debug)]
+pub struct Written {
+    path: PathBuf,
+    /// How many matches were to be replaced.
+    asked: usize,
+    /// The file's other listed matches, where they are now; or why
+    /// nothing was replaced.
+    result: Result<Vec<Hit>, String>,
+}
+
+/// What the last replacing did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Said {
+    text: String,
+    /// Some files were left alone.
+    failed: bool,
+}
+
 /// The lines around the selected match.
 #[derive(Clone, Debug)]
 struct Around {
@@ -112,8 +225,11 @@ struct Around {
 
 #[derive(Clone, Debug)]
 pub enum SearchMsg {
-    /// Show the dialog, or close it when it is open already.
-    Open,
+    /// Show the dialog (with the field for replacing), or close it when it
+    /// is open already.
+    Open {
+        replace: bool,
+    },
     /// A field of the search shown changed.
     Typed(Field, String),
     Toggle(Flag),
@@ -145,13 +261,28 @@ pub enum SearchMsg {
     ShowTab(SearchId),
     CloseTab(SearchId),
     CloseAll,
+    /// Replace matches; all of them only after asking.
+    Replace(Target),
+    /// The answer: replace them all.
+    ReplaceAll,
+    /// Or not.
+    KeepAll,
+    /// Files were rewritten, for the search started as that one.
+    Replaced(SearchId, u64, Vec<Written>),
 }
 
 impl SearchMsg {
     /// Whether the message may be logged: not what the user types, nor
     /// what is in their files.
     pub fn loggable(&self) -> bool {
-        !matches!(self, SearchMsg::Typed(..) | SearchMsg::News(..) | SearchMsg::Around(..) | SearchMsg::Scrolled(_))
+        !matches!(
+            self,
+            SearchMsg::Typed(..)
+                | SearchMsg::News(..)
+                | SearchMsg::Around(..)
+                | SearchMsg::Replaced(..)
+                | SearchMsg::Scrolled(_)
+        )
     }
 }
 
@@ -162,6 +293,9 @@ pub struct Search {
     root: PathBuf,
     /// Its fields and switches.
     query: Query,
+    with: Replacement,
+    /// The field for what replaces matches is shown.
+    replacing: bool,
     /// The search that found what is listed, ready to match again.
     ran: Option<(Query, Matcher)>,
     /// The search under way, which stops when this is let go of.
@@ -186,6 +320,11 @@ pub struct Search {
     /// How far down the list is scrolled.
     scroll: f32,
     around: Option<Around>,
+    /// Asking before replacing every match.
+    asking: bool,
+    /// Files are being rewritten.
+    writing: bool,
+    said: Option<Said>,
 }
 
 /// A search under way on a thread. Letting go of it stops the thread.
@@ -219,6 +358,8 @@ impl Search {
             id,
             root,
             query: Query::default(),
+            with: Replacement::default(),
+            replacing: false,
             ran: None,
             running: None,
             typed: 0,
@@ -232,6 +373,9 @@ impl Search {
             selected: None,
             scroll: 0.0,
             around: None,
+            asking: false,
+            writing: false,
+            said: None,
         }
     }
 
@@ -239,6 +383,8 @@ impl Search {
     fn like(&self, id: SearchId) -> Search {
         let mut new = Search::new(id, self.root.clone());
         new.query = Query { text: String::new(), ..self.query.clone() };
+        new.with = Replacement { text: String::new(), ..self.with.clone() };
+        new.replacing = self.replacing;
         new
     }
 
@@ -402,6 +548,20 @@ impl Search {
         self.list();
     }
 
+    /// What is asked before every listed match is replaced.
+    fn question(&self) -> String {
+        let found = format!("{} in {}", count(self.hits, "match", "matches"), count(self.files.len(), "file", "files"));
+        let mut what = match self.with.text.as_str() {
+            "" => format!("Delete {found}?"),
+            with => format!("Replace {found} with “{with}”?"),
+        };
+        // The search stopped at the most it lists: the rest stays as it is.
+        if self.summary.is_some_and(|s| s.capped) {
+            what.push_str(" More matches were not listed, and stay.");
+        }
+        what
+    }
+
     /// What the search found, in a line.
     fn status(&self) -> String {
         let found =
@@ -415,6 +575,26 @@ impl Search {
             (None, _) if self.hits == 0 => String::new(),
             (None, _) => found(),
         }
+    }
+
+    /// What a listed match becomes, to show in its place: nothing while
+    /// nothing is typed to replace it with.
+    fn shown_replacement(&self, hit: &Hit) -> Option<String> {
+        let (_, matcher) = self.ran.as_ref().filter(|_| self.replacing && !self.with.text.is_empty())?;
+        let new = matcher.shown_replacement(hit, &self.with);
+        // On the match's line, whatever it holds.
+        Some(new.chars().map(|c| if c.is_control() { ' ' } else { c }).collect())
+    }
+
+    /// The matches of a listed file can be replaced now.
+    fn can_replace(&self, file: usize) -> bool {
+        !self.writing && self.ran.is_some() && self.files.get(file).is_some_and(|f| f.exact)
+    }
+
+    /// Every match can be replaced now: the search is over, and what it
+    /// lists is what is typed.
+    fn can_replace_all(&self) -> bool {
+        !self.writing && self.running.is_none() && self.hits > 0 && !self.stale()
     }
 
     /// The path of a file as the list names it: from the folder searched.
@@ -481,8 +661,14 @@ impl Searches {
         self.folders.values_mut().flat_map(|f| &mut f.tabs).find(|s| s.id == id)
     }
 
+    /// Lets go of the question before replacing everything, if it is asked.
+    pub(crate) fn stop_asking(&mut self) -> bool {
+        self.shown_mut().is_some_and(|s| std::mem::take(&mut s.asking))
+    }
+
     /// The dialog closed.
     pub(crate) fn closed(&mut self) {
+        self.stop_asking();
         self.root = None;
     }
 
@@ -520,10 +706,20 @@ impl App {
         // The card's title, the tabs, the fields, the line over the list and
         // the one under the lines, and the margins.
         let mut taken = 336.0;
-        if let Some(why) = self.searches.shown().and_then(Search::why_not) {
+        if let Some(search) = self.searches.shown() {
+            if search.replacing {
+                taken += 42.0;
+            }
             // What is said under the fields: a line of text is 17 px tall,
             // in a box with 16 px around it and 10 px under it.
-            taken += 26.0 + 17.0 * why.lines().count().max(1) as f32;
+            let lines = |text: &str| 26.0 + 17.0 * text.lines().count().max(1) as f32;
+            taken += match (search.why_not(), search.asking, &search.said) {
+                (Some(why), ..) => lines(why),
+                // With its buttons.
+                (None, true, _) => 52.0,
+                (None, false, Some(said)) => lines(&said.text),
+                (None, false, None) => 0.0,
+            };
         }
         let both = (height - taken).clamp(200.0, 760.0);
         let list = (both * 0.55 / ROW).round() * ROW;
@@ -531,21 +727,41 @@ impl App {
         (list, ((both - list - AROUND_HEADER) / LINE).floor() * LINE + AROUND_HEADER)
     }
 
+    /// Files with changes the disk doesn't have: what a search found in
+    /// them is not what they show.
+    fn unsaved_paths(&self) -> HashSet<PathBuf> {
+        let open = self.editors.values().flat_map(|files| &files.open);
+        let unsaved = open.filter(|d| matches!(&d.kind, DocKind::Text(t) if t.modified() || t.saving));
+        unsaved.map(|d| d.path.clone()).collect()
+    }
+
     pub(crate) fn update_search(&mut self, msg: SearchMsg) -> Task<Message> {
         match msg {
-            SearchMsg::Open => {
-                // Asked for again, it closes.
-                if matches!(self.dialog, Some(Dialog::Search)) {
-                    return self.update(Message::DialogCancel);
+            SearchMsg::Open { replace } => {
+                if !matches!(self.dialog, Some(Dialog::Search)) {
+                    return self.open_search(replace);
                 }
-                self.open_search()
+                // Asked for again: to replace, if it wasn't; else to close.
+                match self.searches.shown_mut() {
+                    Some(search) if replace && !search.replacing => {
+                        search.replacing = true;
+                        operation::focus(REPLACE_INPUT)
+                    }
+                    _ => self.update(Message::DialogCancel),
+                }
             }
             SearchMsg::Typed(field, text) => {
                 let Some(search) = self.searches.shown_mut() else { return Task::none() };
+                search.asking = false;
                 match field {
                     Field::Text => search.query.text = text,
                     Field::Include => search.query.include = text,
                     Field::Exclude => search.query.exclude = text,
+                    // What is found stays as it is.
+                    Field::Replace => {
+                        search.with.text = text;
+                        return Task::none();
+                    }
                 }
                 search.typed += 1;
                 let (id, typed) = (search.id, search.typed);
@@ -553,12 +769,21 @@ impl App {
             }
             SearchMsg::Toggle(flag) => {
                 let Some(search) = self.searches.shown_mut() else { return Task::none() };
+                search.asking = false;
                 let query = &mut search.query;
                 match flag {
                     Flag::MatchCase => query.match_case = !query.match_case,
                     Flag::WholeWord => query.whole_word = !query.whole_word,
                     Flag::Regex => query.regex = !query.regex,
                     Flag::IgnoredToo => query.ignored_too = !query.ignored_too,
+                    Flag::PreserveCase => {
+                        search.with.preserve_case = !search.with.preserve_case;
+                        return Task::none();
+                    }
+                    Flag::Replacing => {
+                        search.replacing = !search.replacing;
+                        return operation::focus(if search.replacing { REPLACE_INPUT } else { SEARCH_INPUT });
+                    }
                 }
                 search.typed += 1;
                 let id = search.id;
@@ -605,6 +830,10 @@ impl App {
             SearchMsg::OpenHit(file, hit) => self.open_hit(file, hit),
             SearchMsg::Enter => {
                 let Some(search) = self.searches.shown() else { return Task::none() };
+                // A yes is clicked, not typed.
+                if search.asking || search.writing {
+                    return Task::none();
+                }
                 // What is listed is not what is typed: found first.
                 if search.stale() {
                     return self.start_search(search.id);
@@ -644,6 +873,7 @@ impl App {
             SearchMsg::Dismiss(file, hit) => {
                 let height = self.search_heights().0;
                 let Some(search) = self.searches.shown_mut() else { return Task::none() };
+                search.asking = false;
                 let seen = search.selected_in_view(height);
                 search.dismiss(file, hit);
                 self.follow_selected(seen)
@@ -667,6 +897,7 @@ impl App {
                 if shown { self.scroll_around() } else { Task::none() }
             }
             SearchMsg::NewTab => {
+                self.searches.stop_asking();
                 let id = self.searches.next_id();
                 let Some(folder) = self.searches.folder_mut() else { return Task::none() };
                 let Some(new) = folder.shown().map(|shown| shown.like(id)) else { return Task::none() };
@@ -675,6 +906,7 @@ impl App {
                 Task::batch([focus_field(), scroll_list(0.0)])
             }
             SearchMsg::ShowTab(id) => {
+                self.searches.stop_asking();
                 match self.searches.folder_mut().filter(|f| f.tabs.iter().any(|t| t.id == id)) {
                     Some(folder) => folder.shown = id,
                     None => return Task::none(),
@@ -704,11 +936,58 @@ impl App {
                 folder.shown = fresh;
                 self.show_search()
             }
+            SearchMsg::Replace(Target::All) => {
+                if let Some(search) = self.searches.shown_mut().filter(|s| s.can_replace_all()) {
+                    search.asking = true;
+                    search.said = None;
+                }
+                Task::none()
+            }
+            SearchMsg::Replace(target) => self.replace_matches(target),
+            SearchMsg::ReplaceAll => {
+                if self.searches.stop_asking() {
+                    return self.replace_matches(Target::All);
+                }
+                Task::none()
+            }
+            SearchMsg::KeepAll => {
+                self.searches.stop_asking();
+                Task::none()
+            }
+            SearchMsg::Replaced(id, started, written) => {
+                let height = self.search_heights().0;
+                let shown = self.searches.is_shown(id);
+                let Some(search) = self.searches.find_mut(id) else { return Task::none() };
+                search.writing = false;
+                // A search started since lists the files as they are now.
+                let listed = search.started == started;
+                let (mut matches, mut files, mut failed) = (0, 0, Vec::new());
+                for Written { path, asked, result } in written {
+                    match result {
+                        Ok(kept) => {
+                            matches += asked;
+                            files += 1;
+                            if listed && let Some(file) = search.files.iter_mut().find(|f| f.path == path) {
+                                file.hits = kept;
+                            }
+                        }
+                        Err(why) => failed.push(format!("{}: {why}", search.name_of(&path))),
+                    }
+                }
+                let seen = search.selected_in_view(height);
+                if listed {
+                    search.mend();
+                }
+                search.said = Some(said(matches, files, failed));
+                // The files open here show what was written.
+                let reread = self.update(Message::Editor(EditorMsg::DiskPoll));
+                if shown && listed { Task::batch([reread, self.follow_selected(seen)]) } else { reread }
+            }
         }
     }
 
     /// Opens the dialog on the session's folder.
-    fn open_search(&mut self) -> Task<Message> {
+    fn open_search(&mut self, replace: bool) -> Task<Message> {
         // Not over another dialog, or the settings.
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
@@ -736,6 +1015,9 @@ impl App {
             self.searches.folders.insert(root.clone(), folder);
         }
         self.searches.root = Some(root);
+        if replace && let Some(search) = self.searches.shown_mut() {
+            search.replacing = true;
+        }
         self.dialog = Some(Dialog::Search);
         self.show_search()
     }
@@ -758,6 +1040,8 @@ impl App {
         search.started += 1;
         search.ran = None;
         search.error = None;
+        search.said = None;
+        search.asking = false;
         if search.query.text.is_empty() {
             return Task::none();
         }
@@ -861,10 +1145,77 @@ impl App {
         self.dialog = None;
         self.open_file_at(path, Some(line + 1))
     }
+
+    /// Replaces listed matches of the search shown with what is typed for
+    /// them, on a thread.
+    fn replace_matches(&mut self, target: Target) -> Task<Message> {
+        let Some(plan) = self.plan_replacing(target) else { return Task::none() };
+        let (id, started) = (plan.id, plan.started);
+        try_on_thread(move || Ok(plan.run()))
+            .map(move |written| Message::Search(SearchMsg::Replaced(id, started, written.unwrap_or_default())))
+    }
+
+    /// What replacing listed matches of the search shown takes: the files
+    /// to rewrite, and those left alone already. From here on the search
+    /// replaces nothing else until that is done.
+    fn plan_replacing(&mut self, target: Target) -> Option<Plan> {
+        let unsaved = self.unsaved_paths();
+        let search = self.searches.shown_mut().filter(|s| !s.writing)?;
+        let (_, matcher) = search.ran.as_ref()?;
+        search.asking = false;
+        search.said = None;
+        let (mut jobs, mut left) = (Vec::new(), Vec::new());
+        for (at, file) in search.files.iter().enumerate() {
+            let all = || file.hits.iter().map(|hit| hit.range.clone()).collect::<Vec<_>>();
+            let (replace, keep) = match target {
+                Target::All => (all(), Vec::new()),
+                Target::File(of) if of == at => (all(), Vec::new()),
+                Target::Hit(of, hit) if of == at && hit < file.hits.len() => {
+                    let mut keep = all();
+                    (vec![keep.remove(hit)], keep)
+                }
+                _ => continue,
+            };
+            let alone = |why: &str| Written { path: file.path.clone(), asked: replace.len(), result: Err(why.into()) };
+            if !file.exact {
+                left.push(alone("it is not UTF-8 text"));
+            } else if unsaved.contains(&file.path) {
+                left.push(alone("it has unsaved changes here"));
+            } else {
+                jobs.push(Job { path: file.path.clone(), replace, keep });
+            }
+        }
+        if jobs.is_empty() && left.is_empty() {
+            return None;
+        }
+        search.writing = true;
+        let (matcher, with) = (matcher.clone(), search.with.clone());
+        Some(Plan { id: search.id, started: search.started, matcher, with, jobs, left, writing: Writing::begin() })
+    }
+}
+
+/// What replacing did, in a few lines: how much was replaced, and the
+/// first files that were left alone, with why.
+fn said(matches: usize, files: usize, mut failed: Vec<String>) -> Said {
+    const SHOWN: usize = 3;
+    let mut lines = Vec::new();
+    if matches > 0 || failed.is_empty() {
+        let (matches, files) = (count(matches, "match", "matches"), count(files, "file", "files"));
+        lines.push(format!("Replaced {matches} in {files}."));
+    }
+    let more = failed.len().saturating_sub(SHOWN);
+    failed.truncate(SHOWN);
+    let any = !failed.is_empty();
+    lines.extend(failed.into_iter().map(|f| format!("Left alone: {f}.")));
+    if more > 0 {
+        lines.push(format!("And {more} more left alone."));
+    }
+    Said { text: lines.join("\n"), failed: any }
 }
 
 #[cfg(test)]
 mod tests {
+    use iced::widget::text_editor::{Action, Edit};
     use termroost_core::{Command, Config, Core, Outcome, ProjectId};
 
     use super::*;
@@ -955,6 +1306,14 @@ mod tests {
         finish(app);
     }
 
+    /// Replaces as the thread would, and tells the app how it went.
+    fn replace(app: &mut App, target: Target) {
+        let plan = app.plan_replacing(target).expect("something to replace");
+        let (id, started) = (plan.id, plan.started);
+        let written = plan.run();
+        send(app, SearchMsg::Replaced(id, started, written));
+    }
+
     /// What the list shows: a file by its path, a match by its line number
     /// and text, with `>` before the selected one.
     fn listed(app: &App) -> Vec<String> {
@@ -977,7 +1336,7 @@ mod tests {
     fn a_search_starts_after_a_pause_in_typing() {
         let (dir, root) = tree(&[("a.txt", "one\ntwo one\n"), ("src/b.rs", "One\n"), ("c.txt", "three\n")]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert!(open(&app));
         assert_eq!(app.searches.root(), Some(root.as_path()));
         assert_eq!(shown(&app).status(), "");
@@ -1000,7 +1359,7 @@ mod tests {
         send(&mut app, SearchMsg::Due(id, typed));
         assert_eq!(shown(&app).started, started);
         // News of an earlier search is not listed.
-        let old = FileHits { path: root.join("c.txt"), hits: shown(&app).files[0].hits.clone() };
+        let old = FileHits { path: root.join("c.txt"), hits: shown(&app).files[0].hits.clone(), exact: true };
         send(&mut app, SearchMsg::News(id, started - 1, Event::Found(vec![old])));
         assert_eq!(shown(&app).files.len(), 2);
 
@@ -1009,6 +1368,9 @@ mod tests {
         assert_eq!(listed(&app), ["a.txt", ">1: one", " 2: two one"]);
         type_in(&mut app, Field::Exclude, "a.txt");
         assert_eq!(shown(&app).status(), "No matches");
+        // What is typed to replace matches is not searched for.
+        send(&mut app, SearchMsg::Typed(Field::Replace, "1".into()));
+        assert_eq!(shown(&app).started, started + 2);
         // Nothing to search for: nothing found, and nothing said of it.
         type_in(&mut app, Field::Text, "");
         assert_eq!((shown(&app).status(), shown(&app).ran.is_some()), (String::new(), false));
@@ -1018,7 +1380,7 @@ mod tests {
     fn what_cannot_be_searched_for_says_why() {
         let (dir, root) = tree(&[("a.txt", "f(x)\n")]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         type_in(&mut app, Field::Text, "f(");
         assert_eq!(listed(&app), ["a.txt", ">1: f(x)"]);
         toggle(&mut app, Flag::Regex);
@@ -1041,7 +1403,7 @@ mod tests {
         let text = "x\n".repeat(9);
         let (dir, root) = tree(&[("a.txt", "x\nx\n"), ("b.txt", text.as_str()), ("c.txt", "x\n")]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         type_in(&mut app, Field::Text, "x");
         let selected = |app: &App| shown(app).selected;
         assert_eq!(selected(&app), Some((0, 0)));
@@ -1088,7 +1450,7 @@ mod tests {
         assert_eq!(app.go_to.get(&doc.id), Some(&5));
 
         // It comes back as it was.
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert_eq!((selected(&app), shown(&app).hits), (Some((1, 4)), 12));
         assert_eq!(shown(&app).query.text, "x");
         // Typed since the search: Enter searches first.
@@ -1103,7 +1465,7 @@ mod tests {
     fn the_lines_around_the_selected_match_are_shown() {
         let (dir, root) = tree(&[("a.txt", "one\ntwo\nthree two\n")]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         type_in(&mut app, Field::Text, "two");
         let read = |app: &mut App, line: u32| {
             let search = shown(app);
@@ -1137,7 +1499,7 @@ mod tests {
             let label = |s: &Search| if s.id == folder.shown { format!("[{}]", s.label()) } else { s.label() };
             folder.tabs.iter().map(label).collect()
         };
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert_eq!(labels(&app), ["[New search]"]);
         toggle(&mut app, Flag::MatchCase);
         type_in(&mut app, Field::Exclude, "*.md");
@@ -1156,17 +1518,17 @@ mod tests {
         assert_eq!(listed(&app), ["a.txt", ">1: one two"], "as it was found");
 
         // Another folder has searches of its own; the same folder shares them.
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert!(!open(&app), "asked for again, it closes");
         let _ = app.update(Message::SelectProject(projects[1]));
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert_eq!(labels(&app), ["[New search]"]);
         type_in(&mut app, Field::Text, "one");
         assert_eq!(listed(&app), ["b.txt", ">1: one"]);
         let _ = app.update(Message::Escape);
         assert!(!open(&app));
         let _ = app.update(Message::SelectProject(projects[2]));
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert_eq!(labels(&app), ["[one]", "two"]);
 
         // Closing the shown tab shows the one after it, else the one before.
@@ -1207,7 +1569,7 @@ mod tests {
     fn matches_are_taken_off_the_list() {
         let (dir, root) = tree(&[("a.txt", "x\nx\nx\n"), ("b.txt", "x\n"), ("c.txt", "x\nx\n")]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         type_in(&mut app, Field::Text, "x");
         send(&mut app, SearchMsg::Select(0, 2));
 
@@ -1233,12 +1595,95 @@ mod tests {
     }
 
     #[test]
+    fn matches_are_replaced_where_they_are_listed() {
+        let (dir, root) = tree(&[("a.txt", "one two\r\ntwo\r\n"), ("src/b.rs", "Two\n"), ("c.txt", "two\n")]);
+        let (mut app, _) = app_with(dir.path(), &[&root]);
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        send(&mut app, SearchMsg::Open { replace: true });
+        assert!(shown(&app).replacing);
+        type_in(&mut app, Field::Text, "two");
+        send(&mut app, SearchMsg::Typed(Field::Replace, "2".into()));
+        assert_eq!(listed(&app).len(), 7);
+
+        // One match: the rest of its file stays listed, where it is now.
+        replace(&mut app, Target::Hit(0, 0));
+        assert_eq!(read("a.txt"), "one 2\r\ntwo\r\n");
+        assert_eq!(listed(&app)[..2], ["a.txt", ">2: two"]);
+        assert_eq!(shown(&app).said.as_ref().unwrap().text, "Replaced 1 match in 1 file.");
+        assert!(!shown(&app).writing);
+
+        // A file's: it leaves the list.
+        send(&mut app, SearchMsg::Toggle(Flag::PreserveCase));
+        replace(&mut app, Target::File(2));
+        assert_eq!(read("src/b.rs"), "2\n");
+        assert_eq!(listed(&app), ["a.txt", ">2: two", "c.txt", " 1: two"]);
+
+        // All of them, after a question that Escape takes back.
+        send(&mut app, SearchMsg::Replace(Target::All));
+        assert!(shown(&app).asking && shown(&app).said.is_none());
+        send(&mut app, SearchMsg::Enter);
+        assert!(open(&app) && shown(&app).asking, "a yes is clicked, not typed");
+        let _ = app.update(Message::Escape);
+        assert!(open(&app) && !shown(&app).asking);
+        assert_eq!(read("c.txt"), "two\n");
+        send(&mut app, SearchMsg::Replace(Target::All));
+        assert!(app.searches.stop_asking());
+        replace(&mut app, Target::All);
+        assert_eq!((read("a.txt"), read("c.txt")), ("one 2\r\n2\r\n".into(), "2\n".into()));
+        assert!(listed(&app).is_empty());
+        assert_eq!(shown(&app).said.as_ref().unwrap().text, "Replaced 2 matches in 2 files.");
+        assert!(app.plan_replacing(Target::All).is_none(), "nothing left to replace");
+    }
+
+    #[test]
+    fn files_that_changed_or_have_unsaved_changes_are_left_alone() {
+        let (dir, root) = tree(&[("a.txt", "two\n"), ("b.txt", "two\n"), ("c.txt", "two\n")]);
+        std::fs::write(root.join("d.txt"), b"\xe9 two\n").unwrap();
+        let (mut app, _) = app_with(dir.path(), &[&root]);
+        // Open in the editor, with a change that isn't saved.
+        let path = root.join("b.txt");
+        let _ = app.open_file(path.clone());
+        let doc = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(doc, crate::editor::disk::read(&path))));
+        let _ = app.update(Message::Editor(EditorMsg::Action(doc, Action::Edit(Edit::Insert('!')))));
+
+        send(&mut app, SearchMsg::Open { replace: true });
+        type_in(&mut app, Field::Text, "two");
+        send(&mut app, SearchMsg::Typed(Field::Replace, "2".into()));
+        assert_eq!(shown(&app).files.iter().map(|f| f.exact).collect::<Vec<_>>(), [true, true, true, false]);
+        assert!(shown(&app).can_replace(0) && !shown(&app).can_replace(3));
+        // Changed since it was searched.
+        std::fs::write(root.join("c.txt"), "a two\n").unwrap();
+
+        replace(&mut app, Target::All);
+        let read = |file: &str| std::fs::read(root.join(file)).unwrap();
+        assert_eq!(read("a.txt"), b"2\n");
+        assert_eq!(
+            (read("b.txt"), read("c.txt"), read("d.txt")),
+            (b"two\n".into(), b"a two\n".into(), b"\xe9 two\n".into())
+        );
+        let said = shown(&app).said.clone().unwrap();
+        assert!(said.failed);
+        assert_eq!(
+            said.text.lines().collect::<Vec<_>>(),
+            [
+                "Replaced 1 match in 1 file.",
+                "Left alone: b.txt: it has unsaved changes here.",
+                "Left alone: d.txt: it is not UTF-8 text.",
+                "Left alone: c.txt: it changed since it was searched.",
+            ]
+        );
+        // What was left alone is still listed.
+        assert_eq!(listed(&app), ["b.txt", ">1: two", "c.txt", " 1: two", "d.txt", " 1: \u{fffd} two"]);
+    }
+
+    #[test]
     fn the_list_stays_where_it_was_scrolled_to() {
         let files: Vec<(String, &str)> = (0..40).map(|i| (format!("f{i:02}.txt"), "x\n")).collect();
         let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (name.as_str(), *text)).collect();
         let (dir, root) = tree(&files);
         let (mut app, _) = app_with(dir.path(), &[&root]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: true });
         type_in(&mut app, Field::Text, "x");
         assert_eq!((shown(&app).selected, shown(&app).rows.len()), (Some((0, 0)), 80));
 
@@ -1247,6 +1692,10 @@ mod tests {
         send(&mut app, SearchMsg::Scrolled(away));
         send(&mut app, SearchMsg::Dismiss(30, None));
         assert_eq!((shown(&app).scroll, shown(&app).selected, shown(&app).files.len()), (away, Some((0, 0)), 39));
+        send(&mut app, SearchMsg::Typed(Field::Replace, "y".into()));
+        replace(&mut app, Target::File(30));
+        assert_eq!((shown(&app).scroll, shown(&app).files.len()), (away, 38));
+        assert_eq!(std::fs::read_to_string(root.join("f31.txt")).unwrap(), "y\n");
 
         // With the selected match in view, the list goes where it goes.
         send(&mut app, SearchMsg::Select(35, 0));
@@ -1265,31 +1714,95 @@ mod tests {
     }
 
     #[test]
+    fn a_question_does_not_outlast_the_dialog() {
+        let (dir, root) = tree(&[("a.txt", "x\n")]);
+        let (mut app, _) = app_with(dir.path(), &[&root]);
+        send(&mut app, SearchMsg::Open { replace: true });
+        type_in(&mut app, Field::Text, "x");
+        send(&mut app, SearchMsg::Replace(Target::All));
+        assert!(shown(&app).asking);
+        assert_eq!(shown(&app).question(), "Delete 1 match in 1 file?");
+        send(&mut app, SearchMsg::Typed(Field::Replace, "y".into()));
+        assert!(!shown(&app).asking, "what it asked about changed");
+        send(&mut app, SearchMsg::Replace(Target::All));
+        assert_eq!(shown(&app).question(), "Replace 1 match in 1 file with “y”?");
+
+        // Another dialog takes its place, as the question before quitting does.
+        app.dialog = Some(Dialog::AllTasks);
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.searches.root(), None);
+        let _ = app.update(Message::Escape);
+        send(&mut app, SearchMsg::Open { replace: false });
+        assert!(open(&app) && !shown(&app).asking);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn a_search_that_stopped_short_says_so_before_replacing() {
+        let mut search = Search::new(SearchId(1), PathBuf::from("/r"));
+        search.with.text = "y".into();
+        search.hits = engine::MAX_HITS;
+        search.summary = Some(Summary { files: 3, capped: true });
+        assert_eq!(
+            search.question(),
+            "Replace 10,000 matches in 0 files with “y”? More matches were not listed, and stay."
+        );
+    }
+
+    #[test]
     fn searches_of_folders_nobody_is_in_are_forgotten() {
         let (dir, root) = tree(&[("a.txt", "x\n")]);
         let (other_dir, other) = tree(&[("b.txt", "x\n")]);
         let (mut app, projects) = app_with(dir.path(), &[&root, &other]);
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         type_in(&mut app, Field::Text, "x");
         let _ = app.update(Message::Escape);
         let _ = app.update(Message::SelectProject(projects[1]));
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         let _ = app.update(Message::Escape);
         let kept = |app: &App| (app.searches.folders.contains_key(&root), app.searches.folders.contains_key(&other));
         assert_eq!(kept(&app), (true, true));
 
         // Opened on and never searched: not kept once the dialog is elsewhere.
         let _ = app.update(Message::SelectProject(projects[0]));
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert_eq!(kept(&app), (true, false));
         assert_eq!(shown(&app).hits, 1, "what was found is");
         let _ = app.update(Message::Escape);
         // Its project gone, so are its searches.
         app.dispatch(Command::DeleteProject(projects[0])).unwrap();
         let _ = app.update(Message::SelectProject(projects[1]));
-        send(&mut app, SearchMsg::Open);
+        send(&mut app, SearchMsg::Open { replace: false });
         assert_eq!(kept(&app), (false, true));
         drop(other_dir);
+    }
+
+    #[test]
+    fn quitting_waits_for_files_being_rewritten() {
+        let writing = Writing::begin();
+        let began = Instant::now();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(writing);
+        });
+        wait_for_writing();
+        assert!(began.elapsed() >= Duration::from_millis(140), "{:?}", began.elapsed());
+        done.join().unwrap();
+    }
+
+    #[test]
+    fn what_replacing_did_is_said_in_a_few_lines() {
+        assert_eq!(
+            said(1200, 3, Vec::new()),
+            Said { text: "Replaced 1,200 matches in 3 files.".into(), failed: false }
+        );
+        let failed = |n: usize| (0..n).map(|i| format!("f{i}: no")).collect::<Vec<_>>();
+        assert_eq!(said(0, 0, failed(1)).text, "Left alone: f0: no.");
+        let many = said(2, 1, failed(5));
+        assert_eq!(many.text.lines().count(), 5);
+        assert!(many.text.ends_with("Left alone: f2: no.\nAnd 2 more left alone."), "{}", many.text);
+        assert_eq!(count(1_000_000, "match", "matches"), "1,000,000 matches");
+        assert_eq!(count(999, "match", "matches"), "999 matches");
     }
 
     #[test]
@@ -1297,7 +1810,14 @@ mod tests {
         let (dir, root) = tree(&[("a.txt", "x\n")]);
         let (mut app, projects) = app_with(dir.path(), &[&root, dir.path()]);
         let _ = app.update(Message::Shortcut(keymap::Action::SearchFiles));
-        assert!(open(&app));
+        assert!(open(&app) && !shown(&app).replacing);
+        // The one for replacing shows its field first, then closes too.
+        let _ = app.update(Message::Shortcut(keymap::Action::ReplaceInFiles));
+        assert!(open(&app) && shown(&app).replacing);
+        let _ = app.update(Message::Shortcut(keymap::Action::ReplaceInFiles));
+        assert!(!open(&app));
+        let _ = app.update(Message::Shortcut(keymap::Action::ReplaceInFiles));
+        assert!(open(&app) && shown(&app).replacing);
         let _ = app.update(Message::Shortcut(keymap::Action::SearchFiles));
         assert!(!open(&app));
 
@@ -1328,6 +1848,6 @@ mod tests {
     fn what_is_typed_and_found_is_not_logged() {
         assert!(!SearchMsg::Typed(Field::Text, "secret".into()).loggable());
         assert!(!SearchMsg::News(SearchId(1), 1, Event::Found(Vec::new())).loggable());
-        assert!(SearchMsg::Open.loggable() && SearchMsg::Enter.loggable());
+        assert!(SearchMsg::Open { replace: false }.loggable() && SearchMsg::Enter.loggable());
     }
 }
