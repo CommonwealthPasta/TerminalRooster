@@ -71,6 +71,8 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// It is a link to what it shows as: a folder, if `is_dir`.
+    pub link: bool,
     /// Git's ignore rules leave it out.
     pub ignored: bool,
 }
@@ -107,6 +109,12 @@ impl FilesState {
     /// `path` is being deleted, itself or with a folder it is in.
     fn leaving(&self, path: &Path) -> bool {
         self.deleting.iter().any(|going| path.starts_with(going))
+    }
+
+    /// The entry at `path` was a link when its folder was read.
+    fn is_link(&self, path: &Path) -> bool {
+        let listed = path.parent().and_then(|dir| self.listings.get(dir));
+        matches!(listed, Some(Listing::Ready(entries)) if entries.iter().any(|e| e.link && e.path == path))
     }
 }
 
@@ -306,13 +314,13 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         .map(|e| {
             let path = e.path();
             // The listing knows the type for free; only links need a look at their target.
-            let is_dir = match e.file_type() {
-                Ok(t) if t.is_symlink() => path.is_dir(),
-                Ok(t) => t.is_dir(),
-                Err(_) => false,
+            let (is_dir, link) = match e.file_type() {
+                Ok(t) if t.is_symlink() => (path.is_dir(), true),
+                Ok(t) => (t.is_dir(), false),
+                Err(_) => (false, false),
             };
             let ignored = !kept.contains(&path);
-            Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, ignored }
+            Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, link, ignored }
         })
         .collect();
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
@@ -758,6 +766,9 @@ impl App {
                     // A name being typed is let go: its field still has the
                     // keyboard, and Enter is this question's now.
                     self.cancel_naming();
+                    // Of a link to a folder only the link goes, which the
+                    // question must not take for the folder.
+                    let is_dir = is_dir && !self.files.is_link(&path);
                     self.dialog = Some(Dialog::DeleteFile { path, is_dir, refused: None });
                 }
                 Task::none()
@@ -1142,6 +1153,29 @@ mod tests {
     }
 
     #[test]
+    fn links_are_known_as_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("shared")).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(root.join("shared"), root.join("vendor"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(root.join("shared"), root.join("vendor"));
+        // Making links takes a right that Windows doesn't give everyone.
+        if linked.is_err() {
+            return;
+        }
+        let entries = list_dir(root).unwrap();
+        let seen: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.link)).collect();
+        assert_eq!(seen, [("shared", true, false), ("vendor", true, true)], "a link to a folder shows as one");
+
+        let mut state = FilesState::default();
+        state.listings.insert(root.to_path_buf(), Listing::Ready(entries));
+        assert!(state.is_link(&root.join("vendor")) && !state.is_link(&root.join("shared")));
+        assert!(!state.is_link(&root.join("gone")) && !state.is_link(&root.join("shared/not/read")));
+    }
+
+    #[test]
     fn a_missing_folder_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(list_dir(&dir.path().join("gone")).is_err());
@@ -1185,7 +1219,8 @@ mod tests {
 
     fn entry(path: &str, is_dir: bool) -> Entry {
         let path = PathBuf::from(path);
-        Entry { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, is_dir, ignored: false }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        Entry { name, path, is_dir, link: false, ignored: false }
     }
 
     /// Each line as `depth:text`, `▸`/`▾` marking closed and open folders and
