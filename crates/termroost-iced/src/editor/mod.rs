@@ -743,7 +743,7 @@ impl App {
             if !use_setup {
                 return None;
             }
-            match lsp::nvim::prepare() {
+            match lsp::nvim::prepare(lsp::nvim::Settings::default()) {
                 Ok(init) => {
                     with_setup = true;
                     Some(init)

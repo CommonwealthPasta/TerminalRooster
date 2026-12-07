@@ -315,7 +315,8 @@ impl App {
             | Event::AgentObserved { .. }
             | Event::CwdChanged { .. }
             | Event::ActivityChanged(_)
-            | Event::ShownElsewhere(_) => {}
+            | Event::ShownElsewhere(_)
+            | Event::UsagesListed(_) => {}
         }
         self.dirty = true;
     }

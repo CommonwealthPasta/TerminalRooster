@@ -265,6 +265,11 @@ impl Shared {
                 // know this terminal reads their status sequences.
                 self.write(Cow::Borrowed(crate::session::osc::STATUS_QUERY_REPLY));
             }
+            Signal::UserVar { name, .. } => {
+                if name == crate::lsp::usages::USER_VAR {
+                    self.send(Event::UsagesListed(self.pane));
+                }
+            }
             signal => {
                 let alert = self.track(|t| t.signal(signal));
                 self.alert(alert);

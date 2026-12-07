@@ -1,22 +1,38 @@
 //! Terminal Rooster's setup for Neovim: an `init.lua` of its own, given
 //! with `-u` so the user's configuration is left alone, which starts the
 //! language servers Terminal Rooster installed and turns on completion and
-//! diagnostics. The files come from this program, so a newer Terminal
-//! Rooster brings a newer setup.
+//! diagnostics, and shows a name's usages (see [`super::usages`]). The
+//! files come from this program, so a newer Terminal Rooster brings a newer
+//! setup.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use serde::Serialize;
+
+use super::usages;
 use crate::Error;
 use crate::session::bundle;
 
 const INIT: &str = include_str!("nvim/init.lua");
 const SERVERS: &str = include_str!("nvim/servers.lua");
+const USAGES: &str = include_str!("nvim/usages.lua");
 
 /// How to run each installed server ([`super::servers`]), which `init.lua`
 /// reads at the start and again when it changes, so servers installed
 /// while Neovim runs start in it.
 const INSTALLED: &str = "installed.json";
+
+/// The [`Settings`], which the setup reads when it needs one, so a change
+/// holds in the Neovims that run already.
+const SETTINGS: &str = "settings.json";
+
+/// What the setup takes from Terminal Rooster's settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Settings {
+    /// Where a name's usages show.
+    pub usages: usages::View,
+}
 
 /// Where the setup lives: `nvim-setup` in the local data directory.
 pub fn dir() -> Option<PathBuf> {
@@ -25,13 +41,23 @@ pub fn dir() -> Option<PathBuf> {
 
 /// Writes the setup where it isn't current and returns its `init.lua`, for
 /// `nvim -u`.
-pub fn prepare() -> crate::Result<PathBuf> {
+pub fn prepare(settings: Settings) -> crate::Result<PathBuf> {
     let dir = dir().ok_or(Error::NoDataDir)?;
     std::fs::create_dir_all(&dir)?;
     write_if_changed(&dir.join("init.lua"), INIT)?;
     write_if_changed(&dir.join("servers.lua"), SERVERS)?;
+    write_if_changed(&dir.join("usages.lua"), USAGES)?;
+    write_settings(settings)?;
     write_servers()?;
     Ok(dir.join("init.lua"))
+}
+
+/// Brings the setup's copy of the settings up to date. Nothing to do
+/// before Neovim first ran with the setup.
+pub fn write_settings(settings: Settings) -> crate::Result<()> {
+    let Some(dir) = dir().filter(|d| d.is_dir()) else { return Ok(()) };
+    let json = serde_json::to_string(&settings).map_err(|e| Error::Invalid(e.to_string()))?;
+    write_if_changed(&dir.join(SETTINGS), &json)
 }
 
 /// Brings the setup's list of installed servers up to date. Nothing to do
@@ -84,6 +110,18 @@ mod tests {
         for name in &configured {
             assert!(named.contains(name), "servers.lua sets up {name}, which no package installs");
         }
+    }
+
+    #[test]
+    fn the_setup_reads_the_settings_as_written() {
+        let json = serde_json::to_string(&Settings { usages: usages::View::Popup }).unwrap();
+        assert_eq!(json, r#"{"usages":"popup"}"#);
+        // `usages.lua` takes these three, and the list for anything else.
+        for view in ["'list'", "'popup'", "'panel'"] {
+            assert!(USAGES.contains(view), "usages.lua knows no {view}");
+        }
+        assert!(USAGES.contains(SETTINGS) && INIT.contains("usages.lua"));
+        assert!(USAGES.contains(usages::FILE_ENV) && USAGES.contains(usages::USER_VAR));
     }
 
     #[test]

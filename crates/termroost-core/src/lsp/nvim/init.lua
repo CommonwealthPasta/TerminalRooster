@@ -90,3 +90,5 @@ vim.api.nvim_create_autocmd('LspAttach', {
     vim.keymap.set('n', 'gd', vim.lsp.buf.definition, { buffer = ev.buf, desc = 'vim.lsp.buf.definition()' })
   end,
 })
+
+dofile(vim.fs.joinpath(here, 'usages.lua'))
