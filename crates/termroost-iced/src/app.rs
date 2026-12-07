@@ -35,6 +35,7 @@ use crate::mcp::{McpMsg, McpServer};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
+use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
 use crate::sidebar::ListMenu;
 use crate::terminal_view::{self, KeyboardFocus};
@@ -358,6 +359,8 @@ pub enum Dialog {
     Notes,
     /// Every project's tasks.
     AllTasks,
+    /// Searching the files of the session's folder (see `search`).
+    Search,
     /// Dictating needs the speech model: download it, then dictate into
     /// `pane`?
     DictationModel {
@@ -652,6 +655,8 @@ pub enum Message {
     TaskDragEnd,
     /// The dialog of every project's tasks.
     AllTasks(AllTasksMsg),
+    /// The dialog that searches the session's files.
+    Search(SearchMsg),
 
     /// Shells found on this machine (detected in the background).
     ShellsDetected(Vec<ShellOption>),
@@ -722,6 +727,8 @@ pub struct App {
     pub(crate) all_tasks: AllTasks,
     /// The folders read for the Files tab.
     pub(crate) files: FilesState,
+    /// The searches of the files of each folder, and what they found.
+    pub(crate) searches: Searches,
     /// The files each session has open.
     pub(crate) editors: HashMap<TabId, SessionFiles>,
     /// The tab of the strip of open files whose menu is open.
@@ -902,6 +909,7 @@ impl App {
             task_edit: None,
             all_tasks: AllTasks::default(),
             files: FilesState::default(),
+            searches: Searches::default(),
             editors: HashMap::new(),
             strip_menu: None,
             line_menu: None,
@@ -1285,6 +1293,11 @@ impl App {
         self.drop_orphaned_dictation();
         self.drop_hidden_task_edit();
         let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
+        // Whatever took the search dialog's place closed it: it doesn't come
+        // back still asking what it asked.
+        if !matches!(self.dialog, Some(Dialog::Search)) {
+            self.searches.closed();
+        }
         // A shortcut or git can open these with the bell's list open: settings
         // hide the bell, and the list would float over a dialog or git's question.
         if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
@@ -1321,10 +1334,13 @@ impl App {
             Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),
             Some(Dialog::ConfirmDropStash(q)) => removing(&q.repo),
             Some(Dialog::ConfirmLeave(q)) => removing(&q.repo),
+            // The folder it searches is no longer the one on screen.
+            Some(Dialog::Search) => self.searches.root() != self.files_root().as_deref(),
             _ => false,
         };
         if orphaned {
             self.dialog = None;
+            self.searches.closed();
         }
         orphaned
     }
@@ -1350,6 +1366,7 @@ impl App {
             Message::GitView(msg) => !msg.loggable(),
             Message::AllTasks(msg) => !msg.loggable(),
             Message::Usages(msg) => !msg.loggable(),
+            Message::Search(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -1537,6 +1554,10 @@ impl App {
                 if matches!(self.dialog, Some(Dialog::AllTasks)) && self.task_edit.is_some() {
                     return self.update(Message::TaskEditCancel);
                 }
+                // The search dialog asking before replacing everything: not that, then.
+                if matches!(self.dialog, Some(Dialog::Search)) && self.searches.stop_asking() {
+                    return Task::none();
+                }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
                 }
@@ -1589,6 +1610,10 @@ impl App {
                 ) {
                     return self.submit_dialog();
                 }
+                // In the search dialog Enter opens the selected match.
+                if matches!(self.dialog, Some(Dialog::Search)) {
+                    return self.update_search(SearchMsg::Enter);
+                }
             }
             Message::TabKey { shift } => {
                 // Moving on would reach the fields of a dialog under the question.
@@ -1607,6 +1632,14 @@ impl App {
                         self.record_shortcut(action, combo);
                     }
                     return Task::none();
+                }
+                // The arrow keys move through what the search dialog lists,
+                // also from its fields (which leave these keys alone).
+                if matches!(self.dialog, Some(Dialog::Search))
+                    && !self.asks.open()
+                    && let Some(step) = search::step_of(&key, modifiers)
+                {
+                    return self.update_search(SearchMsg::Move(step));
                 }
                 if let Some(action) = self.keymap.action(&key, physical_key, modifiers)
                     && !action.in_terminal()
@@ -2096,6 +2129,8 @@ impl App {
                     }
                     // So does a task being changed.
                     Some(Dialog::AllTasks) => self.task_edit = None,
+                    // Its searches stay as they are, for when it comes back.
+                    Some(Dialog::Search) => self.searches.closed(),
                     _ => {}
                 }
                 self.dialog = None;
@@ -2354,6 +2389,7 @@ impl App {
             }
             Message::TaskDragEnd => self.task_drag = None,
             Message::AllTasks(msg) => return self.update_all_tasks(msg),
+            Message::Search(msg) => return self.update_search(msg),
             Message::GitPoll => {
                 // The changes on screen follow what agents do to the files.
                 let changes = if self.window_focused { self.poll_changes() } else { Task::none() };
@@ -2510,6 +2546,11 @@ impl App {
                 return self.update(Message::Notes(NotesMsg::CloseAll(project)));
             }
             Dialog::Notes | Dialog::AllTasks => {}
+            // Nothing in it submits it; it stays.
+            Dialog::Search => {
+                self.dialog = Some(Dialog::Search);
+                return Task::none();
+            }
             Dialog::DictationModel { pane } => {
                 return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
             }
@@ -2558,6 +2599,8 @@ impl App {
     fn quit(&mut self) -> Task<Message> {
         // Agents can't reach it any more.
         self.mcp = None;
+        // A file half rewritten by the search dialog would be left cut short.
+        search::wait_for_writing();
         self.flush_pending();
         self.core.shutdown();
         App::remove_usages_files();
@@ -2802,6 +2845,13 @@ impl App {
         if action == Action::NotesPopup && matches!(self.dialog, Some(Dialog::Notes)) && !self.asks.open() {
             return self.update(Message::DialogCancel);
         }
+        // So do the search dialog's; the one for replacing first shows its field.
+        if matches!(action, Action::SearchFiles | Action::ReplaceInFiles)
+            && matches!(self.dialog, Some(Dialog::Search))
+            && !self.asks.open()
+        {
+            return self.update_search(SearchMsg::Open { replace: action == Action::ReplaceInFiles });
+        }
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
         }
@@ -2900,6 +2950,8 @@ impl App {
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
             Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
+            Action::SearchFiles => return self.update_search(SearchMsg::Open { replace: false }),
+            Action::ReplaceInFiles => return self.update_search(SearchMsg::Open { replace: true }),
             Action::Dictate => return self.dictation_shortcut(focused),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {
                 self.prefs.font_size = match action {

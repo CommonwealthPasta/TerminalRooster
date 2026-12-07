@@ -5,7 +5,7 @@
 //! the two.
 
 pub(crate) mod apps;
-mod disk;
+pub(crate) mod disk;
 mod external;
 pub(crate) mod highlight;
 pub(crate) mod history;

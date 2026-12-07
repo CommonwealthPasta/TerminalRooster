@@ -47,6 +47,7 @@ mod recycle_bin;
 mod remotes;
 mod reorder;
 mod reveal;
+mod search;
 mod settings;
 mod side_panel;
 mod sidebar;

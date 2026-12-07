@@ -32,6 +32,8 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Shift+F` | Toggle Files panel |
 | `Ctrl+Shift+J` | Toggle Notes panel |
 | `Ctrl+Shift+M` | Show / hide the notes popup |
+| `Ctrl+Shift+S` | Search in files (again to close) |
+| `Ctrl+Shift+H` | Replace in files |
 | `Ctrl+Shift+=` / `-` / `0` | Increase / decrease / reset font size |
 
 ## Fixed shortcuts

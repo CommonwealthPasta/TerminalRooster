@@ -748,6 +748,21 @@ pub fn selection_bar(selected: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Behind text that a search found.
+pub fn found(t: &Theme) -> Color {
+    tone_color(t, Tone::Warning).scale_alpha(by_tone(t, 0.38, 0.34))
+}
+
+/// A line of a list picked with the keyboard as well as the pointer, such
+/// as a match in the search dialog: the picked one is tinted.
+pub fn picked_line(picked: bool) -> impl Fn(&Theme) -> container::Style {
+    move |t| container::Style {
+        background: picked.then(|| accent(t).scale_alpha(by_tone(t, 0.12, 0.2)).into()),
+        border: border::rounded(RADIUS_SM),
+        ..container::Style::default()
+    }
+}
+
 /// A tinted box with a message, such as an error.
 pub fn note(tone: Tone) -> impl Fn(&Theme) -> container::Style {
     move |t| {

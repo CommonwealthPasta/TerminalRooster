@@ -46,7 +46,9 @@ use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
 use crate::icons::{Icon, icon};
+use crate::keymap::Action;
 use crate::reveal;
+use crate::search::SearchMsg;
 use crate::side_panel::SideTab;
 use crate::sidebar::{muted_text, short_dir};
 use crate::theme::{self, Tone};
@@ -115,6 +117,15 @@ impl FilesState {
     fn is_link(&self, path: &Path) -> bool {
         let listed = path.parent().and_then(|dir| self.listings.get(dir));
         matches!(listed, Some(Listing::Ready(entries)) if entries.iter().any(|e| e.link && e.path == path))
+    }
+
+    /// Git's rules left out the entry at `path`, or a folder it is in, when
+    /// their folders were read (as the tree dims them).
+    pub(crate) fn is_ignored(&self, path: &Path) -> bool {
+        path.ancestors().any(|at| {
+            let listed = at.parent().and_then(|dir| self.listings.get(dir));
+            matches!(listed, Some(Listing::Ready(entries)) if entries.iter().any(|e| e.ignored && e.path == at))
+        })
     }
 }
 
@@ -369,7 +380,7 @@ fn on_thread<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
 
 /// [`on_thread`] for work that can fail: a thread that ends without saying
 /// how it went failed too.
-fn try_on_thread<T: Send + 'static>(
+pub(crate) fn try_on_thread<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Task<Result<T, String>> {
     on_thread(move || Some(work())).map(|done| done.unwrap_or_else(|| Err("it stopped".into())))
@@ -975,16 +986,21 @@ impl App {
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
         let menu = matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root)
-            .then(|| file_menu(root.clone(), true, false));
+            .then(|| file_menu(root.clone(), true, false, false));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
-        let top = row![path, icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file")]
-            .align_y(Alignment::Center);
+        let search = self.keymap.tip("Search in files", Action::SearchFiles);
+        let top = row![
+            path,
+            icon_button(Icon::Search, Message::Search(SearchMsg::Open { replace: false }), search),
+            icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file"),
+        ]
+        .align_y(Alignment::Center);
         // Empty space below the entries is the folder's own: its menu opens
         // where it was right-clicked. Entries take their right-clicks first.
         let tree = mouse_area(follow(ui::scroll(lines).height(Length::Fill)))
             .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
         let menu = match &self.files.menu {
-            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true, false)),
+            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true, false, self.files.is_link(dir))),
             _ => None,
         };
         let tree = context_menu(tree, menu, Message::Files(FilesMsg::CloseMenu)).at_pointer();
@@ -1024,7 +1040,7 @@ fn file_row(r: Row<'_>, hues: Hues, typing: bool) -> Element<'_, Message> {
                 return line.into();
             }
             let line = mouse_area(line).on_right_press(Message::Files(FilesMsg::Menu(entry.path.clone())));
-            let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir, true));
+            let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir, true, entry.link));
             // Lined up with the entry's icon, past the line's padding.
             context_menu(line, menu, Message::Files(FilesMsg::CloseMenu))
                 .indent(6.0 + depth as f32 * INDENT + CHEVRON + GAP)
@@ -1093,10 +1109,11 @@ fn name_line<'a>(line: iced::widget::Row<'a, Message>, error: Option<&'a str>, i
 }
 
 /// The menu of an entry: a new file or folder in it (or next to it), renaming
-/// or deleting it, or showing it in the system's file manager. `own`: it is
-/// the entry's own menu, not that of the folder shown or of empty space in a
-/// folder, which is about what is in the folder.
-fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message> {
+/// or deleting it, searching it, or showing it in the system's file manager.
+/// `own`: it is the entry's own menu, not that of the folder shown or of
+/// empty space in a folder, which is about what is in the folder. `link`: it
+/// is a link to what it shows as.
+fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool, link: bool) -> Element<'a, Message> {
     let item = |label: &'static str, msg: FilesMsg| -> Element<'a, Message> {
         button(text(label).size(13))
             .width(Length::Fill)
@@ -1116,6 +1133,16 @@ fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message>
             item("Delete…", FilesMsg::AskDelete { path: path.clone(), is_dir }),
             rule(),
         ]);
+    }
+    // A folder's files are searched from here: a file is searched by opening
+    // it. Not through a link: a search doesn't follow those.
+    if is_dir && !link {
+        let search = button(text("Search in folder…").size(13))
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(theme::row_button)
+            .on_press(Message::Search(SearchMsg::OpenIn(path.clone())));
+        items.extend([search.into(), rule()]);
     }
     items.push(item(reveal::label(is_dir), FilesMsg::Reveal { path, is_dir }));
     container(Column::with_children(items)).padding(4).width(220).style(theme::menu).into()
@@ -1172,6 +1199,7 @@ mod tests {
         let mut state = FilesState::default();
         state.listings.insert(root.to_path_buf(), Listing::Ready(entries));
         assert!(state.is_link(&root.join("vendor")) && !state.is_link(&root.join("shared")));
+        assert!(!state.is_ignored(&root.join("vendor")));
         assert!(!state.is_link(&root.join("gone")) && !state.is_link(&root.join("shared/not/read")));
     }
 
