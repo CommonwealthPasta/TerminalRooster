@@ -5,7 +5,7 @@ use iced::widget::{column, container, mouse_area, pick_list, pin, row, space, st
 use iced::{Alignment, Element, Length, Point, mouse};
 use termroost_core::Task;
 
-use crate::app::{App, DropTarget, Message, TASK_EDIT_INPUT, TASK_INPUT, TabChoice};
+use crate::app::{App, DropTarget, Message, TASK_EDIT_INPUT, TASK_INPUT, TabChoice, TaskList};
 use crate::icons::Icon;
 use crate::sidebar::muted_text;
 use crate::theme::{self, SEMIBOLD};
@@ -133,7 +133,7 @@ impl App {
     ) -> Element<'a, Message> {
         let id = task.id;
         let title: Element<'_, Message> = match &self.task_edit {
-            Some((edit, value)) if *edit == id => ui::input("Task", value)
+            Some(edit) if edit.task == id && edit.list == TaskList::Tab => ui::input("Task", &edit.value)
                 .id(TASK_EDIT_INPUT)
                 .on_input(Message::TaskEditInput)
                 .on_submit(Message::TaskEditCommit)
@@ -148,7 +148,7 @@ impl App {
                         .style(move |t: &iced::Theme| text::Style { color: done.then(|| theme::muted(t)) }),
                 )
                 .on_press(Message::TaskGrab(id))
-                .on_double_click(Message::EditTask(id))
+                .on_double_click(Message::EditTask(id, TaskList::Tab))
                 .into()
             }
         };
@@ -175,7 +175,8 @@ impl App {
                 row![
                     ui::check(task.done).on_toggle(move |d| Message::TaskDone(id, d)),
                     title,
-                    icon_button(Icon::Edit, Message::EditTask(id), "Edit"),
+                    icon_button(Icon::Copy, Message::CopyText(task.title.clone()), "Copy"),
+                    icon_button(Icon::Edit, Message::EditTask(id, TaskList::Tab), "Edit"),
                     icon_button(Icon::Trash, Message::DeleteTask(id), "Delete task"),
                 ]
                 .spacing(6)
