@@ -8,10 +8,10 @@
 
 use std::path::Path;
 
-use iced::Font;
 use iced::advanced::text::Highlighter;
 use iced::advanced::text::highlighter::Format;
 use iced::highlighter;
+use iced::{Color, Font};
 
 use super::DocId;
 use crate::theme::MONO;
@@ -70,13 +70,24 @@ impl Highlighter for DocHighlighter {
     }
 }
 
+/// The color of a highlight (none: the text's own). The dark theme marks
+/// what a language doesn't allow (a key without quotes in JSON) by a red
+/// background under text in the color of the page. Backgrounds aren't
+/// drawn here, which would leave that text invisible: it is red instead,
+/// as in the light theme.
+pub(crate) fn color(highlight: &highlighter::Highlight) -> Option<Color> {
+    const PAGE: Color = Color::from_rgb8(0x2b, 0x30, 0x3b);
+    const MARKED: Color = Color::from_rgb8(0xbf, 0x61, 0x6a);
+    highlight.color().map(|c| if c == PAGE { MARKED } else { c })
+}
+
 /// The text format of a highlight: its color, and for bold or italic code
 /// the bundled monospaced font in that weight and style. (iced's own format
 /// names the generic monospaced family instead, which isn't the bundled
 /// font: such code came out in another font, narrower, out of line.)
 pub fn format(highlight: &highlighter::Highlight, _theme: &iced::Theme) -> Format<Font> {
     let font = highlight.font().map(|f| Font { weight: f.weight, style: f.style, ..MONO });
-    Format { color: highlight.color(), font }
+    Format { color: color(highlight), font }
 }
 
 #[cfg(test)]
@@ -110,5 +121,22 @@ mod tests {
         assert!(fonts.iter().any(|f| f.weight == iced::font::Weight::Bold), "{fonts:?}");
         assert!(fonts.iter().any(|f| f.style == iced::font::Style::Italic), "{fonts:?}");
         assert!(fonts.iter().all(|f| f.family == MONO.family), "{fonts:?}");
+    }
+
+    #[test]
+    fn what_a_language_doesnt_allow_stays_readable() {
+        // A key without quotes isn't JSON: the dark theme gives it the
+        // page's color, on a background that isn't drawn.
+        let page = Color::from_rgb8(0x2b, 0x30, 0x3b);
+        for dark in [true, false] {
+            let settings = highlighter::Settings { theme: theme(dark), token: "json".into() };
+            let mut h = highlighter::Highlighter::new(&settings);
+            let colors: Vec<Option<Color>> = h.highlight_line("{ key: 1 }").map(|(_, x)| color(&x)).collect();
+            assert!(colors.iter().any(Option::is_some), "dark: {dark}");
+            assert!(!colors.contains(&Some(page)), "dark: {dark}, {colors:?}");
+        }
+        let settings = highlighter::Settings { theme: theme(true), token: "json".into() };
+        let mut h = highlighter::Highlighter::new(&settings);
+        assert!(h.highlight_line("{ key: 1 }").any(|(_, x)| x.color() == Some(page)), "the theme still does that");
     }
 }
