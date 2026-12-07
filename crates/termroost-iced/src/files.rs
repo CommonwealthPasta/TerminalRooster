@@ -40,7 +40,7 @@ use iced::{Alignment, Element, Length, Task};
 use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
 use crate::drag_pointer::follow;
-use crate::file_delete::{self, BIN, Gone};
+use crate::file_delete::{self, BIN, Gone, Kept};
 use crate::file_drag::{Slot, file_tree};
 use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
@@ -203,7 +203,7 @@ pub enum FilesMsg {
         path: PathBuf,
         is_dir: bool,
         for_good: bool,
-        result: Result<Gone, String>,
+        result: Result<Gone, Kept>,
     },
     /// An entry was dragged into a folder.
     Move {
@@ -750,13 +750,20 @@ impl App {
                         refocus =
                             self.forget_deleted(&path) && self.files.rename.is_none() && self.files.new_file.is_none();
                     }
-                    Err(e) if for_good => self.error = Some(format!("Can't delete {}: {e}", self.doc_label(&path))),
-                    // The bin didn't take it: it can still be deleted for
+                    // The bin can't take it: it can still be deleted for
                     // good, which is asked about. Not over another question.
-                    Err(why) if self.dialog.is_none() => {
+                    Err(Kept::NoBin(why)) if !for_good && self.dialog.is_none() => {
                         self.dialog = Some(Dialog::DeleteFile { path: path.clone(), is_dir, refused: Some(why) });
                     }
-                    Err(e) => self.error = Some(format!("Can't move {} to the {BIN}: {e}", self.doc_label(&path))),
+                    // What can't be deleted for the bin can't be for good
+                    // either, or only in part.
+                    Err(Kept::NoBin(e) | Kept::Failed(e)) => {
+                        let name = self.doc_label(&path);
+                        self.error = Some(match for_good {
+                            true => format!("Can't delete {name}: {e}"),
+                            false => format!("Can't move {name} to the {BIN}: {e}"),
+                        });
+                    }
                 }
                 // Read either way: part of a folder may be gone.
                 let read = self.read_dirs(path.parent().map(Path::to_path_buf).into_iter().collect());
@@ -882,11 +889,13 @@ impl App {
         }
         let target = path.clone();
         let delete = move || match for_good {
-            true => file_delete::for_good(&target).map(|()| Gone::ForGood).map_err(|e| e.to_string()),
+            true => file_delete::for_good(&target).map(|()| Gone::ForGood).map_err(|e| Kept::Failed(e.to_string())),
             false => file_delete::to_bin(&target),
         };
-        let deleted = try_on_thread(delete)
-            .map(move |result| Message::Files(FilesMsg::Deleted { path: path.clone(), is_dir, for_good, result }));
+        let deleted = on_thread(move || Some(delete())).map(move |done| {
+            let result = done.unwrap_or_else(|| Err(Kept::Failed("it stopped".into())));
+            Message::Files(FilesMsg::Deleted { path: path.clone(), is_dir, for_good, result })
+        });
         Task::batch([deleted, self.focus_active()])
     }
 

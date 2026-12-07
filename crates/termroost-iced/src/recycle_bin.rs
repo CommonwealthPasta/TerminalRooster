@@ -31,7 +31,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{ComObject, Error, HRESULT, PCWSTR, Ref, Result, implement};
 
-use crate::file_delete::Gone;
+use crate::file_delete::{Gone, Kept};
 
 /// Why the bin takes nothing from some places, and not everything.
 const NO_ROOM: &str = "there is none on its drive, or it is too big";
@@ -39,8 +39,8 @@ const NO_ROOM: &str = "there is none on its drive, or it is too big";
 /// Moves `path` (a file, or a folder and all in it) to the Recycle Bin, or
 /// says why it is still where it was. Waits for the shell, so call it on a
 /// thread.
-pub fn take(path: &Path) -> std::result::Result<Gone, String> {
-    let name = shell_name(path).map_err(|e| e.to_string())?;
+pub fn take(path: &Path) -> std::result::Result<Gone, Kept> {
+    let name = shell_name(path).map_err(|e| Kept::Failed(e.to_string()))?;
     // Not for a link: it is what goes, and it is never too big.
     let spare = path.symlink_metadata().is_ok_and(|m| m.is_file()).then(|| Spare::of(path)).flatten();
     // Before anything of the shell's, so it ends after all of that is let go.
@@ -64,16 +64,16 @@ pub fn take(path: &Path) -> std::result::Result<Gone, String> {
     };
     // What happened to the item says more than how the operation ended.
     if watch.for_good.get() {
-        return Err(NO_ROOM.into());
+        return Err(Kept::NoBin(NO_ROOM.into()));
     }
     if let Some(code) = watch.failed.get() {
-        return Err(reason(code));
+        return Err(kept(code));
     }
-    performed.map_err(|e| reason(e.code()))?;
+    performed.map_err(|e| kept(e.code()))?;
     // Gone, but not into the bin: it was too big for it.
     if watch.binned.get() == Some(false) {
         return match spare {
-            Some(spare) => spare.put_back(path).and(Err(NO_ROOM.into())),
+            Some(spare) => spare.put_back(path).map_err(Kept::Failed).and(Err(Kept::NoBin(NO_ROOM.into()))),
             None => Ok(Gone::ForGood),
         };
     }
@@ -149,23 +149,24 @@ fn shell_name(path: &Path) -> std::io::Result<Vec<u16>> {
     Ok(name)
 }
 
-/// Why the shell didn't delete something, in a few words.
-fn reason(code: HRESULT) -> String {
+/// Why the shell didn't delete something, in a few words: whether it is the
+/// bin that can't take it, or deleting it at all that failed.
+fn kept(code: HRESULT) -> Kept {
     /// The codes of the shell's file operations, which the system has no words for.
     const SHELL: u32 = 0x8027_0000;
-    match code {
+    Kept::Failed(match code {
+        COPYENGINE_E_RECYCLE_FORCE_NUKE
+        | COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
+        | COPYENGINE_E_RECYCLE_PATH_TOO_LONG
+        | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => return Kept::NoBin(NO_ROOM.into()),
         COPYENGINE_E_SHARING_VIOLATION_SRC => "it is in use".into(),
         COPYENGINE_E_ACCESS_DENIED_SRC | COPYENGINE_E_ACCESSDENIED_READONLY | COPYENGINE_E_REQUIRES_ELEVATION => {
             "access is denied".into()
         }
-        COPYENGINE_E_RECYCLE_FORCE_NUKE
-        | COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
-        | COPYENGINE_E_RECYCLE_PATH_TOO_LONG
-        | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => NO_ROOM.into(),
         E_ABORT => "the system stopped it".into(),
         code if code.0 as u32 & 0xFFFF_0000 == SHELL => format!("the system refused ({:#010x})", code.0),
         code => Error::from(code).message().trim_end_matches(['.', ' ', '\r', '\n']).to_owned(),
-    }
+    })
 }
 
 /// Watches the shell delete an item.
@@ -348,11 +349,13 @@ mod tests {
 
     #[test]
     fn failures_are_said_in_a_few_words() {
-        assert_eq!(reason(COPYENGINE_E_SHARING_VIOLATION_SRC), "it is in use");
-        assert_eq!(reason(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG), NO_ROOM);
-        assert_eq!(reason(HRESULT(0x8027_00FF_u32 as i32)), "the system refused (0x802700ff)");
+        let failed = |words: &str| Kept::Failed(words.into());
+        assert_eq!(kept(COPYENGINE_E_SHARING_VIOLATION_SRC), failed("it is in use"));
+        assert_eq!(kept(HRESULT(0x8027_00FF_u32 as i32)), failed("the system refused (0x802700ff)"));
+        // Only the bin's own refusals leave deleting for good to offer.
+        assert_eq!(kept(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG), Kept::NoBin(NO_ROOM.into()));
         // The system's own words, without its full stop.
-        let not_found = reason(HRESULT(0x8007_0002_u32 as i32));
+        let Kept::Failed(not_found) = kept(HRESULT(0x8007_0002_u32 as i32)) else { panic!("not the bin's") };
         assert!(!not_found.is_empty() && !not_found.ends_with('.'), "{not_found:?}");
     }
 }

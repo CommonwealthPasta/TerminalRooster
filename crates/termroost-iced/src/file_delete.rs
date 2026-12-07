@@ -20,6 +20,16 @@ pub enum Gone {
     ForGood,
 }
 
+/// Why something is not in the bin, but still where it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// The bin can't take it, as there is none where it is, or it is too
+    /// big for it: it can only be deleted for good.
+    NoBin(String),
+    /// It couldn't be deleted, as it couldn't be for good: it is in use, say.
+    Failed(String),
+}
+
 /// Moves `path` (a file, or a folder and all in it) to the system's bin, or
 /// says why it is still there. A link goes to the bin, not what it points
 /// to. May take a while for a big folder, so call it on a thread.
@@ -27,7 +37,7 @@ pub enum Gone {
 /// What the bin can't take stays where it is. Only where that can't be seen
 /// to (on Windows, see `recycle_bin`) may it be gone for good instead, which
 /// is then said.
-pub fn to_bin(path: &Path) -> Result<Gone, String> {
+pub fn to_bin(path: &Path) -> Result<Gone, Kept> {
     match bin(path) {
         // Gone meanwhile (agents delete files too): there is nothing left to delete.
         Err(_) if path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(Gone::Binned),
@@ -36,13 +46,13 @@ pub fn to_bin(path: &Path) -> Result<Gone, String> {
 }
 
 #[cfg(windows)]
-fn bin(path: &Path) -> Result<Gone, String> {
+fn bin(path: &Path) -> Result<Gone, Kept> {
     crate::recycle_bin::take(path)
 }
 
 #[cfg(not(windows))]
-fn bin(path: &Path) -> Result<Gone, String> {
-    trash::delete(path).map(|()| Gone::Binned).map_err(|e| match e {
+fn bin(path: &Path) -> Result<Gone, Kept> {
+    let why = |e| match e {
         trash::Error::Os { description, .. } | trash::Error::Unknown { description } => description,
         // Where the bin is a folder (Linux, the BSDs).
         #[cfg(not(target_os = "macos"))]
@@ -50,7 +60,10 @@ fn bin(path: &Path) -> Result<Gone, String> {
         trash::Error::CouldNotAccess { .. } | trash::Error::CanonicalizePath { .. } => "it can't be found".into(),
         trash::Error::TargetedRoot => "it is a whole drive".into(),
         other => format!("{other:?}"),
-    })
+    };
+    // What the bin refuses is nearly always what it has no place for (a
+    // drive it can't make its folder on), and it doesn't say which it was.
+    trash::delete(path).map(|()| Gone::Binned).map_err(|e| Kept::NoBin(why(e)))
 }
 
 /// Deletes a file, or a folder and all in it, for good. A link is deleted,

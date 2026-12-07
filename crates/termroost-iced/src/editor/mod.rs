@@ -1350,11 +1350,16 @@ mod tests {
         let left: Vec<DocId> = app.session_files().unwrap().open.iter().map(|d| d.id).collect();
         assert_eq!(left, [b, notes], "a.rs closed; b.rs has changes that can be saved back");
 
-        // As when the bin didn't take a file: deleting it for good is asked about.
+        // As when a file couldn't be deleted at all: there is no more to ask.
+        use crate::file_delete::Kept;
         let file = root.join("notes.md");
-        let refused =
-            FilesMsg::Deleted { path: file.clone(), is_dir: false, for_good: false, result: Err("no".into()) };
-        let _ = app.update(Message::Files(refused));
+        let kept = |why| FilesMsg::Deleted { path: file.clone(), is_dir: false, for_good: false, result: Err(why) };
+        let _ = app.update(Message::Files(kept(Kept::Failed("in use".into()))));
+        assert!(app.dialog.is_none(), "deleting it for good would fail too");
+        assert!(app.error.as_deref().is_some_and(|e| e.ends_with("in use")), "{:?}", app.error);
+
+        // As when the bin can't take it: deleting it for good is asked about.
+        let _ = app.update(Message::Files(kept(Kept::NoBin("no".into()))));
         assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { refused: Some(why), .. }) if why == "no"));
         let _ = app.update(Message::Enter);
         assert!(app.dialog.is_some() && file.exists(), "a yes to that is clicked, not typed");
