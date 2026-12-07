@@ -116,8 +116,20 @@ pub fn changed_by_system(name: &str) -> bool {
 
 /// Renames `from` to `to`, unless something else has that name. Where names
 /// ignore case, `to` may be `from` in other letters, which is no one else's.
-#[cfg(unix)]
 pub(crate) fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
+    // What is at a name that differs in more than case is something else,
+    // or another name of the same file (a hard link), which the systems let
+    // through as the file itself: both names stay, and it "went well".
+    let lower = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if lower(from) != lower(to) && to.symlink_metadata().is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    respell_unless_taken(from, to)
+}
+
+/// [`rename_unless_taken`] for names alike but for their case.
+#[cfg(unix)]
+fn respell_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     // `rename` would replace a file there, or an empty folder.
     if let Ok(there) = to.symlink_metadata() {
@@ -129,11 +141,11 @@ pub(crate) fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Renames `from` to `to`, unless something else has that name: the system
+/// [`rename_unless_taken`] for names alike but for their case: the system
 /// refuses a taken name by itself, and knows when `to` is `from` in other
 /// letters.
 #[cfg(windows)]
-pub(crate) fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
+fn respell_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let (from, to) = (wide(from)?, wide(to)?);
     // SAFETY: both are NUL-terminated and live through the call.
@@ -347,6 +359,19 @@ mod tests {
         assert_eq!(rename(&root.join("src"), "a.txt"), Err("a.txt already exists".into()), "a file");
         assert!(root.join("src").is_dir() && root.join("empty").is_dir() && root.join("full/kept").is_file());
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a");
+    }
+
+    #[test]
+    fn another_name_of_the_same_file_is_taken_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        // Where files can't have two names, there is nothing to tell apart.
+        if std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).is_err() {
+            return;
+        }
+        assert_eq!(rename(&root.join("a.txt"), "b.txt"), Err("b.txt already exists".into()));
+        assert!(root.join("a.txt").is_file() && root.join("b.txt").is_file());
     }
 
     /// The names in `dir`, as they are spelled on disk.
