@@ -30,7 +30,7 @@ const LIST_SPACING: f32 = 2.0;
 /// How far right a group's projects are.
 const GROUP_INDENT: f32 = 12.0;
 /// Space between a column's edges and its list.
-const COLUMN_PADDING: f32 = 8.0;
+pub const COLUMN_PADDING: f32 = 8.0;
 /// The padding of a column's header, which lines its text up with the list's.
 const HEADER_PADDING: Padding = Padding { top: 10.0, right: COLUMN_PADDING, bottom: 6.0, left: 16.0 };
 
@@ -301,7 +301,8 @@ impl App {
             items = items.push(container(muted_text("No projects match")).padding([6, 10]));
         }
         let items = items.push(add_item(Message::NewProject, "New project"));
-        container(column![header, self.project_search_box(), ui::scroll(items).height(Length::Fill)])
+        let list = ui::scroll(items).height(Length::Fill);
+        container(column![header, self.project_search_box(), list, self.all_tasks_button()])
             .width(190)
             .height(Length::Fill)
             .style(theme::side_column)

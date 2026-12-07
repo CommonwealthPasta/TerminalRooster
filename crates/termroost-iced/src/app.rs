@@ -16,6 +16,7 @@ use termroost_core::{
     TabId, TaskId, dictation, git,
 };
 
+use crate::all_tasks::{AllTasks, AllTasksMsg};
 use crate::archive::ArchiveMsg;
 use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
@@ -67,6 +68,8 @@ pub struct Prefs {
     pub side_tab: SideTab,
     pub show_done: bool,
     pub tasks_this_tab_only: bool,
+    /// The dialog of every project's tasks shows the finished ones too.
+    pub all_tasks_show_done: bool,
     pub window: Option<WindowGeom>,
     /// Extra arguments last used per agent kind.
     pub agent_args: HashMap<String, String>,
@@ -134,6 +137,7 @@ impl Default for Prefs {
             side_tab: SideTab::Tasks,
             show_done: true,
             tasks_this_tab_only: false,
+            all_tasks_show_done: false,
             window: None,
             agent_args: HashMap::new(),
             follow_system: true,
@@ -320,6 +324,8 @@ pub enum Dialog {
     ConfirmLeave(Box<LeaveQuestion>),
     /// The selected project's notes, over everything else.
     Notes,
+    /// Every project's tasks.
+    AllTasks,
     /// Dictating needs the speech model: download it, then dictate into
     /// `pane`?
     DictationModel {
@@ -353,6 +359,25 @@ pub struct SettingsState {
     pub nvim_setup: bool,
     /// Why the file manager didn't open on the data or logs folder.
     pub folder_error: Option<String>,
+}
+
+/// One of the two lists that show tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskList {
+    /// The Tasks tab of the right panel: the selected project's.
+    Tab,
+    /// The dialog of every project's tasks (see `all_tasks`).
+    All,
+}
+
+/// A task whose text is being changed.
+#[derive(Clone, Debug)]
+pub struct TaskEdit {
+    pub task: TaskId,
+    pub value: String,
+    /// The list it is changed in. Both may show the task at once (the
+    /// dialog is over the tab): only this one shows the field.
+    pub list: TaskList,
 }
 
 /// Choice in a task's "linked session" dropdown.
@@ -550,7 +575,8 @@ pub enum Message {
     TaskDone(TaskId, bool),
     TaskTab(TaskId, TabChoice),
     DeleteTask(TaskId),
-    EditTask(TaskId),
+    /// Change a task's text, in the list it was asked from.
+    EditTask(TaskId, TaskList),
     TaskEditInput(String),
     TaskEditCommit,
     TaskEditCancel,
@@ -566,6 +592,8 @@ pub enum Message {
     TaskDrop(DropTarget),
     /// The button was let go (or the window lost focus): the task is put down.
     TaskDragEnd,
+    /// The dialog of every project's tasks.
+    AllTasks(AllTasksMsg),
 
     /// Shells found on this machine (detected in the background).
     ShellsDetected(Vec<ShellOption>),
@@ -631,7 +659,9 @@ pub struct App {
     /// Where they arrive; `None` if git can't ask here.
     askpass: Option<async_channel::Receiver<termroost_core::askpass::Prompt>>,
     pub(crate) new_task: String,
-    pub(crate) task_edit: Option<(TaskId, String)>,
+    pub(crate) task_edit: Option<TaskEdit>,
+    /// What is typed into the dialog of every project's tasks, and where it goes.
+    pub(crate) all_tasks: AllTasks,
     /// The folders read for the Files tab.
     pub(crate) files: FilesState,
     /// The files each session has open.
@@ -804,6 +834,7 @@ impl App {
             askpass,
             new_task: String::new(),
             task_edit: None,
+            all_tasks: AllTasks::default(),
             files: FilesState::default(),
             editors: HashMap::new(),
             strip_menu: None,
@@ -1181,6 +1212,7 @@ impl App {
         // Whatever closed a terminal or a session, or started removing a
         // worktree, takes along what was about it.
         self.drop_orphaned_dictation();
+        self.drop_hidden_task_edit();
         let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
         // A shortcut or git can open these with the bell's list open: settings
         // hide the bell, and the list would float over a dialog or git's question.
@@ -1244,6 +1276,7 @@ impl App {
             Message::Notes(msg) => !msg.loggable(),
             Message::Dictation(msg) => !msg.loggable(),
             Message::GitView(msg) => !msg.loggable(),
+            Message::AllTasks(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -1425,6 +1458,10 @@ impl App {
                 // A note being renamed in the notes popup: stop renaming, not the popup.
                 if matches!(self.dialog, Some(Dialog::Notes)) && self.rename.is_some() {
                     return self.update(Message::RenameCancel);
+                }
+                // The same for a task being changed among every project's.
+                if matches!(self.dialog, Some(Dialog::AllTasks)) && self.task_edit.is_some() {
+                    return self.update(Message::TaskEditCancel);
                 }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
@@ -1976,6 +2013,8 @@ impl App {
                     {
                         self.rename = None;
                     }
+                    // So does a task being changed.
+                    Some(Dialog::AllTasks) => self.task_edit = None,
                     _ => {}
                 }
                 self.dialog = None;
@@ -2166,24 +2205,24 @@ impl App {
                 self.dispatch(Command::AssignTask { task, tab: choice.id });
             }
             Message::DeleteTask(task) => {
-                if self.task_edit.as_ref().is_some_and(|(t, _)| *t == task) {
+                if self.task_edit.as_ref().is_some_and(|e| e.task == task) {
                     self.task_edit = None;
                 }
                 self.dispatch(Command::DeleteTask(task));
             }
-            Message::EditTask(task) => {
+            Message::EditTask(task, list) => {
                 if let Some(t) = self.core.state().task(task) {
-                    self.task_edit = Some((task, t.title.clone()));
+                    self.task_edit = Some(TaskEdit { task, value: t.title.clone(), list });
                     return operation::focus(TASK_EDIT_INPUT);
                 }
             }
             Message::TaskEditInput(v) => {
-                if let Some((_, value)) = &mut self.task_edit {
-                    *value = v;
+                if let Some(edit) = &mut self.task_edit {
+                    edit.value = v;
                 }
             }
             Message::TaskEditCommit => {
-                if let Some((task, title)) = self.task_edit.take() {
+                if let Some(TaskEdit { task, value: title, .. }) = self.task_edit.take() {
                     let notes = self.core.state().task(task).map(|t| t.notes.clone()).unwrap_or_default();
                     self.dispatch(Command::EditTask { task, title, notes });
                 }
@@ -2225,6 +2264,7 @@ impl App {
                 }
             }
             Message::TaskDragEnd => self.task_drag = None,
+            Message::AllTasks(msg) => return self.update_all_tasks(msg),
             Message::GitPoll => {
                 // The changes on screen follow what agents do to the files.
                 let changes = if self.window_focused { self.poll_changes() } else { Task::none() };
@@ -2380,7 +2420,7 @@ impl App {
                 }
                 return self.update(Message::Notes(NotesMsg::CloseAll(project)));
             }
-            Dialog::Notes => {}
+            Dialog::Notes | Dialog::AllTasks => {}
             Dialog::DictationModel { pane } => {
                 return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
             }
