@@ -1229,7 +1229,9 @@ impl App {
             | Message::Tick
             | Message::Key(_)
             | Message::AskPassInput(_)
-            | Message::Files(FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_)) => true,
+            | Message::Files(
+                FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
+            ) => true,
             Message::Editor(msg) => !msg.loggable(),
             Message::Notes(msg) => !msg.loggable(),
             Message::Dictation(msg) => !msg.loggable(),
@@ -1436,7 +1438,7 @@ impl App {
                 if self.task_edit.is_some() {
                     return self.update(Message::TaskEditCancel);
                 }
-                if self.cancel_new_file() {
+                if self.cancel_naming() {
                     return self.focus_active();
                 }
             }

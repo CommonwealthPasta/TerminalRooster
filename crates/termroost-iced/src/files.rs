@@ -10,9 +10,11 @@
 //! every few seconds instead.
 //!
 //! Right-clicking an entry (or the folder at the top) opens a small menu that
-//! floats under it, for a new file there or to show the entry in the system's
-//! file manager. Right-clicking empty space opens the menu of the folder it
-//! is in, at the pointer.
+//! floats under it, for a new file there, to rename the entry, or to show it
+//! in the system's file manager. Right-clicking empty space opens the menu
+//! of the folder it is in, at the pointer.
+//!
+//! An entry is renamed where it is shown: its name becomes a field.
 //!
 //! Entries are moved by dragging them into another folder (see
 //! [`crate::file_drag`]). Folders open inside a moved folder stay open, and
@@ -28,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use iced::widget::{button, column, container, mouse_area, operation, row, space, text};
+use iced::widget::{Column, button, column, container, mouse_area, operation, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::app::{App, Dialog, Message};
@@ -88,6 +90,8 @@ pub struct FilesState {
     menu: Option<Menu>,
     /// A file being named, shown at the top of its folder.
     new_file: Option<NewFile>,
+    /// An entry being renamed, in place of its line.
+    rename: Option<Rename>,
     /// Hears of changes in the folders shown.
     pub(crate) watch: FolderWatch,
 }
@@ -111,6 +115,18 @@ pub struct NewFile {
     error: Option<String>,
     /// It is being created.
     creating: bool,
+}
+
+/// An entry, until it has its new name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rename {
+    path: PathBuf,
+    /// The name as typed so far.
+    name: String,
+    /// Why it could not be renamed.
+    error: Option<String>,
+    /// It is being renamed.
+    renaming: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +165,20 @@ pub enum FilesMsg {
         path: PathBuf,
         result: Result<(), String>,
     },
+    /// Type a new name for an entry, where it is shown.
+    Rename {
+        path: PathBuf,
+        is_dir: bool,
+    },
+    RenameName(String),
+    /// Enter in the new name.
+    RenameNow,
+    /// The entry that was at `from` has its new name (where it is now), or
+    /// why not.
+    Renamed {
+        from: PathBuf,
+        result: Result<PathBuf, String>,
+    },
     /// An entry was dragged into a folder.
     Move {
         from: PathBuf,
@@ -177,6 +207,8 @@ pub enum FilesMsg {
 
 /// The name field of a new file.
 const NEW_FILE_INPUT: &str = "new-file-input";
+/// The name field of an entry being renamed.
+const RENAME_FILE_INPUT: &str = "rename-file-input";
 
 /// Where a file named `name` goes in `dir`. The name may go through folders
 /// (`docs/notes.md`), but not out of `dir`.
@@ -258,6 +290,8 @@ pub enum Row<'a> {
     Note { text: String, depth: usize, dir: PathBuf },
     /// The name of a new file, at the top of its folder.
     NewFile { new: &'a NewFile, depth: usize },
+    /// An entry being renamed: its new name is typed where the old one was.
+    Rename { entry: &'a Entry, rename: &'a Rename, depth: usize, open: bool },
 }
 
 /// The tree under `root` as lines: each open folder's listing below it.
@@ -277,6 +311,22 @@ fn on_thread<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
     Task::future(async move { rx.recv().await.unwrap_or_default() })
 }
 
+/// [`on_thread`] for work that can fail: a thread that ends without saying
+/// how it went failed too.
+fn try_on_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Task<Result<T, String>> {
+    on_thread(move || Some(work())).map(|done| done.unwrap_or_else(|| Err("it stopped".into())))
+}
+
+/// How many characters of a name are selected when it is about to be
+/// renamed: a file's up to its extension, to type over; all of a folder's.
+fn name_to_type_over(path: &Path, is_dir: bool) -> usize {
+    let part = if is_dir { path.file_name() } else { path.file_stem() };
+    // Counted as the field counts them.
+    text_input::Value::new(&part.unwrap_or_default().to_string_lossy()).len()
+}
+
 /// Moves `paths` into the folder `into`.
 fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
     let dir = into.clone();
@@ -287,13 +337,16 @@ fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
 /// What a line is for dragging: the entry it shows, and the folder an entry
 /// let go over it goes into.
 fn slot(row: &Row<'_>) -> Slot {
+    let folder_of = |entry: &Entry| {
+        let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
+        folder.unwrap_or(&entry.path).to_path_buf()
+    };
     match row {
-        Row::Entry { entry, .. } => {
-            let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
-            Slot { entry: Some(entry.path.clone()), folder: folder.unwrap_or(&entry.path).to_path_buf() }
-        }
+        Row::Entry { entry, .. } => Slot { entry: Some(entry.path.clone()), folder: folder_of(entry) },
         Row::Note { dir, .. } => Slot { entry: None, folder: dir.clone() },
         Row::NewFile { new, .. } => Slot { entry: None, folder: new.dir.clone() },
+        // Not dragged while its name is typed: a press there is the field's.
+        Row::Rename { entry, .. } => Slot { entry: None, folder: folder_of(entry) },
     }
 }
 
@@ -347,7 +400,10 @@ fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out
                 let open = entry.is_dir && state.expanded.contains(&entry.path);
                 let dim = dim || entry.ignored;
                 let menu = matches!(&state.menu, Some(Menu::Entry(p)) if *p == entry.path);
-                out.push(Row::Entry { entry, depth, open, dim, menu });
+                match state.rename.as_ref().filter(|r| r.path == entry.path) {
+                    Some(rename) => out.push(Row::Rename { entry, rename, depth, open }),
+                    None => out.push(Row::Entry { entry, depth, open, dim, menu }),
+                }
                 if open {
                     push_rows(&entry.path, depth + 1, dim, state, out);
                 }
@@ -459,6 +515,16 @@ impl App {
                     let listing = match result {
                         Ok(entries) => {
                             next.extend(appeared(self.files.listings.get(&dir), &entries, &self.files.expanded));
+                            // What was being renamed is gone: nothing to name.
+                            // (Once it is being renamed, it is gone by its old name.)
+                            let gone = |r: &Rename| {
+                                !r.renaming
+                                    && r.path.parent() == Some(&dir)
+                                    && !entries.iter().any(|e| e.path == r.path)
+                            };
+                            if self.files.rename.as_ref().is_some_and(gone) {
+                                self.files.rename = None;
+                            }
                             Listing::Ready(entries)
                         }
                         Err(e) => Listing::Failed(e),
@@ -511,6 +577,8 @@ impl App {
                     _ => Task::none(),
                 };
                 self.files.new_file = Some(NewFile { dir, name: String::new(), error: None, creating: false });
+                // One name is typed at a time.
+                self.files.rename = None;
                 Task::batch([read, operation::focus(NEW_FILE_INPUT)])
             }
             FilesMsg::NewFileName(name) => {
@@ -561,6 +629,63 @@ impl App {
                 if let Some(new) = &mut self.files.new_file {
                     new.creating = false;
                     new.error = Some(e);
+                }
+                Task::none()
+            }
+            FilesMsg::Rename { path, is_dir } => {
+                self.files.menu = None;
+                // One name is typed at a time.
+                self.files.new_file = None;
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let select = name_to_type_over(&path, is_dir);
+                self.files.rename = Some(Rename { path, name, error: None, renaming: false });
+                Task::batch([
+                    operation::focus(RENAME_FILE_INPUT),
+                    operation::select_range(RENAME_FILE_INPUT, 0, select),
+                ])
+            }
+            FilesMsg::RenameName(name) => {
+                if let Some(rename) = &mut self.files.rename {
+                    rename.name = name;
+                    rename.error = None;
+                }
+                Task::none()
+            }
+            FilesMsg::RenameNow => {
+                let Some(rename) = self.files.rename.as_mut().filter(|r| !r.renaming) else { return Task::none() };
+                let name = rename.name.trim().to_owned();
+                // Nothing typed, or the name it has: it keeps its name.
+                if name.is_empty() || rename.path.file_name().is_some_and(|n| n == name.as_str()) {
+                    self.files.rename = None;
+                    return self.focus_active();
+                }
+                if let Err(e) = file_moves::renamed(&rename.path, &name) {
+                    rename.error = Some(e);
+                    return Task::none();
+                }
+                rename.renaming = true;
+                let from = rename.path.clone();
+                let path = from.clone();
+                try_on_thread(move || file_moves::rename(&path, &name))
+                    .map(move |result| Message::Files(FilesMsg::Renamed { from: from.clone(), result }))
+            }
+            FilesMsg::Renamed { from, result: Ok(to) } => {
+                if self.files.rename.as_ref().is_some_and(|r| r.path == from) {
+                    self.files.rename = None;
+                }
+                self.follow_move(&from, &to);
+                // A folder that was open is read under its new name, once it is listed.
+                let read = self.read_dirs(from.parent().map(Path::to_path_buf).into_iter().collect());
+                Task::batch([read, self.focus_active()])
+            }
+            FilesMsg::Renamed { from, result: Err(e) } => {
+                match self.files.rename.as_mut().filter(|r| r.path == from) {
+                    Some(rename) => {
+                        rename.renaming = false;
+                        rename.error = Some(e);
+                    }
+                    // Its name is no longer being typed: said at the top.
+                    None => self.error = Some(format!("Can't rename {}: {e}", self.doc_label(&from))),
                 }
                 Task::none()
             }
@@ -651,12 +776,18 @@ impl App {
         {
             new.dir = dir;
         }
+        if let Some(rename) = &mut self.files.rename
+            && let Some(path) = file_moves::moved_path(&rename.path, from, to)
+        {
+            rename.path = path;
+        }
         self.follow_moved_docs(from, to);
     }
 
-    /// Stops naming a new file, if one is being named.
-    pub(crate) fn cancel_new_file(&mut self) -> bool {
-        self.files.new_file.take().is_some()
+    /// Stops naming a new file or renaming an entry, if a name is being typed.
+    pub(crate) fn cancel_naming(&mut self) -> bool {
+        // Both are looked at: `|`, not `||`.
+        self.files.new_file.take().is_some() | self.files.rename.take().is_some()
     }
 
     /// The Files tab of the right panel.
@@ -672,8 +803,8 @@ impl App {
         let path = mouse_area(muted_text(short_dir(&root, 40)).wrapping(text::Wrapping::None).width(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
-        let menu =
-            matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root).then(|| file_menu(root.clone(), true));
+        let menu = matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root)
+            .then(|| file_menu(root.clone(), true, false));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
         let top = row![path, icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file")]
             .align_y(Alignment::Center);
@@ -682,7 +813,7 @@ impl App {
         let tree = mouse_area(follow(ui::scroll(lines).height(Length::Fill)))
             .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
         let menu = match &self.files.menu {
-            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true)),
+            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true, false)),
             _ => None,
         };
         let tree = context_menu(tree, menu, Message::Files(FilesMsg::CloseMenu)).at_pointer();
@@ -716,7 +847,7 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .style(theme::row_button)
                 .on_press(Message::Files(press));
             let line = mouse_area(line).on_right_press(Message::Files(FilesMsg::Menu(entry.path.clone())));
-            let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir));
+            let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir, true));
             // Lined up with the entry's icon, past the line's padding.
             context_menu(line, menu, Message::Files(FilesMsg::CloseMenu))
                 .indent(6.0 + depth as f32 * INDENT + CHEVRON + GAP)
@@ -746,32 +877,63 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
             ]
             .spacing(GAP)
             .align_y(Alignment::Center);
-            let mut lines = column![line].spacing(4);
-            if let Some(e) = &new.error {
-                let under_name = indent + CHEVRON + ICON + 3.0 * GAP;
-                lines = lines.push(row![space::horizontal().width(under_name), ui::note_text(Tone::Danger, e)]);
-            }
-            container(lines).padding([2, 6]).into()
+            name_line(line, new.error.as_deref(), indent)
+        }
+        Row::Rename { entry, rename, depth, open } => {
+            let indent = depth as f32 * INDENT;
+            let chevron: Element<'_, Message> = match (entry.is_dir, open) {
+                (true, true) => icon(Icon::ChevronDown, CHEVRON, theme::muted).into(),
+                (true, false) => icon(Icon::ChevronRight, CHEVRON, theme::muted).into(),
+                (false, _) => space::horizontal().width(CHEVRON).into(),
+            };
+            // A file's icon follows the name as it is typed.
+            let look = if entry.is_dir { file_icons::folder(open) } else { file_icons::file(&rename.name) };
+            let name = ui::input("Name", &rename.name)
+                .id(RENAME_FILE_INPUT)
+                .size(13)
+                .padding([2, 6])
+                .on_input(|name| Message::Files(FilesMsg::RenameName(name)))
+                .on_submit(Message::Files(FilesMsg::RenameNow));
+            let line =
+                row![space::horizontal().width(indent), chevron, file_icons::icon(look, hues, false, ICON), name]
+                    .spacing(GAP)
+                    .align_y(Alignment::Center);
+            name_line(line, rename.error.as_deref(), indent)
         }
     }
 }
 
-/// The menu of an entry: a new file in it (or next to it), or showing it in
-/// the system's file manager.
-fn file_menu<'a>(path: PathBuf, is_dir: bool) -> Element<'a, Message> {
-    let item = |label: &'static str, msg: FilesMsg| {
+/// A line whose name is being typed (`line`), and under the name why it
+/// can't be that, if it can't.
+fn name_line<'a>(line: iced::widget::Row<'a, Message>, error: Option<&'a str>, indent: f32) -> Element<'a, Message> {
+    let mut lines = column![line].spacing(4);
+    if let Some(e) = error {
+        let under_name = indent + CHEVRON + ICON + 3.0 * GAP;
+        lines = lines.push(row![space::horizontal().width(under_name), ui::note_text(Tone::Danger, e)]);
+    }
+    container(lines).padding([2, 6]).into()
+}
+
+/// The menu of an entry: a new file in it (or next to it), renaming it, or
+/// showing it in the system's file manager. `own`: it is the entry's own
+/// menu, not that of the folder shown or of empty space in a folder, which
+/// is about what is in the folder.
+fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message> {
+    let item = |label: &'static str, msg: FilesMsg| -> Element<'a, Message> {
         button(text(label).size(13))
             .width(Length::Fill)
             .padding([5, 10])
             .style(theme::row_button)
             .on_press(Message::Files(msg))
+            .into()
     };
     let dir = if is_dir { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
-    let items = column![
-        item("New file", FilesMsg::NewFile(dir)),
-        item(reveal::label(is_dir), FilesMsg::Reveal { path, is_dir }),
-    ];
-    container(items).padding(4).width(220).style(theme::menu).into()
+    let mut items = vec![item("New file", FilesMsg::NewFile(dir))];
+    if own {
+        items.push(item("Rename", FilesMsg::Rename { path: path.clone(), is_dir }));
+    }
+    items.push(item(reveal::label(is_dir), FilesMsg::Reveal { path, is_dir }));
+    container(Column::with_children(items)).padding(4).width(220).style(theme::menu).into()
 }
 
 #[cfg(test)]
@@ -870,6 +1032,9 @@ mod tests {
                 }
                 Row::Note { text, depth, .. } => format!("{depth}:({text})"),
                 Row::NewFile { new, depth } => format!("{depth}:[new file {:?}]", new.name),
+                Row::Rename { entry, rename, depth, .. } => {
+                    format!("{depth}:[rename {} {:?}]", entry.name, rename.name)
+                }
             })
             .collect()
     }
@@ -891,6 +1056,37 @@ mod tests {
         // Not "This folder is empty." under it.
         state.listings.insert("/r".into(), Listing::Ready(Vec::new()));
         assert_eq!(lines("/r", &state), ["0:[new file \"\"]"]);
+    }
+
+    #[test]
+    fn an_entry_is_renamed_in_its_place() {
+        let mut state = FilesState::default();
+        state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true), entry("/r/x.md", false)]));
+        state.listings.insert("/r/src".into(), Listing::Ready(vec![entry("/r/src/lib.rs", false)]));
+        state.expanded.insert("/r/src".into());
+        let renaming = |path: &str, name: &str| {
+            Some(Rename { path: path.into(), name: name.into(), error: None, renaming: false })
+        };
+        state.rename = renaming("/r/src/lib.rs", "main.rs");
+        assert_eq!(lines("/r", &state), ["0:▾src", "1:[rename lib.rs \"main.rs\"]", "0:x.md"]);
+        // A folder keeps what is shown inside it.
+        state.rename = renaming("/r/src", "lib");
+        assert_eq!(lines("/r", &state), ["0:[rename src \"lib\"]", "1:lib.rs", "0:x.md"]);
+
+        let slots: Vec<Slot> = rows(Path::new("/r"), &state).iter().map(slot).collect();
+        assert_eq!(slots[0], Slot { entry: None, folder: "/r/src".into() }, "not dragged while it is named");
+        assert_eq!(slots[1].entry, Some("/r/src/lib.rs".into()));
+    }
+
+    #[test]
+    fn a_name_is_selected_up_to_its_extension() {
+        let selected = |path: &str, is_dir| name_to_type_over(Path::new(path), is_dir);
+        assert_eq!(selected("/r/notes.md", false), 5);
+        assert_eq!(selected("/r/archive.tar.gz", false), 11);
+        assert_eq!(selected("/r/.gitignore", false), 10, "no extension");
+        assert_eq!(selected("/r/Makefile", false), 8);
+        assert_eq!(selected("/r/my.folder", true), 9, "a folder has none");
+        assert_eq!(selected("/r/naïve.txt", false), 5, "characters, not bytes");
     }
 
     #[test]

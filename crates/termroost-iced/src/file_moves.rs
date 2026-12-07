@@ -1,10 +1,11 @@
-//! Moving and copying files and folders into a folder, for the Files tab.
+//! Moving and copying files and folders into a folder, and renaming them,
+//! for the Files tab.
 //!
 //! Nothing is replaced: an entry whose name is taken in the folder stays
 //! where it is, and says so.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// What to do with files another app dropped on a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +78,80 @@ pub fn move_into(path: &Path, into: &Path) -> Result<PathBuf, String> {
         }
         Err(e) => Err(format!("Can't move {}: {e}", name(path))),
     }
+}
+
+/// Names `path` `name`, in the folder it is in, returning where it is now.
+pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let to = renamed(path, name)?;
+    match rename_unless_taken(path, &to) {
+        Ok(()) => Ok(to),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!("{} already exists", name.trim())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Where `path` is once it is named `name`: in the same folder, so the name
+/// can't go through others.
+pub fn renamed(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    let mut parts = Path::new(name).components();
+    let plain = matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None));
+    match path.parent() {
+        Some(dir) if plain && !name.ends_with(std::path::is_separator) => Ok(dir.join(name)),
+        _ => Err("Not a name".into()),
+    }
+}
+
+/// Renames `from` to `to`, unless something else has that name. Where names
+/// ignore case, `to` may be `from` in other letters, which is no one else's.
+#[cfg(unix)]
+fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // `rename` would replace a file there, or an empty folder.
+    if let Ok(there) = to.symlink_metadata() {
+        let itself = from.symlink_metadata().is_ok_and(|f| f.dev() == there.dev() && f.ino() == there.ino());
+        if !itself {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+/// Renames `from` to `to`, unless something else has that name: the system
+/// refuses a taken name by itself, and knows when `to` is `from` in other
+/// letters.
+#[cfg(windows)]
+fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both are NUL-terminated and live through the call.
+    // No flags: not onto what is there, and not to another drive.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `path` as the system takes it, ending in a NUL. Past the old limit on a
+/// path's length it has to be whole and marked as long (`\\?\`), which std
+/// does for its own calls.
+#[cfg(windows)]
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    /// What the system takes without the mark, with room for a file name.
+    const SHORT: usize = 248;
+    let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= SHORT && !wide.starts_with(&units(r"\\?\")) {
+        let whole: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+        // A share (`\\host\share`) has a long form of its own.
+        wide = match whole.strip_prefix(units(r"\\").as_slice()) {
+            Some(share) => [units(r"\\?\UNC\").as_slice(), share].concat(),
+            None => [units(r"\\?\").as_slice(), &whole].concat(),
+        };
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// Where `path` is now that `from` moved to `to`, if it is `from` or inside it.
@@ -230,6 +305,100 @@ mod tests {
             Err("project can't go inside itself".into()),
             "it would never end"
         );
+    }
+
+    #[test]
+    fn entries_are_renamed_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::write(root.join("src/deep/lib.rs"), "l").unwrap();
+        std::fs::write(root.join("notes.md"), "n").unwrap();
+
+        assert_eq!(rename(&root.join("notes.md"), " todo.md "), Ok(root.join("todo.md")));
+        assert_eq!(std::fs::read_to_string(root.join("todo.md")).unwrap(), "n");
+        assert!(!root.join("notes.md").exists());
+        // A folder, with what is in it; and a file inside a folder stays in it.
+        assert_eq!(rename(&root.join("src"), "lib"), Ok(root.join("lib")));
+        assert_eq!(rename(&root.join("lib/deep/lib.rs"), "main.rs"), Ok(root.join("lib/deep/main.rs")));
+        assert_eq!(std::fs::read_to_string(root.join("lib/deep/main.rs")).unwrap(), "l");
+        assert!(rename(&root.join("gone"), "here").is_err());
+    }
+
+    #[test]
+    fn a_taken_name_is_not_renamed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["src", "empty", "full"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("full/kept"), "").unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+
+        assert_eq!(rename(&root.join("a.txt"), "b.txt"), Err("b.txt already exists".into()));
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a");
+        assert_eq!(rename(&root.join("a.txt"), "empty"), Err("empty already exists".into()), "a folder");
+        assert_eq!(rename(&root.join("src"), "empty"), Err("empty already exists".into()), "an empty folder");
+        assert_eq!(rename(&root.join("src"), "full"), Err("full already exists".into()));
+        assert_eq!(rename(&root.join("src"), "a.txt"), Err("a.txt already exists".into()), "a file");
+        assert!(root.join("src").is_dir() && root.join("empty").is_dir() && root.join("full/kept").is_file());
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a");
+    }
+
+    /// The names in `dir`, as they are spelled on disk.
+    fn spelled(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_the_case_of_a_name_can_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("readme.md"), "r").unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a"), "").unwrap();
+
+        // Where names ignore case, README.md "is there" already: as itself.
+        assert_eq!(rename(&root.join("readme.md"), "README.md"), Ok(root.join("README.md")));
+        assert_eq!(rename(&root.join("docs"), "Docs"), Ok(root.join("Docs")));
+        assert_eq!(spelled(root), ["Docs", "README.md"]);
+        assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "r");
+        assert!(root.join("Docs/a").is_file());
+    }
+
+    #[test]
+    fn a_new_name_stays_in_the_folder() {
+        let path = Path::new("/r/src/lib.rs");
+        assert_eq!(renamed(path, "main.rs"), Ok(PathBuf::from("/r/src/main.rs")));
+        assert_eq!(renamed(path, "  .env "), Ok(PathBuf::from("/r/src/.env")));
+        for bad in ["", "  ", ".", "..", "../x", "deep/x", "x/", "/x"] {
+            assert_eq!(renamed(path, bad), Err("Not a name".into()), "{bad:?}");
+        }
+        #[cfg(windows)]
+        for bad in [r"deep\x", r"C:\x", "C:x", r"\x", r"x\"] {
+            assert!(renamed(path, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A path too long for the system's old limit, which std's own calls get around.
+    #[test]
+    fn a_long_path_is_renamed_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a-folder-with-a-long-name-in-a-long-path");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("a.txt"), "a").unwrap();
+        std::fs::write(deep.join("b.txt"), "b").unwrap();
+        assert_eq!(rename(&deep.join("a.txt"), "c.txt"), Ok(deep.join("c.txt")));
+        assert_eq!(std::fs::read_to_string(deep.join("c.txt")).unwrap(), "a");
+        assert_eq!(rename(&deep.join("c.txt"), "b.txt"), Err("b.txt already exists".into()));
     }
 
     #[test]
