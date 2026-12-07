@@ -65,6 +65,48 @@ pub struct Status {
     pub head: Option<Head>,
 }
 
+/// How much of a working tree is not committed (see [`Repo::uncommitted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Uncommitted {
+    /// Changed files, and new ones git does not ignore.
+    pub changes: usize,
+    /// How many of them are a change the user ignored and nothing else (see
+    /// [`Repo::ignore_change`]).
+    pub ignored: usize,
+}
+
+impl Uncommitted {
+    /// The changes that wait to be committed: all but the ignored ones.
+    pub fn waiting(&self) -> usize {
+        self.changes.saturating_sub(self.ignored)
+    }
+}
+
+/// One file (or new folder) of `git status`: what is staged of it and what
+/// is not, each as git's letter for it (a space: nothing), and its path from
+/// the top of the working tree.
+pub(crate) struct StatusEntry<'a> {
+    pub staged: char,
+    pub unstaged: char,
+    pub path: &'a str,
+}
+
+/// The entries of `git status --porcelain -z`.
+fn status_entries(out: &str) -> Vec<StatusEntry<'_>> {
+    let mut entries = Vec::new();
+    let mut fields = out.split('\0');
+    while let Some(field) = fields.next() {
+        let mut chars = field.chars();
+        let (Some(staged), Some(unstaged), Some(' ')) = (chars.next(), chars.next(), chars.next()) else { continue };
+        // A rename or copy is followed by where the file was.
+        if [staged, unstaged].iter().any(|c| matches!(c, 'R' | 'C')) {
+            fields.next();
+        }
+        entries.push(StatusEntry { staged, unstaged, path: chars.as_str() });
+    }
+    entries
+}
+
 impl Status {
     /// Looks up the repository holding `dir` and its checked-out branch.
     /// `None` when `dir` is not in a repository or does not exist (such as a
@@ -209,6 +251,15 @@ impl Repo {
     pub fn changes(path: &Path) -> Result<usize, String> {
         let out = git(path, &["--no-optional-locks", "status", "--porcelain"])?;
         Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
+    }
+
+    /// What is not committed in this working tree, counted as
+    /// [`Repo::changes`] counts it, and how much of that the user ignored.
+    /// Like it, it never takes the index lock.
+    pub fn uncommitted(&self) -> Result<Uncommitted, String> {
+        let out = git(&self.worktree, &["--no-optional-locks", "status", "--porcelain", "-z"])?;
+        let entries = status_entries(&out);
+        Ok(Uncommitted { changes: entries.len(), ignored: self.ignored_among(&entries) })
     }
 
     /// Removes the linked working tree at `path`, deleting its folder; `force`
@@ -1028,6 +1079,17 @@ mod tests {
         assert_eq!(repo.same_place_in(&root, &other), other);
         std::fs::create_dir_all(root.join("only-here")).unwrap();
         assert_eq!(repo.same_place_in(&root.join("only-here"), &other), other);
+    }
+
+    #[test]
+    fn status_entries_skip_where_a_renamed_file_was() {
+        let out = "R  new name.rs\0old.rs\0 M src/a b.rs\0MM both.rs\0?? new folder/\0";
+        let entries: Vec<(char, char, &str)> =
+            status_entries(out).iter().map(|e| (e.staged, e.unstaged, e.path)).collect();
+        let expected =
+            [('R', ' ', "new name.rs"), (' ', 'M', "src/a b.rs"), ('M', 'M', "both.rs"), ('?', '?', "new folder/")];
+        assert_eq!(entries, expected);
+        assert!(status_entries("").is_empty());
     }
 
     #[test]

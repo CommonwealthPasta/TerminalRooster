@@ -343,6 +343,18 @@ impl Repo {
         Ok(changes)
     }
 
+    /// The changes not staged of the files at `paths` (from the top of the
+    /// working tree), without the lines around them. For a check in the
+    /// background: it never takes the index lock (see [`Repo::changes`]).
+    pub(super) fn unstaged_of(&self, paths: &[&str]) -> Result<Vec<FileDiff>, String> {
+        let specs: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+        let mut args = vec!["--no-optional-locks", "-c", "core.quotePath=false", "diff"];
+        args.extend(DIFF_ARGS.iter().filter(|a| **a != "-U3"));
+        args.extend(["-U0", "--no-renames", "--end-of-options", "--"]);
+        args.extend(specs.iter().map(String::as_str));
+        git_bytes(&self.worktree, &args).map(|out| parse_diff(&out))
+    }
+
     /// Where line `line` (from 1) of file `path` (relative to the top of
     /// the working tree) in `version` is in the working tree: changes made
     /// since move it up or down. A line changed since goes to what took its
