@@ -473,15 +473,15 @@ impl<Message: Clone> CodeEditor<'_, Message> {
             let at = self.marks.partition_point(|mark| mark.line < run.line_i);
             for mark in self.marks[at..].iter().take_while(|mark| mark.line == run.line_i) {
                 let (from, to) = (mark.columns.start, mark.columns.end.max(mark.columns.start));
-                let x = column_x(&run, from);
-                let width = if to > from {
+                let (x, width) = if to > from {
                     let start = cosmic_text::Cursor::new(run.line_i, from);
-                    let Some((_, width)) = run.highlight(start, cosmic_text::Cursor::new(run.line_i, to)) else {
-                        continue;
-                    };
-                    width
+                    // The part of it in this row, if any part is.
+                    match run.highlight(start, cosmic_text::Cursor::new(run.line_i, to)) {
+                        Some((x, width)) if width > 0.0 => (x, width),
+                        _ => continue,
+                    }
                 } else if holds(&run, from, last_row) {
-                    0.0
+                    (column_x(&run, from), 0.0)
                 } else {
                     continue;
                 };
