@@ -51,11 +51,14 @@ pub fn launch(
 }
 
 /// `file` as the editor is given it: inside `root` relative to it, with `/`
-/// (which Windows programs and MSYS Vim both take), else whole.
+/// (which Windows programs and MSYS Vim both take), else whole. A name the
+/// editor would take for an option is given as a path: Vim runs what follows
+/// a `+` as a command.
 fn file_arg(file: &Path, root: &Path) -> String {
     match file.strip_prefix(root) {
         Ok(rel) if !rel.as_os_str().is_empty() => {
-            rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+            let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            if rel.starts_with(['+', '-']) { format!("./{rel}") } else { rel }
         }
         _ => file.display().to_string(),
     }
@@ -74,7 +77,7 @@ impl Launch {
 }
 
 /// Whether the editor named `name` is Neovim or Vim.
-fn is_vim(name: &str) -> bool {
+pub fn is_vim(name: &str) -> bool {
     ["nvim", "vim"].iter().any(|v| name.eq_ignore_ascii_case(v))
 }
 
@@ -143,6 +146,17 @@ mod tests {
         assert_eq!(l.name, "nvim");
         let outside = launch("", Path::new("/etc/hosts"), root, nvim, lookup, no_setup).unwrap();
         assert_eq!(outside.command.args, [Path::new("/etc/hosts").display().to_string()]);
+    }
+
+    #[test]
+    fn a_file_named_like_an_option_is_given_as_a_path() {
+        let root = Path::new("/w/app");
+        let args = |file: &str| launch("", &root.join(file), root, nvim, lookup, no_setup).unwrap().command.args;
+        assert_eq!(args("+!rm -rf ~"), ["./+!rm -rf ~"], "not a command for Vim to run");
+        assert_eq!(args("-R"), ["./-R"]);
+        assert_eq!(args("src/+page.svelte"), ["src/+page.svelte"], "only where the argument starts");
+        let at_line = launch("", &root.join("+x"), root, nvim, lookup, no_setup).unwrap().at_line(3);
+        assert_eq!(at_line.command.args, ["+3", "./+x"]);
     }
 
     #[test]

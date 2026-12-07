@@ -2,6 +2,7 @@
 //! written, and whether it changed since (agents edit the same files).
 
 use std::hash::{DefaultHasher, Hasher};
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -61,7 +62,14 @@ pub fn read_bytes(path: &Path, max: u64, too_large: impl FnOnce() -> String) -> 
     if meta.len() > max {
         return Err(too_large());
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // No further than `max`, whatever size it gave: a file of `/proc` says it
+    // is empty and may go on for gigabytes.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
     let stamp = Stamp::new(&meta, &bytes);
     Ok((bytes, stamp))
 }
@@ -149,6 +157,19 @@ pub fn react(modified: bool, on_disk: OnDisk) -> Reaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files of `/proc` say they are empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_is_read_no_further_than_its_limit() {
+        let file = Path::new("/proc/self/stat");
+        if !std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            return;
+        }
+        assert!(!std::fs::read(file).unwrap().is_empty());
+        assert_eq!(read_bytes(file, 4, || "too large".into()).unwrap_err(), "too large");
+        assert!(read_bytes(file, 1 << 20, || "too large".into()).is_ok());
+    }
 
     #[test]
     fn reading_checks_the_file() {

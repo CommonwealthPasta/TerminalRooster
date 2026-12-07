@@ -1,6 +1,7 @@
 //! An MCP (Model Context Protocol) server, through which coding agents act
-//! on Terminal Rooster: list its sessions, close them, and remove a git
-//! worktree together with its sessions (see [`Tool`]).
+//! on Terminal Rooster: list its sessions, close them, remove a git
+//! worktree together with its sessions, and show the user a file in its
+//! editor (see [`Tool`]).
 //!
 //! It comes in two halves:
 //!

@@ -31,7 +31,7 @@ use crate::keymap::{Action, Combo, Keymap, Scope};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
 use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
-use crate::mcp::{McpMsg, McpServer};
+use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -760,8 +760,12 @@ pub struct App {
     /// The item of the Git tab's log whose menu is open.
     pub(crate) log_menu: Option<LogMenu>,
     /// The line (from 1) a file not read yet (or its editor not started
-    /// yet) goes to once it is.
+    /// yet) goes to once it is, and one in the built-in editor once it is
+    /// on screen.
     pub(crate) go_to: HashMap<DocId, u32>,
+    /// What each file took the place of on screen as it was opened to be
+    /// read (`None`: the terminals), to show again if it can't be read.
+    pub(crate) shown_before: HashMap<DocId, Option<DocId>>,
     /// The usages a Neovim of each session last listed for the right panel.
     pub(crate) usages: HashMap<TabId, Listed>,
     /// How many files for usages were given to Neovims (see `usages`).
@@ -863,6 +867,8 @@ pub struct App {
     pub(crate) mcp_exe: Option<PathBuf>,
     /// How many times the MCP server was started.
     pub(crate) mcp_runs: u64,
+    /// The files agents asked to open that are still being read.
+    pub(crate) mcp_opening: Vec<McpOpening>,
     closing: bool,
 }
 
@@ -952,6 +958,7 @@ impl App {
             line_menu: None,
             log_menu: None,
             go_to: HashMap::new(),
+            shown_before: HashMap::new(),
             usages: HashMap::new(),
             usages_files: 0,
             nvim_setup_now: false,
@@ -1004,6 +1011,7 @@ impl App {
             mcp_error: None,
             mcp_exe: None,
             mcp_runs: 0,
+            mcp_opening: Vec::new(),
             closing: false,
         };
         notify::init(app.core.data_dir());
@@ -1339,6 +1347,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         let revived = self.revive_shown();
+        self.tell_opened();
         // Whatever closed a terminal or a session, or started removing a
         // worktree, takes along what was about it.
         self.drop_orphaned_dictation();

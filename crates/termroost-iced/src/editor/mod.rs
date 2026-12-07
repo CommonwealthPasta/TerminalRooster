@@ -137,6 +137,20 @@ impl OpenFile {
     pub fn is_file(&self) -> bool {
         !matches!(self.kind, DocKind::Commit(_) | DocKind::Changes(_))
     }
+
+    /// Whether it goes to a line it is sent to (see `App::go_to_line`):
+    /// text does, in the built-in editor, Neovim or Vim.
+    pub fn goes_to_lines(&self) -> bool {
+        match &self.kind {
+            DocKind::Text(_) | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => true,
+            // Read as its name says: as a picture, or as text.
+            DocKind::Loading => picture::kind_of(&self.path).is_none(),
+            DocKind::Terminal { name, .. } => external::is_vim(name),
+            DocKind::Picture(_) | DocKind::Restored(OpenAs::Picture) | DocKind::Commit(_) | DocKind::Changes(_) => {
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -490,14 +504,21 @@ impl App {
     pub(crate) const OPEN_FILES_KEY: &str = saved::KEY;
 
     /// A file brought back from before a restart is read, or its terminal
-    /// editor started, once it is shown. Called after every update, so no way
-    /// of showing a file misses it.
+    /// editor started, once it is shown; and one sent to a line while it was
+    /// off screen goes there. Called after every update, so no way of showing
+    /// a file misses it.
     pub(crate) fn revive_shown(&mut self) -> Task<Message> {
         let Some(tab) = self.active_tab_id() else { return Task::none() };
-        let Some(&OpenFile { id, ref path, kind: DocKind::Restored(how) }) = self.shown_doc() else {
-            return Task::none();
+        let Some(doc) = self.shown_doc() else { return Task::none() };
+        let id = doc.id;
+        let how = match doc.kind {
+            DocKind::Restored(how) => how,
+            DocKind::Text(_) => {
+                return self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
+            }
+            _ => return Task::none(),
         };
-        let path = path.clone();
+        let path = doc.path.clone();
         if how != OpenAs::Terminal {
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = DocKind::Loading;
@@ -513,7 +534,7 @@ impl App {
                 wanted
             }
             None => {
-                self.close_doc(id);
+                self.close_unstarted(id);
                 Task::none()
             }
         };
@@ -620,6 +641,8 @@ impl App {
         let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
             self.lsp.forget(doc.id);
+            self.go_to.remove(&doc.id);
+            self.shown_before.remove(&doc.id);
             match doc.kind {
                 DocKind::Terminal { handle, usages, .. } => {
                     ended.extend(handle.shell_pid());
@@ -682,43 +705,88 @@ impl App {
             self.error = Some("Files open in place of a session's terminals: start a session first.".into());
             return Task::none();
         };
+        match self.open_file_in(tab, path, line) {
+            // The keyboard goes to it: now, or once it is read.
+            (Some(_), opened) => Task::batch([self.focus_active(), opened]),
+            (None, opened) => opened,
+        }
+    }
+
+    /// Opens a file as [`App::open_file_at`] does, in session `tab`, which
+    /// need not be the visible one: the file is then shown once the session
+    /// is. The keyboard stays where it is. Returns the open file too, or
+    /// `None` when its editor didn't start (the banner says why).
+    pub(crate) fn open_file_in(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+        line: Option<u32>,
+    ) -> (Option<DocId>, Task<Message>) {
         self.open_files_dirty = true;
         let files = self.editors.entry(tab).or_default();
         if let Some(doc) = files.open.iter().find(|d| d.path == path) {
             let id = doc.id;
             files.shown = Some(id);
             let go = line.map_or_else(Task::none, |line| self.go_to_line(id, line));
-            return Task::batch([self.focus_active(), go]);
+            return (Some(id), go);
         }
         let id = self.new_doc_id();
         // Pictures open in the viewer, whichever editor files open in.
         let picture = picture::kind_of(&path).is_some();
         if self.prefs.file_editor == FileEditor::Terminal && !picture {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return Task::none() };
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return (None, Task::none()) };
             let files = self.editors.entry(tab).or_default();
             files.open.push(OpenFile { id, path, kind });
             files.shown = Some(id);
-            return Task::batch([self.focus_active(), wanted]);
+            return (Some(id), wanted);
         }
         let files = self.editors.entry(tab).or_default();
+        let before = files.shown.replace(id);
         files.open.push(OpenFile { id, path: path.clone(), kind: DocKind::Loading });
-        files.shown = Some(id);
+        self.shown_before.insert(id, before);
         if picture {
-            return self.read_picture(id, path);
+            return (Some(id), self.read_picture(id, path));
         }
         if let Some(line) = line {
             self.go_to.insert(id, line);
         }
-        self.read_doc(id, path)
+        (Some(id), self.read_doc(id, path))
+    }
+
+    /// Whether an open file is the one on screen, in place of the visible
+    /// session's terminals. Settings take the sessions' place.
+    fn on_screen(&self, id: DocId) -> bool {
+        self.settings.is_none() && self.session_files().is_some_and(|files| files.shown == Some(id))
+    }
+
+    /// Moves the keyboard to an open file if it is the one on screen. A
+    /// file of another session leaves the keyboard where the user has it.
+    fn focus_shown(&self, id: DocId) -> Task<Message> {
+        if self.on_screen(id) { self.focus_active() } else { Task::none() }
+    }
+
+    /// Closes a file whose editor didn't start. The banner says why, and so
+    /// does the answer to an agent that asked for the file.
+    fn close_unstarted(&mut self, id: DocId) {
+        self.close_doc(id);
+        let why = self.error.clone().unwrap_or_default();
+        self.tell_unopened(id, &why);
     }
 
     /// Moves an open file to `line` (from 1): its cursor in the built-in
     /// editor, Neovim and Vim by typing into them. A file not read yet goes
-    /// there once it is.
+    /// there once it is, and one in the built-in editor once it is on
+    /// screen: it is led to the line as it lays its text out (see
+    /// [`GoStep`]).
     fn go_to_line(&mut self, id: DocId, line: u32) -> Task<Message> {
         let Some((_, doc)) = self.doc(id) else { return Task::none() };
         match &doc.kind {
+            DocKind::Text(_) if !self.on_screen(id) => {
+                self.go_to.insert(id, line);
+            }
             DocKind::Text(_) => {
+                // A line it waited to go to is not where it is sent now.
+                self.go_to.remove(&id);
                 let line = (line as usize).saturating_sub(1);
                 return Task::done(Message::Editor(EditorMsg::GoTo(id, line, GoStep::Past)));
             }
@@ -779,13 +847,20 @@ impl App {
     fn open_as_text(&mut self, id: DocId) -> Task<Message> {
         let Some((tab, doc)) = self.doc(id) else { return Task::none() };
         let path = doc.path.clone();
+        let unread = matches!(doc.kind, DocKind::Loading);
         self.open_files_dirty = true;
         if self.prefs.file_editor == FileEditor::Terminal {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else { return Task::none() };
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else {
+                // A picture that could not be drawn has nothing left to show.
+                if unread {
+                    self.close_unstarted(id);
+                }
+                return Task::none();
+            };
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = kind;
             }
-            return Task::batch([self.focus_active(), wanted]);
+            return Task::batch([self.focus_shown(id), wanted]);
         }
         if let Some(doc) = self.doc_mut(id) {
             doc.kind = DocKind::Loading;
@@ -925,13 +1000,15 @@ impl App {
     }
 
     /// Closes a file; its session shows the file next to it, else its terminals.
-    /// A terminal editor is ended.
+    /// One never read (it could not be) gives the screen back to what it
+    /// took it from. A terminal editor is ended.
     fn close_doc(&mut self, id: DocId) {
         self.open_files_dirty = true;
         if self.strip_menu == Some(MenuOf::Doc(id)) {
             self.strip_menu = None;
         }
         self.go_to.remove(&id);
+        let before = self.shown_before.remove(&id);
         if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
             self.line_menu = None;
         }
@@ -941,10 +1018,14 @@ impl App {
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
-            closed = Some(files.open.remove(i));
+            let doc = files.open.remove(i);
             if files.shown == Some(id) {
-                files.shown = files.open.get(i).or_else(|| files.open.last()).map(|d| d.id);
+                files.shown = match before.filter(|_| matches!(doc.kind, DocKind::Loading)) {
+                    Some(before) => before.filter(|shown| files.open.iter().any(|d| d.id == *shown)),
+                    None => files.open.get(i).or_else(|| files.open.last()).map(|d| d.id),
+                };
             }
+            closed = Some(doc);
             break;
         }
         self.lsp.forget(id);
@@ -1107,16 +1188,24 @@ impl App {
                         problems: problems::Problems::default(),
                     }));
                 }
+                self.shown_before.remove(&id);
                 let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
-                Task::batch([self.focus_active(), go, self.read_base(id), self.lsp_open(id)])
+                // A file an agent asked for leaves the keyboard where the
+                // user has it: they may be typing.
+                let focus = if self.agent_asked_for(id) { Task::none() } else { self.focus_shown(id) };
+                Task::batch([focus, go, self.read_base(id), self.lsp_open(id)])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
                 self.close_doc(id);
                 if let Some(name) = name {
-                    self.error = Some(format!("Can't open {name}: {e}."));
+                    let why = format!("Can't open {name}: {e}.");
+                    // An agent may have asked for it.
+                    self.tell_unopened(id, &why);
+                    self.error = Some(why);
                 }
-                self.focus_active()
+                if refocus { self.focus_active() } else { Task::none() }
             }
             EditorMsg::Action(id, action) => {
                 // Whatever floats over the text is about where the cursor was,
@@ -1311,6 +1400,7 @@ impl App {
                 self.focus_active()
             }
             EditorMsg::PictureLoaded(id, Ok(file)) => {
+                self.shown_before.remove(&id);
                 if let Some(doc) = self.doc_mut(id).filter(|d| matches!(d.kind, DocKind::Loading)) {
                     doc.kind = DocKind::Picture(Box::new(PictureDoc { file, zoom: Zoom::default(), deleted: false }));
                     // Kept as a picture across a restart, even if it was kept while being read.
@@ -1326,9 +1416,12 @@ impl App {
                     self.error = Some(format!("Can't show {name} as a picture: {e}."));
                     return self.open_as_text(id);
                 }
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
                 self.close_doc(id);
-                self.error = Some(format!("Can't open {name}: {e}."));
-                self.focus_active()
+                let why = format!("Can't open {name}: {e}.");
+                self.tell_unopened(id, &why);
+                self.error = Some(why);
+                if refocus { self.focus_active() } else { Task::none() }
             }
             EditorMsg::PictureReloaded(id, result) => {
                 match (self.picture_mut(id), result) {
