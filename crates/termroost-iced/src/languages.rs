@@ -190,7 +190,7 @@ impl App {
                 ui::small("Install", theme::button_primary).on_press(msg(LangMsg::Install(installable.clone()))),
                 ui::small("Not now", theme::button_ghost).on_press(msg(LangMsg::Decline(installable.clone()))),
             ];
-            let downloads: BTreeSet<Runtime> = installable.iter().filter_map(|p| l.download(*p)).collect();
+            let downloads: BTreeSet<Runtime> = installable.iter().flat_map(|p| l.download(*p)).copied().collect();
             let mut question = format!("Install {} support?", names(&installable));
             if !downloads.is_empty() {
                 question.push(' ');
@@ -245,8 +245,8 @@ impl App {
             (None, Some(State::Needs(needs))) => text(format!("Needs {needs}")).size(TEXT_SM).style(ui::muted).into(),
         };
         let about = match l.download(p) {
-            Some(r) => format!("{}. {}", p.servers(), downloads_sentence(&BTreeSet::from([r]))),
-            None => p.servers().to_owned(),
+            [] => p.servers().to_owned(),
+            downloads => format!("{}. {}", p.servers(), downloads_sentence(&downloads.iter().copied().collect())),
         };
         language_row(p.name(), about, control)
     }
@@ -254,10 +254,10 @@ impl App {
 
 impl Languages {
     /// What installing `p` downloads first.
-    fn download(&self, p: Package) -> Option<Runtime> {
+    fn download(&self, p: Package) -> &[Runtime] {
         match self.state(p) {
-            Some(State::Missing { download }) => *download,
-            _ => None,
+            Some(State::Missing { download }) => download,
+            _ => &[],
         }
     }
 }
@@ -316,11 +316,11 @@ mod tests {
         assert!(l.to_install_all().is_empty(), "nothing known yet");
         l.status = Some(BTreeMap::from([
             (Package::Rust, State::Installed { outdated: false }),
-            (Package::CSharp, State::Missing { download: None }),
+            (Package::CSharp, State::Missing { download: Vec::new() }),
             (Package::TypeScript, State::Installed { outdated: true }),
             (Package::Web, State::Needs("Node.js 18 or newer")),
-            (Package::Tailwind, State::Missing { download: None }),
-            (Package::Dart, State::Missing { download: Some(Runtime::Node) }),
+            (Package::Tailwind, State::Missing { download: Vec::new() }),
+            (Package::Dart, State::Missing { download: vec![Runtime::Node] }),
         ]));
         l.installs.insert(Package::Tailwind, Install::Running(None));
         assert_eq!(l.to_install_all(), [Package::CSharp, Package::TypeScript, Package::Dart], "also what downloads");

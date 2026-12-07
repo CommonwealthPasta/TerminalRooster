@@ -12,8 +12,11 @@ use crate::Error;
 /// that are running start its servers.
 pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
     let mut rt = Runtimes::detect();
-    if let Some(r) = rt.to_download(p) {
-        r.install(&|step| progress(Step::Runtime(r, step)))?;
+    let downloads = rt.to_download(p);
+    for r in &downloads {
+        r.install(&|step| progress(Step::Runtime(*r, step)))?;
+    }
+    if !downloads.is_empty() {
         rt = Runtimes::detect();
     }
     progress(Step::Servers);

@@ -108,12 +108,12 @@ impl Package {
 
     /// What its servers are installed or run with that Terminal Rooster
     /// can download.
-    fn runtime(self) -> Option<Runtime> {
+    fn runtimes(self) -> &'static [Runtime] {
         match self {
-            Package::TypeScript | Package::Web | Package::Tailwind => Some(Runtime::Node),
-            Package::CSharp => Some(Runtime::Dotnet),
-            Package::Dart => Some(Runtime::Dart),
-            _ => None,
+            Package::TypeScript | Package::Web | Package::Tailwind => &[Runtime::Node],
+            Package::CSharp => &[Runtime::Dotnet],
+            Package::Dart => &[Runtime::Dart],
+            Package::Rust => &[],
         }
     }
 }
@@ -240,7 +240,7 @@ pub enum State {
     Installed { outdated: bool },
     /// Not installed, and installing it works; it downloads `download`
     /// first, which the computer lacks.
-    Missing { download: Option<Runtime> },
+    Missing { download: Vec<Runtime> },
     /// It can't be installed or run: what the computer lacks.
     Needs(&'static str),
 }
@@ -306,8 +306,11 @@ impl Runtimes {
     }
 
     /// What to download before installing `p`, when the computer lacks it.
-    fn to_download(&self, p: Package) -> Option<Runtime> {
-        p.runtime().filter(|_| self.download && !self.can_install(p))
+    fn to_download(&self, p: Package) -> Vec<Runtime> {
+        if !self.download || self.can_install(p) {
+            return Vec::new();
+        }
+        p.runtimes().to_vec()
     }
 
     /// Where `p` stands, `installed` being what is installed of it
@@ -320,9 +323,9 @@ impl Runtimes {
             _ => true,
         };
         if let Some(installed) = installed.filter(|_| runs) {
-            return State::Installed { outdated: installed != p.pinned() && (can_install || download.is_some()) };
+            return State::Installed { outdated: installed != p.pinned() && (can_install || !download.is_empty()) };
         }
-        if can_install || download.is_some() {
+        if can_install || !download.is_empty() {
             return State::Missing { download };
         }
         State::Needs(match p {
@@ -591,7 +594,7 @@ mod tests {
         assert_eq!(old.state(Package::CSharp, None), State::Needs("the .NET 10 SDK"));
         let npm = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..old };
         assert_eq!(npm.state(Package::Web, None), State::Needs("Node.js 18 or newer"));
-        let installs = State::Missing { download: None };
+        let installs = State::Missing { download: Vec::new() };
         assert_eq!(npm.state(Package::TypeScript, None), installs, "TypeScript 7 doesn't run on Node");
         let web = Package::Web.pinned();
         assert_eq!(npm.state(Package::Web, Some(web)), State::Needs("Node.js 18 or newer"), "installed, can't run");
@@ -600,27 +603,27 @@ mod tests {
     #[test]
     fn what_a_computer_lacks_can_be_downloaded() {
         let none = Runtimes { download: true, ..Runtimes::default() };
-        let node = State::Missing { download: Some(Runtime::Node) };
+        let node = State::Missing { download: vec![Runtime::Node] };
         for p in [Package::TypeScript, Package::Web, Package::Tailwind] {
             assert_eq!(none.state(p, None), node, "{p:?}");
         }
         assert_eq!(none.state(Package::Rust, None), State::Needs("Rust, installed with rustup"));
-        let dotnet = State::Missing { download: Some(Runtime::Dotnet) };
+        let dotnet = State::Missing { download: vec![Runtime::Dotnet] };
         assert_eq!(none.state(Package::CSharp, None), dotnet);
         let sdk9 = Runtimes { dotnet: Some("dotnet".into()), dotnet_sdk_major: Some(9), ..none.clone() };
         assert_eq!(sdk9.state(Package::CSharp, None), dotnet, "too old");
-        assert_eq!(none.state(Package::Dart, None), State::Missing { download: Some(Runtime::Dart) });
+        assert_eq!(none.state(Package::Dart, None), State::Missing { download: vec![Runtime::Dart] });
         let older = State::Installed { outdated: true };
         assert_eq!(none.state(Package::Dart, Some("3.0.0")), older, "Terminal Rooster's, older");
         let flutter = Runtimes { dart: Some("dart".into()), ..none.clone() };
         let current = Package::Dart.pinned();
         assert_eq!(flutter.state(Package::Dart, Some(current)), State::Installed { outdated: false });
-        assert_eq!(flutter.to_download(Package::Dart), None, "the computer's own will do");
+        assert!(flutter.to_download(Package::Dart).is_empty(), "the computer's own will do");
         let old = Runtimes { npm: Some("npm".into()), node: Some("node".into()), node_major: Some(16), ..none };
         assert_eq!(old.state(Package::Web, None), node, "too old");
         let web = Package::Web.pinned();
         assert_eq!(old.state(Package::Web, Some(web)), node, "installed, can't run");
-        assert_eq!(old.state(Package::TypeScript, None), State::Missing { download: None }, "npm will do");
+        assert_eq!(old.state(Package::TypeScript, None), State::Missing { download: Vec::new() }, "npm will do");
         let gone = Runtimes { download: true, ..Runtimes::default() };
         let ts = State::Installed { outdated: true };
         assert_eq!(gone.state(Package::TypeScript, Some("typescript@7.0.0")), ts, "runs without Node, updates with it");
@@ -634,7 +637,7 @@ mod tests {
         assert_eq!(rt.state(Package::CSharp, Some("5.0.0")), State::Installed { outdated: true });
         let no_sdk = Runtimes::default();
         assert_eq!(no_sdk.state(Package::CSharp, Some("5.0.0")), State::Installed { outdated: false }, "can't update");
-        assert_eq!(rt.state(Package::CSharp, None), State::Missing { download: None });
+        assert_eq!(rt.state(Package::CSharp, None), State::Missing { download: Vec::new() });
     }
 
     #[test]
