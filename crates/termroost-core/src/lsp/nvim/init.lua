@@ -16,9 +16,17 @@ if vim.fn.has('clipboard') == 1 then
   vim.o.clipboard = 'unnamedplus'
 end
 
+-- No plugins written in other languages run here. Left on, Neovim looks
+-- for a Python to run such plugins with when a Python file opens, and one
+-- it can't start (pyenv's `python3` on Windows) stops the file's setup
+-- with an error, before its language server starts.
+for _, language in ipairs({ 'python3', 'ruby', 'node', 'perl' }) do
+  vim.g['loaded_' .. language .. '_provider'] = 0
+end
+
 vim.diagnostic.config({ virtual_text = true, severity_sort = true })
 
-local servers = dofile(vim.fs.joinpath(here, 'servers.lua'))
+local servers, commands = dofile(vim.fs.joinpath(here, 'servers.lua'))
 
 -- What each server was last started with, to start it again only when
 -- that changes.
@@ -39,7 +47,7 @@ end
 
 -- Starts the servers installed.json lists. It says how to run each one
 -- Terminal Rooster installed:
--- `{ "<name>": { "cmd": [...], "path": [...], "settings": {...} } }`.
+-- `{ "<name>": { "cmd": [...], "path": [...], "env": {...}, "settings": {...} } }`.
 local function enable_installed()
   local file = io.open(vim.fs.joinpath(here, 'installed.json'), 'r')
   if not file then
@@ -54,14 +62,34 @@ local function enable_installed()
     local key = vim.json.encode(how)
     if servers[name] and enabled[name] ~= key then
       enabled[name] = key
+      commands[name] = how.cmd
       local config = vim.tbl_deep_extend('force', servers[name], { cmd = how.cmd })
       if how.path then
         config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, path_first(how.path))
       end
+      if how.env then
+        config.cmd_env = vim.tbl_extend('force', config.cmd_env or {}, how.env)
+      end
+      -- A server that goes by the folder it starts in starts in its
+      -- project's, not in Neovim's. servers.lua says which do, and may
+      -- choose the command by the folder.
+      local in_root = config.in_root
+      config.in_root = nil
+      if in_root then
+        local env, detached = config.cmd_env, config.detached
+        config.cmd = function(dispatchers, started)
+          -- Without being told what it starts, it starts in Neovim's.
+          local root = started and started.root_dir
+          local cmd = type(in_root) == 'function' and in_root(how.cmd, root) or how.cmd
+          return vim.lsp.rpc.start(cmd, dispatchers, { cwd = root, env = env, detached = detached })
+        end
+      end
       if how.settings then
         config.settings = vim.tbl_deep_extend('force', config.settings or {}, how.settings)
       end
-      vim.lsp.config(name, config)
+      -- In place of what it was given before: joined to it, a path or a
+      -- variable the server no longer gets would stay.
+      vim.lsp.config[name] = config
       vim.lsp.enable(name)
     end
   end

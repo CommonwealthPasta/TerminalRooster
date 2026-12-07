@@ -6,8 +6,8 @@
 //! `tar.exe` into the local data directory. Nothing downloaded runs during
 //! the install.
 //!
-//! Single files (dictation's speech models) are fetched the same way on
-//! every platform, with the system's `curl` outside Windows.
+//! Single files (dictation's speech models, opam) are fetched the same way
+//! on every platform, with the system's `curl` outside Windows.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,6 @@ pub(crate) enum Hash {
 }
 
 impl Hash {
-    #[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
     fn hex(self) -> &'static str {
         match self {
             Hash::Sha256(h) | Hash::Sha512(h) => h,
@@ -53,7 +52,6 @@ impl Hash {
 }
 
 /// `file`'s hash of the kind `like` is, in lowercase hex.
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn hash_file(like: Hash, file: &Path) -> std::io::Result<String> {
     fn digest<D: Digest>(file: &Path) -> std::io::Result<String> {
         let mut f = std::fs::File::open(file)?;
@@ -121,7 +119,6 @@ pub(crate) fn install(asset: &Asset, dir: &Path, layout: Layout, progress: &dyn 
 /// Downloads `asset`, a single file, to `to` and checks it, replacing what
 /// was there. A download that fails or is damaged leaves nothing behind.
 /// Blocks for as long as the download takes, so run it on its own thread.
-#[cfg_attr(not(feature = "dictation"), allow(dead_code))]
 pub(crate) fn fetch(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
     let parent = to.parent().ok_or(crate::Error::NoDataDir)?;
     std::fs::create_dir_all(parent)?;
@@ -140,7 +137,6 @@ pub(crate) fn fetch(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> cr
 
 /// curl: Windows' own, never a same-named program earlier on PATH; the
 /// system's elsewhere.
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn curl() -> crate::Result<Command> {
     #[cfg(windows)]
     {
@@ -153,7 +149,6 @@ fn curl() -> crate::Result<Command> {
     Ok(Command::new("curl"))
 }
 
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn download(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Result<()> {
     let total = asset.size;
     progress(Progress::Downloading { done: 0, total });
@@ -190,7 +185,6 @@ fn download(asset: &Asset, to: &Path, progress: &dyn Fn(Progress)) -> crate::Res
     Err(crate::Error::Invalid(format!("download failed: {}", err.trim().trim_start_matches("curl: "))))
 }
 
-#[cfg_attr(not(any(windows, feature = "dictation")), allow(dead_code))]
 fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
     let got = hash_file(asset.hash, file)?;
     if got == asset.hash.hex() {
@@ -203,7 +197,7 @@ fn verify(asset: &Asset, file: &Path) -> crate::Result<()> {
 
 /// The archive's file name ending, which also says how to unpack it.
 fn archive_ext(url: &str) -> Option<&'static str> {
-    [".tar.bz2", ".zip"].into_iter().find(|ext| url.ends_with(ext))
+    [".tar.bz2", ".tar.xz", ".zip"].into_iter().find(|ext| url.ends_with(ext))
 }
 
 /// Moves what was unpacked into `staging` to `dir`, replacing `dir`.
@@ -249,6 +243,10 @@ mod imp {
         let parent = dir.parent().ok_or(Error::NoDataDir)?;
         let name = dir.file_name().ok_or(Error::NoDataDir)?.to_string_lossy();
         let ext = archive_ext(asset.url).ok_or_else(|| Error::Invalid(format!("unknown archive: {}", asset.url)))?;
+        // Found out before the download, not after it.
+        if ext == ".tar.xz" && !reads_xz(&tar_version()?) {
+            return Err(Error::Invalid("Windows' tar here can't unpack this download (a .tar.xz file)".into()));
+        }
         std::fs::create_dir_all(parent)?;
         let archive = parent.join(format!("{name}-download{ext}"));
         let staging = parent.join(format!("{name}-unpacking"));
@@ -282,8 +280,27 @@ mod imp {
         }
     }
 
+    /// What Windows' tar says of itself: its version, and the libraries
+    /// it was built with.
+    fn tar_version() -> crate::Result<String> {
+        let out = Command::new(system_tool("tar.exe")?)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Whether a tar that says `version` of itself reads `.tar.xz` files:
+    /// it does when built with the library for them, which not every
+    /// Windows' tar is.
+    pub(super) fn reads_xz(version: &str) -> bool {
+        version.contains("liblzma")
+    }
+
     fn unpack(archive: &Path, ext: &str, into: &Path) -> crate::Result<()> {
-        // Windows' tar (bsdtar) also reads zip files.
+        // Windows' tar (bsdtar) also reads zip files, and finds out itself
+        // how a tar file is compressed.
         let mode = if ext == ".tar.bz2" { "-xjf" } else { "-xf" };
         let out = Command::new(system_tool("tar.exe")?)
             .arg(mode)
@@ -339,10 +356,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "abc");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_tar_without_xz_is_told_from_one_with_it() {
+        let with = "bsdtar 3.8.9 - libarchive 3.8.9 zlib/1.2.13.1-motley liblzma/5.8.3 bz2lib/1.0.8 libzstd/1.5.7";
+        assert!(imp::reads_xz(with));
+        assert!(!imp::reads_xz("bsdtar 3.5.2 - libarchive 3.5.2 zlib/1.2.5.f-ipp"));
+        assert!(!imp::reads_xz(""));
+    }
+
     #[test]
     fn archives_are_known_by_their_ending() {
         assert_eq!(archive_ext("https://x/Git-2.56.1-64-bit.tar.bz2"), Some(".tar.bz2"));
         assert_eq!(archive_ext("https://x/nvim-win64.zip"), Some(".zip"));
+        assert_eq!(archive_ext("https://x/ghc-9.10.3-x86_64-unknown-mingw32.tar.xz"), Some(".tar.xz"));
         assert_eq!(archive_ext("https://x/setup.exe"), None);
     }
 

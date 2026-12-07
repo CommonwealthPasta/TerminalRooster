@@ -222,7 +222,7 @@ impl Look {
     fn of(highlight: &highlighter::Highlight) -> Look {
         let f = highlight.font();
         Look {
-            color: highlight.color(),
+            color: highlight::color(highlight),
             bold: f.is_some_and(|f| f.weight == font::Weight::Bold),
             italic: f.is_some_and(|f| f.style == font::Style::Italic),
         }

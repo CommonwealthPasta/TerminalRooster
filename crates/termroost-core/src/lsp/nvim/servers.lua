@@ -4,6 +4,10 @@
 
 local servers = {}
 
+-- The command of each installed server, by its name: init.lua fills this
+-- in from installed.json.
+local commands = {}
+
 -- The top of a project: the nearest folder with .git or a lock file. In
 -- one list, so the nearest wins, not a stray lock file further up (in the
 -- home folder, say).
@@ -22,6 +26,13 @@ end
 
 local function is_under(dir, file)
   return vim.fs.relpath(vim.fs.normalize(dir), file) ~= nil
+end
+
+-- Whether `name` in folder `dir` is a file. A project is looked for by
+-- names, and a folder can have the name of a project's file (`~/.cabal`).
+local function is_file(dir, name)
+  local stat = vim.uv.fs_stat(vim.fs.joinpath(dir, name))
+  return stat ~= nil and stat.type == 'file'
 end
 
 -- Rust ----------------------------------------------------------------
@@ -374,4 +385,126 @@ servers['dart'] = {
   settings = { dart = { completeFunctionCalls = true } },
 }
 
-return servers
+-- Python ----------------------------------------------------------------
+
+servers['pyright'] = {
+  filetypes = { 'python' },
+  root_markers = {
+    { 'pyrightconfig.json', 'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt', 'Pipfile', '.git' },
+  },
+  settings = {
+    -- Unused and unreachable code is only greyed out in other editors;
+    -- here each would be a diagnostic of its own.
+    pyright = { disableTaggedHints = true },
+    python = {
+      analysis = { autoSearchPaths = true, useLibraryCodeForTypes = true, diagnosticMode = 'openFilesOnly' },
+    },
+  },
+  -- The project's own environment, where it keeps one in the usual
+  -- folder: its packages are the ones to complete from and check against.
+  before_init = function(_, config)
+    local python = vim.fn.has('win32') == 1 and 'Scripts/python.exe' or 'bin/python'
+    for _, env in ipairs({ '.venv', 'venv' }) do
+      local path = config.root_dir and vim.fs.joinpath(config.root_dir, env, python)
+      if path and vim.uv.fs_stat(path) then
+        config.settings.python.pythonPath = path
+        return
+      end
+    end
+  end,
+}
+
+-- Go --------------------------------------------------------------------
+
+-- Whether `file` is one of Go's own sources or of a module Go downloaded,
+-- told by what Go keeps beside them: `go.env` and `VERSION` above its own
+-- `src`, and `cache/download` in the `pkg/mod` it downloads modules to. (A
+-- project may well have a `pkg/mod` folder of its own.)
+local function go_library(bufnr, file)
+  local go = vim.fs.root(bufnr, 'go.env')
+  if go and is_file(go, 'VERSION') and is_under(go .. '/src', file) then
+    return true
+  end
+  local modules = file:match('^(.-/pkg/mod)/')
+  return modules ~= nil and vim.fn.isdirectory(modules .. '/cache/download') == 1
+end
+
+servers['gopls'] = {
+  filetypes = { 'go', 'gomod', 'gowork', 'gotmpl' },
+  root_dir = function(bufnr, on_dir)
+    -- Go's own sources and the modules it downloaded belong to the
+    -- project they were reached from.
+    local root = go_library(bufnr, buf_file(bufnr)) and running_root('gopls')
+    if root then
+      return on_dir(root)
+    end
+    on_dir(vim.fs.root(bufnr, 'go.work') or vim.fs.root(bufnr, 'go.mod') or vim.fs.root(bufnr, '.git'))
+  end,
+  -- gopls names what each word is only when asked to.
+  settings = { gopls = { semanticTokens = true } },
+}
+
+-- OCaml -----------------------------------------------------------------
+
+-- What ocamllsp calls the kinds of file that are all `ocaml` to Neovim.
+local ocaml_ids = { mli = 'ocaml.interface', mll = 'ocaml.ocamllex', mly = 'ocaml.menhir' }
+
+-- Whether the project at `root` has an opam switch of its own (`_opam`)
+-- with a server in it, for the computer's own opam to run: the command of
+-- Terminal Rooster's own opam, told by its `--root`, has its one switch.
+local function own_ocamllsp(cmd, root)
+  local exe = vim.fn.has('win32') == 1 and 'ocamllsp.exe' or 'ocamllsp'
+  return root ~= nil and not vim.tbl_contains(cmd, '--root') and is_file(vim.fs.joinpath(root, '_opam', 'bin'), exe)
+end
+
+servers['ocamllsp'] = {
+  filetypes = { 'ocaml', 'dune' },
+  -- It runs through opam, from the switch the command names: the one
+  -- Terminal Rooster found it in. A project with a switch of its own that
+  -- has a server gets that one, since its OCaml is the project's: opam
+  -- takes such a switch by the folder it starts in, when none is named.
+  in_root = function(cmd, root)
+    return own_ocamllsp(cmd, root) and { cmd[1], 'exec', '--', 'ocamllsp' } or cmd
+  end,
+  root_dir = function(bufnr, on_dir)
+    -- A file in an opam switch is a library's: it belongs to the project
+    -- it was reached from. (Its folders hold files a project's top is
+    -- known by, and the user's own switches are in `~/.opam`.)
+    if vim.fs.root(bufnr, '.opam-switch') then
+      return on_dir(running_root('ocamllsp'))
+    end
+    local root = vim.fs.root(bufnr, { 'dune-workspace', 'dune-project' })
+      or vim.fs.root(bufnr, function(name, dir)
+        return name:match('.%.opam$') ~= nil and is_file(dir, name)
+      end)
+      or vim.fs.root(bufnr, '.git')
+    -- The command names no switch where opam has none with a server for
+    -- every project: then only a project with its own has one to start.
+    local cmd = commands['ocamllsp']
+    if cmd and not vim.tbl_contains(cmd, '--switch') and not own_ocamllsp(cmd, root) then
+      return
+    end
+    -- A file with no project above it is checked alone.
+    on_dir(root)
+  end,
+  get_language_id = function(bufnr, filetype)
+    return filetype == 'ocaml' and ocaml_ids[buf_file(bufnr):match('%.(%w+)$')] or filetype
+  end,
+}
+
+-- Haskell ---------------------------------------------------------------
+
+servers['hls'] = {
+  filetypes = { 'haskell', 'lhaskell', 'cabal' },
+  -- It picks the server for a project's GHC by the folder it starts in.
+  in_root = true,
+  -- Where the project says how it is built: for all its packages first,
+  -- then for one. A file with none of that is checked alone.
+  root_dir = function(bufnr, on_dir)
+    on_dir(vim.fs.root(bufnr, { 'hie.yaml', 'stack.yaml', 'cabal.project' }) or vim.fs.root(bufnr, function(name, dir)
+      return (name == 'package.yaml' or name:match('.%.cabal$') ~= nil) and is_file(dir, name)
+    end))
+  end,
+}
+
+return servers, commands

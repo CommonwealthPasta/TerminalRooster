@@ -41,6 +41,8 @@ pub struct Languages {
     pub installs: HashMap<Package, Install>,
     /// Offers the user turned down, until Terminal Rooster restarts.
     declined: HashSet<Package>,
+    /// The languages of the files opened in Neovim since it started.
+    opened: HashSet<Package>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,11 +65,14 @@ impl Languages {
     }
 
     /// The packages to install now that everything is to be: the missing
-    /// and the outdated, unless being installed.
+    /// and the outdated, unless being installed. Haskell's and OCaml's
+    /// wait until a file of theirs is opened: gigabytes of the one and
+    /// many minutes of building the other are for those who use them.
     fn to_install_all(&self) -> Vec<Package> {
         let Some(status) = &self.status else { return Vec::new() };
         let wanted = |s: &State| matches!(s, State::Missing { .. } | State::Installed { outdated: true });
-        status.iter().filter(|(p, s)| wanted(s) && !self.installs.contains_key(p)).map(|(p, _)| *p).collect()
+        let now = |p: &Package| self.opened.contains(p) || !matches!(p, Package::Haskell | Package::OCaml);
+        status.iter().filter(|(p, s)| wanted(s) && !self.installs.contains_key(p) && now(p)).map(|(p, _)| *p).collect()
     }
 }
 
@@ -125,13 +130,24 @@ impl App {
 
     /// A file of `packages`' languages opened in an editor: what they stand at
     /// is needed for its offer, and with everything to be installed, any
-    /// that's missing installs now.
+    /// that's missing installs now, as does an update that waited for a
+    /// file of its language.
     pub(crate) fn languages_wanted(&mut self, packages: &[Package]) -> Task<Message> {
         if packages.is_empty() {
             return Task::none();
         }
+        self.languages.opened.extend(packages);
         let missing = |p: &Package| matches!(self.languages.state(*p), None | Some(State::Missing { .. }));
-        if packages.iter().any(missing) { self.detect_languages() } else { Task::none() }
+        if packages.iter().any(missing) {
+            // Looking installs what is to be, once it is known.
+            self.detect_languages()
+        } else if self.prefs.install_languages == InstallMode::All && !self.languages.detecting {
+            // (While looking, what is known is out of date: an install
+            // that just finished still counts as missing.)
+            self.install_languages(self.languages.to_install_all())
+        } else {
+            Task::none()
+        }
     }
 
     fn install_languages(&mut self, packages: Vec<Package>) -> Task<Message> {
@@ -171,12 +187,13 @@ impl App {
             .collect();
         let msg = |m: LangMsg| Message::Languages(m);
         if !running.is_empty() {
-            // A download says how far it got; installing servers is quick.
-            let download = running.iter().find_map(|p| match l.installs.get(p) {
-                Some(Install::Running(Some(step @ Step::Runtime(..)))) => Some(step.to_string()),
+            // A download says how far it got, and a long build what it is
+            // at; installing most servers is quick.
+            let step = running.iter().find_map(|p| match l.installs.get(p) {
+                Some(Install::Running(Some(step @ (Step::Runtime(..) | Step::Slow(_))))) => Some(step.to_string()),
                 _ => None,
             });
-            let message = download.unwrap_or_else(|| format!("Installing {} support…", names(&running)));
+            let message = step.unwrap_or_else(|| format!("Installing {} support…", names(&running)));
             return banner(message, row![], Tone::Neutral);
         }
         if let Some((p, e)) = failed {
@@ -193,11 +210,10 @@ impl App {
                 ui::small("Install", theme::button_primary).on_press(msg(LangMsg::Install(installable.clone()))),
                 ui::small("Not now", theme::button_ghost).on_press(msg(LangMsg::Decline(installable.clone()))),
             ];
-            let downloads: BTreeSet<Runtime> = installable.iter().filter_map(|p| l.download(*p)).collect();
             let mut question = format!("Install {} support?", names(&installable));
-            if !downloads.is_empty() {
+            if let Some(takes) = l.takes(&installable) {
                 question.push(' ');
-                question.push_str(&downloads_sentence(&downloads));
+                question.push_str(&takes);
             }
             return banner(question, buttons, Tone::Accent);
         }
@@ -248,8 +264,8 @@ impl App {
             (None, Some(State::Missing { .. })) => install("Install"),
             (None, Some(State::Needs(needs))) => text(format!("Needs {needs}")).size(TEXT_SM).style(ui::muted).into(),
         };
-        let about = match l.download(p) {
-            Some(r) => format!("{}. {}", p.servers(), downloads_sentence(&BTreeSet::from([r]))),
+        let about = match l.takes(&[p]) {
+            Some(takes) => format!("{}. {takes}", p.servers()),
             None => p.servers().to_owned(),
         };
         language_row(p.name(), about, control)
@@ -258,13 +274,34 @@ impl App {
 
 impl Languages {
     /// What installing `p` downloads first.
-    fn download(&self, p: Package) -> Option<Runtime> {
+    fn download(&self, p: Package) -> &[Runtime] {
         match self.state(p) {
-            Some(State::Missing { download }) => *download,
-            _ => None,
+            Some(State::Missing { download }) => download,
+            _ => &[],
         }
     }
+
+    /// What installing `packages` takes, in sentences: what it downloads
+    /// first, and that OCaml's server is compiled, not downloaded.
+    fn takes(&self, packages: &[Package]) -> Option<String> {
+        let downloads: BTreeSet<Runtime> = packages.iter().flat_map(|p| self.download(*p)).copied().collect();
+        let mut said = Vec::new();
+        if !downloads.is_empty() {
+            said.push(downloads_sentence(&downloads));
+        }
+        if packages.contains(&Package::OCaml) && matches!(self.state(Package::OCaml), Some(State::Missing { .. })) {
+            // With opam to download, OCaml itself is built first.
+            let first = downloads.contains(&Runtime::Opam);
+            said.push(if first { BUILT_WITH_OCAML } else { BUILT_HERE }.to_owned());
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
 }
+
+/// OCaml's server reads what one OCaml compiled, so opam builds it for the
+/// OCaml it has; on Windows without an opam, OCaml is built first.
+const BUILT_HERE: &str = "OCaml's is built on this computer, which takes a few minutes.";
+const BUILT_WITH_OCAML: &str = "OCaml and its server are built on this computer: about 15 minutes.";
 
 /// A row of the Languages section: a name, a line under it, and `control`.
 fn language_row<'a>(
@@ -320,19 +357,65 @@ mod tests {
         assert!(l.to_install_all().is_empty(), "nothing known yet");
         l.status = Some(BTreeMap::from([
             (Package::Rust, State::Installed { outdated: false }),
-            (Package::CSharp, State::Missing { download: None }),
+            (Package::CSharp, State::Missing { download: Vec::new() }),
             (Package::TypeScript, State::Installed { outdated: true }),
             (Package::Web, State::Needs("Node.js 18 or newer")),
-            (Package::Tailwind, State::Missing { download: None }),
-            (Package::Dart, State::Missing { download: Some(Runtime::Node) }),
+            (Package::Tailwind, State::Missing { download: Vec::new() }),
+            (Package::Dart, State::Missing { download: vec![Runtime::Node] }),
         ]));
         l.installs.insert(Package::Tailwind, Install::Running(None));
         assert_eq!(l.to_install_all(), [Package::CSharp, Package::TypeScript, Package::Dart], "also what downloads");
     }
 
     #[test]
+    fn installing_all_leaves_long_installs_until_their_files_open() {
+        let mut l = Languages {
+            status: Some(BTreeMap::from([
+                (Package::CSharp, State::Missing { download: vec![Runtime::Dotnet] }),
+                (Package::Go, State::Missing { download: vec![Runtime::Go] }),
+                (Package::OCaml, State::Missing { download: Vec::new() }),
+                (Package::Haskell, State::Missing { download: Vec::new() }),
+            ])),
+            ..Languages::default()
+        };
+        assert_eq!(l.to_install_all(), [Package::CSharp, Package::Go]);
+        l.opened.insert(Package::Haskell);
+        assert_eq!(l.to_install_all(), [Package::CSharp, Package::Go, Package::Haskell]);
+        l.opened.insert(Package::OCaml);
+        assert_eq!(l.to_install_all().len(), 4);
+    }
+
+    #[test]
+    fn an_offer_says_what_installing_takes() {
+        let mut l = Languages {
+            status: Some(BTreeMap::from([
+                (Package::Python, State::Missing { download: Vec::new() }),
+                (Package::Go, State::Missing { download: vec![Runtime::Go] }),
+                (Package::OCaml, State::Missing { download: vec![Runtime::Opam] }),
+            ])),
+            ..Languages::default()
+        };
+        assert_eq!(l.takes(&[Package::Python]), None);
+        let go = downloads_sentence(&BTreeSet::from([Runtime::Go]));
+        assert_eq!(l.takes(&[Package::Python, Package::Go]), Some(go));
+        let opam = downloads_sentence(&BTreeSet::from([Runtime::Opam]));
+        assert_eq!(l.takes(&[Package::OCaml]), Some(format!("{opam} {BUILT_WITH_OCAML}")));
+        // The computer's own opam has an OCaml: only the server is built.
+        l.status = Some(BTreeMap::from([(Package::OCaml, State::Missing { download: Vec::new() })]));
+        assert_eq!(l.takes(&[Package::OCaml]), Some(BUILT_HERE.to_owned()));
+        // Once built, there is nothing more to say.
+        l.status = Some(BTreeMap::from([(Package::OCaml, State::Installed { outdated: false })]));
+        assert_eq!(l.takes(&[Package::OCaml]), None);
+    }
+
+    #[test]
     fn downloads_say_their_size() {
         let mb = Runtime::Node.download_size().div_ceil(1_000_000);
         assert_eq!(downloads_sentence(&BTreeSet::from([Runtime::Node])), format!("Downloads Node.js ({mb} MB)."));
+        // Haskell's three downloads are one sentence, with one size.
+        let haskell = BTreeSet::from([Runtime::Ghc, Runtime::Cabal, Runtime::Hls]);
+        let mb = haskell.iter().map(|r| r.download_size()).sum::<u64>().div_ceil(1_000_000);
+        let sentence = format!("Downloads GHC, Cabal, and Haskell Language Server ({mb} MB).");
+        assert_eq!(downloads_sentence(&haskell), sentence);
     }
 }

@@ -1,10 +1,10 @@
-//! Installing a [`Package`] with the computer's own npm, dotnet or rustup,
-//! or with a runtime Terminal Rooster downloads first.
+//! Installing a [`Package`] with the computer's own npm, dotnet, rustup, go
+//! or opam, or with a runtime Terminal Rooster downloads first.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::{DONE_FILE, Package, Runtimes, Step, entry_points, package_dir, servers};
+use super::{DONE_FILE, Package, Runtime, Runtimes, Step, entry_points, package_dir, servers};
 use crate::Error;
 
 /// Installs `p` (again, if it was), reporting each step to `progress` and
@@ -12,8 +12,11 @@ use crate::Error;
 /// that are running start its servers.
 pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
     let mut rt = Runtimes::detect();
-    if let Some(r) = rt.to_download(p) {
-        r.install(&|step| progress(Step::Runtime(r, step)))?;
+    let downloads = rt.to_download(p);
+    for r in &downloads {
+        r.install(&|step| progress(Step::Runtime(*r, step)))?;
+    }
+    if !downloads.is_empty() {
         rt = Runtimes::detect();
     }
     progress(Step::Servers);
@@ -34,7 +37,7 @@ pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
             result?;
             finish(p, &dir)?;
         }
-        Package::TypeScript | Package::Web | Package::Tailwind => {
+        Package::TypeScript | Package::Web | Package::Tailwind | Package::Python => {
             let npm = rt.npm.as_deref().ok_or(Error::NotFound("npm"))?;
             let dir = fresh_dir(p)?;
             // No install scripts: none of these packages needs one.
@@ -49,6 +52,36 @@ pub fn install(p: Package, progress: &dyn Fn(Step)) -> crate::Result<()> {
         // Its server comes with the Dart SDK, downloaded above.
         Package::Dart => {
             super::dart().ok_or(Error::NotFound("dart"))?;
+        }
+        Package::Go => {
+            let go = rt.go.as_deref().ok_or(Error::NotFound("go"))?;
+            let dir = fresh_dir(p)?;
+            let work = dir.with_file_name("gopls-build");
+            let result = build_gopls(go, &work, &dir);
+            let _ = std::fs::remove_dir_all(&work);
+            result?;
+            finish(p, &dir)?;
+        }
+        Package::OCaml => rt.opam.as_ref().ok_or(Error::NotFound("opam"))?.install(progress)?,
+        Package::Haskell => {
+            // The server was downloaded above, unless GHCup is to get it.
+            if !servers().contains_key("hls") {
+                let missing = "Haskell Language Server is there, but GHC or Cabal is missing";
+                let ghcup = rt.ghcup.as_deref().ok_or_else(|| Error::Invalid(missing.into()))?;
+                // The version GHCup recommends, made the one on PATH.
+                run(quiet(ghcup).args(["install", "hls", "recommended"]), "ghcup")?;
+                run(quiet(ghcup).args(["set", "hls", "recommended"]), "ghcup")?;
+                if !servers().contains_key("hls") {
+                    let unseen = format!("GHCup installed it, but {} isn't on PATH", super::HLS_WRAPPER);
+                    return Err(Error::Invalid(unseen));
+                }
+            }
+            // Whenever it is missing, not only right after the download:
+            // an install can stop before this, or this can fail.
+            if super::lacks_cabal_index(&std::env::var_os("PATH").unwrap_or_default()) {
+                progress(Step::Slow("Getting Cabal's list of packages…"));
+                update_cabal()?;
+            }
         }
     }
     if let Err(e) = super::nvim::write_servers() {
@@ -90,6 +123,46 @@ fn install_roslyn(dotnet: &Path, tool: &Path, dir: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+/// Builds gopls into `dir` with `go install`. What Go downloads and
+/// compiles for that goes into `work`, to be deleted, not into Go's own
+/// folders in the user's.
+fn build_gopls(go: &Path, work: &Path, dir: &Path) -> crate::Result<()> {
+    if work.exists() {
+        std::fs::remove_dir_all(work)?;
+    }
+    std::fs::create_dir_all(work)?;
+    let mut cmd = quiet(go);
+    cmd.args(["install", Package::Go.pinned()])
+        // Not in a project, whose go.mod could ask for another Go.
+        .current_dir(work)
+        .env("GOBIN", dir)
+        .env("GOPATH", work.join("path"))
+        .env("GOCACHE", work.join("cache"))
+        // Go keeps the modules it downloads read-only; these can be deleted.
+        .env("GOFLAGS", "-modcacherw")
+        // Go refuses to install for another system than this one.
+        .env_remove("GOOS")
+        .env_remove("GOARCH")
+        // gopls is all Go: no C compiler is looked for.
+        .env("CGO_ENABLED", "0");
+    // A GOROOT left in the environment (by an older Go, say) would send
+    // Terminal Rooster's own Go to another's files.
+    if let Some(ours) = Runtime::Go.installed().filter(|ours| ours == go)
+        && let Some(goroot) = ours.parent().and_then(Path::parent)
+    {
+        cmd.env("GOROOT", goroot);
+    }
+    run(&mut cmd, "go")
+}
+
+/// Downloads the list of Hackage's packages for Terminal Rooster's own
+/// Cabal, which a project with dependencies can't be loaded without.
+fn update_cabal() -> crate::Result<()> {
+    let cabal = Runtime::Cabal.installed().ok_or(Error::NotFound("cabal"))?;
+    let home = super::cabal_home().ok_or(Error::NoDataDir)?;
+    run(quiet(&cabal).arg("update").env("CABAL_DIR", home), "cabal")
+}
+
 /// `p`'s folder, emptied of an earlier install.
 fn fresh_dir(p: Package) -> crate::Result<std::path::PathBuf> {
     let dir = package_dir(p).ok_or(Error::NoDataDir)?;
@@ -111,7 +184,13 @@ fn finish(p: Package, dir: &Path) -> crate::Result<()> {
 }
 
 /// Runs `cmd`; an error carries the end of what `tool` said.
-fn run(cmd: &mut Command, tool: &str) -> crate::Result<()> {
+pub(super) fn run(cmd: &mut Command, tool: &str) -> crate::Result<()> {
+    run_with(cmd, tool, |_| None)
+}
+
+/// Runs `cmd`; an error carries the line `pick` takes from what `tool`
+/// said, or the last one.
+pub(super) fn run_with(cmd: &mut Command, tool: &str, pick: fn(&str) -> Option<&str>) -> crate::Result<()> {
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
     if out.status.success() {
         return Ok(());
@@ -119,13 +198,18 @@ fn run(cmd: &mut Command, tool: &str) -> crate::Result<()> {
     let said = [&out.stderr, &out.stdout].map(|b| String::from_utf8_lossy(b).trim().to_owned());
     let said = said.iter().find(|s| !s.is_empty()).map_or("", String::as_str);
     tracing::warn!(tool, status = %out.status, output = said, "installing language support failed");
-    let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    Err(Error::Invalid(if last.is_empty() {
+    let last = || said.lines().rev().find(|l| !l.trim().is_empty());
+    // One line of a tool's can be very long (a list of packages, a path).
+    let line: String = pick(said).or_else(last).unwrap_or("").trim().chars().take(MAX_ERROR).collect();
+    Err(Error::Invalid(if line.is_empty() {
         format!("{tool} failed ({})", out.status)
     } else {
-        format!("{tool}: {last}")
+        format!("{tool}: {line}")
     }))
 }
+
+/// How much of a tool's line an error carries, in characters.
+const MAX_ERROR: usize = 240;
 
 /// `program`, started without a console window or input.
 pub(super) fn quiet(program: &Path) -> Command {
