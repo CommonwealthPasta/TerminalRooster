@@ -98,10 +98,20 @@ pub fn renamed(path: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
     let mut parts = Path::new(name).components();
     let plain = matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None));
+    // A `.` after a separator isn't among the parts (`x/.`), so separators
+    // are looked for too.
+    let kept = plain && !name.contains(std::path::is_separator) && !changed_by_system(name);
     match path.parent() {
-        Some(dir) if plain && !name.ends_with(std::path::is_separator) => Ok(dir.join(name)),
+        Some(dir) if kept => Ok(dir.join(name)),
         _ => Err("Not a name".into()),
     }
+}
+
+/// Whether the system would give something named `name` another name:
+/// Windows drops the dots and spaces a name ends with, so the name asked for
+/// is then not the name on disk.
+pub fn changed_by_system(name: &str) -> bool {
+    cfg!(windows) && name.ends_with(['.', ' '])
 }
 
 /// Renames `from` to `to`, unless something else has that name. Where names
@@ -368,13 +378,15 @@ mod tests {
         let path = Path::new("/r/src/lib.rs");
         assert_eq!(renamed(path, "main.rs"), Ok(PathBuf::from("/r/src/main.rs")));
         assert_eq!(renamed(path, "  .env "), Ok(PathBuf::from("/r/src/.env")));
-        for bad in ["", "  ", ".", "..", "../x", "deep/x", "x/", "/x"] {
+        for bad in ["", "  ", ".", "..", "../x", "deep/x", "x/", "/x", "x/."] {
             assert_eq!(renamed(path, bad), Err("Not a name".into()), "{bad:?}");
         }
         #[cfg(windows)]
-        for bad in [r"deep\x", r"C:\x", "C:x", r"\x", r"x\"] {
+        for bad in [r"deep\x", r"C:\x", "C:x", r"\x", r"x\", r"x\.", "README.", "x.. "] {
             assert!(renamed(path, bad).is_err(), "{bad:?}");
         }
+        // Only Windows drops a dot at the end.
+        assert_eq!(renamed(path, "README.").is_ok(), !cfg!(windows));
     }
 
     /// A path too long for the system's old limit, which std's own calls get around.

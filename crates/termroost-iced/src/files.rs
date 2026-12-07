@@ -240,7 +240,9 @@ const RENAME_FILE_INPUT: &str = "rename-file-input";
 /// (`docs/notes.md`), but not out of `dir`.
 pub fn new_file_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
-    let plain = Path::new(name).components().all(|c| matches!(c, Component::Normal(_)));
+    // Not a part Windows would name otherwise (`notes.` becomes `notes`).
+    let kept = |part: &std::ffi::OsStr| !file_moves::changed_by_system(&part.to_string_lossy());
+    let plain = Path::new(name).components().all(|c| matches!(c, Component::Normal(part) if kept(part)));
     if name.is_empty() || !plain || name.ends_with(std::path::is_separator) {
         return Err("Not a file name".into());
     }
@@ -1235,7 +1237,7 @@ mod tests {
             assert!(new_file_path(dir, bad).is_err(), "{bad:?}");
         }
         #[cfg(windows)]
-        for bad in [r"C:\x", r"\x", r"docs\"] {
+        for bad in [r"C:\x", r"\x", r"docs\", "notes.", "docs./notes.md"] {
             assert!(new_file_path(dir, bad).is_err(), "{bad:?}");
         }
     }
