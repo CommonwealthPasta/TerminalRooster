@@ -7,9 +7,11 @@
 mod changes;
 pub(crate) mod code;
 mod disk;
+mod edits;
 mod external;
 pub(crate) mod highlight;
 pub(crate) mod history;
+mod info;
 mod keys;
 mod language;
 mod menu;
@@ -304,6 +306,12 @@ pub enum EditorMsg {
     ServersTick,
     /// Go to one of the places a menu lists, by its number.
     JumpTo(DocId, usize),
+    /// A symbol's new name, as typed so far.
+    RenameInput(String),
+    /// The new name is typed: rename.
+    RenameSubmit,
+    /// Say something under the text of a file.
+    Said(DocId, String),
     /// The text of a file was right-clicked.
     RightPress(DocId, code::Pointed),
     /// Close what floats over the text.
@@ -340,6 +348,8 @@ impl EditorMsg {
                 | EditorMsg::Pasted(..)
                 | EditorMsg::Server(..)
                 | EditorMsg::SyncServers
+                | EditorMsg::RenameInput(..)
+                | EditorMsg::Said(..)
         )
     }
 }
@@ -1340,6 +1350,19 @@ impl App {
                     _ => None,
                 };
                 place.map_or_else(Task::none, |place| self.jump_to(id, place))
+            }
+            EditorMsg::RenameInput(typed) => {
+                if let Some(Popup { kind: menu::PopupKind::Rename { name, .. }, .. }) = &mut self.editor_popup {
+                    *name = typed;
+                }
+                Task::none()
+            }
+            EditorMsg::RenameSubmit => self.submit_rename(),
+            EditorMsg::Said(id, said) => {
+                if self.doc(id).is_some() {
+                    self.lsp.note = Some((id, said));
+                }
+                Task::none()
             }
             EditorMsg::RightPress(id, pointed) => self.editor_right_press(id, pointed),
             EditorMsg::ClosePopup => {

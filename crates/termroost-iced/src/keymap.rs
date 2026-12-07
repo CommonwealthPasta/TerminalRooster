@@ -71,6 +71,9 @@ pub enum Action {
     GoToDefinition,
     GoBack,
     GoForward,
+    ShowInfo,
+    RenameSymbol,
+    FormatFile,
 }
 
 /// Static description of an action.
@@ -84,7 +87,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 43] = [
+    pub const ALL: [Action; 46] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -128,6 +131,9 @@ impl Action {
         Action::GoToDefinition,
         Action::GoBack,
         Action::GoForward,
+        Action::ShowInfo,
+        Action::RenameSymbol,
+        Action::FormatFile,
     ];
 
     fn info(self) -> Info {
@@ -183,6 +189,9 @@ impl Action {
             Action::GoToDefinition => ("go_to_definition", "Go to definition", EDITOR, &["F12"]),
             Action::GoBack => ("go_back", "Go back", EDITOR, &["Alt+Left"]),
             Action::GoForward => ("go_forward", "Go forward", EDITOR, &["Alt+Right"]),
+            Action::ShowInfo => ("show_info", "Show type and docs", EDITOR, &["Mod+I"]),
+            Action::RenameSymbol => ("rename_symbol", "Rename", EDITOR, &["F2"]),
+            Action::FormatFile => ("format_file", "Format file", EDITOR, &["Shift+Alt+F"]),
         };
         Info { id, label, group, defaults }
     }

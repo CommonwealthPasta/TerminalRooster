@@ -7,13 +7,17 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use iced::widget::operation;
 use iced::widget::text_editor::Position;
 use iced::widget::{button, column, container, text};
 use iced::{Element, Length, Task};
-use termroost_core::lsp::client::{Answer, Encoding, Event, Hub, Incoming, Location, Request, RequestId, Status};
+use termroost_core::lsp::client::{
+    Answer, Encoding, Event, Hub, Incoming, Location, Refused, Request, RequestId, Status,
+};
 
-use super::code::PopupAt;
-use super::menu::{Popup, PopupKind};
+use super::code::{Content, PopupAt};
+use super::menu::{Popup, PopupKind, RENAME_INPUT};
+use super::text::Indent;
 use super::{DocId, DocKind, EditorMsg, OpenFile, TextDoc};
 use crate::app::{App, Message};
 use crate::theme;
@@ -30,6 +34,14 @@ struct Asked {
 enum Waiting {
     /// Where what is at the cursor is defined.
     Definition,
+    /// What is at this place: its type, its documentation.
+    Info(Position),
+    /// Whether what is at this place can be renamed.
+    CanRename(Position),
+    /// The changes a rename makes, asked for the text at this version.
+    Renamed { version: u64 },
+    /// The changes that format the file, as its text was at this version.
+    Formatted { version: u64 },
 }
 
 /// A place the cursor was at, to go back to.
@@ -95,6 +107,16 @@ impl Lsp {
             self.note = None;
         }
     }
+}
+
+/// The word the cursor is in or just after: where it starts, and its text.
+fn word_at(content: &Content, at: Position) -> Option<(Position, String)> {
+    let line = content.line(at.line)?.text.into_owned();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let column = at.column.min(line.len());
+    let start = line[..column].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(column, |(i, _)| i);
+    let end = column + line[column..].chars().take_while(|c| is_word(*c)).map(char::len_utf8).sum::<usize>();
+    (end > start).then(|| (Position { line: at.line, column: start }, line[start..end].to_owned()))
 }
 
 /// The text of a file as its server gets it: its lines, each ended the
@@ -206,6 +228,82 @@ impl App {
         Task::none()
     }
 
+    /// Asks what is at the cursor of a file; a card over the text says,
+    /// when the answer comes.
+    pub(super) fn show_info(&mut self, id: DocId) -> Task<Message> {
+        if let Some(at) = self.cursor_of(id) {
+            self.lsp_ask(id, Request::Hover((at.line, at.column)), Waiting::Info(at));
+        }
+        Task::none()
+    }
+
+    /// Asks whether what is at the cursor of a file can be renamed. If so
+    /// a box opens there to type its new name in.
+    pub(super) fn rename_symbol(&mut self, id: DocId) -> Task<Message> {
+        let Some(at) = self.cursor_of(id) else { return Task::none() };
+        // Every file as it is: the server changes them as it knows them.
+        self.lsp_sync();
+        let Some((_, doc)) = self.doc(id) else { return Task::none() };
+        let path = doc.path.clone();
+        match self.lsp.hub.request(&path, Request::PrepareRename((at.line, at.column))) {
+            Ok(asked) => {
+                self.lsp.asked.insert(asked, Asked { doc: id, what: Waiting::CanRename(at) });
+                Task::none()
+            }
+            // A server that can't say what is there: the word at the cursor,
+            // which it may still rename.
+            Err(Refused::Unsupported(_)) => {
+                let word = self.text_mut(id).and_then(|doc| word_at(&doc.content, at));
+                match word {
+                    Some((start, name)) => self.open_rename(id, at, start, name),
+                    None => {
+                        self.lsp.note = Some((id, "Nothing to rename here.".into()));
+                        Task::none()
+                    }
+                }
+            }
+            Err(refused) => {
+                self.lsp.note = Some((id, format!("{refused}.")));
+                Task::none()
+            }
+        }
+    }
+
+    /// Opens the box a new name is typed in, over the name at `start`, with
+    /// the keyboard and the old name selected.
+    fn open_rename(&mut self, id: DocId, at: Position, start: Position, name: String) -> Task<Message> {
+        let kind = PopupKind::Rename { at, was: name.clone(), name };
+        self.editor_popup = Some(Popup { doc: id, at: PopupAt::Text(start), kind });
+        Task::batch([operation::focus(RENAME_INPUT), operation::select_all(RENAME_INPUT)])
+    }
+
+    /// The new name was typed: the server is asked for the changes that
+    /// rename makes.
+    pub(super) fn submit_rename(&mut self) -> Task<Message> {
+        let Some(Popup { doc: id, kind: PopupKind::Rename { at, name, was }, .. }) = self.editor_popup.take() else {
+            return Task::none();
+        };
+        let name = name.trim().to_owned();
+        if !name.is_empty() && name != was {
+            let version = self.text_mut(id).map_or(0, |doc| doc.version);
+            self.lsp_sync();
+            self.lsp_ask(id, Request::Rename((at.line, at.column), name), Waiting::Renamed { version });
+        }
+        self.focus_active()
+    }
+
+    /// Asks for a file formatted as its language's formatter would have it.
+    pub(super) fn format_file(&mut self, id: DocId) -> Task<Message> {
+        let Some(doc) = self.text_mut(id) else { return Task::none() };
+        let (tab_size, spaces) = match doc.indent {
+            Indent::Tabs => (4, false),
+            Indent::Spaces(n) => (u32::try_from(n).unwrap_or(4), true),
+        };
+        let version = doc.version;
+        self.lsp_ask(id, Request::Format { tab_size, spaces }, Waiting::Formatted { version });
+        Task::none()
+    }
+
     /// A message from a language server: what it answers, finds or says.
     pub(super) fn lsp_incoming(&mut self, incoming: Incoming) -> Task<Message> {
         let mut tasks = Vec::new();
@@ -256,6 +354,50 @@ impl App {
                     Task::none()
                 }
             },
+            (Waiting::Info(at), Answer::Hover(said)) => {
+                match said {
+                    Some(said) => {
+                        self.editor_popup = Some(Popup { doc: id, at: PopupAt::Text(at), kind: PopupKind::Info(said) });
+                    }
+                    None => self.lsp.note = Some((id, self.nothing_found(id, "Nothing to say about this."))),
+                }
+                Task::none()
+            }
+            (Waiting::CanRename(at), Answer::PrepareRename(found)) => match found {
+                Some(found) => {
+                    let start = Position { line: found.start.0, column: found.start.1 };
+                    self.open_rename(id, at, start, found.name)
+                }
+                None => {
+                    self.lsp.note = Some((id, self.nothing_found(id, "Nothing to rename here.")));
+                    Task::none()
+                }
+            },
+            (Waiting::Renamed { version }, Answer::Rename(changes)) => {
+                // The server counted places in the text as it was then.
+                if self.text_mut(id).is_some_and(|doc| doc.version != version) {
+                    self.lsp.note = Some((id, "Not renamed: the text changed meanwhile.".into()));
+                    return Task::none();
+                }
+                let more = changes.more;
+                let renamed = self.rename_in_files(id, changes.files, changes.encoding);
+                if more {
+                    // What it says once the files are written replaces this.
+                    self.lsp.note = Some((id, "Files this would rename were left as they are.".into()));
+                }
+                renamed
+            }
+            (Waiting::Formatted { version }, Answer::Format(edits, encoding)) => {
+                if self.text_mut(id).is_some_and(|doc| doc.version != version) {
+                    self.lsp.note = Some((id, "Not formatted: the text changed meanwhile.".into()));
+                    return Task::none();
+                }
+                if self.edit_doc(id, &edits, encoding) {
+                    return self.text_changed(id);
+                }
+                self.lsp.note = Some((id, "Nothing to format.".into()));
+                Task::none()
+            }
             // An answer of another kind than was asked for: none at all.
             _ => Task::none(),
         }
@@ -466,5 +608,128 @@ mod tests {
         assert_eq!(app.lsp.note, Some((rust, "Rust support isn't installed.".to_owned())));
         assert!(app.lsp.hub.missing(&root.join("a.rs")).is_some());
         assert!(!app.lsp.hub.is_running());
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use std::time::{Duration, Instant};
+
+    use termroost_core::lsp::client::{FileEdits, Pos, Range, RenameAt, TextEdit, WorkspaceEdit};
+
+    use super::super::tests::{app_with_a_project, open};
+    use super::*;
+
+    fn edit(from: (u32, u32), to: (u32, u32), new_text: &str) -> TextEdit {
+        let pos = |(line, character)| Pos { line, character };
+        TextEdit { range: Range { start: pos(from), end: pos(to) }, new_text: new_text.into() }
+    }
+
+    fn text(app: &mut App, id: DocId) -> String {
+        text_of(app.text_mut(id).unwrap())
+    }
+
+    #[test]
+    fn a_symbol_is_renamed_in_open_files_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        std::fs::write(&a, "let old = 1;\nold\n").unwrap();
+        std::fs::write(&b, "use old;\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let id = open(&mut app, &a);
+        let at = Position { line: 1, column: 1 };
+        app.text_mut(id).unwrap().content.set_cursor(at);
+
+        // What is there can be renamed: a box opens on it, holding its name.
+        let found = RenameAt { start: (1, 0), end: (1, 3), name: "old".into() };
+        let _ =
+            app.lsp_answered(Asked { doc: id, what: Waiting::CanRename(at) }, Ok(Answer::PrepareRename(Some(found))));
+        let Some(Popup { at: PopupAt::Text(over), kind: PopupKind::Rename { name, .. }, .. }) = &app.editor_popup
+        else {
+            panic!("no box: {:?}", app.editor_popup);
+        };
+        assert_eq!((*over, name.as_str()), (Position { line: 1, column: 0 }, "old"));
+        let _ = app.update(Message::Editor(EditorMsg::RenameInput("new".into())));
+        // No server in these tests: asking for the rename is refused, and said so.
+        let _ = app.update(Message::Editor(EditorMsg::RenameSubmit));
+        assert!(app.editor_popup.is_none());
+        assert_eq!(app.lsp.note, Some((id, "No language server for this file.".to_owned())));
+        // The same name, or none: nothing is asked.
+        app.lsp.note = None;
+        let kind = PopupKind::Rename { at, name: " old ".into(), was: "old".into() };
+        app.editor_popup = Some(Popup { doc: id, at: PopupAt::Text(at), kind });
+        let _ = app.update(Message::Editor(EditorMsg::RenameSubmit));
+        assert_eq!(app.lsp.note, None);
+
+        // The server's changes: to the open file's text, and to the other on disk.
+        let version = app.text_mut(id).unwrap().version;
+        let files = vec![
+            FileEdits { path: a.clone(), edits: vec![edit((0, 4), (0, 7), "new"), edit((1, 0), (1, 3), "new")] },
+            FileEdits { path: b.clone(), edits: vec![edit((0, 4), (0, 7), "new")] },
+        ];
+        let changes = WorkspaceEdit { files, encoding: Encoding::Utf16, more: false };
+        let asked = Asked { doc: id, what: Waiting::Renamed { version } };
+        let _ = app.lsp_answered(asked, Ok(Answer::Rename(changes.clone())));
+        assert_eq!(text(&mut app, id), "let new = 1;\nnew\n");
+        assert!(app.doc(id).unwrap().1.modified(), "to be saved by the user");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&b).unwrap() != "use new;\n" {
+            assert!(Instant::now() < deadline, "b.txt wasn't rewritten");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let old = 1;\nold\n", "the open one isn't written");
+        // One step back undoes all of it here.
+        let _ = app.update(Message::Editor(EditorMsg::Undo(id)));
+        assert_eq!(text(&mut app, id), "let old = 1;\nold\n");
+
+        // Changes counted for a text that has changed since aren't made.
+        let typed = iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x'));
+        let _ = app.update(Message::Editor(EditorMsg::Action(id, typed)));
+        let _ = app.lsp_answered(asked, Ok(Answer::Rename(changes)));
+        assert_eq!(text(&mut app, id), "let old = 1;\noxld\n");
+        assert_eq!(app.lsp.note, Some((id, "Not renamed: the text changed meanwhile.".to_owned())));
+
+        // Nothing there to rename.
+        let _ = app.lsp_answered(Asked { doc: id, what: Waiting::CanRename(at) }, Ok(Answer::PrepareRename(None)));
+        assert_eq!(app.lsp.note, Some((id, "Nothing to rename here.".to_owned())));
+    }
+
+    #[test]
+    fn a_file_is_formatted_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        std::fs::write(&a, "fn main(){a();}\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let id = open(&mut app, &a);
+        let version = app.text_mut(id).unwrap().version;
+        let asked = Asked { doc: id, what: Waiting::Formatted { version } };
+        let edits = vec![edit((0, 9), (0, 9), " "), edit((0, 10), (0, 10), "\n    "), edit((0, 14), (0, 14), "\n")];
+        let _ = app.lsp_answered(asked, Ok(Answer::Format(edits.clone(), Encoding::Utf8)));
+        assert_eq!(text(&mut app, id), "fn main() {\n    a();\n}\n");
+        let _ = app.update(Message::Editor(EditorMsg::Undo(id)));
+        assert_eq!(text(&mut app, id), "fn main(){a();}\n");
+        assert!(!app.doc(id).unwrap().1.modified(), "back at what is on disk");
+
+        // As it should be already: said, and nothing to undo is added.
+        let asked = Asked { doc: id, what: Waiting::Formatted { version: app.text_mut(id).unwrap().version } };
+        let _ = app.lsp_answered(asked, Ok(Answer::Format(vec![], Encoding::Utf8)));
+        assert_eq!(app.lsp.note, Some((id, "Nothing to format.".to_owned())));
+        assert!(!app.text_mut(id).unwrap().history.can_undo());
+    }
+
+    #[test]
+    fn the_word_at_the_cursor_is_found() {
+        let content = Content::with_text("let total_área = sum(x);");
+        let at = |column| Position { line: 0, column };
+        assert_eq!(word_at(&content, at(6)), Some((at(4), "total_área".to_owned())));
+        assert_eq!(word_at(&content, at(4)), Some((at(4), "total_área".to_owned())), "at its start");
+        assert_eq!(word_at(&content, at(15)), Some((at(4), "total_área".to_owned())), "just after it");
+        assert_eq!(word_at(&content, at(17)), None, "between = and a space");
+        assert_eq!(word_at(&content, at(99)), None, "past the end, after `;`");
+        assert_eq!(word_at(&content, Position { line: 9, column: 0 }), None);
     }
 }

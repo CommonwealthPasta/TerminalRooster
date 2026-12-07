@@ -1481,11 +1481,15 @@ impl App {
                     || self.list_menu.take().is_some()
                     || self.close_files_menu()
                     || self.close_strip_menu()
-                    || self.close_editor_popup()
                     || self.close_line_menu()
                     || self.close_log_menu()
                 {
                     return Task::none();
+                }
+                // What floats over a file's text; the box of a new name had
+                // the keyboard, which goes back to the text.
+                if self.close_editor_popup() {
+                    return self.focus_active();
                 }
                 if matches!(self.dialog, Some(Dialog::CodexTrust(_))) {
                     return Task::none();
@@ -2878,7 +2882,10 @@ impl App {
             | Action::EditorMenu
             | Action::GoToDefinition
             | Action::GoBack
-            | Action::GoForward => {}
+            | Action::GoForward
+            | Action::ShowInfo
+            | Action::RenameSymbol
+            | Action::FormatFile => {}
         }
         Task::none()
     }

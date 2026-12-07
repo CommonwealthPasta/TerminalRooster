@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use iced::widget::text_editor::{self, Edit};
+use iced::widget::text_editor::{self, Edit, Position};
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length, Task, Theme};
 use termroost_core::lsp::client::Location;
@@ -13,8 +13,11 @@ use super::code::{Pointed, PopupAt};
 use super::{DocId, EditorMsg, TextDoc};
 use crate::app::{App, Dialog, Message, ShortcutEdit};
 use crate::keymap::Action;
-use crate::theme::{self, TEXT_SM};
+use crate::theme::{self, MONO, TEXT_SM};
 use crate::ui;
+
+/// Widget id of the box a symbol's new name is typed in.
+pub const RENAME_INPUT: &str = "editor-rename";
 
 /// Width of the editor's menu.
 const MENU_WIDTH: f32 = 250.0;
@@ -33,6 +36,11 @@ pub enum PopupKind {
     Menu,
     /// The places something is defined at, to pick one.
     Places(Vec<Location>),
+    /// What a language server says of what is at the cursor: its type and
+    /// its documentation, as Markdown.
+    Info(String),
+    /// A new name for what is at `at`, being typed; it `was` called that.
+    Rename { at: Position, name: String, was: String },
 }
 
 impl App {
@@ -81,6 +89,9 @@ impl App {
             Action::GoToDefinition => self.go_to_definition(id),
             Action::GoBack => self.go_back(id, false),
             Action::GoForward => self.go_back(id, true),
+            Action::ShowInfo => self.show_info(id),
+            Action::RenameSymbol => self.rename_symbol(id),
+            Action::FormatFile => self.format_file(id),
             Action::EditorMenu => {
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 let at = PopupAt::Text(doc.content.cursor().position);
@@ -120,8 +131,22 @@ impl App {
         let content = match &popup.kind {
             PopupKind::Menu => self.editor_menu(id, t),
             PopupKind::Places(places) => self.places_menu(id, places),
+            PopupKind::Info(said) => super::info::card(said),
+            PopupKind::Rename { name, .. } => self.rename_box(name),
         };
         Some((content, popup.at))
+    }
+
+    /// The box a symbol's new name is typed in.
+    fn rename_box<'a>(&'a self, name: &'a str) -> Element<'a, Message> {
+        let input = ui::input("New name", name)
+            .id(RENAME_INPUT)
+            .font(MONO)
+            .on_input(|name| Message::Editor(EditorMsg::RenameInput(name)))
+            .on_submit(Message::Editor(EditorMsg::RenameSubmit))
+            .width(Length::Fill);
+        let hint = text("↵ rename   Esc cancel").size(TEXT_SM).style(ui::muted);
+        container(column![input, hint].spacing(6)).padding(8).width(300).style(theme::menu).into()
     }
 
     /// The editor's menu: each thing that can be done, with its shortcut.
@@ -150,6 +175,9 @@ impl App {
         let served = self.doc(id).is_some_and(|(_, doc)| self.lsp_ready(&doc.path));
         let items = column![
             item("Go to definition", Action::GoToDefinition, served),
+            item("Show type and docs", Action::ShowInfo, served),
+            item("Rename…", Action::RenameSymbol, served),
+            item("Format file", Action::FormatFile, served),
             item("Go back", Action::GoBack, self.lsp.can_go_back()),
             item("Go forward", Action::GoForward, self.lsp.can_go_forward()),
             rule(),
