@@ -116,7 +116,8 @@ struct State {
 pub struct KeyboardFocus(Rc<Cell<Option<core::PaneId>>>);
 
 impl KeyboardFocus {
-    fn has(&self, pane: core::PaneId) -> bool {
+    /// Whether `pane`'s terminal has the keyboard.
+    pub(crate) fn has(&self, pane: core::PaneId) -> bool {
         self.0.get() == Some(pane)
     }
 

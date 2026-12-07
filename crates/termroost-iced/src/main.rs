@@ -56,6 +56,7 @@ mod theme;
 mod themes;
 mod toasts;
 mod ui;
+mod usages;
 mod worktree;
 mod worktree_remove;
 

@@ -283,4 +283,7 @@ pub enum Event {
     /// shown elsewhere (a console window of its own); its program runs on.
     /// [`crate::Core::bring_back`] shows it here again.
     ShownElsewhere(PaneId),
+    /// The Neovim in a terminal listed a name's usages for the right panel,
+    /// in the file it was started with (see [`crate::lsp::usages`]).
+    UsagesListed(PaneId),
 }

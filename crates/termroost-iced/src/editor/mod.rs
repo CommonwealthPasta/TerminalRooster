@@ -143,6 +143,9 @@ pub enum DocKind {
         started: Instant,
         /// What serves the file's languages, in Terminal Rooster's setup.
         languages: Vec<lsp::Package>,
+        /// The file a Neovim with Terminal Rooster's setup writes usages to,
+        /// for the right panel (see `usages`).
+        usages: Option<PathBuf>,
     },
     /// A commit of the repository at `path`.
     Commit(Box<CommitDoc>),
@@ -445,7 +448,7 @@ impl App {
         Task::batch([self.focus_active(), wanted])
     }
 
-    fn doc(&self, id: DocId) -> Option<(TabId, &OpenFile)> {
+    pub(crate) fn doc(&self, id: DocId) -> Option<(TabId, &OpenFile)> {
         self.editors.iter().find_map(|(tab, f)| Some((*tab, f.open.iter().find(|d| d.id == id)?)))
     }
 
@@ -544,9 +547,10 @@ impl App {
         self.open_files_dirty = true;
         let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
-            if let DocKind::Terminal { handle, .. } = doc.kind {
+            if let DocKind::Terminal { handle, usages, .. } = doc.kind {
                 ended.extend(handle.shell_pid());
                 self.core.close_scratch_terminal(handle.pane());
+                self.forget_usages(doc.id, usages.as_deref());
             }
         }
         ended
@@ -738,12 +742,14 @@ impl App {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
         let use_setup = self.nvim_setup_on();
+        self.nvim_setup_now = use_setup;
+        let settings = self.nvim_settings();
         let mut with_setup = false;
         let setup = || {
             if !use_setup {
                 return None;
             }
-            match lsp::nvim::prepare() {
+            match lsp::nvim::prepare(settings) {
                 Ok(init) => {
                     with_setup = true;
                     Some(init)
@@ -754,7 +760,7 @@ impl App {
                 }
             }
         };
-        let launch = match external::launch_here(&self.prefs.editor_command, path, &root, setup) {
+        let mut launch = match external::launch_here(&self.prefs.editor_command, path, &root, setup) {
             Ok(l) => match line {
                 Some(line) => l.at_line(line),
                 None => l,
@@ -767,10 +773,15 @@ impl App {
         // Language support is the setup's: Neovim with another configuration
         // has none of it.
         let languages = if with_setup { lsp::for_file(path) } else { Vec::new() };
+        let usages = if with_setup { self.new_usages_file() } else { None };
+        if let Some(file) = &usages {
+            launch.env.push((lsp::usages::FILE_ENV.to_owned(), file.display().to_string()));
+        }
         match self.core.open_program_terminal(&root, launch.command, launch.env, GridSize::default()) {
             Ok(handle) => {
                 let wanted = self.languages_wanted(&languages);
-                Some((DocKind::Terminal { handle, name: launch.name, started: Instant::now(), languages }, wanted))
+                let kind = DocKind::Terminal { handle, name: launch.name, started: Instant::now(), languages, usages };
+                Some((kind, wanted))
             }
             Err(e) => {
                 self.error = Some(format!("Could not start {}: {e}", launch.name));
@@ -850,8 +861,9 @@ impl App {
             }
             break;
         }
-        if let Some(OpenFile { kind: DocKind::Terminal { handle, .. }, .. }) = closed {
+        if let Some(OpenFile { kind: DocKind::Terminal { handle, usages, .. }, .. }) = closed {
             self.core.close_scratch_terminal(handle.pane());
+            self.forget_usages(id, usages.as_deref());
         }
     }
 

@@ -12,6 +12,7 @@
 mod install;
 pub mod nvim;
 pub mod runtime;
+pub mod usages;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

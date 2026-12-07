@@ -77,6 +77,9 @@ impl App {
             }
             choices.push(("Files".into(), false, Message::ShowPanel(SideTab::Files)));
             choices.push(("Notes".into(), false, Message::ShowPanel(SideTab::Notes)));
+            if self.usages_in_panel() {
+                choices.push(("Usages".into(), false, Message::ShowPanel(SideTab::Usages)));
+            }
             ui::segmented(choices)
         };
         let mut header = row![text(&tab.title).size(14).font(SEMIBOLD)];
