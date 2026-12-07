@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use iced::widget::{Column, button, column, container, pick_list, row, slider, space, text, text_input, tooltip};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
+use termroost_core::lsp::usages::View;
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
 
@@ -22,6 +23,7 @@ use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::themes::{ANSI_NAMES, ColorField, Hex, ThemeDef};
 use crate::toasts;
 use crate::ui::{self, tip};
+use crate::usages::UsagesMsg;
 
 /// How wide the sections get on a wide window.
 const MAX_WIDTH: f32 = 860.0;
@@ -523,6 +525,21 @@ impl App {
             ),
             ui::switch(st.nvim_setup).on_toggle(Message::NvimSetup),
         ));
+        // The setup's: Neovim with another configuration shows them its own way.
+        if st.nvim_setup {
+            let shown = self.prefs.usages;
+            let views = [(View::List, "List below"), (View::Popup, "Popup")]
+                .map(|(view, label)| (label.to_owned(), shown == view, Message::Usages(UsagesMsg::Show(view))));
+            rows.push(setting(
+                "Show usages in",
+                Some(
+                    "What refers to the name under the cursor: grr in Neovim, or Show usages in its right-click \
+                     menu. In a list below the file, or a popup at the cursor."
+                        .to_owned(),
+                ),
+                ui::segmented(views),
+            ));
+        }
         section("Editor", rows)
     }
 

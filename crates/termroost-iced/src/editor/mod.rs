@@ -738,12 +738,13 @@ impl App {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
         let use_setup = self.nvim_setup_on();
+        let settings = self.nvim_settings();
         let mut with_setup = false;
         let setup = || {
             if !use_setup {
                 return None;
             }
-            match lsp::nvim::prepare(lsp::nvim::Settings::default()) {
+            match lsp::nvim::prepare(settings) {
                 Ok(init) => {
                     with_setup = true;
                     Some(init)

@@ -42,6 +42,7 @@ use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
 use crate::toasts;
 use crate::ui;
+use crate::usages::UsagesMsg;
 use crate::worktree::{WorktreeForm, WorktreeMsg};
 use crate::worktree_remove::{Removal, RemoveForm, RemoveMsg};
 
@@ -112,6 +113,8 @@ pub struct Prefs {
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
+    /// Where Neovim, with Terminal Rooster's setup, shows a name's usages.
+    pub usages: termroost_core::lsp::usages::View,
     /// Whether to ask before installing a language's support.
     pub install_languages: InstallMode,
     /// The note the Notes tab shows, for each project.
@@ -157,6 +160,7 @@ impl Default for Prefs {
             file_editor: FileEditor::Builtin,
             editor_command: String::new(),
             nvim_setup: None,
+            usages: Default::default(),
             install_languages: InstallMode::Ask,
             shown_notes: BTreeMap::new(),
             worktree_base: BTreeMap::new(),
@@ -569,6 +573,8 @@ pub enum Message {
     EditorCommand(String),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
+    /// Where Neovim shows usages (settings).
+    Usages(UsagesMsg),
     Languages(LangMsg),
     NewTaskInput(String),
     AddTask,
@@ -2187,6 +2193,7 @@ impl App {
                     st.nvim_setup = on;
                 }
             }
+            Message::Usages(msg) => return self.update_usages(msg),
             Message::Languages(msg) => return self.update_languages(msg),
             Message::NewTaskInput(v) => self.new_task = v,
             Message::AddTask => {
