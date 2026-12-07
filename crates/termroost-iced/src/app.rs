@@ -111,7 +111,6 @@ pub struct Prefs {
     pub editor_command: String,
     /// The app a line of a diff opens in ("Open at this line"); `None` opens
     /// it as files open.
-    #[serde(deserialize_with = "crate::editor::apps::known")]
     pub diff_editor: Option<EditorApp>,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
@@ -183,7 +182,31 @@ pub struct WindowGeom {
 
 impl Prefs {
     pub fn load(core: &Core) -> Prefs {
-        core.state().gui_value(PREFS_KEY).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+        core.state().gui_value(PREFS_KEY).map(Prefs::read).unwrap_or_default()
+    }
+
+    /// The preferences saved as `saved`. One this build can't read (a
+    /// choice a later build added, say) is left at its default, and the
+    /// others are read all the same: failing them all would start from the
+    /// defaults, which the next change then saves over what was there.
+    fn read(saved: &str) -> Prefs {
+        if let Ok(prefs) = serde_json::from_str(saved) {
+            return prefs;
+        }
+        let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(saved) else {
+            tracing::warn!("the saved preferences can't be read; starting from the defaults");
+            return Prefs::default();
+        };
+        // One at a time, each kept if the preferences still read with it.
+        let mut readable = serde_json::Map::new();
+        for (name, value) in saved {
+            readable.insert(name.clone(), value);
+            if serde_json::from_value::<Prefs>(serde_json::Value::Object(readable.clone())).is_err() {
+                tracing::warn!(preference = %name, "this build can't read a saved preference; using its default");
+                readable.remove(&name);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(readable)).unwrap_or_default()
     }
 
     pub fn level(&self, category: Category) -> Level {
@@ -3017,5 +3040,28 @@ mod tests {
         let old: Prefs = serde_json::from_str(r#"{"font_size":15.0,"note":40}"#).unwrap();
         assert_eq!(old.font_size, 15.0);
         assert!(old.shown_notes.is_empty());
+    }
+
+    #[test]
+    fn a_preference_this_build_cant_read_leaves_the_others() {
+        // Choices of a later build, and a value of another kind, among
+        // ones that read.
+        let saved = r#"{"font_size":20.0,"toast_position":"middle","shortcuts":{"next_session":["F2"]},
+            "diff_editor":"some-later-app","notify_errors":7,"confirm_quit":false}"#;
+        assert!(serde_json::from_str::<Prefs>(saved).is_err());
+        let prefs = Prefs::read(saved);
+        assert_eq!(prefs.font_size, 20.0);
+        assert_eq!(prefs.shortcuts.get("next_session"), Some(&vec!["F2".to_owned()]));
+        assert!(!prefs.confirm_quit);
+        let defaults = Prefs::default();
+        assert_eq!(prefs.toast_position, defaults.toast_position);
+        assert_eq!(prefs.notify_errors, defaults.notify_errors);
+        assert_eq!(prefs.diff_editor, None);
+
+        // Read whole when all of it reads, and nothing of what isn't preferences.
+        let whole = serde_json::to_string(&Prefs { font_size: 11.0, confirm_quit: false, ..Prefs::default() }).unwrap();
+        assert_eq!(Prefs::read(&whole).font_size, 11.0);
+        assert!(!Prefs::read(&whole).confirm_quit);
+        assert!(Prefs::read("not json").confirm_quit && Prefs::read("[1, 2]").confirm_quit);
     }
 }

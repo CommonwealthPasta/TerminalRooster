@@ -269,13 +269,6 @@ fn start(program: &Path, args: &[OsString]) -> std::io::Result<()> {
     }
 }
 
-/// Reads a saved app. One this build doesn't know (a later build's) reads
-/// as none, so that the preferences saved with it are still read.
-pub fn known<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Option<EditorApp>, D::Error> {
-    let saved = Option::<serde_json::Value>::deserialize(saved)?;
-    Ok(saved.and_then(|app| serde_json::from_value(app).ok()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,19 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn the_app_saved_is_read_back_and_an_unknown_one_is_none() {
+    fn the_app_saved_is_read_back() {
         let prefs = Prefs { diff_editor: Some(EditorApp::NotepadPlusPlus), ..Prefs::default() };
         let saved = serde_json::to_string(&prefs).unwrap();
         assert!(saved.contains(r#""diff_editor":"notepad++""#), "{saved}");
         let read: Prefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(read.diff_editor, Some(EditorApp::NotepadPlusPlus));
-
-        // Saved before there was the setting, and by a build with more apps.
+        // Saved before there was the setting.
         let read: Prefs = serde_json::from_str(r#"{"font_size":20}"#).unwrap();
         assert_eq!(read.diff_editor, None);
-        let read: Prefs = serde_json::from_str(r#"{"diff_editor":"some-later-app","font_size":20}"#).unwrap();
-        assert_eq!(read.diff_editor, None);
-        assert_eq!(read.font_size, 20.0, "the rest is still read");
     }
 
     /// An empty file at `path`, standing for a program.
