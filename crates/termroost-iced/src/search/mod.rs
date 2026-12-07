@@ -230,6 +230,8 @@ pub enum SearchMsg {
     Open {
         replace: bool,
     },
+    /// Show the dialog, to search this folder of the session's.
+    OpenIn(PathBuf),
     /// A field of the search shown changed.
     Typed(Field, String),
     Toggle(Flag),
@@ -739,7 +741,7 @@ impl App {
         match msg {
             SearchMsg::Open { replace } => {
                 if !matches!(self.dialog, Some(Dialog::Search)) {
-                    return self.open_search(replace);
+                    return self.open_search(replace, None);
                 }
                 // Asked for again: to replace, if it wasn't; else to close.
                 match self.searches.shown_mut() {
@@ -750,6 +752,7 @@ impl App {
                     _ => self.update(Message::DialogCancel),
                 }
             }
+            SearchMsg::OpenIn(dir) => self.open_search(false, Some(dir)),
             SearchMsg::Typed(field, text) => {
                 let Some(search) = self.searches.shown_mut() else { return Task::none() };
                 search.asking = false;
@@ -986,8 +989,9 @@ impl App {
         }
     }
 
-    /// Opens the dialog on the session's folder.
-    fn open_search(&mut self, replace: bool) -> Task<Message> {
+    /// Opens the dialog on the session's folder. With `dir`, a folder in
+    /// it, a search of only that folder is shown.
+    fn open_search(&mut self, replace: bool, dir: Option<PathBuf>) -> Task<Message> {
         // Not over another dialog, or the settings.
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
@@ -1009,12 +1013,35 @@ impl App {
         self.searches.folders.retain(|folder, searches| {
             *folder == root || (used.contains(folder) && searches.tabs.iter().any(|s| !s.is_empty()))
         });
+        // What git ignores is searched only when asked for: asking for a
+        // folder it ignores is asking.
+        let ignored = dir.as_ref().is_some_and(|dir| self.files.is_ignored(dir));
         if !self.searches.folders.contains_key(&root) {
             let id = self.searches.next_id();
             let folder = Folder { tabs: vec![Search::new(id, root.clone())], shown: id };
             self.searches.folders.insert(root.clone(), folder);
         }
-        self.searches.root = Some(root);
+        self.searches.root = Some(root.clone());
+        // `./src/app/`: that folder, from the top.
+        let only = dir.and_then(|dir| Some(dir.strip_prefix(&root).ok()?.to_owned())).map(|rel| {
+            let parts: Vec<_> = rel.components().map(|c| literal(&c.as_os_str().to_string_lossy())).collect();
+            if parts.is_empty() { String::new() } else { format!("./{}/", parts.join("/")) }
+        });
+        if let Some(only) = only {
+            // In a search of its own, unless the one shown has nothing in it.
+            let id = self.searches.next_id();
+            if let Some(folder) = self.searches.folder_mut()
+                && let Some(new) = folder.shown().filter(|s| !s.is_empty()).map(|s| s.like(id))
+            {
+                folder.tabs.push(new);
+                folder.shown = id;
+            }
+            if let Some(search) = self.searches.shown_mut() {
+                search.query.include = only;
+                search.query.ignored_too |= ignored;
+                search.typed += 1;
+            }
+        }
         if replace && let Some(search) = self.searches.shown_mut() {
             search.replacing = true;
         }
@@ -1194,6 +1221,19 @@ impl App {
     }
 }
 
+/// A name as a file pattern that names only it: a `*`, `?`, `[` or brace
+/// in it is no wildcard, and a comma doesn't end the pattern.
+fn literal(name: &str) -> String {
+    let mut pattern = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '*' | '?' | '[' | '{' | '}' | ',' => pattern.extend(['[', c, ']']),
+            c => pattern.push(c),
+        }
+    }
+    pattern
+}
+
 /// What replacing did, in a few lines: how much was replaced, and the
 /// first files that were left alone, with why.
 fn said(matches: usize, files: usize, mut failed: Vec<String>) -> Said {
@@ -1330,6 +1370,12 @@ mod tests {
             }
         };
         search.rows.iter().map(line).collect()
+    }
+
+    /// The files the list shows.
+    fn listed_names(app: &App) -> Vec<String> {
+        let search = shown(app);
+        search.files.iter().map(|f| search.name_of(&f.path)).collect()
     }
 
     #[test]
@@ -1714,6 +1760,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_git_ignores_is_searched_when_asked_for() {
+        let (dir, root) = tree(&[
+            (".git/HEAD", "ref: refs/heads/main"),
+            (".gitignore", "target/\n"),
+            ("src/main.rs", "x\n"),
+            ("target/debug/out.rs", "x\n"),
+        ]);
+        let (mut app, _) = app_with(dir.path(), &[&root]);
+        // As the Files tab read it.
+        let listed = vec![(root.clone(), crate::files::list_dir(&root))];
+        let _ = app.update(Message::Files(crate::files::FilesMsg::Listed(listed)));
+
+        send(&mut app, SearchMsg::OpenIn(root.join("src")));
+        assert!(!shown(&app).query.ignored_too);
+        type_in(&mut app, Field::Text, "x");
+        assert_eq!(listed_names(&app), ["src/main.rs"]);
+        let _ = app.update(Message::Escape);
+
+        send(&mut app, SearchMsg::OpenIn(root.join("target").join("debug")));
+        let query = &shown(&app).query;
+        assert_eq!((query.include.as_str(), query.ignored_too), ("./target/debug/", true), "in an ignored folder");
+        type_in(&mut app, Field::Text, "x");
+        assert_eq!(listed_names(&app), ["target/debug/out.rs"]);
+    }
+
+    #[test]
     fn a_question_does_not_outlast_the_dialog() {
         let (dir, root) = tree(&[("a.txt", "x\n")]);
         let (mut app, _) = app_with(dir.path(), &[&root]);
@@ -1803,6 +1875,49 @@ mod tests {
         assert!(many.text.ends_with("Left alone: f2: no.\nAnd 2 more left alone."), "{}", many.text);
         assert_eq!(count(1_000_000, "match", "matches"), "1,000,000 matches");
         assert_eq!(count(999, "match", "matches"), "999 matches");
+    }
+
+    #[test]
+    fn a_folder_of_the_session_is_searched_in_a_search_of_its_own() {
+        let (dir, root) = tree(&[("src/app/a.rs", "x\n"), ("docs/b.md", "x\n")]);
+        let (mut app, _) = app_with(dir.path(), &[&root]);
+        send(&mut app, SearchMsg::OpenIn(root.join("src").join("app")));
+        assert!(open(&app));
+        assert_eq!(app.searches.folder().unwrap().tabs.len(), 1, "the empty one is used");
+        assert_eq!(shown(&app).query.include, "./src/app/");
+        type_in(&mut app, Field::Text, "x");
+        assert_eq!(listed(&app), ["src/app/a.rs", ">1: x"]);
+        let _ = app.update(Message::Escape);
+
+        send(&mut app, SearchMsg::OpenIn(root.join("docs")));
+        assert_eq!(app.searches.folder().unwrap().tabs.len(), 2);
+        assert_eq!((shown(&app).query.include.as_str(), shown(&app).query.text.as_str()), ("./docs/", ""));
+        let _ = app.update(Message::Escape);
+        // The session's own folder is all of it.
+        send(&mut app, SearchMsg::OpenIn(root.clone()));
+        assert_eq!(shown(&app).query.include, "");
+        let _ = app.update(Message::Escape);
+
+        // A name is not read as a pattern.
+        let odd = root.join("pages").join("[id]");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join("c.tsx"), "x").unwrap();
+        std::fs::create_dir_all(root.join("pages/i")).unwrap();
+        std::fs::write(root.join("pages/i/d.tsx"), "x").unwrap();
+        send(&mut app, SearchMsg::OpenIn(odd));
+        assert_eq!(shown(&app).query.include, "./pages/[[]id]/");
+        type_in(&mut app, Field::Text, "x");
+        assert_eq!(listed(&app), ["pages/[id]/c.tsx", ">1: x"]);
+        let _ = app.update(Message::Escape);
+        let odd = root.join("{{slug}},v2");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join("e.txt"), "x").unwrap();
+        std::fs::create_dir_all(root.join("slug")).unwrap();
+        std::fs::write(root.join("slug/f.txt"), "x").unwrap();
+        send(&mut app, SearchMsg::OpenIn(odd));
+        assert_eq!(shown(&app).query.include, "./[{][{]slug[}][}][,]v2/");
+        type_in(&mut app, Field::Text, "x");
+        assert_eq!(listed(&app), ["{{slug}},v2/e.txt", ">1: x"]);
     }
 
     #[test]
