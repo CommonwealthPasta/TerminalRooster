@@ -103,6 +103,13 @@ pub struct FilesState {
     pub(crate) watch: FolderWatch,
 }
 
+impl FilesState {
+    /// `path` is being deleted, itself or with a folder it is in.
+    fn leaving(&self, path: &Path) -> bool {
+        self.deleting.iter().any(|going| path.starts_with(going))
+    }
+}
+
 /// Whose menu is open, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Menu {
@@ -541,6 +548,19 @@ impl App {
     }
 
     pub(crate) fn update_files(&mut self, msg: FilesMsg) -> Task<Message> {
+        // Nothing is made in, named in, moved into or asked of what is being
+        // deleted: its lines offer none of it, but a folder's still take
+        // what is let go over them.
+        let about = match &msg {
+            FilesMsg::NewFile(path) | FilesMsg::NewFolder(path) => Some(path),
+            FilesMsg::Rename { path, .. } | FilesMsg::AskDelete { path, .. } => Some(path),
+            FilesMsg::Move { into, .. } | FilesMsg::Dropped { into, .. } => Some(into),
+            _ => None,
+        };
+        if about.is_some_and(|path| self.files.leaving(path)) {
+            self.files.menu = None;
+            return Task::none();
+        }
         match msg {
             FilesMsg::Toggle(dir) => {
                 self.files.menu = None;
@@ -892,6 +912,9 @@ impl App {
         if !self.files.deleting.insert(path.clone()) {
             return Task::none();
         }
+        // A name being typed in it would be given to what is going.
+        self.files.new_file.take_if(|new| new.dir.starts_with(&path));
+        self.files.rename.take_if(|rename| rename.path.starts_with(&path));
         let target = path.clone();
         let delete = move || match for_good {
             true => file_delete::for_good(&target).map(|()| Gone::ForGood).map_err(|e| Kept::Failed(e.to_string())),
@@ -1241,6 +1264,9 @@ mod tests {
         state.expanded.insert("/r/src".into());
         state.deleting.insert("/r/src".into());
         assert_eq!(lines("/r", &state), ["0:▾src[leaving]", "1:lib.rs[leaving]", "0:x.md"], "with all in it");
+        let leaving = |path: &str| state.leaving(Path::new(path));
+        assert!(leaving("/r/src") && leaving("/r/src/lib.rs") && leaving("/r/src/not/read/yet"));
+        assert!(!leaving("/r") && !leaving("/r/x.md") && !leaving("/r/src2"), "a folder named alike stays");
         let dragged: Vec<bool> = rows(Path::new("/r"), &state).iter().map(|r| slot(r).entry.is_some()).collect();
         assert_eq!(dragged, [false, false, true]);
     }
