@@ -198,7 +198,9 @@ impl<'a, Message: Clone + 'a> From<ContextMenu<'a, Message>> for Element<'a, Mes
     }
 }
 
-struct MenuOverlay<'a, 'b, Message> {
+/// A menu floating under `anchor` (or over it, without room below), which
+/// asks to be closed when a mouse button is pressed elsewhere.
+pub(crate) struct MenuOverlay<'a, 'b, Message> {
     menu: &'a mut Element<'b, Message, Theme, iced::Renderer>,
     tree: &'a mut Tree,
     /// Where the widget the menu belongs to is in the window.
@@ -206,6 +208,19 @@ struct MenuOverlay<'a, 'b, Message> {
     indent: f32,
     content_toggles: bool,
     on_close: Message,
+}
+
+impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
+    /// `menu`, with its state in `tree`, under `anchor` of the window;
+    /// `on_close` is sent when it should close.
+    pub(crate) fn new(
+        menu: &'a mut Element<'b, Message, Theme, iced::Renderer>,
+        tree: &'a mut Tree,
+        anchor: Rectangle,
+        on_close: Message,
+    ) -> Self {
+        MenuOverlay { menu, tree, anchor, indent: 0.0, content_toggles: false, on_close }
+    }
 }
 
 impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'_, '_, Message> {
@@ -233,6 +248,11 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
         cursor: mouse::Cursor,
     ) {
         self.menu.as_widget().draw(self.tree, renderer, theme, style, layout, cursor, &layout.bounds());
+    }
+
+    /// So a field in the menu can be given the keyboard.
+    fn operate(&mut self, layout: Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn widget::Operation) {
+        self.menu.as_widget_mut().operate(self.tree, layout, renderer, operation);
     }
 
     fn update(

@@ -4,6 +4,7 @@
 //! open in a viewer instead of the editor; an SVG can be switched between
 //! the two.
 
+pub(crate) mod code;
 mod disk;
 mod external;
 pub(crate) mod highlight;
@@ -162,7 +163,7 @@ pub enum OpenAs {
 
 /// A text file in the built-in editor.
 pub struct TextDoc {
-    pub content: text_editor::Content,
+    pub content: code::Content,
     pub format: Format,
     pub indent: Indent,
     /// Changes the text so far, as a number unique to this state of it.
@@ -282,6 +283,8 @@ pub enum EditorMsg {
     AsText(DocId),
     /// Show an SVG's picture instead of its text.
     AsPicture(DocId),
+    /// Number the lines of files, or don't (from Settings).
+    LineNumbers(bool),
 }
 
 impl EditorMsg {
@@ -984,9 +987,9 @@ impl App {
             EditorMsg::Loaded(id, Ok(FileText { decoded, stamp })) => {
                 let version = self.next_version();
                 if let Some(doc) = self.doc_mut(id) {
-                    let mut content = text_editor::Content::with_text(&decoded.text);
+                    let mut content = code::Content::with_text(&decoded.text);
                     // It starts at the end of the text; files are read from the top.
-                    content.perform(Action::Move(text_editor::Motion::DocumentStart));
+                    code::to_start(&mut content);
                     doc.kind = DocKind::Text(Box::new(TextDoc {
                         content,
                         format: decoded.format,
@@ -1227,6 +1230,11 @@ impl App {
             }
             EditorMsg::AsText(id) => self.show_as_text(id),
             EditorMsg::AsPicture(id) => self.show_as_picture(id),
+            EditorMsg::LineNumbers(on) => {
+                self.prefs.line_numbers = on;
+                self.mark_prefs();
+                Task::none()
+            }
         }
     }
 }

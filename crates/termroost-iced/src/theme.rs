@@ -195,7 +195,7 @@ pub enum Tone {
     Danger,
 }
 
-fn tone_color(t: &Theme, tone: Tone) -> Color {
+pub fn tone_color(t: &Theme, tone: Tone) -> Color {
     let p = t.extended_palette();
     match tone {
         Tone::Neutral => ink(t),

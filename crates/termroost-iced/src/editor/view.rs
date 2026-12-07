@@ -1,10 +1,9 @@
 //! The strip of open files above the terminals, and the file shown.
 
-use iced::widget::{
-    Button, Row, button, center, column, container, mouse_area, row, space, text, text_editor, tooltip,
-};
+use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Theme};
 
+use super::code::CodeEditor;
 use super::picture::{self, PictureDoc, Zoom};
 use super::text::char_column;
 use super::{Conflict, DocId, DocKind, EditorMsg, FILE_EDITOR, MenuOf, OpenFile, Side, TextDoc, highlight, keys};
@@ -15,7 +14,7 @@ use crate::icons::{self, Icon};
 use crate::picture_view::PictureView;
 use crate::sidebar::{display_dir, muted_text};
 use crate::terminal_view::TerminalView;
-use crate::theme::{self, MONO, SEMIBOLD, TEXT_SM, Tone};
+use crate::theme::{self, SEMIBOLD, TEXT_SM, Tone};
 use crate::ui::{self, tip};
 
 /// Size of a tab's name in the strip of open files. Its line is 1.3 times
@@ -127,25 +126,17 @@ impl App {
             DocKind::Text(t) => {
                 let id = doc.id;
                 let keymap = self.keymap.clone();
-                let mut editor = text_editor(&t.content)
+                let dark = self.theme().extended_palette().is_dark;
+                let mut editor = CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, dark))
                     .id(FILE_EDITOR)
-                    .font(MONO)
                     .size(self.prefs.font_size)
-                    .padding(8)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .height(Length::Fill)
-                    .key_binding(move |press| keys::binding(&keymap, id, press))
-                    .style(theme::file_editor);
+                    .line_numbers(self.prefs.line_numbers)
+                    .key_binding(move |press| keys::binding(&keymap, id, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
                 if self.dialog.is_none() {
                     editor = editor.on_action(move |a| Message::Editor(EditorMsg::Action(id, a)));
                 }
-                let dark = self.theme().extended_palette().is_dark;
-                let editor = editor.highlight_with::<highlight::DocHighlighter>(
-                    highlight::Settings::new(id, &doc.path, dark),
-                    highlight::format,
-                );
                 // The banner goes below the text: above it, appearing moves the
                 // editor, which then loses the keyboard (seen with iced 0.14;
                 // cause not found). The text doesn't jump this way either.

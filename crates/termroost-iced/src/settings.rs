@@ -13,7 +13,7 @@ use termroost_core::session::{bundled_bash, bundled_nvim};
 
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
-use crate::editor::FileEditor;
+use crate::editor::{EditorMsg, FileEditor};
 use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo, EDITOR_GROUP};
 use crate::notify::{Category, Level};
@@ -513,6 +513,14 @@ impl App {
                 ui::input(&placeholder, &self.prefs.editor_command).on_input(Message::EditorCommand),
             ),
         ];
+        rows.insert(
+            1,
+            setting(
+                "Line numbers",
+                Some("In the built-in editor.".to_owned()),
+                ui::switch(self.prefs.line_numbers).on_toggle(|on| Message::Editor(EditorMsg::LineNumbers(on))),
+            ),
+        );
         rows.push(self.neovim_row(st));
         rows.push(setting(
             "Terminal Rooster's Neovim setup",

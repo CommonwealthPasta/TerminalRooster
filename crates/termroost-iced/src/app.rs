@@ -109,6 +109,8 @@ pub struct Prefs {
     /// The terminal editor's command line (the file is added at the end);
     /// empty finds Neovim or Vim.
     pub editor_command: String,
+    /// The built-in editor numbers the lines of a file.
+    pub line_numbers: bool,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
@@ -152,6 +154,7 @@ impl Default for Prefs {
             notify_subagent_waits: false,
             toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
+            line_numbers: true,
             log_all_branches: false,
             pull_rebase: true,
             file_editor: FileEditor::Builtin,

@@ -6,7 +6,64 @@
 
 use std::time::{Duration, Instant};
 
-use iced::widget::text_editor::{Content, Cursor, Edit, Position};
+use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
+
+use super::code;
+
+/// A text that can be gone back to an earlier state of: the file editor's,
+/// or that of one of iced's editors (a note's).
+pub trait Text {
+    fn cursor(&self) -> Cursor;
+    fn line_count(&self) -> usize;
+    /// The text of a line, without its ending.
+    fn line_text(&self, index: usize) -> Option<String>;
+    fn perform(&mut self, action: Action);
+    fn move_to(&mut self, cursor: Cursor);
+}
+
+impl Text for text_editor::Content {
+    fn cursor(&self) -> Cursor {
+        text_editor::Content::cursor(self)
+    }
+
+    fn line_count(&self) -> usize {
+        text_editor::Content::line_count(self)
+    }
+
+    fn line_text(&self, index: usize) -> Option<String> {
+        self.line(index).map(|line| line.text.into_owned())
+    }
+
+    fn perform(&mut self, action: Action) {
+        text_editor::Content::perform(self, action);
+    }
+
+    fn move_to(&mut self, cursor: Cursor) {
+        text_editor::Content::move_to(self, cursor);
+    }
+}
+
+impl Text for code::Content {
+    fn cursor(&self) -> Cursor {
+        code::Content::cursor(self)
+    }
+
+    fn line_count(&self) -> usize {
+        code::Content::line_count(self)
+    }
+
+    fn line_text(&self, index: usize) -> Option<String> {
+        self.line(index).map(|line| line.text.into_owned())
+    }
+
+    fn perform(&mut self, action: Action) {
+        code::Content::perform(self, action);
+    }
+
+    fn move_to(&mut self, cursor: Cursor) {
+        code::Content::move_to(self, cursor);
+    }
+}
 
 /// Typing that pauses this long starts a new step.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -25,15 +82,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn of(content: &Content, version: u64) -> Snapshot {
-        let text = content.lines().map(|l| l.text).collect::<Vec<_>>().join("\n");
+    pub fn of(content: &impl Text, version: u64) -> Snapshot {
+        let text = (0..content.line_count()).filter_map(|i| content.line_text(i)).collect::<Vec<_>>().join("\n");
         let at = content.cursor().position;
         Snapshot { text, cursor: (at.line, at.column), version }
     }
 
     /// Puts this text and cursor into `content`.
-    pub fn restore(&self, content: &mut Content) {
-        use iced::widget::text_editor::Action;
+    pub fn restore(&self, content: &mut impl Text) {
         content.perform(Action::SelectAll);
         if self.text.is_empty() {
             content.perform(Action::Edit(Edit::Delete));
@@ -42,7 +98,7 @@ impl Snapshot {
         }
         // On a character boundary of an existing line, or Backspace would panic.
         let line = self.cursor.0.min(content.line_count().saturating_sub(1));
-        let text = content.line(line).map(|l| l.text.into_owned()).unwrap_or_default();
+        let text = content.line_text(line).unwrap_or_default();
         let mut column = self.cursor.1.min(text.len());
         while !text.is_char_boundary(column) {
             column -= 1;
@@ -102,7 +158,7 @@ impl History {
 
     /// Before an edit of `kind` to `content` (at `version`): keeps the text
     /// for undo if the edit starts a new step, and notes the edit.
-    pub fn before_edit(&mut self, kind: Kind, content: &Content, version: u64) {
+    pub fn before_edit(&mut self, kind: Kind, content: &impl Text, version: u64) {
         let now = Instant::now();
         if self.starts_step(kind, now) {
             self.push(Snapshot::of(content, version));
@@ -217,7 +273,7 @@ mod tests {
 
     #[test]
     fn restoring_puts_back_the_text_and_a_valid_cursor() {
-        let mut content = Content::with_text("one\ntwo\nthree");
+        let mut content = text_editor::Content::with_text("one\ntwo\nthree");
         Snapshot { text: "é\nb".into(), cursor: (0, 1), version: 0 }.restore(&mut content);
         let lines: Vec<String> = content.lines().map(|l| l.text.into_owned()).collect();
         assert_eq!(lines, ["é", "b"]);
