@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding};
+pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding, Unmerged};
 pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
 pub use stash::{Stash, Unstashed};
