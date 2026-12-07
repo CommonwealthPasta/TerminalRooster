@@ -40,6 +40,8 @@ pub struct Languages {
     pub installs: HashMap<Package, Install>,
     /// Offers the user turned down, until Terminal Rooster restarts.
     declined: HashSet<Package>,
+    /// The languages of the files opened in Neovim since it started.
+    opened: HashSet<Package>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,11 +64,14 @@ impl Languages {
     }
 
     /// The packages to install now that everything is to be: the missing
-    /// and the outdated, unless being installed.
+    /// and the outdated, unless being installed. Haskell's and OCaml's
+    /// wait until a file of theirs is opened: gigabytes of the one and
+    /// many minutes of building the other are for those who use them.
     fn to_install_all(&self) -> Vec<Package> {
         let Some(status) = &self.status else { return Vec::new() };
         let wanted = |s: &State| matches!(s, State::Missing { .. } | State::Installed { outdated: true });
-        status.iter().filter(|(p, s)| wanted(s) && !self.installs.contains_key(p)).map(|(p, _)| *p).collect()
+        let now = |p: &Package| self.opened.contains(p) || !matches!(p, Package::Haskell | Package::OCaml);
+        status.iter().filter(|(p, s)| wanted(s) && !self.installs.contains_key(p) && now(p)).map(|(p, _)| *p).collect()
     }
 }
 
@@ -122,13 +127,24 @@ impl App {
 
     /// A file of `packages`' languages opened in Neovim: what they stand at
     /// is needed for its offer, and with everything to be installed, any
-    /// that's missing installs now.
+    /// that's missing installs now, as does an update that waited for a
+    /// file of its language.
     pub(crate) fn languages_wanted(&mut self, packages: &[Package]) -> Task<Message> {
         if packages.is_empty() {
             return Task::none();
         }
+        self.languages.opened.extend(packages);
         let missing = |p: &Package| matches!(self.languages.state(*p), None | Some(State::Missing { .. }));
-        if packages.iter().any(missing) { self.detect_languages() } else { Task::none() }
+        if packages.iter().any(missing) {
+            // Looking installs what is to be, once it is known.
+            self.detect_languages()
+        } else if self.prefs.install_languages == InstallMode::All && !self.languages.detecting {
+            // (While looking, what is known is out of date: an install
+            // that just finished still counts as missing.)
+            self.install_languages(self.languages.to_install_all())
+        } else {
+            Task::none()
+        }
     }
 
     fn install_languages(&mut self, packages: Vec<Package>) -> Task<Message> {
@@ -345,6 +361,24 @@ mod tests {
         ]));
         l.installs.insert(Package::Tailwind, Install::Running(None));
         assert_eq!(l.to_install_all(), [Package::CSharp, Package::TypeScript, Package::Dart], "also what downloads");
+    }
+
+    #[test]
+    fn installing_all_leaves_long_installs_until_their_files_open() {
+        let mut l = Languages {
+            status: Some(BTreeMap::from([
+                (Package::CSharp, State::Missing { download: vec![Runtime::Dotnet] }),
+                (Package::Go, State::Missing { download: vec![Runtime::Go] }),
+                (Package::OCaml, State::Missing { download: Vec::new() }),
+                (Package::Haskell, State::Missing { download: Vec::new() }),
+            ])),
+            ..Languages::default()
+        };
+        assert_eq!(l.to_install_all(), [Package::CSharp, Package::Go]);
+        l.opened.insert(Package::Haskell);
+        assert_eq!(l.to_install_all(), [Package::CSharp, Package::Go, Package::Haskell]);
+        l.opened.insert(Package::OCaml);
+        assert_eq!(l.to_install_all().len(), 4);
     }
 
     #[test]
