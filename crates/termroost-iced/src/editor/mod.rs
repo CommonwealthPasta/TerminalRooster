@@ -353,8 +353,9 @@ impl App {
     /// A file or folder was deleted in the Files tab: the files open from it
     /// close. Not those with changes that aren't saved, which can still be
     /// saved (the file is written again), nor those in a terminal editor,
-    /// which keeps the file it opened.
-    pub(crate) fn close_deleted_docs(&mut self, path: &Path) {
+    /// which keeps the file it opened. Returns whether the file on screen
+    /// closed, which had the keyboard.
+    pub(crate) fn close_deleted_docs(&mut self, path: &Path) -> bool {
         let kept = |doc: &OpenFile| match &doc.kind {
             DocKind::Text(text) => text.modified() || text.saving,
             DocKind::Terminal { .. } => true,
@@ -367,9 +368,11 @@ impl App {
             .filter(|doc| doc.path.starts_with(path) && !kept(doc))
             .map(|doc| doc.id)
             .collect();
+        let on_screen = self.shown_doc().is_some_and(|shown| gone.contains(&shown.id));
         for id in gone {
             self.close_doc(id);
         }
+        on_screen
     }
 
     /// Shows the visible session's terminals instead of a file.
@@ -1359,6 +1362,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!file.exists(), "deleted for good");
+
+        // Its tab is the one on screen: the keyboard has to go elsewhere.
+        assert!(!app.close_deleted_docs(&root.join("src")), "b.rs stays, and isn't on screen");
+        assert!(app.close_deleted_docs(&file));
     }
 
     #[test]

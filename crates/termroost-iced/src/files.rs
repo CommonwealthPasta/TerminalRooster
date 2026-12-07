@@ -734,6 +734,7 @@ impl App {
             }
             FilesMsg::Deleted { path, is_dir, for_good, result } => {
                 self.files.deleting.remove(&path);
+                let mut refocus = false;
                 match result {
                     Ok(gone) => {
                         // Not what was asked for, and too late to ask: said at least.
@@ -741,7 +742,10 @@ impl App {
                             let name = self.doc_label(&path);
                             self.notice = Some(format!("{name} was too big for the {BIN}: it is deleted for good."));
                         }
-                        self.forget_deleted(&path);
+                        // The file on screen had the keyboard, and closed
+                        // with it. Not taken from a name being typed.
+                        refocus =
+                            self.forget_deleted(&path) && self.files.rename.is_none() && self.files.new_file.is_none();
                     }
                     Err(e) if for_good => self.error = Some(format!("Can't delete {}: {e}", self.doc_label(&path))),
                     // The bin didn't take it: it can still be deleted for
@@ -752,7 +756,8 @@ impl App {
                     Err(e) => self.error = Some(format!("Can't move {} to the {BIN}: {e}", self.doc_label(&path))),
                 }
                 // Read either way: part of a folder may be gone.
-                self.read_dirs(path.parent().map(Path::to_path_buf).into_iter().collect())
+                let read = self.read_dirs(path.parent().map(Path::to_path_buf).into_iter().collect());
+                if refocus { Task::batch([read, self.focus_active()]) } else { read }
             }
             FilesMsg::Move { from, into } => {
                 self.files.menu = None;
@@ -883,14 +888,15 @@ impl App {
     }
 
     /// An entry is gone: so is what the tree knew of it and of all in it,
-    /// and the files open from it close.
-    fn forget_deleted(&mut self, path: &Path) {
+    /// and the files open from it close. Returns whether the file on screen
+    /// was one of them.
+    fn forget_deleted(&mut self, path: &Path) -> bool {
         let files = &mut self.files;
         files.expanded.retain(|dir| !dir.starts_with(path));
         files.listings.retain(|dir, _| !dir.starts_with(path));
         files.new_file.take_if(|new| new.dir.starts_with(path));
         files.rename.take_if(|rename| rename.path.starts_with(path));
-        self.close_deleted_docs(path);
+        self.close_deleted_docs(path)
     }
 
     /// Stops naming a new file or renaming an entry, if a name is being typed.
