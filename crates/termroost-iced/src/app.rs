@@ -22,7 +22,7 @@ use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::dictation::{Dictating, DictationMsg};
-use crate::editor::{DocId, EditorMsg, FileEditor, MenuOf, SessionFiles};
+use crate::editor::{DocId, EditorApp, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
 use crate::git_view::{GitViewMsg, LineAt};
@@ -110,6 +110,9 @@ pub struct Prefs {
     /// The terminal editor's command line (the file is added at the end);
     /// empty finds Neovim or Vim.
     pub editor_command: String,
+    /// The app a line of a diff opens in ("Open at this line"); `None` opens
+    /// it as files open.
+    pub diff_editor: Option<EditorApp>,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
@@ -159,6 +162,7 @@ impl Default for Prefs {
             pull_rebase: true,
             file_editor: FileEditor::Builtin,
             editor_command: String::new(),
+            diff_editor: None,
             nvim_setup: None,
             usages: Default::default(),
             install_languages: InstallMode::Ask,
@@ -182,7 +186,31 @@ pub struct WindowGeom {
 
 impl Prefs {
     pub fn load(core: &Core) -> Prefs {
-        core.state().gui_value(PREFS_KEY).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+        core.state().gui_value(PREFS_KEY).map(Prefs::read).unwrap_or_default()
+    }
+
+    /// The preferences saved as `saved`. One this build can't read (a
+    /// choice a later build added, say) is left at its default, and the
+    /// others are read all the same: failing them all would start from the
+    /// defaults, which the next change then saves over what was there.
+    fn read(saved: &str) -> Prefs {
+        if let Ok(prefs) = serde_json::from_str(saved) {
+            return prefs;
+        }
+        let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(saved) else {
+            tracing::warn!("the saved preferences can't be read; starting from the defaults");
+            return Prefs::default();
+        };
+        // One at a time, each kept if the preferences still read with it.
+        let mut readable = serde_json::Map::new();
+        for (name, value) in saved {
+            readable.insert(name.clone(), value);
+            if serde_json::from_value::<Prefs>(serde_json::Value::Object(readable.clone())).is_err() {
+                tracing::warn!(preference = %name, "this build can't read a saved preference; using its default");
+                readable.remove(&name);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(readable)).unwrap_or_default()
     }
 
     pub fn level(&self, category: Category) -> Level {
@@ -356,6 +384,9 @@ pub struct SettingsState {
     /// The terminal editor files open in when no command is set (looked
     /// for when settings open).
     pub editor_found: Option<PathBuf>,
+    /// The editor apps installed, looked for when settings open; `None`
+    /// until that is known.
+    pub editor_apps: Option<Vec<EditorApp>>,
     /// The user's own Neovim, on PATH.
     pub nvim_on_path: Option<PathBuf>,
     /// Whether Neovim runs with Terminal Rooster's setup (see
@@ -571,6 +602,10 @@ pub enum Message {
     FileEditor(FileEditor),
     /// The terminal editor's command line changed (settings).
     EditorCommand(String),
+    /// Open lines of diffs in this app, or as files open (settings).
+    DiffEditor(Option<EditorApp>),
+    /// The editor apps installed, looked for as settings opened.
+    EditorAppsFound(Vec<EditorApp>),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
     /// Usages listed by Neovim, in the right panel.
@@ -1667,8 +1702,9 @@ impl App {
                     ..SettingsState::default()
                 });
                 self.codex_hook = self.core.codex_hook_status();
-                // Pick up shells, Node or .NET installed since the last look.
-                return Task::batch([detect_shells(), self.detect_languages()]);
+                // Pick up shells, editor apps, Node or .NET installed since the
+                // last look.
+                return Task::batch([detect_shells(), detect_editor_apps(), self.detect_languages()]);
             }
             Message::AddCodexHook => {
                 self.prefs.codex_hook_asked = true;
@@ -1695,6 +1731,11 @@ impl App {
                 return focus;
             }
             Message::ShellsDetected(list) => self.shells = list,
+            Message::EditorAppsFound(apps) => {
+                if let Some(st) = &mut self.settings {
+                    st.editor_apps = Some(apps);
+                }
+            }
             Message::PickDefaultShell(option) => {
                 if let Some(st) = &mut self.settings {
                     st.shell_input = option.command.clone();
@@ -2201,6 +2242,10 @@ impl App {
             }
             Message::EditorCommand(command) => {
                 self.prefs.editor_command = command;
+                self.mark_prefs();
+            }
+            Message::DiffEditor(app) => {
+                self.prefs.diff_editor = app;
                 self.mark_prefs();
             }
             Message::NvimSetup(on) => {
@@ -2915,6 +2960,16 @@ fn detect_shells() -> Task<Message> {
     Task::perform(async move { rx.recv().await.unwrap_or_default() }, Message::ShellsDetected)
 }
 
+/// Looks for installed editor apps on a thread (every folder on `PATH` is
+/// looked into, and one may be slow to answer).
+fn detect_editor_apps() -> Task<Message> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(EditorApp::installed());
+    });
+    Task::perform(async move { rx.recv().await.unwrap_or_default() }, Message::EditorAppsFound)
+}
+
 /// The entry of `shells` whose command line is `command`, for showing the
 /// current choice in a shell picker.
 pub(crate) fn shell_matching<'a>(shells: &'a [ShellOption], command: &str) -> Option<&'a ShellOption> {
@@ -3011,5 +3066,28 @@ mod tests {
         let old: Prefs = serde_json::from_str(r#"{"font_size":15.0,"note":40}"#).unwrap();
         assert_eq!(old.font_size, 15.0);
         assert!(old.shown_notes.is_empty());
+    }
+
+    #[test]
+    fn a_preference_this_build_cant_read_leaves_the_others() {
+        // Choices of a later build, and a value of another kind, among
+        // ones that read.
+        let saved = r#"{"font_size":20.0,"toast_position":"middle","shortcuts":{"next_session":["F2"]},
+            "diff_editor":"some-later-app","notify_errors":7,"confirm_quit":false}"#;
+        assert!(serde_json::from_str::<Prefs>(saved).is_err());
+        let prefs = Prefs::read(saved);
+        assert_eq!(prefs.font_size, 20.0);
+        assert_eq!(prefs.shortcuts.get("next_session"), Some(&vec!["F2".to_owned()]));
+        assert!(!prefs.confirm_quit);
+        let defaults = Prefs::default();
+        assert_eq!(prefs.toast_position, defaults.toast_position);
+        assert_eq!(prefs.notify_errors, defaults.notify_errors);
+        assert_eq!(prefs.diff_editor, None);
+
+        // Read whole when all of it reads, and nothing of what isn't preferences.
+        let whole = serde_json::to_string(&Prefs { font_size: 11.0, confirm_quit: false, ..Prefs::default() }).unwrap();
+        assert_eq!(Prefs::read(&whole).font_size, 11.0);
+        assert!(!Prefs::read(&whole).confirm_quit);
+        assert!(Prefs::read("not json").confirm_quit && Prefs::read("[1, 2]").confirm_quit);
     }
 }

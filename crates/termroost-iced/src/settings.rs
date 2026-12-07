@@ -14,7 +14,7 @@ use termroost_core::session::{bundled_bash, bundled_nvim};
 
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
-use crate::editor::FileEditor;
+use crate::editor::{EditorApp, FileEditor};
 use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo};
 use crate::notify::{Category, Level};
@@ -488,7 +488,8 @@ impl App {
         )
     }
 
-    /// What files from the Files tab open in, and the terminal editor's command.
+    /// What files from the Files tab open in, what lines of diffs open in,
+    /// and the terminal editor's command.
     fn editor_section<'a>(&'a self, st: &'a SettingsState) -> Element<'a, Message> {
         let current = self.prefs.file_editor;
         let choices = [("Built-in editor", FileEditor::Builtin), ("Neovim or Vim", FileEditor::Terminal)]
@@ -497,12 +498,25 @@ impl App {
             Some(p) => format!("Empty: {}", p.display()),
             None => "Empty: Neovim or Vim (none found)".to_owned(),
         };
+        let apps: Vec<&str> =
+            EditorApp::ALL.into_iter().filter(|app| app.for_this_system()).map(EditorApp::name).collect();
+        let listed = match apps.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => apps.concat(),
+        };
+        let mut diff_help = format!(
+            "Right-click a line of a commit or of the changes: Open at this line. Lists {listed} when installed."
+        );
+        if let Some(app) = self.prefs.diff_editor.filter(|app| !app.goes_to_lines()) {
+            diff_help.push_str(&format!(" {} opens the file at its top.", app.name()));
+        }
         let mut rows = vec![
             setting(
                 "Edit files with",
                 Some("Files you open from the Files tab show in place of the session's terminals.".to_owned()),
                 ui::segmented(choices),
             ),
+            setting("Open lines of diffs with", Some(diff_help), self.diff_editor_picker(st)),
             stacked(
                 "Terminal editor command",
                 Some(
@@ -541,6 +555,32 @@ impl App {
             ));
         }
         section("Editor", rows)
+    }
+
+    /// Dropdown of what lines of diffs open in: as files do, or an editor
+    /// app that is installed. The app set stays listed when it no longer
+    /// is, and says so once the apps have been looked for.
+    fn diff_editor_picker<'a>(&self, st: &SettingsState) -> Element<'a, Message> {
+        let current = self.prefs.diff_editor;
+        let mut choices = vec![DiffEditorChoice { app: None, label: "Same as files".to_owned() }];
+        for app in EditorApp::ALL {
+            let installed = st.editor_apps.as_ref().map(|apps| apps.contains(&app));
+            if installed == Some(true) || current == Some(app) {
+                let label = match installed {
+                    Some(false) => format!("{} (not found)", app.name()),
+                    _ => app.name().to_owned(),
+                };
+                choices.push(DiffEditorChoice { app: Some(app), label });
+            }
+        }
+        let picked = choices.iter().find(|c| c.app == current).cloned();
+        pick_list(choices, picked, |c: DiffEditorChoice| Message::DiffEditor(c.app))
+            .text_size(TEXT)
+            .padding([6, 10])
+            .width(200)
+            .style(theme::dropdown)
+            .menu_style(theme::dropdown_menu)
+            .into()
     }
 
     /// Getting Neovim: on Windows Terminal Rooster can install it for itself;
@@ -812,6 +852,20 @@ impl App {
             "Could not install bash",
             Message::InstallBash,
         )
+    }
+}
+
+/// A choice of what lines of diffs open in: an editor app, or (`None`) the
+/// editor files open in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffEditorChoice {
+    app: Option<EditorApp>,
+    label: String,
+}
+
+impl std::fmt::Display for DiffEditorChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
     }
 }
 

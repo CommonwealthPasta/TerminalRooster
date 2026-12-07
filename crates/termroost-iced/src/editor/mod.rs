@@ -4,6 +4,7 @@
 //! open in a viewer instead of the editor; an SVG can be switched between
 //! the two.
 
+pub(crate) mod apps;
 mod disk;
 mod external;
 pub(crate) mod highlight;
@@ -26,6 +27,7 @@ use termroost_core::{GridSize, PaneId, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
+pub use apps::EditorApp;
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 use history::{History, Snapshot};
 use picture::{FilePicture, PictureDoc, Zoom};
@@ -1403,5 +1405,34 @@ mod tests {
         assert_eq!(beside(&open, None, Side::Left), Some(vec![]));
         // A tab closed since its menu opened closes nothing.
         assert_eq!(beside(&open, Some(DocId(9)), Side::Both), None);
+    }
+
+    /// The app is started by the task, which nothing runs here.
+    #[test]
+    fn a_line_of_a_diff_opens_in_the_app_set_for_it_or_as_files_do() {
+        use crate::git_view::GitViewMsg;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.rs");
+        std::fs::write(&file, "x\ny\nz\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let found = || Message::GitView(GitViewMsg::LineFound(file.clone(), Some(3)));
+        let open = |app: &App| app.session_files().map_or(0, |f| f.open.len());
+
+        let _ = app.update(Message::DiffEditor(Some(EditorApp::Notepad)));
+        let _ = app.update(found());
+        assert_eq!(open(&app), 0, "not opened here");
+        // An app that is gone, or doesn't start, says so.
+        let failed = GitViewMsg::AppStarted("a.rs".into(), Err("Notepad was not found.".into()));
+        let _ = app.update(Message::GitView(failed));
+        assert_eq!(app.error.take().as_deref(), Some("Can't open a.rs: Notepad was not found."));
+
+        let _ = app.update(Message::DiffEditor(None));
+        let _ = app.update(found());
+        assert_eq!(open(&app), 1);
+        let id = app.session_files().unwrap().shown.unwrap();
+        assert_eq!(app.go_to.get(&id), Some(&3), "at the line, once it is read");
     }
 }
