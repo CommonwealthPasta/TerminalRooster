@@ -70,8 +70,13 @@ pub fn take(path: &Path) -> std::result::Result<Gone, Kept> {
         return Err(kept(code));
     }
     performed.map_err(|e| kept(e.code()))?;
-    // Gone, but not into the bin: it was too big for it.
-    if watch.binned.get() == Some(false) {
+    // The shell's word that it went well is not taken for it: what is still
+    // there was not deleted.
+    if path.symlink_metadata().is_ok() {
+        return Err(Kept::Failed("the system left it where it is".into()));
+    }
+    // Gone, but not into the bin as far as the shell said: it was too big for it.
+    if watch.binned.get() != Some(true) {
         return match spare {
             Some(spare) => spare.put_back(path).map_err(Kept::Failed).and(Err(Kept::NoBin(NO_ROOM.into()))),
             None => Ok(Gone::ForGood),

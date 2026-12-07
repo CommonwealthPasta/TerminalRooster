@@ -38,11 +38,13 @@ pub enum Kept {
 /// to (on Windows, see `recycle_bin`) may it be gone for good instead, which
 /// is then said.
 pub fn to_bin(path: &Path) -> Result<Gone, Kept> {
-    match bin(path) {
-        // Gone meanwhile (agents delete files too): there is nothing left to delete.
-        Err(_) if path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(Gone::Binned),
-        result => result,
+    // Gone meanwhile (agents delete files too): there is nothing left to
+    // delete. Looked at before, not after: what the bin says of something
+    // it made go is not to be taken for this.
+    if path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(Gone::Binned);
     }
+    bin(path)
 }
 
 #[cfg(windows)]
@@ -169,7 +171,7 @@ mod tests {
         // Should the bin have taken them after all, they are taken out again.
         let _ = trash::os_limited::purge_all(binned_from(root));
 
-        assert!(matches!(&went, [Err(_), Err(_)]), "{went:?}");
+        assert!(matches!(&went, [Err(Kept::NoBin(_)), Err(Kept::NoBin(_))]), "{went:?}");
         assert_eq!(root.join("huge.bin").metadata().unwrap().len(), HUGE, "the file is still there");
         assert_eq!(root.join("folder/deep/huge.bin").metadata().unwrap().len(), HUGE, "and the folder, whole");
         assert!(root.join("folder/small.txt").is_file());
