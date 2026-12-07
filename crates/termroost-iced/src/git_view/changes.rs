@@ -729,8 +729,8 @@ impl App {
                     }
                 }
                 c.take(n, *read);
-                // The log shows the new commit.
-                return self.refresh_log();
+                // The log shows the new commit, and less is left to commit.
+                return Task::batch([self.refresh_log(), self.reread_standings()]);
             }
             _ => {}
         }

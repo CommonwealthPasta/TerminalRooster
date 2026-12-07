@@ -330,12 +330,14 @@ impl App {
         next
     }
 
-    /// Forgets the logs of working trees no session is in any more.
+    /// Forgets the logs of working trees no session is in any more, and
+    /// where the work there stood (see `standing`).
     pub(crate) fn forget_logs(&mut self) {
         let s = self.core.state();
         let kept: HashSet<PathBuf> =
             s.tabs.iter().filter_map(|t| self.git_of(t)).map(|g| g.repo.worktree.clone()).collect();
         self.git_logs.retain(|worktree, _| kept.contains(worktree));
+        self.standings.keep(&kept);
     }
 
     /// The Git tab: the branch on screen and its latest commits.
@@ -725,7 +727,7 @@ impl App {
             log.stamp = None;
         }
         // The files may have changed too.
-        Task::batch([self.refresh_log(), self.read_git(), self.poll_changes()])
+        Task::batch([self.refresh_log(), self.read_git(), self.poll_changes(), self.reread_standings()])
     }
 }
 

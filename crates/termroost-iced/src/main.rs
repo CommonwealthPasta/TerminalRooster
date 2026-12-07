@@ -50,6 +50,7 @@ mod reveal;
 mod settings;
 mod side_panel;
 mod sidebar;
+mod standing;
 mod tasks;
 mod terminal_view;
 mod theme;
