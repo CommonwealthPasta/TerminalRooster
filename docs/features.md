@@ -56,7 +56,7 @@ In **Settings → Editor**, choose **Edit files with: Neovim or Vim** to open fi
 
 ### Language support in Neovim
 
-By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u`) unless you already have an `init.lua` or `init.vim` (toggleable in **Settings → Editor → Terminal Rooster's Neovim setup**; custom editor commands always use your config). This provides inline diagnostics, auto-completion, hover (`K`), go to definition (`gd`), rename (`grn`), code actions (`gra`), and references (`grr`).
+By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u`) unless you already have an `init.lua` or `init.vim` (toggleable in **Settings → Editor → Terminal Rooster's Neovim setup**; custom editor commands always use your config). This provides inline diagnostics, auto-completion, hover (`K`), go to definition (`gd`), rename (`grn`), code actions (`gra`), and usages (`grr`).
 
 | Languages | Server | Installer |
 | --- | --- | --- |
@@ -70,6 +70,12 @@ By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u
 - Servers install into `%LOCALAPPDATA%\TerminalRooster\data\lsp` (or your platform's local data dir) using your existing `npm`, `dotnet`, or `rustup` toolchains.
 - **Missing runtimes on Windows:** If Node.js (18+), the .NET 10 SDK, or the Dart SDK isn't on `PATH`, installing a language that needs it first downloads a pinned release (Node.js LTS, the latest .NET 10 SDK, or the latest stable Dart SDK), verifies the hash its publisher lists (SHA-256 for Node.js and Dart, SHA-512 for .NET), and unpacks it into `lsp\node`, `lsp\dotnet`, or `lsp\dart`. Those copies are used only to install and run language servers; nothing on the system changes (the .NET SDK's first run doesn't add to your `PATH` or create a development certificate). The install offer and **Settings → Languages** state the download size. Elsewhere, missing runtimes are flagged rather than installed.
 - Opening a file without a server offers **Install** / **Not now** below the editor; **Settings → Languages → Install all** installs and updates all servers automatically. Newly installed servers attach immediately to open Neovim buffers.
+- **Usages:** `grr`, or **Show usages** in Neovim's right-click menu, lists what refers to the name under the cursor (a variable, a function, a class). **Settings → Editor → Show usages in** picks where:
+  - **List below** (the default): Neovim's own list under the file. `Enter` goes to a usage; the list stays open.
+  - **Popup:** a list at the cursor. `Enter` or a click goes to a usage, `Esc` or `q` closes it.
+  - **Right panel:** the **Usages** tab of Terminal Rooster's right panel, which is there while this is chosen. The usages are grouped by file; click one and the Neovim that listed them goes to it.
+
+  A change holds in the Neovims that run already.
 - ESLint and Tailwind activate only in projects configured for them. Visual Basic gets syntax highlighting only (Roslyn's published server does not load VB projects).
 
 ## Tasks
