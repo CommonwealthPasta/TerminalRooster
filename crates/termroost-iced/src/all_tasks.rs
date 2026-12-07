@@ -8,7 +8,7 @@ use iced::widget::{Column, button, column, container, mouse_area, operation, pic
 use iced::{Alignment, Element, Length, Padding, Task, Theme};
 use termroost_core::{Command, Project, ProjectId};
 
-use crate::app::{App, Dialog, Message, TASK_EDIT_INPUT, TaskList};
+use crate::app::{App, Dialog, Message, TaskList};
 use crate::dialogs::DialogParts;
 use crate::git_panel::shorten;
 use crate::icons::{Icon, icon};
@@ -229,12 +229,7 @@ impl App {
         let id = task.id;
         let check = ui::check(task.done).on_toggle(move |done| Message::TaskDone(id, done));
         let title: Element<'_, Message> = match &self.task_edit {
-            Some(edit) if edit.task == id && edit.list == TaskList::All => ui::input("Task", &edit.value)
-                .id(TASK_EDIT_INPUT)
-                .on_input(Message::TaskEditInput)
-                .on_submit(Message::TaskEditCommit)
-                .padding([4, 8])
-                .into(),
+            Some(edit) if edit.task == id && edit.list == TaskList::All => self.task_editor(edit),
             _ => {
                 let done = task.done;
                 let title = text(&task.title)
@@ -257,9 +252,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use iced::widget::text_editor::{Action, Edit};
     use termroost_core::{Config, Core, Outcome, TaskId};
 
     use super::*;
+    use crate::app::TaskEdit;
 
     /// An app with projects named `names`, in `dir`, whose shells wait at
     /// their prompt with nothing running below them. The first is selected.
@@ -310,6 +309,12 @@ mod tests {
         let created = Command::CreateTask { project, title: title.into(), tab: None };
         let Some(Outcome::Task(id)) = app.dispatch(created) else { panic!("no task") };
         id
+    }
+
+    /// Types `text` over the text of the task being changed.
+    fn retype(app: &mut App, text: &str) {
+        let _ = app.update(Message::TaskEditAction(Action::SelectAll));
+        let _ = app.update(Message::TaskEditAction(Action::Edit(Edit::Paste(Arc::new(text.into())))));
     }
 
     fn titles(app: &App, project: ProjectId) -> Vec<String> {
@@ -409,7 +414,7 @@ mod tests {
         // Another project's task, without selecting it.
         let _ = app.update(Message::EditTask(theirs, TaskList::All));
         assert_eq!(changing(&app), Some((theirs, TaskList::All)));
-        let _ = app.update(Message::TaskEditInput("new".into()));
+        retype(&mut app, "new");
         let _ = app.update(Message::TaskEditCommit);
         assert_eq!(titles(&app, q), ["new"]);
         assert_eq!(changing(&app), None);
@@ -445,6 +450,30 @@ mod tests {
         app.dispatch(Command::DeleteProject(q)).unwrap();
         let _ = app.update(Message::Tick);
         assert_eq!(changing(&app), None);
+    }
+
+    #[test]
+    fn a_task_is_changed_from_the_end_of_its_text_and_may_have_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["p"]);
+        let id = task(&mut app, projects[0], "one");
+        let typed = |app: &mut App, edit: Edit| app.update(Message::TaskEditAction(Action::Edit(edit)));
+
+        let _ = app.update(Message::EditTask(id, TaskList::Tab));
+        let _ = typed(&mut app, Edit::Insert('!'));
+        let _ = typed(&mut app, Edit::Enter);
+        // Pasted from a Windows program, with a line left empty at the end.
+        let _ = typed(&mut app, Edit::Paste(Arc::new("two\r\nthree\r\n".into())));
+        assert_eq!(app.task_edit.as_ref().map(TaskEdit::text).as_deref(), Some("one!\ntwo\nthree\n"));
+        let _ = app.update(Message::TaskEditCommit);
+        assert_eq!(titles(&app, projects[0]), ["one!\ntwo\nthree"]);
+
+        // Emptied, it stays as it was, and says why.
+        let _ = app.update(Message::EditTask(id, TaskList::Tab));
+        retype(&mut app, "  ");
+        let _ = app.update(Message::TaskEditCommit);
+        assert_eq!(titles(&app, projects[0]), ["one!\ntwo\nthree"]);
+        assert!(app.error.is_some());
     }
 
     #[test]

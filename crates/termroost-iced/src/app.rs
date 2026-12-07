@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{column, container, operation, pane_grid, row, stack};
+use iced::widget::{column, container, operation, pane_grid, row, stack, text_editor};
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
 use termroost_core::session::shell::{self, ShellOption};
@@ -371,13 +371,28 @@ pub enum TaskList {
 }
 
 /// A task whose text is being changed.
-#[derive(Clone, Debug)]
 pub struct TaskEdit {
     pub task: TaskId,
-    pub value: String,
+    /// The text, in a box as high as it needs: all of it shows.
+    pub content: text_editor::Content,
     /// The list it is changed in. Both may show the task at once (the
-    /// dialog is over the tab): only this one shows the field.
+    /// dialog is over the tab): only this one shows the box.
     pub list: TaskList,
+}
+
+impl TaskEdit {
+    /// With the cursor at the end, so what is typed goes after the text.
+    fn new(task: TaskId, title: &str, list: TaskList) -> TaskEdit {
+        let mut content = text_editor::Content::with_text(title);
+        content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        TaskEdit { task, content, list }
+    }
+
+    /// The text as typed. Its lines are joined the same way whatever ended
+    /// them in what was pasted.
+    pub fn text(&self) -> String {
+        self.content.lines().map(|l| l.text).collect::<Vec<_>>().join("\n")
+    }
 }
 
 /// Choice in a task's "linked session" dropdown.
@@ -577,7 +592,9 @@ pub enum Message {
     DeleteTask(TaskId),
     /// Change a task's text, in the list it was asked from.
     EditTask(TaskId, TaskList),
-    TaskEditInput(String),
+    /// Something done in the box of the task being changed: typing, moving,
+    /// selecting.
+    TaskEditAction(text_editor::Action),
     TaskEditCommit,
     TaskEditCancel,
     ShowDone(bool),
@@ -1269,6 +1286,7 @@ impl App {
             | Message::Tick
             | Message::Key(_)
             | Message::AskPassInput(_)
+            | Message::TaskEditAction(_)
             | Message::Files(
                 FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
             ) => true,
@@ -2212,17 +2230,18 @@ impl App {
             }
             Message::EditTask(task, list) => {
                 if let Some(t) = self.core.state().task(task) {
-                    self.task_edit = Some(TaskEdit { task, value: t.title.clone(), list });
+                    self.task_edit = Some(TaskEdit::new(task, &t.title, list));
                     return operation::focus(TASK_EDIT_INPUT);
                 }
             }
-            Message::TaskEditInput(v) => {
+            Message::TaskEditAction(action) => {
                 if let Some(edit) = &mut self.task_edit {
-                    edit.value = v;
+                    edit.content.perform(action);
                 }
             }
             Message::TaskEditCommit => {
-                if let Some(TaskEdit { task, value: title, .. }) = self.task_edit.take() {
+                if let Some(edit) = self.task_edit.take() {
+                    let (task, title) = (edit.task, edit.text());
                     let notes = self.core.state().task(task).map(|t| t.notes.clone()).unwrap_or_default();
                     self.dispatch(Command::EditTask { task, title, notes });
                 }
