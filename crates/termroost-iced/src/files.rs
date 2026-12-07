@@ -728,6 +728,9 @@ impl App {
                 self.files.menu = None;
                 // Not over another question.
                 if self.dialog.is_none() {
+                    // A name being typed is let go: its field still has the
+                    // keyboard, and Enter is this question's now.
+                    self.cancel_naming();
                     self.dialog = Some(Dialog::DeleteFile { path, is_dir, refused: None });
                 }
                 Task::none()
@@ -909,9 +912,12 @@ impl App {
     pub(crate) fn view_files(&self) -> Element<'_, Message> {
         let Some(root) = self.files_root() else { return space::horizontal().width(0).into() };
         let hues = Hues::of(&self.active_theme());
+        // Keys go to a dialog, not to a name field behind it (which keeps
+        // the keyboard for when the dialog closes).
+        let typing = self.dialog.is_none();
         let lines = rows(&root, &self.files).into_iter().map(|r| {
             let slot = slot(&r);
-            (file_row(r, hues), slot)
+            (file_row(r, hues, typing), slot)
         });
         let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }))
             .on_drop(|file, into| Message::Files(FilesMsg::Dropped { file, into }));
@@ -936,7 +942,8 @@ impl App {
     }
 }
 
-fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
+/// A line of the tree. `typing`: a name field takes what is typed into it.
+fn file_row(r: Row<'_>, hues: Hues, typing: bool) -> Element<'_, Message> {
     match r {
         Row::Entry { entry, depth, open, dim, menu, leaving } => {
             let chevron: Element<'_, Message> = match (entry.is_dir, open) {
@@ -986,8 +993,8 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .id(NEW_FILE_INPUT)
                 .size(13)
                 .padding([2, 6])
-                .on_input(|name| Message::Files(FilesMsg::NewFileName(name)))
-                .on_submit(Message::Files(FilesMsg::CreateFile));
+                .on_input_maybe(typing.then_some(|name| Message::Files(FilesMsg::NewFileName(name))))
+                .on_submit_maybe(typing.then_some(Message::Files(FilesMsg::CreateFile)));
             // Where it will be: a file with the icon its name gives it.
             let look = if new.folder { file_icons::folder(false) } else { file_icons::file(&new.name) };
             let line = row![
@@ -1013,8 +1020,8 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .id(RENAME_FILE_INPUT)
                 .size(13)
                 .padding([2, 6])
-                .on_input(|name| Message::Files(FilesMsg::RenameName(name)))
-                .on_submit(Message::Files(FilesMsg::RenameNow));
+                .on_input_maybe(typing.then_some(|name| Message::Files(FilesMsg::RenameName(name))))
+                .on_submit_maybe(typing.then_some(Message::Files(FilesMsg::RenameNow)));
             let line =
                 row![space::horizontal().width(indent), chevron, file_icons::icon(look, hues, false, ICON), name]
                     .spacing(GAP)

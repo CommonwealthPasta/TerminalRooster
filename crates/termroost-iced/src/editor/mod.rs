@@ -1334,8 +1334,11 @@ mod tests {
         let _ = app.update(Message::Editor(EditorMsg::Action(b, Action::Edit(Edit::Insert('y')))));
 
         let src = root.join("src");
+        // A name being typed is let go: Enter is the question's.
+        let _ = app.update(Message::Files(FilesMsg::Rename { path: root.join("notes.md"), is_dir: false }));
         let _ = app.update(Message::Files(FilesMsg::AskDelete { path: src.clone(), is_dir: true }));
         assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { path, .. }) if *path == src), "asked first");
+        assert!(!app.cancel_naming(), "no name is being typed any more");
         let _ = app.update(Message::DialogCancel);
         assert!(app.dialog.is_none());
         assert_eq!(app.session_files().unwrap().open.len(), 3, "nothing is deleted");
