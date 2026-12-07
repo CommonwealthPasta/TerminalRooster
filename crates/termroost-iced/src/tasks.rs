@@ -175,6 +175,7 @@ impl App {
                 row![
                     ui::check(task.done).on_toggle(move |d| Message::TaskDone(id, d)),
                     title,
+                    icon_button(Icon::Copy, Message::CopyText(task.title.clone()), "Copy"),
                     icon_button(Icon::Edit, Message::EditTask(id, TaskList::Tab), "Edit"),
                     icon_button(Icon::Trash, Message::DeleteTask(id), "Delete task"),
                 ]
