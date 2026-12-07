@@ -88,6 +88,8 @@ impl App {
             }
             LangMsg::Installed(p, Ok(())) => {
                 self.languages.installs.remove(&p);
+                // Files of the built-in editor that waited for it get their server.
+                self.lsp.hub.installed_changed();
                 return self.detect_languages();
             }
             LangMsg::Installed(p, Err(e)) => {

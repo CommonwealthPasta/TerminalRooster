@@ -7,6 +7,7 @@ use std::sync::Arc;
 use iced::widget::text_editor::{self, Edit};
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length, Task, Theme};
+use termroost_core::lsp::client::Location;
 
 use super::code::{Pointed, PopupAt};
 use super::{DocId, EditorMsg, TextDoc};
@@ -30,6 +31,8 @@ pub struct Popup {
 pub enum PopupKind {
     /// What can be done at the cursor, or with the selection.
     Menu,
+    /// The places something is defined at, to pick one.
+    Places(Vec<Location>),
 }
 
 impl App {
@@ -75,6 +78,9 @@ impl App {
                 iced::clipboard::read().map(move |text| Message::Editor(EditorMsg::Pasted(id, text)))
             }
             Action::EditorSelectAll => act(self, text_editor::Action::SelectAll),
+            Action::GoToDefinition => self.go_to_definition(id),
+            Action::GoBack => self.go_back(id, false),
+            Action::GoForward => self.go_back(id, true),
             Action::EditorMenu => {
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 let at = PopupAt::Text(doc.content.cursor().position);
@@ -113,6 +119,7 @@ impl App {
         let popup = self.editor_popup.as_ref().filter(|popup| popup.doc == id)?;
         let content = match &popup.kind {
             PopupKind::Menu => self.editor_menu(id, t),
+            PopupKind::Places(places) => self.places_menu(id, places),
         };
         Some((content, popup.at))
     }
@@ -139,7 +146,13 @@ impl App {
             .padding([5, 10])
             .style(theme::row_button)
             .on_press(Message::Editor(EditorMsg::Shortcuts));
+        // What a language server is asked: only of a file that has one.
+        let served = self.doc(id).is_some_and(|(_, doc)| self.lsp_ready(&doc.path));
         let items = column![
+            item("Go to definition", Action::GoToDefinition, served),
+            item("Go back", Action::GoBack, self.lsp.can_go_back()),
+            item("Go forward", Action::GoForward, self.lsp.can_go_forward()),
+            rule(),
             item("Undo", Action::EditorUndo, t.history.can_undo()),
             item("Redo", Action::EditorRedo, t.history.can_redo()),
             rule(),

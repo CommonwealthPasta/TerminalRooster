@@ -62,8 +62,8 @@ pub(super) struct Server {
     /// The kinds of diagnostics it gives when asked, by registration (its
     /// own, at the start, is ""), each with the identifier to ask by.
     pub pulls: BTreeMap<String, Option<String>>,
-    /// What it says it is busy with, by token.
-    pub progress: BTreeMap<String, String>,
+    /// What it says it is busy with, each by its token, the latest last.
+    pub progress: Vec<(String, String)>,
     /// Since when no open file is its to serve.
     pub idle_since: Option<Instant>,
 }
@@ -154,7 +154,7 @@ impl Server {
             encoding: Encoding::default(),
             settings: Value::Null,
             pulls: BTreeMap::new(),
-            progress: BTreeMap::new(),
+            progress: Vec::new(),
             idle_since: None,
         }
     }
@@ -219,7 +219,7 @@ impl Server {
 
     /// What it is busy with, for the user: "Indexing" or the like.
     pub fn busy_with(&self) -> Option<&str> {
-        self.progress.values().next().map(String::as_str)
+        self.progress.last().map(|(_, title)| title.as_str())
     }
 }
 

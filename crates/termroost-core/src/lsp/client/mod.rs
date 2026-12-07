@@ -47,13 +47,13 @@ pub struct ServerId(u32);
 pub struct RequestId(u64);
 
 /// A message from a server, or word that it ended: for [`Hub::handle`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Incoming {
     server: ServerId,
     what: Received,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Received {
     Message(Value),
     Closed,
@@ -289,6 +289,12 @@ impl std::fmt::Debug for Hub {
 impl Hub {
     pub fn new() -> Hub {
         Hub::with(super::servers)
+    }
+
+    /// A hub that finds no server installed, and so starts none: for the
+    /// tests of what holds one.
+    pub fn idle() -> Hub {
+        Hub::with(BTreeMap::new)
     }
 
     fn with(installed: Installed) -> Hub {
@@ -601,7 +607,10 @@ impl Hub {
             Received::Message(message) => message,
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        match (message.get("method").and_then(Value::as_str), message.get("id")) {
+        // Which messages go by, never what they hold: that is people's code.
+        let method = message.get("method").and_then(Value::as_str);
+        tracing::trace!(server = self.servers[index].name, method, answer = method.is_none(), "from a language server");
+        match (method, message.get("id")) {
             (Some(method), Some(id)) => self.asked(index, id, method, &params),
             (Some(method), None) => self.told(index, method, &params),
             (None, Some(id)) => self.answered(index, id, &message),
@@ -778,10 +787,11 @@ impl Hub {
                 let part = |key: &str| value.get(key).and_then(Value::as_str);
                 match part("kind") {
                     Some("begin") => {
-                        server.progress.insert(token, part("title").unwrap_or_default().to_owned());
+                        server.progress.retain(|(known, _)| *known != token);
+                        server.progress.push((token, part("title").unwrap_or_default().to_owned()));
                     }
                     Some("end") => {
-                        server.progress.remove(&token);
+                        server.progress.retain(|(known, _)| *known != token);
                     }
                     _ => return Vec::new(),
                 }

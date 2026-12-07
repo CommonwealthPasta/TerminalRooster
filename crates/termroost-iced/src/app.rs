@@ -681,6 +681,8 @@ pub struct App {
     pub(crate) strip_menu: Option<MenuOf>,
     /// What floats over the text of a file in the built-in editor.
     pub(crate) editor_popup: Option<crate::editor::Popup>,
+    /// The language servers of the files in the built-in editor.
+    pub(crate) lsp: crate::editor::Lsp,
     /// The line of a commit's or the changes' hunks whose menu is open.
     pub(crate) line_menu: Option<LineAt>,
     /// The item of the Git tab's log whose menu is open.
@@ -816,6 +818,15 @@ impl Hash for Events {
     }
 }
 
+/// Hashable wrapper for what language servers send.
+struct Servers(async_channel::Receiver<termroost_core::lsp::client::Incoming>);
+
+impl Hash for Servers {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        "terminalrooster-language-servers".hash(state);
+    }
+}
+
 /// Hashable wrapper for the clicks on desktop notifications.
 struct Clicks(async_channel::Receiver<PaneId>);
 
@@ -853,6 +864,7 @@ impl App {
             editors: HashMap::new(),
             strip_menu: None,
             editor_popup: None,
+            lsp: crate::editor::Lsp::default(),
             line_menu: None,
             log_menu: None,
             go_to: HashMap::new(),
@@ -1032,6 +1044,18 @@ impl App {
         // Agents change open files: look at them now and then, and when coming back to the window.
         if self.has_files_to_check() && self.window_focused {
             subs.push(iced::time::every(crate::files::POLL).map(|_| Message::Editor(EditorMsg::DiskPoll)));
+        }
+        if self.lsp.hub.is_running() {
+            subs.push(
+                Subscription::run_with(Servers(self.lsp.hub.incoming()), |s| s.0.clone())
+                    .map(|m| Message::Editor(EditorMsg::Server(m))),
+            );
+            // Servers no file needs any more are ended after a while.
+            subs.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::Editor(EditorMsg::ServersTick)));
+        }
+        // A server hears of what is typed once typing pauses.
+        if self.lsp_stale() {
+            subs.push(iced::time::every(Duration::from_millis(300)).map(|_| Message::Editor(EditorMsg::SyncServers)));
         }
         if self.task_drag.is_some() {
             // Only while a task is held, so moving the mouse doesn't redraw the app otherwise.
@@ -2479,6 +2503,7 @@ impl App {
         // Agents can't reach it any more.
         self.mcp = None;
         self.flush_pending();
+        self.lsp.hub.shutdown();
         self.core.shutdown();
         self.closing = true;
         iced::exit()
@@ -2850,7 +2875,10 @@ impl App {
             | Action::EditorCopy
             | Action::EditorPaste
             | Action::EditorSelectAll
-            | Action::EditorMenu => {}
+            | Action::EditorMenu
+            | Action::GoToDefinition
+            | Action::GoBack
+            | Action::GoForward => {}
         }
         Task::none()
     }

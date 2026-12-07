@@ -11,6 +11,7 @@ mod external;
 pub(crate) mod highlight;
 pub(crate) mod history;
 mod keys;
+mod language;
 mod menu;
 pub(crate) mod picture;
 mod saved;
@@ -32,6 +33,7 @@ use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 use history::{History, Snapshot};
+pub use language::Lsp;
 pub use menu::Popup;
 use picture::{FilePicture, PictureDoc, Zoom};
 pub use text::{Format, Indent};
@@ -185,6 +187,9 @@ pub struct TextDoc {
     pub conflict: Option<Conflict>,
     /// What differs from the last commit.
     pub compared: changes::Compared,
+    /// The `version` its language server last heard of; `None` until it has
+    /// heard of the file at all.
+    synced: Option<u64>,
 }
 
 /// How the file on disk went its own way.
@@ -291,6 +296,14 @@ pub enum EditorMsg {
     AsPicture(DocId),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
+    /// What a language server sent.
+    Server(termroost_core::lsp::client::Incoming),
+    /// Time to tell the language servers of what was typed.
+    SyncServers,
+    /// Time to end the language servers no file needs any more.
+    ServersTick,
+    /// Go to one of the places a menu lists, by its number.
+    JumpTo(DocId, usize),
     /// The text of a file was right-clicked.
     RightPress(DocId, code::Pointed),
     /// Close what floats over the text.
@@ -325,6 +338,8 @@ impl EditorMsg {
                 | EditorMsg::Bases(..)
                 | EditorMsg::Compared(..)
                 | EditorMsg::Pasted(..)
+                | EditorMsg::Server(..)
+                | EditorMsg::SyncServers
         )
     }
 }
@@ -367,14 +382,24 @@ impl App {
     /// open from it go with it. Not those in a terminal editor, which keeps
     /// the file it opened.
     pub(crate) fn follow_moved_docs(&mut self, from: &Path, to: &Path) {
+        let mut moved = Vec::new();
         for doc in self.editors.values_mut().flat_map(|f| &mut f.open) {
             if !doc.is_file() || matches!(doc.kind, DocKind::Terminal { .. }) {
                 continue;
             }
             if let Some(path) = crate::file_moves::moved_path(&doc.path, from, to) {
-                doc.path = path;
+                let old = std::mem::replace(&mut doc.path, path);
                 self.open_files_dirty = true;
+                if matches!(doc.kind, DocKind::Text(_)) {
+                    moved.push((doc.id, old));
+                }
             }
+        }
+        // Its language server knows a file by where it is: as one closed,
+        // and another opened.
+        for (id, old) in moved {
+            self.lsp.hub.close(&old);
+            let _ = self.lsp_open(id);
         }
     }
 
@@ -572,9 +597,14 @@ impl App {
         self.open_files_dirty = true;
         let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
-            if let DocKind::Terminal { handle, .. } = doc.kind {
-                ended.extend(handle.shell_pid());
-                self.core.close_scratch_terminal(handle.pane());
+            self.lsp.forget(doc.id);
+            match doc.kind {
+                DocKind::Terminal { handle, .. } => {
+                    ended.extend(handle.shell_pid());
+                    self.core.close_scratch_terminal(handle.pane());
+                }
+                DocKind::Text(_) => self.lsp_close(&doc.path),
+                _ => {}
             }
         }
         ended
@@ -887,8 +917,13 @@ impl App {
             }
             break;
         }
-        if let Some(OpenFile { kind: DocKind::Terminal { handle, .. }, .. }) = closed {
-            self.core.close_scratch_terminal(handle.pane());
+        self.lsp.forget(id);
+        match closed {
+            Some(OpenFile { kind: DocKind::Terminal { handle, .. }, .. }) => {
+                self.core.close_scratch_terminal(handle.pane());
+            }
+            Some(OpenFile { path, kind: DocKind::Text(_), .. }) => self.lsp_close(&path),
+            _ => {}
         }
     }
 
@@ -1037,10 +1072,11 @@ impl App {
                         disk: stamp,
                         conflict: None,
                         compared: changes::Compared::default(),
+                        synced: None,
                     }));
                 }
                 let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
-                Task::batch([self.focus_active(), go, self.read_base(id)])
+                Task::batch([self.focus_active(), go, self.read_base(id), self.lsp_open(id)])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
@@ -1051,8 +1087,12 @@ impl App {
                 self.focus_active()
             }
             EditorMsg::Action(id, action) => {
-                // Whatever floats over the text is about where the cursor was.
+                // Whatever floats over the text is about where the cursor was,
+                // and so is what is said under it.
                 self.editor_popup = None;
+                if !matches!(action, Action::Scroll { .. }) {
+                    self.lsp.note = None;
+                }
                 let version = self.next_version();
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 match &action {
@@ -1081,11 +1121,18 @@ impl App {
                     GoStep::Above => (line.saturating_sub(LINES_ABOVE), Some(GoStep::On)),
                     GoStep::On => (line, None),
                 };
-                // At the start of its text, past the indent, when on it.
+                // On it: where a language server said, else at the start of
+                // its text, past the indent.
                 let column = match next {
-                    None => doc.content.line(at).map_or(0, |l| l.text.len() - l.text.trim_start().len()),
+                    None => {
+                        let text = self.text_mut(id).and_then(|d| d.content.line(at)).map(|l| l.text.into_owned());
+                        let text = text.unwrap_or_default();
+                        let named = self.lsp.take_column(id, &text);
+                        named.unwrap_or(text.len() - text.trim_start().len())
+                    }
                     Some(_) => 0,
                 };
+                let Some(doc) = self.text_mut(id) else { return Task::none() };
                 doc.history.close_step();
                 doc.content.set_cursor(Position { line: at, column });
                 // The next step once this one is laid out, which happens
@@ -1136,7 +1183,9 @@ impl App {
                         doc.saved_version = version;
                         doc.disk = stamp;
                         doc.conflict = None;
-                        if doc.close_after_save {
+                        let close = doc.close_after_save;
+                        self.lsp_saved(id);
+                        if close {
                             self.close_doc(id);
                             return self.focus_active();
                         }
@@ -1273,6 +1322,24 @@ impl App {
                 self.prefs.line_numbers = on;
                 self.mark_prefs();
                 Task::none()
+            }
+            EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
+            EditorMsg::SyncServers => {
+                self.lsp_sync();
+                Task::none()
+            }
+            EditorMsg::ServersTick => {
+                self.lsp.hub.tick();
+                Task::none()
+            }
+            EditorMsg::JumpTo(id, index) => {
+                let place = match &self.editor_popup {
+                    Some(Popup { doc, kind: menu::PopupKind::Places(places), .. }) if *doc == id => {
+                        places.get(index).cloned()
+                    }
+                    _ => None,
+                };
+                place.map_or_else(Task::none, |place| self.jump_to(id, place))
             }
             EditorMsg::RightPress(id, pointed) => self.editor_right_press(id, pointed),
             EditorMsg::ClosePopup => {

@@ -11,6 +11,7 @@ use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::file_icons::{self, Hues, Look};
 use crate::icons::{self, Icon};
+use crate::keymap::Action;
 use crate::picture_view::PictureView;
 use crate::sidebar::{display_dir, muted_text};
 use crate::terminal_view::TerminalView;
@@ -138,7 +139,8 @@ impl App {
                 if self.dialog.is_none() {
                     editor = editor
                         .on_action(move |a| Message::Editor(EditorMsg::Action(id, a)))
-                        .on_right_press(move |at| Message::Editor(EditorMsg::RightPress(id, at)));
+                        .on_right_press(move |at| Message::Editor(EditorMsg::RightPress(id, at)))
+                        .on_command_click(move |_| Message::Editor(EditorMsg::Run(id, Action::GoToDefinition)));
                 }
                 if let Some((popup, at)) = self.editor_popup_view(id, t) {
                     editor = editor.popup(popup, at, Message::Editor(EditorMsg::ClosePopup));
@@ -146,8 +148,24 @@ impl App {
                 // The banner goes below the text: above it, appearing moves the
                 // editor, which then loses the keyboard (seen with iced 0.14;
                 // cause not found). The text doesn't jump this way either.
-                column![editor, conflict_banner(id, t.conflict), self.status_line(doc, t)].into()
+                column![editor, conflict_banner(id, t.conflict), self.language_note(doc), self.status_line(doc, t)]
+                    .into()
             }
+        }
+    }
+}
+
+impl App {
+    /// Under the text of a file: what came of something asked of its
+    /// language server, or an offer to install its language's support.
+    fn language_note<'a>(&'a self, doc: &'a OpenFile) -> Element<'a, Message> {
+        if let Some((_, note)) = self.lsp.note.as_ref().filter(|(id, _)| *id == doc.id) {
+            let line = text(note).size(13).width(Length::Fill);
+            return container(ui::note(Tone::Neutral, line)).padding([6, 0]).into();
+        }
+        match self.lsp.hub.missing(&doc.path) {
+            Some(package) => self.language_banner(&[package]),
+            None => space::vertical().height(0).into(),
         }
     }
 }
@@ -273,6 +291,7 @@ impl App {
         let mut info = vec![format!("Ln {}, Col {}", at.line + 1, column + 1), t.format.eol.label().to_owned()];
         info.push(if t.format.bom { "UTF-8 with BOM" } else { "UTF-8" }.to_owned());
         info.push(t.indent.label());
+        info.extend(self.lsp_status(&doc.path));
         if t.saving {
             info.push("Saving…".to_owned());
         }

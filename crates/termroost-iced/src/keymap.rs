@@ -68,6 +68,9 @@ pub enum Action {
     EditorPaste,
     EditorSelectAll,
     EditorMenu,
+    GoToDefinition,
+    GoBack,
+    GoForward,
 }
 
 /// Static description of an action.
@@ -81,7 +84,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 43] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -122,6 +125,9 @@ impl Action {
         Action::EditorPaste,
         Action::EditorSelectAll,
         Action::EditorMenu,
+        Action::GoToDefinition,
+        Action::GoBack,
+        Action::GoForward,
     ];
 
     fn info(self) -> Info {
@@ -174,6 +180,9 @@ impl Action {
             Action::EditorPaste => ("editor_paste", "Paste", EDITOR, &["Mod+V"]),
             Action::EditorSelectAll => ("editor_select_all", "Select all", EDITOR, &["Mod+A"]),
             Action::EditorMenu => ("editor_menu", "Open the menu", EDITOR, &["Shift+F10", "Menu"]),
+            Action::GoToDefinition => ("go_to_definition", "Go to definition", EDITOR, &["F12"]),
+            Action::GoBack => ("go_back", "Go back", EDITOR, &["Alt+Left"]),
+            Action::GoForward => ("go_forward", "Go forward", EDITOR, &["Alt+Right"]),
         };
         Info { id, label, group, defaults }
     }
