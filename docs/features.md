@@ -33,7 +33,8 @@ Open the session's folder in the right panel's **Files** tab (`Ctrl+Shift+F`).
 
 Files opened from **Files** can be edited directly in place:
 
-- **Editing & formatting:** `Ctrl+S` saves, `Ctrl+Z` undoes, `Ctrl+Y` / `Ctrl+Shift+Z` redoes, and `Tab` / `Shift+Tab` matches the file's existing indentation style. Syntax highlighting is automatic by file extension, and saving preserves line endings (`LF` / `CRLF`) and UTF-8 BOMs.
+- **Editing & formatting:** `Ctrl+S` saves, `Ctrl+Z` undoes, `Ctrl+Y` / `Ctrl+Shift+Z` redoes, and `Tab` / `Shift+Tab` matches the file's existing indentation style. Syntax highlighting is automatic by file name, and saving preserves line endings (`LF` / `CRLF`) and UTF-8 BOMs.
+- **Formats under other names:** Files written in a known format under another name are colored as that format: JSON (`.jsonc`, `.jsonl`, `.arb`, `.webmanifest`, `.babelrc`…), XML (`.csproj`, `.props`, `.targets`, `.slnx`, `.resx`, `.config`, `.plist`, `.axaml`…), TOML (`Cargo.lock`, `uv.lock`, `poetry.lock`), YAML (`pubspec.lock`, `.clang-format`, `.prettierrc`), INI (`.npmrc`, systemd units), `.env.*`, `.dockerignore` and other ignore files, `Dockerfile.*`, `CMakeLists.txt`, `requirements*.txt`, `.jsx`, `.mjs` / `.cjs`, `.h`, `.fs`, `.cshtml` / `.razor` (markup only), `go.mod`, `dune` files, and copies such as `settings.json.example`. PowerShell and Visual Basic have no highlighting.
 - **Unsaved changes & limits:** A `●` indicator marks dirty tabs; closing a file, deleting its session, or quitting asks first. Open tabs reopen after restart (unsaved edits do not). Binary, non-UTF-8, and >5 MB files do not open.
 - **External edits:** Changes made on disk (e.g., by an agent) are detected within a few seconds and on window focus. Clean files reload automatically (preserving undo to the previous content); dirty files show a **Reload** / **Keep mine** banner, and deleted files offer to re-save. Saving over an externally modified file asks first.
 
