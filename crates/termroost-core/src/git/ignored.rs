@@ -10,7 +10,7 @@
 //! (path to fingerprint): git leaves files it doesn't know there alone, and
 //! a linked worktree's goes with it when it is removed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
@@ -65,19 +65,19 @@ impl Repo {
         }
     }
 
-    /// How many of git's status `entries` are a change ignored, exactly as
-    /// it is, and nothing else: with something staged too, the file still
-    /// has a change to commit. A list that can't be read ignores nothing
-    /// here; the changes themselves say what is wrong with it.
-    pub(super) fn ignored_among(&self, entries: &[StatusEntry<'_>]) -> usize {
-        let Ok(ignored) = self.ignored() else { return 0 };
+    /// The paths of git's status `entries` that are a change ignored,
+    /// exactly as it is, and nothing else: with something staged too, the
+    /// file still has a change to commit. A list that can't be read ignores
+    /// nothing here; the changes themselves say what is wrong with it.
+    pub(super) fn ignored_among(&self, entries: &[StatusEntry<'_>]) -> HashSet<String> {
+        let Ok(ignored) = self.ignored() else { return HashSet::new() };
         let listed = |e: &&StatusEntry<'_>| e.staged == ' ' && e.unstaged != ' ' && ignored.contains_key(e.path);
         let paths: Vec<&str> = entries.iter().filter(listed).map(|e| e.path).collect();
         if paths.is_empty() {
-            return 0;
+            return HashSet::new();
         }
         let files = self.unstaged_of(&paths).unwrap_or_default();
-        files.iter().filter(|f| holds(&ignored, f)).count()
+        files.into_iter().filter(|f| holds(&ignored, f)).map(|f| f.path).collect()
     }
 
     fn save_ignored(&self, ignored: &Ignored) -> Result<(), String> {
@@ -207,7 +207,7 @@ mod tests {
     fn ignored_changes_are_counted_apart_with_git() {
         let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
         let counts = |repo: &Repo| {
-            let n = repo.uncommitted().unwrap();
+            let n = repo.changed().unwrap().count();
             (n.changes, n.ignored, n.waiting())
         };
         write(&repo, "app.cfg", "url = prod\n");

@@ -416,7 +416,7 @@ impl App {
     /// Pressed, it shows the changes, to stage and commit them;
     /// right-clicked, its menu stashes them.
     fn changes_item(&self) -> Element<'_, Message> {
-        let count = self.active_repo().and_then(|r| self.standings.of(&r.worktree)).and_then(|s| s.uncommitted);
+        let count = self.changed_on_screen().map(|c| c.count());
         let mut item = column![text("Uncommitted changes").size(13)].spacing(3);
         if let Some(n) = count {
             item = item.push(muted_text(changes_line(n)));

@@ -1401,13 +1401,15 @@ impl App {
             return Task::none();
         }
         // Key events are never logged: they can carry what the user types.
-        // Nor are editor actions and folder listings: what is in people's files.
+        // Nor are editor actions, folder listings and the files that
+        // changed: what is in people's files, and what they are called.
         let quiet = match &message {
             Message::Core(_)
             | Message::Tick
             | Message::Key(_)
             | Message::AskPassInput(_)
             | Message::TaskEditAction(_)
+            | Message::Standings(_)
             | Message::Files(
                 FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
             ) => true,

@@ -1,7 +1,8 @@
 //! Git awareness for sessions: the branch a directory is on, and working
 //! trees made beside a repository. The `diff` module reads what changed, in
 //! commits and in the working tree, and stages and commits changes; the
-//! `ignored` module keeps the changes the user ignored out of the way; the
+//! `changed` module says which files are not committed, for marks on them;
+//! the `ignored` module keeps the changes the user ignored out of the way; the
 //! `branch_list` module lists branches with how far they are merged, and
 //! deletes them; the `checkout` module moves the working tree to another
 //! commit or branch, and reverts commits; the `stash` module sets changes
@@ -13,6 +14,7 @@
 //! the `git` program.
 
 mod branch_list;
+mod changed;
 mod checkout;
 mod diff;
 mod ignored;
@@ -26,6 +28,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub use branch_list::{Branch, BranchInfo, BranchList, BranchMarks, BranchStanding, Unmerged};
+pub use changed::{Change, Changed};
 pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
 pub use line_changes::{Committed, LineChange, line_changes};
@@ -68,7 +71,7 @@ pub struct Status {
     pub head: Option<Head>,
 }
 
-/// How much of a working tree is not committed (see [`Repo::uncommitted`]).
+/// How much of a working tree is not committed (see [`Changed::count`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Uncommitted {
     /// Changed files, and new ones git does not ignore.
@@ -254,15 +257,6 @@ impl Repo {
     pub fn changes(path: &Path) -> Result<usize, String> {
         let out = git(path, &["--no-optional-locks", "status", "--porcelain"])?;
         Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
-    }
-
-    /// What is not committed in this working tree, counted as
-    /// [`Repo::changes`] counts it, and how much of that the user ignored.
-    /// Like it, it never takes the index lock.
-    pub fn uncommitted(&self) -> Result<Uncommitted, String> {
-        let out = git(&self.worktree, &["--no-optional-locks", "status", "--porcelain", "-z"])?;
-        let entries = status_entries(&out);
-        Ok(Uncommitted { changes: entries.len(), ignored: self.ignored_among(&entries) })
     }
 
     /// Removes the linked working tree at `path`, deleting its folder; `force`

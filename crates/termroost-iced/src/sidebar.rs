@@ -505,7 +505,7 @@ impl App {
     /// a main branch. There the marks of the sessions line up.
     fn branch_line<'a>(&self, tab: &Tab, head: &Head) -> Element<'a, Message> {
         let standing = self.standing_of(tab);
-        let uncommitted = standing.and_then(|s| s.uncommitted).map(|n| n.waiting()).filter(|n| *n > 0);
+        let uncommitted = standing.and_then(|s| s.uncommitted()).map(|n| n.waiting()).filter(|n| *n > 0);
         let unmerged = standing.and_then(|s| s.unmerged.as_ref()).filter(|u| u.commits > 0);
         let marks: Vec<Element<'a, Message>> = [
             uncommitted.map(|n| standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n))),
