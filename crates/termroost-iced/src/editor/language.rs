@@ -358,6 +358,8 @@ impl App {
                     Task::none()
                 }
             },
+            // What is at a place the cursor has left since isn't shown there.
+            (Waiting::Info(at) | Waiting::CanRename(at), _) if self.cursor_of(id) != Some(at) => Task::none(),
             (Waiting::Info(at), Answer::Hover(said)) => {
                 match said {
                     Some(said) => {
@@ -702,7 +704,13 @@ mod edit_tests {
         assert_eq!(text(&mut app, id), "let old = 1;\noxld\n");
         assert_eq!(app.lsp.note, Some((id, "Not renamed: the text changed meanwhile.".to_owned())));
 
+        // An answer about a place the cursor has left since is let go.
+        app.lsp.note = None;
+        let _ = app.lsp_answered(Asked { doc: id, what: Waiting::CanRename(at) }, Ok(Answer::PrepareRename(None)));
+        assert_eq!(app.lsp.note, None);
+        assert!(app.editor_popup.is_none());
         // Nothing there to rename.
+        app.text_mut(id).unwrap().content.set_cursor(at);
         let _ = app.lsp_answered(Asked { doc: id, what: Waiting::CanRename(at) }, Ok(Answer::PrepareRename(None)));
         assert_eq!(app.lsp.note, Some((id, "Nothing to rename here.".to_owned())));
     }
