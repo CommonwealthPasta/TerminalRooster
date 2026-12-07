@@ -298,6 +298,14 @@ pub enum Dialog {
         files: Vec<PathBuf>,
         into: PathBuf,
     },
+    /// Deleting a file or folder of the Files tab.
+    DeleteFile {
+        path: PathBuf,
+        is_dir: bool,
+        /// Why the system's bin didn't take it: the question is whether to
+        /// delete it for good.
+        refused: Option<String>,
+    },
     /// Closing every note of a project.
     CloseAllNotes {
         project: ProjectId,
@@ -1229,7 +1237,9 @@ impl App {
             | Message::Tick
             | Message::Key(_)
             | Message::AskPassInput(_)
-            | Message::Files(FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_)) => true,
+            | Message::Files(
+                FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
+            ) => true,
             Message::Editor(msg) => !msg.loggable(),
             Message::Notes(msg) => !msg.loggable(),
             Message::Dictation(msg) => !msg.loggable(),
@@ -1436,7 +1446,7 @@ impl App {
                 if self.task_edit.is_some() {
                     return self.update(Message::TaskEditCancel);
                 }
-                if self.cancel_new_file() {
+                if self.cancel_naming() {
                     return self.focus_active();
                 }
             }
@@ -1457,6 +1467,9 @@ impl App {
                             | Dialog::ConfirmDeleteArchived(_)
                             | Dialog::ConfirmQuit { .. }
                             | Dialog::CloseFiles { .. }
+                            // Deleting for good is clicked, not typed: Enter may
+                            // still be down from the question before.
+                            | Dialog::DeleteFile { refused: None, .. }
                             | Dialog::CloseAllNotes { .. }
                             | Dialog::ConfirmRevert(_)
                             | Dialog::ConfirmDropStash(_)
@@ -2360,6 +2373,7 @@ impl App {
                 self.dialog = Some(dialog);
                 return self.update(Message::Files(FilesMsg::Take(crate::file_moves::Op::Copy)));
             }
+            Dialog::DeleteFile { path, is_dir, refused } => return self.delete_entry(path, is_dir, refused.is_some()),
             Dialog::CloseAllNotes { project, popup } => {
                 if popup {
                     self.dialog = Some(Dialog::Notes);

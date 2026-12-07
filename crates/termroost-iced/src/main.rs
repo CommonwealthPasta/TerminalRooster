@@ -17,6 +17,7 @@ mod dictation;
 mod diff_lines;
 mod drag_pointer;
 mod editor;
+mod file_delete;
 mod file_drag;
 mod file_icons;
 mod file_moves;
@@ -40,6 +41,8 @@ mod notify;
 mod on_escape;
 mod panes;
 mod picture_view;
+#[cfg(windows)]
+mod recycle_bin;
 mod remotes;
 mod reorder;
 mod reveal;

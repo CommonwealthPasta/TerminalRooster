@@ -10,9 +10,15 @@
 //! every few seconds instead.
 //!
 //! Right-clicking an entry (or the folder at the top) opens a small menu that
-//! floats under it, for a new file there or to show the entry in the system's
-//! file manager. Right-clicking empty space opens the menu of the folder it
-//! is in, at the pointer.
+//! floats under it, for a new file or folder there, to rename or delete the
+//! entry, or to show it in the system's file manager. Right-clicking empty
+//! space opens the menu of the folder it is in, at the pointer.
+//!
+//! An entry is renamed where it is shown: its name becomes a field. A
+//! deleted entry goes to the system's bin (see [`file_delete`]), after a
+//! question; the files open from it close, unless they have changes that
+//! aren't saved. What the bin doesn't take is deleted for good only after
+//! another question.
 //!
 //! Entries are moved by dragging them into another folder (see
 //! [`crate::file_drag`]). Folders open inside a moved folder stay open, and
@@ -28,13 +34,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use iced::widget::{button, column, container, mouse_area, operation, row, space, text};
+use iced::widget::{Column, button, column, container, mouse_area, operation, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
 use crate::drag_pointer::follow;
-use crate::file_drag::{Slot, file_tree};
+use crate::file_delete::{self, BIN, Gone, Kept};
+use crate::file_drag::{RowId, Slot, file_tree};
 use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
@@ -64,6 +71,8 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// It is a link to what it shows as: a folder, if `is_dir`.
+    pub link: bool,
     /// Git's ignore rules leave it out.
     pub ignored: bool,
 }
@@ -86,10 +95,27 @@ pub struct FilesState {
     again: HashSet<PathBuf>,
     /// The menu that is open.
     menu: Option<Menu>,
-    /// A file being named, shown at the top of its folder.
+    /// A file or folder being named, shown at the top of its folder.
     new_file: Option<NewFile>,
+    /// An entry being renamed, in place of its line.
+    rename: Option<Rename>,
+    /// Entries being deleted, which can take a while for a big folder.
+    deleting: HashSet<PathBuf>,
     /// Hears of changes in the folders shown.
     pub(crate) watch: FolderWatch,
+}
+
+impl FilesState {
+    /// `path` is being deleted, itself or with a folder it is in.
+    fn leaving(&self, path: &Path) -> bool {
+        self.deleting.iter().any(|going| path.starts_with(going))
+    }
+
+    /// The entry at `path` was a link when its folder was read.
+    fn is_link(&self, path: &Path) -> bool {
+        let listed = path.parent().and_then(|dir| self.listings.get(dir));
+        matches!(listed, Some(Listing::Ready(entries)) if entries.iter().any(|e| e.link && e.path == path))
+    }
 }
 
 /// Whose menu is open, and where.
@@ -111,6 +137,20 @@ pub struct NewFile {
     error: Option<String>,
     /// It is being created.
     creating: bool,
+    /// It is a folder.
+    folder: bool,
+}
+
+/// An entry, until it has its new name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rename {
+    path: PathBuf,
+    /// The name as typed so far.
+    name: String,
+    /// Why it could not be renamed.
+    error: Option<String>,
+    /// It is being renamed.
+    renaming: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,14 +180,45 @@ pub enum FilesMsg {
     Revealed(Result<(), String>),
     /// Name a new file in this folder.
     NewFile(PathBuf),
+    /// Name a new folder in this folder.
+    NewFolder(PathBuf),
     NewFileName(String),
     /// Enter in the name.
     CreateFile,
-    /// The file was created in `dir` (and opens), or why not.
+    /// The file was created in `dir` (and opens), or the `folder` was, or
+    /// why not.
     Created {
         dir: PathBuf,
         path: PathBuf,
+        folder: bool,
         result: Result<(), String>,
+    },
+    /// Type a new name for an entry, where it is shown.
+    Rename {
+        path: PathBuf,
+        is_dir: bool,
+    },
+    RenameName(String),
+    /// Enter in the new name.
+    RenameNow,
+    /// The entry that was at `from` has its new name (where it is now), or
+    /// why not.
+    Renamed {
+        from: PathBuf,
+        result: Result<PathBuf, String>,
+    },
+    /// Ask whether to delete an entry.
+    AskDelete {
+        path: PathBuf,
+        is_dir: bool,
+    },
+    /// The entry is gone, into the system's bin or for good (which
+    /// `for_good` asked for), or why not.
+    Deleted {
+        path: PathBuf,
+        is_dir: bool,
+        for_good: bool,
+        result: Result<Gone, Kept>,
     },
     /// An entry was dragged into a folder.
     Move {
@@ -177,12 +248,16 @@ pub enum FilesMsg {
 
 /// The name field of a new file.
 const NEW_FILE_INPUT: &str = "new-file-input";
+/// The name field of an entry being renamed.
+const RENAME_FILE_INPUT: &str = "rename-file-input";
 
 /// Where a file named `name` goes in `dir`. The name may go through folders
 /// (`docs/notes.md`), but not out of `dir`.
 pub fn new_file_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
-    let plain = Path::new(name).components().all(|c| matches!(c, Component::Normal(_)));
+    // Not a part Windows would name otherwise (`notes.` becomes `notes`).
+    let kept = |part: &std::ffi::OsStr| !file_moves::changed_by_system(&part.to_string_lossy());
+    let plain = Path::new(name).components().all(|c| matches!(c, Component::Normal(part) if kept(part)));
     if name.is_empty() || !plain || name.ends_with(std::path::is_separator) {
         return Err("Not a file name".into());
     }
@@ -207,6 +282,16 @@ pub fn create_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Creates the folder at `path`, and the folders it goes in. What is there
+/// already is left alone.
+pub fn create_folder(path: &Path) -> Result<(), String> {
+    // `create_dir_all` is content with a folder that is there.
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    std::fs::create_dir_all(path).map_err(|e| e.to_string())
+}
+
 /// The files and folders in `dir`: folders first, then by name ignoring case.
 /// `.git` (a folder, or a file in a linked worktree) is left out.
 pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
@@ -229,13 +314,13 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         .map(|e| {
             let path = e.path();
             // The listing knows the type for free; only links need a look at their target.
-            let is_dir = match e.file_type() {
-                Ok(t) if t.is_symlink() => path.is_dir(),
-                Ok(t) => t.is_dir(),
-                Err(_) => false,
+            let (is_dir, link) = match e.file_type() {
+                Ok(t) if t.is_symlink() => (path.is_dir(), true),
+                Ok(t) => (t.is_dir(), false),
+                Err(_) => (false, false),
             };
             let ignored = !kept.contains(&path);
-            Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, ignored }
+            Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, link, ignored }
         })
         .collect();
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
@@ -253,17 +338,22 @@ pub enum Row<'a> {
         dim: bool,
         /// Its menu is open.
         menu: bool,
+        /// It is being deleted, itself or as part of a folder: nothing can
+        /// be done with it.
+        leaving: bool,
     },
     /// "Loading…", an error, or how many entries are not shown, in `dir`.
     Note { text: String, depth: usize, dir: PathBuf },
     /// The name of a new file, at the top of its folder.
     NewFile { new: &'a NewFile, depth: usize },
+    /// An entry being renamed: its new name is typed where the old one was.
+    Rename { entry: &'a Entry, rename: &'a Rename, depth: usize, open: bool },
 }
 
 /// The tree under `root` as lines: each open folder's listing below it.
 pub fn rows<'a>(root: &Path, state: &'a FilesState) -> Vec<Row<'a>> {
     let mut out = Vec::new();
-    push_rows(root, 0, false, state, &mut out);
+    push_rows(root, 0, false, false, state, &mut out);
     out
 }
 
@@ -277,6 +367,22 @@ fn on_thread<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
     Task::future(async move { rx.recv().await.unwrap_or_default() })
 }
 
+/// [`on_thread`] for work that can fail: a thread that ends without saying
+/// how it went failed too.
+fn try_on_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Task<Result<T, String>> {
+    on_thread(move || Some(work())).map(|done| done.unwrap_or_else(|| Err("it stopped".into())))
+}
+
+/// How many characters of a name are selected when it is about to be
+/// renamed: a file's up to its extension, to type over; all of a folder's.
+fn name_to_type_over(path: &Path, is_dir: bool) -> usize {
+    let part = if is_dir { path.file_name() } else { path.file_stem() };
+    // Counted as the field counts them.
+    text_input::Value::new(&part.unwrap_or_default().to_string_lossy()).len()
+}
+
 /// Moves `paths` into the folder `into`.
 fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
     let dir = into.clone();
@@ -287,13 +393,23 @@ fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
 /// What a line is for dragging: the entry it shows, and the folder an entry
 /// let go over it goes into.
 fn slot(row: &Row<'_>) -> Slot {
+    let folder_of = |entry: &Entry| {
+        let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
+        folder.unwrap_or(&entry.path).to_path_buf()
+    };
+    let id = match row {
+        Row::Entry { entry, .. } | Row::Rename { entry, .. } => RowId::Entry(entry.path.clone()),
+        Row::Note { dir, .. } => RowId::Note(dir.clone()),
+        Row::NewFile { new, .. } => RowId::New(new.dir.clone()),
+    };
     match row {
-        Row::Entry { entry, .. } => {
-            let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
-            Slot { entry: Some(entry.path.clone()), folder: folder.unwrap_or(&entry.path).to_path_buf() }
+        Row::Entry { entry, leaving, .. } => {
+            Slot { id, entry: (!leaving).then(|| entry.path.clone()), folder: folder_of(entry) }
         }
-        Row::Note { dir, .. } => Slot { entry: None, folder: dir.clone() },
-        Row::NewFile { new, .. } => Slot { entry: None, folder: new.dir.clone() },
+        Row::Note { dir, .. } => Slot { id, entry: None, folder: dir.clone() },
+        Row::NewFile { new, .. } => Slot { id, entry: None, folder: new.dir.clone() },
+        // Not dragged while its name is typed: a press there is the field's.
+        Row::Rename { entry, .. } => Slot { id, entry: None, folder: folder_of(entry) },
     }
 }
 
@@ -330,7 +446,8 @@ fn appeared(old: Option<&Listing>, new: &[Entry], expanded: &HashSet<PathBuf>) -
 
 /// `dim`: `dir` is ignored. Git's rules don't say so of the things inside an
 /// ignored folder (`target/` doesn't match `target/debug`), so they inherit it.
-fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out: &mut Vec<Row<'a>>) {
+/// `leaving`: `dir` is being deleted, and all in it with it.
+fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, leaving: bool, state: &'a FilesState, out: &mut Vec<Row<'a>>) {
     let new = state.new_file.as_ref().filter(|n| n.dir == dir);
     if let Some(new) = new {
         out.push(Row::NewFile { new, depth });
@@ -347,9 +464,13 @@ fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out
                 let open = entry.is_dir && state.expanded.contains(&entry.path);
                 let dim = dim || entry.ignored;
                 let menu = matches!(&state.menu, Some(Menu::Entry(p)) if *p == entry.path);
-                out.push(Row::Entry { entry, depth, open, dim, menu });
+                let leaving = leaving || state.deleting.contains(&entry.path);
+                match state.rename.as_ref().filter(|r| r.path == entry.path) {
+                    Some(rename) => out.push(Row::Rename { entry, rename, depth, open }),
+                    None => out.push(Row::Entry { entry, depth, open, dim, menu, leaving }),
+                }
                 if open {
-                    push_rows(&entry.path, depth + 1, dim, state, out);
+                    push_rows(&entry.path, depth + 1, dim, leaving, state, out);
                 }
             }
             if entries.len() > MAX_ENTRIES {
@@ -435,6 +556,19 @@ impl App {
     }
 
     pub(crate) fn update_files(&mut self, msg: FilesMsg) -> Task<Message> {
+        // Nothing is made in, named in, moved into or asked of what is being
+        // deleted: its lines offer none of it, but a folder's still take
+        // what is let go over them.
+        let about = match &msg {
+            FilesMsg::NewFile(path) | FilesMsg::NewFolder(path) => Some(path),
+            FilesMsg::Rename { path, .. } | FilesMsg::AskDelete { path, .. } => Some(path),
+            FilesMsg::Move { into, .. } | FilesMsg::Dropped { into, .. } => Some(into),
+            _ => None,
+        };
+        if about.is_some_and(|path| self.files.leaving(path)) {
+            self.files.menu = None;
+            return Task::none();
+        }
         match msg {
             FilesMsg::Toggle(dir) => {
                 self.files.menu = None;
@@ -459,6 +593,16 @@ impl App {
                     let listing = match result {
                         Ok(entries) => {
                             next.extend(appeared(self.files.listings.get(&dir), &entries, &self.files.expanded));
+                            // What was being renamed is gone: nothing to name.
+                            // (Once it is being renamed, it is gone by its old name.)
+                            let gone = |r: &Rename| {
+                                !r.renaming
+                                    && r.path.parent() == Some(&dir)
+                                    && !entries.iter().any(|e| e.path == r.path)
+                            };
+                            if self.files.rename.as_ref().is_some_and(gone) {
+                                self.files.rename = None;
+                            }
                             Listing::Ready(entries)
                         }
                         Err(e) => Listing::Failed(e),
@@ -501,18 +645,8 @@ impl App {
                 self.error = Some(format!("Could not open the file manager: {e}"));
                 Task::none()
             }
-            FilesMsg::NewFile(dir) => {
-                self.files.menu = None;
-                // The folder opens, so the name is typed where the file will show.
-                let read = match self.files_root() {
-                    Some(root) if dir != root && self.files.expanded.insert(dir.clone()) => {
-                        self.read_dirs(shown_dirs(&dir, &self.files))
-                    }
-                    _ => Task::none(),
-                };
-                self.files.new_file = Some(NewFile { dir, name: String::new(), error: None, creating: false });
-                Task::batch([read, operation::focus(NEW_FILE_INPUT)])
-            }
+            FilesMsg::NewFile(dir) => self.name_new(dir, false),
+            FilesMsg::NewFolder(dir) => self.name_new(dir, true),
             FilesMsg::NewFileName(name) => {
                 if let Some(new) = &mut self.files.new_file {
                     new.name = name;
@@ -525,10 +659,11 @@ impl App {
                 else {
                     return Task::none();
                 };
+                let folder = new.folder;
                 let path = match new_file_path(&new.dir, &new.name) {
                     Ok(path) => path,
                     Err(e) => {
-                        new.error = Some(e);
+                        new.error = Some(if folder { "Not a folder name".into() } else { e });
                         return Task::none();
                     }
                 };
@@ -538,24 +673,27 @@ impl App {
                 let (tx, rx) = async_channel::bounded(1);
                 let target = path.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(create_file(&target));
+                    let _ = tx.send_blocking(if folder { create_folder(&target) } else { create_file(&target) });
                 });
                 Task::perform(
                     async move {
                         let result = rx.recv().await.unwrap_or_else(|_| Err("creating it stopped".into()));
                         (dir, path, result)
                     },
-                    |(dir, path, result)| Message::Files(FilesMsg::Created { dir, path, result }),
+                    move |(dir, path, result)| Message::Files(FilesMsg::Created { dir, path, folder, result }),
                 )
             }
-            FilesMsg::Created { dir, path, result: Ok(()) } => {
+            FilesMsg::Created { dir, path, folder, result: Ok(()) } => {
                 self.files.new_file = None;
                 // Folders made on the way to it (`docs/` of `docs/notes.md`) open too.
                 for folder in path.ancestors().skip(1).take_while(|f| *f != dir) {
                     self.files.expanded.insert(folder.to_path_buf());
                 }
-                let read = self.read_dirs(vec![dir]);
-                Task::batch([read, self.open_file(path)])
+                // With the folders on the way that were there, closed: what
+                // was read of them is old, if they were read at all.
+                let read = self.read_dirs(shown_dirs(&dir, &self.files));
+                // A file opens; a folder has nothing in it to show.
+                Task::batch([read, if folder { self.focus_active() } else { self.open_file(path) }])
             }
             FilesMsg::Created { result: Err(e), .. } => {
                 if let Some(new) = &mut self.files.new_file {
@@ -563,6 +701,111 @@ impl App {
                     new.error = Some(e);
                 }
                 Task::none()
+            }
+            FilesMsg::Rename { path, is_dir } => {
+                self.files.menu = None;
+                // One name is typed at a time.
+                self.files.new_file = None;
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let select = name_to_type_over(&path, is_dir);
+                self.files.rename = Some(Rename { path, name, error: None, renaming: false });
+                Task::batch([
+                    operation::focus(RENAME_FILE_INPUT),
+                    operation::select_range(RENAME_FILE_INPUT, 0, select),
+                ])
+            }
+            FilesMsg::RenameName(name) => {
+                if let Some(rename) = &mut self.files.rename {
+                    rename.name = name;
+                    rename.error = None;
+                }
+                Task::none()
+            }
+            FilesMsg::RenameNow => {
+                let Some(rename) = self.files.rename.as_mut().filter(|r| !r.renaming) else { return Task::none() };
+                let name = rename.name.trim().to_owned();
+                // Nothing typed, or the name it has: it keeps its name.
+                if name.is_empty() || rename.path.file_name().is_some_and(|n| n == name.as_str()) {
+                    self.files.rename = None;
+                    return self.focus_active();
+                }
+                if let Err(e) = file_moves::renamed(&rename.path, &name) {
+                    rename.error = Some(e);
+                    return Task::none();
+                }
+                rename.renaming = true;
+                let from = rename.path.clone();
+                let path = from.clone();
+                try_on_thread(move || file_moves::rename(&path, &name))
+                    .map(move |result| Message::Files(FilesMsg::Renamed { from: from.clone(), result }))
+            }
+            FilesMsg::Renamed { from, result: Ok(to) } => {
+                if self.files.rename.as_ref().is_some_and(|r| r.path == from) {
+                    self.files.rename = None;
+                }
+                self.follow_move(&from, &to);
+                // A folder that was open is read under its new name, once it is listed.
+                let read = self.read_dirs(from.parent().map(Path::to_path_buf).into_iter().collect());
+                Task::batch([read, self.focus_active()])
+            }
+            FilesMsg::Renamed { from, result: Err(e) } => {
+                match self.files.rename.as_mut().filter(|r| r.path == from) {
+                    Some(rename) => {
+                        rename.renaming = false;
+                        rename.error = Some(e);
+                    }
+                    // Its name is no longer being typed: said at the top.
+                    None => self.error = Some(format!("Can't rename {}: {e}", self.doc_label(&from))),
+                }
+                Task::none()
+            }
+            FilesMsg::AskDelete { path, is_dir } => {
+                self.files.menu = None;
+                // Not over another question.
+                if self.dialog.is_none() {
+                    // A name being typed is let go: its field still has the
+                    // keyboard, and Enter is this question's now.
+                    self.cancel_naming();
+                    // Of a link to a folder only the link goes, which the
+                    // question must not take for the folder.
+                    let is_dir = is_dir && !self.files.is_link(&path);
+                    self.dialog = Some(Dialog::DeleteFile { path, is_dir, refused: None });
+                }
+                Task::none()
+            }
+            FilesMsg::Deleted { path, is_dir, for_good, result } => {
+                self.files.deleting.remove(&path);
+                let mut refocus = false;
+                match result {
+                    Ok(gone) => {
+                        // Not what was asked for, and too late to ask: said at least.
+                        if gone == Gone::ForGood && !for_good {
+                            let name = self.doc_label(&path);
+                            self.notice = Some(format!("{name} was too big for the {BIN}: it is deleted for good."));
+                        }
+                        // The file on screen had the keyboard, and closed
+                        // with it. Not taken from a name being typed.
+                        refocus =
+                            self.forget_deleted(&path) && self.files.rename.is_none() && self.files.new_file.is_none();
+                    }
+                    // The bin can't take it: it can still be deleted for
+                    // good, which is asked about. Not over another question.
+                    Err(Kept::NoBin(why)) if !for_good && self.dialog.is_none() => {
+                        self.dialog = Some(Dialog::DeleteFile { path: path.clone(), is_dir, refused: Some(why) });
+                    }
+                    // What can't be deleted for the bin can't be for good
+                    // either, or only in part.
+                    Err(Kept::NoBin(e) | Kept::Failed(e)) => {
+                        let name = self.doc_label(&path);
+                        self.error = Some(match for_good {
+                            true => format!("Can't delete {name}: {e}"),
+                            false => format!("Can't move {name} to the {BIN}: {e}"),
+                        });
+                    }
+                }
+                // Read either way: part of a folder may be gone.
+                let read = self.read_dirs(path.parent().map(Path::to_path_buf).into_iter().collect());
+                if refocus { Task::batch([read, self.focus_active()]) } else { read }
             }
             FilesMsg::Move { from, into } => {
                 self.files.menu = None;
@@ -651,29 +894,88 @@ impl App {
         {
             new.dir = dir;
         }
+        if let Some(rename) = &mut self.files.rename
+            && let Some(path) = file_moves::moved_path(&rename.path, from, to)
+        {
+            rename.path = path;
+        }
         self.follow_moved_docs(from, to);
     }
 
-    /// Stops naming a new file, if one is being named.
-    pub(crate) fn cancel_new_file(&mut self) -> bool {
-        self.files.new_file.take().is_some()
+    /// Starts naming a new file, or a new `folder`, in `dir`.
+    fn name_new(&mut self, dir: PathBuf, folder: bool) -> Task<Message> {
+        self.files.menu = None;
+        // The folder opens, so the name is typed where the file will show.
+        let read = match self.files_root() {
+            Some(root) if dir != root && self.files.expanded.insert(dir.clone()) => {
+                self.read_dirs(shown_dirs(&dir, &self.files))
+            }
+            _ => Task::none(),
+        };
+        self.files.new_file = Some(NewFile { dir, name: String::new(), error: None, creating: false, folder });
+        // One name is typed at a time.
+        self.files.rename = None;
+        Task::batch([read, operation::focus(NEW_FILE_INPUT)])
+    }
+
+    /// Moves an entry to the system's bin, or deletes it `for_good`, on a
+    /// thread: a big folder takes a while. Until it is gone, nothing else
+    /// can be done with it.
+    pub(crate) fn delete_entry(&mut self, path: PathBuf, is_dir: bool, for_good: bool) -> Task<Message> {
+        if !self.files.deleting.insert(path.clone()) {
+            return Task::none();
+        }
+        // A name being typed in it would be given to what is going.
+        self.files.new_file.take_if(|new| new.dir.starts_with(&path));
+        self.files.rename.take_if(|rename| rename.path.starts_with(&path));
+        let target = path.clone();
+        let delete = move || match for_good {
+            true => file_delete::for_good(&target).map(|()| Gone::ForGood).map_err(|e| Kept::Failed(e.to_string())),
+            false => file_delete::to_bin(&target),
+        };
+        let deleted = on_thread(move || Some(delete())).map(move |done| {
+            let result = done.unwrap_or_else(|| Err(Kept::Failed("it stopped".into())));
+            Message::Files(FilesMsg::Deleted { path: path.clone(), is_dir, for_good, result })
+        });
+        Task::batch([deleted, self.focus_active()])
+    }
+
+    /// An entry is gone: so is what the tree knew of it and of all in it,
+    /// and the files open from it close. Returns whether the file on screen
+    /// was one of them.
+    fn forget_deleted(&mut self, path: &Path) -> bool {
+        let files = &mut self.files;
+        files.expanded.retain(|dir| !dir.starts_with(path));
+        files.listings.retain(|dir, _| !dir.starts_with(path));
+        files.new_file.take_if(|new| new.dir.starts_with(path));
+        files.rename.take_if(|rename| rename.path.starts_with(path));
+        self.close_deleted_docs(path)
+    }
+
+    /// Stops naming a new file or renaming an entry, if a name is being typed.
+    pub(crate) fn cancel_naming(&mut self) -> bool {
+        // Both are looked at: `|`, not `||`.
+        self.files.new_file.take().is_some() | self.files.rename.take().is_some()
     }
 
     /// The Files tab of the right panel.
     pub(crate) fn view_files(&self) -> Element<'_, Message> {
         let Some(root) = self.files_root() else { return space::horizontal().width(0).into() };
         let hues = Hues::of(&self.active_theme());
+        // Keys go to a dialog, not to a name field behind it (which keeps
+        // the keyboard for when the dialog closes).
+        let typing = self.dialog.is_none();
         let lines = rows(&root, &self.files).into_iter().map(|r| {
             let slot = slot(&r);
-            (file_row(r, hues), slot)
+            (file_row(r, hues, typing), slot)
         });
         let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }))
             .on_drop(|file, into| Message::Files(FilesMsg::Dropped { file, into }));
         let path = mouse_area(muted_text(short_dir(&root, 40)).wrapping(text::Wrapping::None).width(Length::Fill))
             .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
-        let menu =
-            matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root).then(|| file_menu(root.clone(), true));
+        let menu = matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root)
+            .then(|| file_menu(root.clone(), true, false));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
         let top = row![path, icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file")]
             .align_y(Alignment::Center);
@@ -682,7 +984,7 @@ impl App {
         let tree = mouse_area(follow(ui::scroll(lines).height(Length::Fill)))
             .on_right_press(Message::Files(FilesMsg::SpaceMenu(root.clone())));
         let menu = match &self.files.menu {
-            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true)),
+            Some(Menu::Space(dir)) => Some(file_menu(dir.clone(), true, false)),
             _ => None,
         };
         let tree = context_menu(tree, menu, Message::Files(FilesMsg::CloseMenu)).at_pointer();
@@ -690,15 +992,18 @@ impl App {
     }
 }
 
-fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
+/// A line of the tree. `typing`: a name field takes what is typed into it.
+fn file_row(r: Row<'_>, hues: Hues, typing: bool) -> Element<'_, Message> {
     match r {
-        Row::Entry { entry, depth, open, dim, menu } => {
+        Row::Entry { entry, depth, open, dim, menu, leaving } => {
             let chevron: Element<'_, Message> = match (entry.is_dir, open) {
                 (true, true) => icon(Icon::ChevronDown, CHEVRON, theme::muted).into(),
                 (true, false) => icon(Icon::ChevronRight, CHEVRON, theme::muted).into(),
                 (false, _) => space::horizontal().width(CHEVRON).into(),
             };
             let look = if entry.is_dir { file_icons::folder(open) } else { file_icons::file(&entry.name) };
+            // On its way out, it looks it.
+            let dim = dim || leaving;
             let style = move |t: &iced::Theme| text::Style { color: dim.then(|| theme::muted(t)) };
             let label = row![
                 space::horizontal().width(depth as f32 * INDENT),
@@ -714,9 +1019,12 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .padding([3, 6])
                 .style(theme::row_button)
-                .on_press(Message::Files(press));
+                .on_press_maybe((!leaving).then(|| Message::Files(press)));
+            if leaving {
+                return line.into();
+            }
             let line = mouse_area(line).on_right_press(Message::Files(FilesMsg::Menu(entry.path.clone())));
-            let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir));
+            let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir, true));
             // Lined up with the entry's icon, past the line's padding.
             context_menu(line, menu, Message::Files(FilesMsg::CloseMenu))
                 .indent(6.0 + depth as f32 * INDENT + CHEVRON + GAP)
@@ -731,47 +1039,86 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
         .into(),
         Row::NewFile { new, depth } => {
             let indent = depth as f32 * INDENT;
-            let name = ui::input("File name", &new.name)
+            let name = ui::input(if new.folder { "Folder name" } else { "File name" }, &new.name)
                 .id(NEW_FILE_INPUT)
                 .size(13)
                 .padding([2, 6])
-                .on_input(|name| Message::Files(FilesMsg::NewFileName(name)))
-                .on_submit(Message::Files(FilesMsg::CreateFile));
-            // Where the file will be, with the icon its name gives it.
+                .on_input_maybe(typing.then_some(|name| Message::Files(FilesMsg::NewFileName(name))))
+                .on_submit_maybe(typing.then_some(Message::Files(FilesMsg::CreateFile)));
+            // Where it will be: a file with the icon its name gives it.
+            let look = if new.folder { file_icons::folder(false) } else { file_icons::file(&new.name) };
             let line = row![
                 space::horizontal().width(indent),
                 space::horizontal().width(CHEVRON),
-                file_icons::icon(file_icons::file(&new.name), hues, false, ICON),
+                file_icons::icon(look, hues, false, ICON),
                 name,
             ]
             .spacing(GAP)
             .align_y(Alignment::Center);
-            let mut lines = column![line].spacing(4);
-            if let Some(e) = &new.error {
-                let under_name = indent + CHEVRON + ICON + 3.0 * GAP;
-                lines = lines.push(row![space::horizontal().width(under_name), ui::note_text(Tone::Danger, e)]);
-            }
-            container(lines).padding([2, 6]).into()
+            name_line(line, new.error.as_deref(), indent)
+        }
+        Row::Rename { entry, rename, depth, open } => {
+            let indent = depth as f32 * INDENT;
+            let chevron: Element<'_, Message> = match (entry.is_dir, open) {
+                (true, true) => icon(Icon::ChevronDown, CHEVRON, theme::muted).into(),
+                (true, false) => icon(Icon::ChevronRight, CHEVRON, theme::muted).into(),
+                (false, _) => space::horizontal().width(CHEVRON).into(),
+            };
+            // A file's icon follows the name as it is typed.
+            let look = if entry.is_dir { file_icons::folder(open) } else { file_icons::file(&rename.name) };
+            let name = ui::input("Name", &rename.name)
+                .id(RENAME_FILE_INPUT)
+                .size(13)
+                .padding([2, 6])
+                .on_input_maybe(typing.then_some(|name| Message::Files(FilesMsg::RenameName(name))))
+                .on_submit_maybe(typing.then_some(Message::Files(FilesMsg::RenameNow)));
+            let line =
+                row![space::horizontal().width(indent), chevron, file_icons::icon(look, hues, false, ICON), name]
+                    .spacing(GAP)
+                    .align_y(Alignment::Center);
+            name_line(line, rename.error.as_deref(), indent)
         }
     }
 }
 
-/// The menu of an entry: a new file in it (or next to it), or showing it in
-/// the system's file manager.
-fn file_menu<'a>(path: PathBuf, is_dir: bool) -> Element<'a, Message> {
-    let item = |label: &'static str, msg: FilesMsg| {
+/// A line whose name is being typed (`line`), and under the name why it
+/// can't be that, if it can't.
+fn name_line<'a>(line: iced::widget::Row<'a, Message>, error: Option<&'a str>, indent: f32) -> Element<'a, Message> {
+    let mut lines = column![line].spacing(4);
+    if let Some(e) = error {
+        let under_name = indent + CHEVRON + ICON + 3.0 * GAP;
+        lines = lines.push(row![space::horizontal().width(under_name), ui::note_text(Tone::Danger, e)]);
+    }
+    container(lines).padding([2, 6]).into()
+}
+
+/// The menu of an entry: a new file or folder in it (or next to it), renaming
+/// or deleting it, or showing it in the system's file manager. `own`: it is
+/// the entry's own menu, not that of the folder shown or of empty space in a
+/// folder, which is about what is in the folder.
+fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message> {
+    let item = |label: &'static str, msg: FilesMsg| -> Element<'a, Message> {
         button(text(label).size(13))
             .width(Length::Fill)
             .padding([5, 10])
             .style(theme::row_button)
             .on_press(Message::Files(msg))
+            .into()
     };
+    // Between what makes something, what changes the entry, and the way out of the app.
+    let rule = || container(ui::divider()).padding([4, 0]).into();
     let dir = if is_dir { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
-    let items = column![
-        item("New file", FilesMsg::NewFile(dir)),
-        item(reveal::label(is_dir), FilesMsg::Reveal { path, is_dir }),
-    ];
-    container(items).padding(4).width(220).style(theme::menu).into()
+    let mut items =
+        vec![item("New file", FilesMsg::NewFile(dir.clone())), item("New folder", FilesMsg::NewFolder(dir)), rule()];
+    if own {
+        items.extend([
+            item("Rename", FilesMsg::Rename { path: path.clone(), is_dir }),
+            item("Delete…", FilesMsg::AskDelete { path: path.clone(), is_dir }),
+            rule(),
+        ]);
+    }
+    items.push(item(reveal::label(is_dir), FilesMsg::Reveal { path, is_dir }));
+    container(Column::with_children(items)).padding(4).width(220).style(theme::menu).into()
 }
 
 #[cfg(test)]
@@ -803,6 +1150,29 @@ mod tests {
         std::fs::write(dir.path().join(".git"), "gitdir: elsewhere").unwrap();
         std::fs::write(dir.path().join("main.rs"), "").unwrap();
         assert_eq!(names(&list_dir(dir.path()).unwrap()), ["main.rs"]);
+    }
+
+    #[test]
+    fn links_are_known_as_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("shared")).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(root.join("shared"), root.join("vendor"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(root.join("shared"), root.join("vendor"));
+        // Making links takes a right that Windows doesn't give everyone.
+        if linked.is_err() {
+            return;
+        }
+        let entries = list_dir(root).unwrap();
+        let seen: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.link)).collect();
+        assert_eq!(seen, [("shared", true, false), ("vendor", true, true)], "a link to a folder shows as one");
+
+        let mut state = FilesState::default();
+        state.listings.insert(root.to_path_buf(), Listing::Ready(entries));
+        assert!(state.is_link(&root.join("vendor")) && !state.is_link(&root.join("shared")));
+        assert!(!state.is_link(&root.join("gone")) && !state.is_link(&root.join("shared/not/read")));
     }
 
     #[test]
@@ -849,7 +1219,8 @@ mod tests {
 
     fn entry(path: &str, is_dir: bool) -> Entry {
         let path = PathBuf::from(path);
-        Entry { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, is_dir, ignored: false }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        Entry { name, path, is_dir, link: false, ignored: false }
     }
 
     /// Each line as `depth:text`, `▸`/`▾` marking closed and open folders and
@@ -858,7 +1229,7 @@ mod tests {
         rows(Path::new(root), state)
             .into_iter()
             .map(|r| match r {
-                Row::Entry { entry, depth, open, dim, menu } => {
+                Row::Entry { entry, depth, open, dim, menu, leaving } => {
                     let mark = match (entry.is_dir, open) {
                         (true, true) => "▾",
                         (true, false) => "▸",
@@ -866,16 +1237,22 @@ mod tests {
                     };
                     let dim = if dim { "~" } else { "" };
                     let menu = if menu { "[menu]" } else { "" };
-                    format!("{depth}:{mark}{}{dim}{menu}", entry.name)
+                    let leaving = if leaving { "[leaving]" } else { "" };
+                    format!("{depth}:{mark}{}{dim}{menu}{leaving}", entry.name)
                 }
                 Row::Note { text, depth, .. } => format!("{depth}:({text})"),
-                Row::NewFile { new, depth } => format!("{depth}:[new file {:?}]", new.name),
+                Row::NewFile { new, depth } => {
+                    format!("{depth}:[new {} {:?}]", if new.folder { "folder" } else { "file" }, new.name)
+                }
+                Row::Rename { entry, rename, depth, .. } => {
+                    format!("{depth}:[rename {} {:?}]", entry.name, rename.name)
+                }
             })
             .collect()
     }
 
     fn naming(dir: &str, name: &str) -> Option<NewFile> {
-        Some(NewFile { dir: dir.into(), name: name.into(), error: None, creating: false })
+        Some(NewFile { dir: dir.into(), name: name.into(), error: None, creating: false, folder: false })
     }
 
     #[test]
@@ -891,6 +1268,55 @@ mod tests {
         // Not "This folder is empty." under it.
         state.listings.insert("/r".into(), Listing::Ready(Vec::new()));
         assert_eq!(lines("/r", &state), ["0:[new file \"\"]"]);
+        state.new_file = Some(NewFile { folder: true, ..naming("/r", "docs").unwrap() });
+        assert_eq!(lines("/r", &state), ["0:[new folder \"docs\"]"]);
+    }
+
+    #[test]
+    fn an_entry_is_renamed_in_its_place() {
+        let mut state = FilesState::default();
+        state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true), entry("/r/x.md", false)]));
+        state.listings.insert("/r/src".into(), Listing::Ready(vec![entry("/r/src/lib.rs", false)]));
+        state.expanded.insert("/r/src".into());
+        let renaming = |path: &str, name: &str| {
+            Some(Rename { path: path.into(), name: name.into(), error: None, renaming: false })
+        };
+        state.rename = renaming("/r/src/lib.rs", "main.rs");
+        assert_eq!(lines("/r", &state), ["0:▾src", "1:[rename lib.rs \"main.rs\"]", "0:x.md"]);
+        // A folder keeps what is shown inside it.
+        state.rename = renaming("/r/src", "lib");
+        assert_eq!(lines("/r", &state), ["0:[rename src \"lib\"]", "1:lib.rs", "0:x.md"]);
+
+        let slots: Vec<Slot> = rows(Path::new("/r"), &state).iter().map(slot).collect();
+        let src = Slot { id: RowId::Entry("/r/src".into()), entry: None, folder: "/r/src".into() };
+        assert_eq!(slots[0], src, "not dragged while it is named; known as the entry it is");
+        assert_eq!(slots[1].entry, Some("/r/src/lib.rs".into()));
+    }
+
+    #[test]
+    fn what_is_being_deleted_is_left_alone() {
+        let mut state = FilesState::default();
+        state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true), entry("/r/x.md", false)]));
+        state.listings.insert("/r/src".into(), Listing::Ready(vec![entry("/r/src/lib.rs", false)]));
+        state.expanded.insert("/r/src".into());
+        state.deleting.insert("/r/src".into());
+        assert_eq!(lines("/r", &state), ["0:▾src[leaving]", "1:lib.rs[leaving]", "0:x.md"], "with all in it");
+        let leaving = |path: &str| state.leaving(Path::new(path));
+        assert!(leaving("/r/src") && leaving("/r/src/lib.rs") && leaving("/r/src/not/read/yet"));
+        assert!(!leaving("/r") && !leaving("/r/x.md") && !leaving("/r/src2"), "a folder named alike stays");
+        let dragged: Vec<bool> = rows(Path::new("/r"), &state).iter().map(|r| slot(r).entry.is_some()).collect();
+        assert_eq!(dragged, [false, false, true]);
+    }
+
+    #[test]
+    fn a_name_is_selected_up_to_its_extension() {
+        let selected = |path: &str, is_dir| name_to_type_over(Path::new(path), is_dir);
+        assert_eq!(selected("/r/notes.md", false), 5);
+        assert_eq!(selected("/r/archive.tar.gz", false), 11);
+        assert_eq!(selected("/r/.gitignore", false), 10, "no extension");
+        assert_eq!(selected("/r/Makefile", false), 8);
+        assert_eq!(selected("/r/my.folder", true), 9, "a folder has none");
+        assert_eq!(selected("/r/naïve.txt", false), 5, "characters, not bytes");
     }
 
     #[test]
@@ -902,7 +1328,7 @@ mod tests {
             assert!(new_file_path(dir, bad).is_err(), "{bad:?}");
         }
         #[cfg(windows)]
-        for bad in [r"C:\x", r"\x", r"docs\"] {
+        for bad in [r"C:\x", r"\x", r"docs\", "notes.", "docs./notes.md"] {
             assert!(new_file_path(dir, bad).is_err(), "{bad:?}");
         }
     }
@@ -921,6 +1347,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "kept");
         assert_eq!(create_file(&root.join("docs")), Err("docs already exists".into()), "a folder");
         assert!(create_file(&root.join("a.txt/c.txt")).is_err(), "a file in the way of a folder");
+    }
+
+    #[test]
+    fn creating_a_folder_makes_the_folders_on_the_way_and_keeps_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        create_folder(&root.join("docs")).unwrap();
+        create_folder(&root.join("src/deep/er")).unwrap();
+        assert!(root.join("docs").is_dir() && root.join("src/deep/er").is_dir());
+
+        std::fs::write(root.join("docs/kept.md"), "kept").unwrap();
+        assert_eq!(create_folder(&root.join("docs")), Err("docs already exists".into()));
+        assert_eq!(create_folder(&root.join("docs/kept.md")), Err("kept.md already exists".into()), "a file");
+        assert_eq!(std::fs::read_to_string(root.join("docs/kept.md")).unwrap(), "kept");
+        assert!(create_folder(&root.join("docs/kept.md/x")).is_err(), "a file in the way");
     }
 
     #[test]

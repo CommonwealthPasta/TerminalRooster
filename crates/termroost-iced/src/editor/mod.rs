@@ -350,6 +350,31 @@ impl App {
         }
     }
 
+    /// A file or folder was deleted in the Files tab: the files open from it
+    /// close. Not those with changes that aren't saved, which can still be
+    /// saved (the file is written again), nor those in a terminal editor,
+    /// which keeps the file it opened. Returns whether the file on screen
+    /// closed, which had the keyboard.
+    pub(crate) fn close_deleted_docs(&mut self, path: &Path) -> bool {
+        let kept = |doc: &OpenFile| match &doc.kind {
+            DocKind::Text(text) => text.modified() || text.saving,
+            DocKind::Terminal { .. } => true,
+            _ => !doc.is_file(),
+        };
+        let gone: Vec<DocId> = self
+            .editors
+            .values()
+            .flat_map(|files| &files.open)
+            .filter(|doc| doc.path.starts_with(path) && !kept(doc))
+            .map(|doc| doc.id)
+            .collect();
+        let on_screen = self.shown_doc().is_some_and(|shown| gone.contains(&shown.id));
+        for id in gone {
+            self.close_doc(id);
+        }
+        on_screen
+    }
+
     /// Shows the visible session's terminals instead of a file.
     pub(crate) fn show_terminals(&mut self) {
         if let Some(files) = self.session_files_mut() {
@@ -1261,7 +1286,95 @@ fn indent(doc: &mut TextDoc, back: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use termroost_core::{Command, Outcome};
+
     use super::*;
+    use crate::files::FilesMsg;
+
+    /// An app on a database of its own in `dir`, with one project selected,
+    /// in the folder `root`, whose terminal runs a program that only waits.
+    fn app_with_a_project(dir: &Path, root: &Path) -> App {
+        let agents = dir.join("agent-homes");
+        let config = termroost_core::Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = termroost_core::Core::open(config).unwrap();
+        let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None };
+        let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
+        App::new(core, None).0
+    }
+
+    #[test]
+    fn files_of_a_deleted_folder_close_unless_they_have_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "notes.md"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        let mut app = app_with_a_project(dir.path(), &root);
+        // Opened and read, as from the Files tab.
+        let mut open = |file: &str| {
+            let path = root.join(file);
+            let _ = app.open_file(path.clone());
+            let id = app.session_files().unwrap().shown.unwrap();
+            let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&path))));
+            id
+        };
+        let (_a, b, notes) = (open("src/a.rs"), open("src/b.rs"), open("notes.md"));
+        let _ = app.update(Message::Editor(EditorMsg::Action(b, Action::Edit(Edit::Insert('y')))));
+
+        let src = root.join("src");
+        // A name being typed is let go: Enter is the question's.
+        let _ = app.update(Message::Files(FilesMsg::Rename { path: root.join("notes.md"), is_dir: false }));
+        let _ = app.update(Message::Files(FilesMsg::AskDelete { path: src.clone(), is_dir: true }));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { path, .. }) if *path == src), "asked first");
+        assert!(!app.cancel_naming(), "no name is being typed any more");
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.session_files().unwrap().open.len(), 3, "nothing is deleted");
+
+        // As when the system's bin has taken the folder.
+        let gone = Ok(crate::file_delete::Gone::Binned);
+        let binned = FilesMsg::Deleted { path: src, is_dir: true, for_good: false, result: gone };
+        let _ = app.update(Message::Files(binned));
+        let left: Vec<DocId> = app.session_files().unwrap().open.iter().map(|d| d.id).collect();
+        assert_eq!(left, [b, notes], "a.rs closed; b.rs has changes that can be saved back");
+
+        // As when a file couldn't be deleted at all: there is no more to ask.
+        use crate::file_delete::Kept;
+        let file = root.join("notes.md");
+        let kept = |why| FilesMsg::Deleted { path: file.clone(), is_dir: false, for_good: false, result: Err(why) };
+        let _ = app.update(Message::Files(kept(Kept::Failed("in use".into()))));
+        assert!(app.dialog.is_none(), "deleting it for good would fail too");
+        assert!(app.error.as_deref().is_some_and(|e| e.ends_with("in use")), "{:?}", app.error);
+
+        // As when the bin can't take it: deleting it for good is asked about.
+        let _ = app.update(Message::Files(kept(Kept::NoBin("no".into()))));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { refused: Some(why), .. }) if why == "no"));
+        let _ = app.update(Message::Enter);
+        assert!(app.dialog.is_some() && file.exists(), "a yes to that is clicked, not typed");
+        let _ = app.update(Message::DialogSubmit);
+        assert!(app.dialog.is_none());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while file.exists() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!file.exists(), "deleted for good");
+
+        // Its tab is the one on screen: the keyboard has to go elsewhere.
+        assert!(!app.close_deleted_docs(&root.join("src")), "b.rs stays, and isn't on screen");
+        assert!(app.close_deleted_docs(&file));
+    }
 
     #[test]
     fn a_tab_menu_closes_the_tabs_on_its_side() {
