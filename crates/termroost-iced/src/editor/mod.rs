@@ -11,6 +11,7 @@ mod external;
 pub(crate) mod highlight;
 pub(crate) mod history;
 mod keys;
+mod menu;
 pub(crate) mod picture;
 mod saved;
 mod text;
@@ -31,6 +32,7 @@ use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 use history::{History, Snapshot};
+pub use menu::Popup;
 use picture::{FilePicture, PictureDoc, Zoom};
 pub use text::{Format, Indent};
 
@@ -289,6 +291,16 @@ pub enum EditorMsg {
     AsPicture(DocId),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
+    /// The text of a file was right-clicked.
+    RightPress(DocId, code::Pointed),
+    /// Close what floats over the text.
+    ClosePopup,
+    /// Do one of the editor's actions, from its menu or a shortcut.
+    Run(DocId, crate::keymap::Action),
+    /// What the clipboard holds, to go in at a file's cursor.
+    Pasted(DocId, Option<String>),
+    /// Open the dialog of the editor's shortcuts.
+    Shortcuts,
     /// Files were read as the last commit has them (`None` outside a
     /// repository).
     Bases(Vec<(DocId, Option<Committed>)>),
@@ -312,6 +324,7 @@ impl EditorMsg {
                 | EditorMsg::Zoom(..)
                 | EditorMsg::Bases(..)
                 | EditorMsg::Compared(..)
+                | EditorMsg::Pasted(..)
         )
     }
 }
@@ -862,6 +875,9 @@ impl App {
         if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
             self.line_menu = None;
         }
+        if self.editor_popup.as_ref().is_some_and(|p| p.doc == id) {
+            self.editor_popup = None;
+        }
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
@@ -961,6 +977,7 @@ impl App {
     pub(crate) fn update_editor(&mut self, msg: EditorMsg) -> Task<Message> {
         match msg {
             EditorMsg::Show(id) => {
+                self.editor_popup = None;
                 if let Some(files) = self.session_files_mut() {
                     files.shown = id.filter(|id| files.open.iter().any(|d| d.id == *id));
                     self.open_files_dirty = true;
@@ -1034,6 +1051,8 @@ impl App {
                 self.focus_active()
             }
             EditorMsg::Action(id, action) => {
+                // Whatever floats over the text is about where the cursor was.
+                self.editor_popup = None;
                 let version = self.next_version();
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 match &action {
@@ -1068,7 +1087,7 @@ impl App {
                     Some(_) => 0,
                 };
                 doc.history.close_step();
-                doc.content.move_to(Cursor { position: Position { line: at, column }, selection: None });
+                doc.content.set_cursor(Position { line: at, column });
                 // The next step once this one is laid out, which happens
                 // before the next message.
                 next.map_or_else(Task::none, |next| Task::done(Message::Editor(EditorMsg::GoTo(id, line, next))))
@@ -1255,6 +1274,14 @@ impl App {
                 self.mark_prefs();
                 Task::none()
             }
+            EditorMsg::RightPress(id, pointed) => self.editor_right_press(id, pointed),
+            EditorMsg::ClosePopup => {
+                self.editor_popup = None;
+                Task::none()
+            }
+            EditorMsg::Run(id, action) => self.run_editor_action(id, action),
+            EditorMsg::Pasted(id, text) => self.editor_pasted(id, text),
+            EditorMsg::Shortcuts => self.open_editor_shortcuts(),
             EditorMsg::Bases(bases) => {
                 Task::batch(bases.into_iter().map(|(id, base)| self.set_base(id, base)).collect::<Vec<_>>())
             }
@@ -1325,7 +1352,7 @@ mod tests {
 
     /// An app on a database of its own in `dir`, with one project selected,
     /// in the folder `root`, whose terminal runs a program that only waits.
-    fn app_with_a_project(dir: &Path, root: &Path) -> App {
+    pub(crate) fn app_with_a_project(dir: &Path, root: &Path) -> App {
         let agents = dir.join("agent-homes");
         let config = termroost_core::Config {
             data_dir: Some(dir.join("data")),
@@ -1343,6 +1370,14 @@ mod tests {
         let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         App::new(core, None).0
+    }
+
+    /// Opens file `path` in the visible session, read as from the Files tab.
+    pub(crate) fn open(app: &mut App, path: &Path) -> DocId {
+        let _ = app.open_file(path.to_path_buf());
+        let id = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(path))));
+        id
     }
 
     #[test]

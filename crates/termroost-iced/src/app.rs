@@ -329,6 +329,8 @@ pub enum Dialog {
     Notes,
     /// Every project's tasks.
     AllTasks,
+    /// The built-in editor's shortcuts, to change without leaving a file.
+    EditorShortcuts,
     /// Dictating needs the speech model: download it, then dictate into
     /// `pane`?
     DictationModel {
@@ -348,10 +350,6 @@ pub struct SettingsState {
     pub name_input: String,
     pub name_error: Option<String>,
     pub shell_input: String,
-    /// Waiting for the keys of a new shortcut for this action.
-    pub recording: Option<Action>,
-    /// What the last shortcut change did, e.g. which action lost its keys.
-    pub shortcut_note: Option<String>,
     /// The terminal editor files open in when no command is set (looked
     /// for when settings open).
     pub editor_found: Option<PathBuf>,
@@ -362,6 +360,16 @@ pub struct SettingsState {
     pub nvim_setup: bool,
     /// Why the file manager didn't open on the data or logs folder.
     pub folder_error: Option<String>,
+}
+
+/// A shortcut being changed, in Settings or in the dialog of the editor's
+/// shortcuts.
+#[derive(Clone, Debug, Default)]
+pub struct ShortcutEdit {
+    /// Waiting for the keys of a new shortcut for this action.
+    pub recording: Option<Action>,
+    /// What the last shortcut change did, e.g. which action lost its keys.
+    pub note: Option<String>,
 }
 
 /// One of the two lists that show tasks.
@@ -671,6 +679,8 @@ pub struct App {
     pub(crate) editors: HashMap<TabId, SessionFiles>,
     /// The tab of the strip of open files whose menu is open.
     pub(crate) strip_menu: Option<MenuOf>,
+    /// What floats over the text of a file in the built-in editor.
+    pub(crate) editor_popup: Option<crate::editor::Popup>,
     /// The line of a commit's or the changes' hunks whose menu is open.
     pub(crate) line_menu: Option<LineAt>,
     /// The item of the Git tab's log whose menu is open.
@@ -741,6 +751,7 @@ pub struct App {
     pub(crate) codex_hook: termroost_core::CodexHookStatus,
     /// Shortcuts in effect (from `prefs.shortcuts`); shared with the terminals.
     pub(crate) keymap: Arc<Keymap>,
+    pub(crate) shortcut_edit: ShortcutEdit,
     /// Which terminal has the keyboard; shared with the terminals.
     pub(crate) keyboard_focus: KeyboardFocus,
     /// A task held with the mouse, to be dropped on a session.
@@ -841,6 +852,7 @@ impl App {
             files: FilesState::default(),
             editors: HashMap::new(),
             strip_menu: None,
+            editor_popup: None,
             line_menu: None,
             log_menu: None,
             go_to: HashMap::new(),
@@ -878,6 +890,7 @@ impl App {
             ui_theme: ThemeDef::dark().iced_theme(),
             codex_hook: termroost_core::CodexHookStatus::default(),
             keymap,
+            shortcut_edit: ShortcutEdit::default(),
             keyboard_focus: KeyboardFocus::default(),
             task_drag: None,
             notices: HashMap::new(),
@@ -1444,6 +1457,7 @@ impl App {
                     || self.list_menu.take().is_some()
                     || self.close_files_menu()
                     || self.close_strip_menu()
+                    || self.close_editor_popup()
                     || self.close_line_menu()
                     || self.close_log_menu()
                 {
@@ -1466,15 +1480,17 @@ impl App {
                 if matches!(self.dialog, Some(Dialog::AllTasks)) && self.task_edit.is_some() {
                     return self.update(Message::TaskEditCancel);
                 }
+                // A shortcut being recorded: its keys are no longer waited
+                // for, and what it is recorded in stays open.
+                if self.shortcut_edit.recording.take().is_some() {
+                    return Task::none();
+                }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
                 }
                 if let Some(st) = &mut self.settings
-                    && (st.recording.is_some() || st.picker.is_some())
+                    && st.picker.take().is_some()
                 {
-                    if st.recording.take().is_none() {
-                        st.picker = None;
-                    }
                     return Task::none();
                 }
                 if self.settings.is_some() {
@@ -1530,7 +1546,7 @@ impl App {
                 }
             }
             Message::Key(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) => {
-                if let Some(action) = self.settings.as_ref().and_then(|st| st.recording) {
+                if let Some(action) = self.shortcut_edit.recording {
                     // A lone modifier or Escape isn't a shortcut: keep waiting.
                     if let Some(combo) = Combo::from_event(&key, physical_key, modifiers) {
                         self.record_shortcut(action, combo);
@@ -1747,6 +1763,7 @@ impl App {
                 if self.settings.is_some() {
                     self.commit_shell();
                     self.settings = None;
+                    self.shortcut_edit = ShortcutEdit::default();
                 }
                 return self.focus_active();
             }
@@ -1879,32 +1896,20 @@ impl App {
                 }
             }
             Message::ShellCommit => self.commit_shell(),
-            Message::RecordShortcut(action) => {
-                if let Some(st) = &mut self.settings {
-                    st.recording = action;
-                    st.shortcut_note = None;
-                }
-            }
+            Message::RecordShortcut(action) => self.shortcut_edit = ShortcutEdit { recording: action, note: None },
             Message::RemoveShortcut(action, combo) => {
                 let rest = self.keymap.combos(action).iter().copied().filter(|c| *c != combo).collect();
                 self.set_shortcuts(action, rest);
-                if let Some(st) = &mut self.settings {
-                    st.shortcut_note = None;
-                }
+                self.shortcut_edit.note = None;
             }
             Message::ResetShortcuts(None) => {
                 self.prefs.shortcuts.clear();
                 self.shortcuts_changed();
-                if let Some(st) = &mut self.settings {
-                    st.recording = None;
-                    st.shortcut_note = None;
-                }
+                self.shortcut_edit = ShortcutEdit::default();
             }
             Message::ResetShortcuts(Some(action)) => {
                 let notes = self.set_shortcuts(action, action.defaults());
-                if let Some(st) = &mut self.settings {
-                    st.shortcut_note = (!notes.is_empty()).then(|| notes.join(" "));
-                }
+                self.shortcut_edit.note = (!notes.is_empty()).then(|| notes.join(" "));
             }
             Message::PaneSettings(pane) => {
                 if let Some(p) = self.core.state().pane(pane) {
@@ -2018,6 +2023,7 @@ impl App {
                     }
                     // So does a task being changed.
                     Some(Dialog::AllTasks) => self.task_edit = None,
+                    Some(Dialog::EditorShortcuts) => self.shortcut_edit = ShortcutEdit::default(),
                     _ => {}
                 }
                 self.dialog = None;
@@ -2423,7 +2429,7 @@ impl App {
                 }
                 return self.update(Message::Notes(NotesMsg::CloseAll(project)));
             }
-            Dialog::Notes | Dialog::AllTasks => {}
+            Dialog::Notes | Dialog::AllTasks | Dialog::EditorShortcuts => {}
             Dialog::DictationModel { pane } => {
                 return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
             }
@@ -2673,20 +2679,21 @@ impl App {
         self.apply_theme();
     }
 
-    /// Adds the keys just pressed as a shortcut for `action` (from Settings).
+    /// Adds the keys just pressed as a shortcut for `action` (from Settings,
+    /// or the dialog of the editor's shortcuts).
     fn record_shortcut(&mut self, action: Action, combo: Combo) {
-        let Some(st) = &mut self.settings else { return };
+        let edit = &mut self.shortcut_edit;
         if !combo.leaves_typing_alone() {
-            st.shortcut_note = Some(format!(
+            edit.note = Some(format!(
                 "{combo} would get in the way of typing. Hold Ctrl, Alt or {} as well (for keys like Enter or the \
                  arrows, Shift is enough), or press Escape to cancel.",
                 crate::keymap::LOGO
             ));
             return;
         }
-        st.recording = None;
+        edit.recording = None;
         if self.keymap.owner(action.scope(), &combo) == Some(action) {
-            st.shortcut_note = Some(format!("{combo} already does this."));
+            edit.note = Some(format!("{combo} already does this."));
             return;
         }
         let mut combos = self.keymap.combos(action).to_vec();
@@ -2699,9 +2706,7 @@ impl App {
                 Scope::App => format!("In the editor, {combo} does “{}”.", other.label()),
             });
         }
-        if let Some(st) = &mut self.settings {
-            st.shortcut_note = (!notes.is_empty()).then(|| notes.join(" "));
-        }
+        self.shortcut_edit.note = (!notes.is_empty()).then(|| notes.join(" "));
     }
 
     /// Gives `action` exactly these shortcuts, taking them away from any other
@@ -2727,6 +2732,7 @@ impl App {
         }
         // The list keeps keys from the terminals, and a shortcut may move to one.
         self.close_inbox();
+        self.close_editor_popup();
         // With a file in place of the terminals, terminal shortcuts don't act
         // on terminals out of sight: closing closes the file, and splitting or
         // moving between terminals brings them back first.
@@ -2843,7 +2849,8 @@ impl App {
             | Action::EditorCut
             | Action::EditorCopy
             | Action::EditorPaste
-            | Action::EditorSelectAll => {}
+            | Action::EditorSelectAll
+            | Action::EditorMenu => {}
         }
         Task::none()
     }

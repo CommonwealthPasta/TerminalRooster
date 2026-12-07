@@ -67,6 +67,7 @@ pub enum Action {
     EditorCopy,
     EditorPaste,
     EditorSelectAll,
+    EditorMenu,
 }
 
 /// Static description of an action.
@@ -80,7 +81,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 39] = [
+    pub const ALL: [Action; 40] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -120,6 +121,7 @@ impl Action {
         Action::EditorCopy,
         Action::EditorPaste,
         Action::EditorSelectAll,
+        Action::EditorMenu,
     ];
 
     fn info(self) -> Info {
@@ -171,6 +173,7 @@ impl Action {
             Action::EditorCopy => ("editor_copy", "Copy", EDITOR, &["Mod+C"]),
             Action::EditorPaste => ("editor_paste", "Paste", EDITOR, &["Mod+V"]),
             Action::EditorSelectAll => ("editor_select_all", "Select all", EDITOR, &["Mod+A"]),
+            Action::EditorMenu => ("editor_menu", "Open the menu", EDITOR, &["Shift+F10", "Menu"]),
         };
         Info { id, label, group, defaults }
     }
@@ -224,7 +227,7 @@ pub enum ComboKey {
 
 /// Keys without text that shortcuts can use, and their names. Escape is
 /// missing on purpose: it cancels recording a shortcut.
-const NAMED: [(Named, &str); 26] = [
+const NAMED: [(Named, &str); 27] = [
     (Named::Tab, "Tab"),
     (Named::Enter, "Enter"),
     (Named::Space, "Space"),
@@ -251,6 +254,7 @@ const NAMED: [(Named, &str); 26] = [
     (Named::F10, "F10"),
     (Named::F11, "F11"),
     (Named::F12, "F12"),
+    (Named::ContextMenu, "Menu"),
 ];
 
 /// Name of the logo key on this platform.
@@ -363,7 +367,7 @@ impl Combo {
 
     /// Whether the shortcut leaves normal typing alone: letters and symbols
     /// need Ctrl, Alt or the logo key, and keys like Enter or the arrows need
-    /// some modifier. Function keys are fine on their own.
+    /// some modifier. Function keys and the menu key are fine on their own.
     pub fn leaves_typing_alone(&self) -> bool {
         let strong = self.ctrl || self.alt || self.logo;
         match self.key {
@@ -380,7 +384,8 @@ impl Combo {
                 | Named::F9
                 | Named::F10
                 | Named::F11
-                | Named::F12,
+                | Named::F12
+                | Named::ContextMenu,
             ) => true,
             ComboKey::Named(_) => strong || self.shift,
         }
@@ -615,6 +620,7 @@ mod tests {
         assert!(combo("Alt+Left").leaves_typing_alone());
         assert!(combo("Shift+PageUp").leaves_typing_alone());
         assert!(combo("F5").leaves_typing_alone());
+        assert!(combo("Menu").leaves_typing_alone());
         assert!(!combo("T").leaves_typing_alone());
         assert!(!combo("Shift+T").leaves_typing_alone());
         assert!(!combo("Enter").leaves_typing_alone());

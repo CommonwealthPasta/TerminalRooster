@@ -66,6 +66,15 @@ impl Content {
         self.0.get_mut().move_to(cursor);
     }
 
+    /// Moves the cursor to `position`, with nothing selected.
+    pub fn set_cursor(&mut self, position: Position) {
+        // `move_to` leaves a selection's other end where it is. So that end
+        // goes to the cursor as well, and then the selection, of nothing, is
+        // let go of: all a move does when there is one.
+        self.move_to(Cursor { position, selection: Some(position) });
+        self.perform(Action::Move(Motion::Left));
+    }
+
     pub fn cursor(&self) -> Cursor {
         self.0.borrow().cursor()
     }
@@ -89,14 +98,19 @@ impl Content {
         self.0.borrow().copy()
     }
 
-    /// The ends of the selection, the earlier one first.
-    pub fn selected(&self) -> Option<(Position, Position)> {
-        let cursor = self.cursor();
-        let other = cursor.selection?;
-        let key = |p: &Position| (p.line, p.column);
-        let (from, to) =
-            if key(&other) < key(&cursor.position) { (other, cursor.position) } else { (cursor.position, other) };
-        (key(&from) != key(&to)).then_some((from, to))
+    /// Whether any text is selected: by dragging, or a word or a line as
+    /// a whole.
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some_and(|text| !text.is_empty())
+    }
+
+    /// Whether `point`, counted from where the text starts, is on selected
+    /// text.
+    fn selected_at(&self, point: Point) -> bool {
+        match self.0.borrow().selection() {
+            Selection::Range(parts) => parts.iter().any(|part| part.contains(point)),
+            Selection::Caret(_) => false,
+        }
     }
 }
 
@@ -674,11 +688,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
                     && !over_numbers
                     && let Some(position) = self.hit(text_bounds, point)
                 {
-                    let key = |p: &Position| (p.line, p.column);
-                    let in_selection = self
-                        .content
-                        .selected()
-                        .is_some_and(|(from, to)| key(&from) <= key(&position) && key(&position) < key(&to));
+                    let in_selection = self.content.selected_at(point - (text_bounds.position() - Point::ORIGIN));
                     state.focus = Some(Focus::now());
                     state.pointed = Some(point - bounds.position());
                     shell.publish(on_right_press(Pointed { position, in_selection }));
@@ -944,15 +954,158 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_selection_is_told_from_its_start() {
+    fn placing_the_cursor_lets_go_of_a_selection() {
         let mut content = Content::with_text("one\ntwo\nthree");
-        assert_eq!(content.selected(), None);
+        assert!(!content.has_selection());
         let at = |line, column| Position { line, column };
         content.move_to(Cursor { position: at(2, 1), selection: Some(at(0, 2)) });
-        assert_eq!(content.selected(), Some((at(0, 2), at(2, 1))), "selected upward: still from the top");
         assert_eq!(content.selection().as_deref(), Some("e\ntwo\nt"));
+        assert!(content.has_selection());
         content.move_to(Cursor { position: at(1, 1), selection: Some(at(1, 1)) });
-        assert_eq!(content.selected(), None, "nothing between the two ends");
+        assert!(!content.has_selection(), "nothing between the two ends");
+        // A word or a line selected as a whole counts too.
+        content.perform(Action::SelectWord);
+        assert_eq!(content.selection().as_deref(), Some("two"));
+        assert!(content.has_selection());
+
+        // Placing the cursor lets go of a selection, wherever its other end was.
+        content.move_to(Cursor { position: at(2, 1), selection: Some(at(0, 2)) });
+        content.set_cursor(at(1, 2));
+        assert_eq!(content.cursor().position, at(1, 2));
+        assert_eq!(content.selection(), None);
+        content.perform(Action::Edit(Edit::Insert('X')));
+        let lines: Vec<String> = content.lines().map(|l| l.text.into_owned()).collect();
+        assert_eq!(lines, ["one", "twXo", "three"], "typing goes in there, and replaces nothing");
+    }
+
+    /// What an editor under test says was done to it.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Said {
+        Did(Action),
+        RightPressed(Pointed),
+        CommandClicked(Position),
+    }
+
+    /// Where the rows of text start, and how tall each is, at the size
+    /// tests use.
+    const TOP: f32 = 8.0;
+    const ROW: f32 = 14.0 * 1.3;
+    /// Left of any text, among the line numbers.
+    const IN_NUMBERS: f32 = 12.0;
+    /// Right of any text of these tests.
+    const PAST_TEXT: f32 = 900.0;
+    /// On the second character or so of a line: the text starts after the
+    /// padding, three digits, and the strip of changes.
+    const IN_TEXT: f32 = 8.0 + 3.0 * 8.4 + NUMBER_GAP + STRIP + TEXT_GAP + 10.0;
+
+    fn row(n: usize) -> f32 {
+        TOP + ROW * (n as f32 + 0.5)
+    }
+
+    /// Sends `events` to an editor of `content` with the pointer at `at`,
+    /// does to the content what the editor says was done, and returns all
+    /// it said.
+    fn send(content: &mut Content, with_input: bool, at: Point, events: Vec<Event>) -> Vec<Said> {
+        let said: Vec<Said> = {
+            let settings = highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), true);
+            let mut editor = CodeEditor::new(content, settings)
+                .on_right_press(Said::RightPressed)
+                .on_command_click(Said::CommandClicked);
+            if with_input {
+                editor = editor.on_action(Said::Did);
+            }
+            let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+            let settings = iced::Settings { fonts, ..iced::Settings::default() };
+            let mut ui = iced_test::Simulator::with_settings(settings, editor);
+            ui.point_at(at);
+            let _ = ui.simulate(events);
+            ui.into_messages().collect()
+        };
+        for said in &said {
+            if let Said::Did(action) = said {
+                content.perform(action.clone());
+            }
+        }
+        said
+    }
+
+    fn press(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(button))
+    }
+
+    fn held(modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers))
+    }
+
+    fn at(line: usize, column: usize) -> Position {
+        Position { line, column }
+    }
+
+    #[test]
+    fn a_right_click_says_which_character_it_is_on() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        let said = send(&mut content, true, Point::new(PAST_TEXT, row(1)), vec![press(mouse::Button::Right)]);
+        assert_eq!(said, [Said::RightPressed(Pointed { position: at(1, 3), in_selection: false })]);
+        assert_eq!(content.cursor().position, at(0, 0), "the cursor stays where it was");
+
+        // On what is selected, it says so: here the line, selected as a whole.
+        send(&mut content, true, Point::new(IN_NUMBERS, row(1)), vec![press(mouse::Button::Left)]);
+        let said = send(&mut content, true, Point::new(IN_TEXT, row(1)), vec![press(mouse::Button::Right)]);
+        assert!(matches!(said[..], [Said::RightPressed(Pointed { in_selection: true, .. })]), "{said:?}");
+        let said = send(&mut content, true, Point::new(IN_TEXT, row(2)), vec![press(mouse::Button::Right)]);
+        assert!(matches!(said[..], [Said::RightPressed(Pointed { in_selection: false, .. })]), "{said:?}");
+
+        // The line numbers have no menu.
+        let said = send(&mut content, true, Point::new(IN_NUMBERS, row(1)), vec![press(mouse::Button::Right)]);
+        assert_eq!(said, []);
+    }
+
+    #[test]
+    fn a_click_on_a_line_number_selects_the_line() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        send(&mut content, true, Point::new(IN_NUMBERS, row(1)), vec![press(mouse::Button::Left)]);
+        assert_eq!(content.selection().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_click_with_shift_selects_from_the_cursor() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        to_start(&mut content);
+        let shift_click = vec![held(keyboard::Modifiers::SHIFT), press(mouse::Button::Left)];
+        send(&mut content, true, Point::new(PAST_TEXT, row(1)), shift_click);
+        assert_eq!(content.selection().as_deref(), Some("one\ntwo"));
+        assert_eq!(content.cursor().position, at(1, 3));
+
+        // Without Shift a click only moves the cursor.
+        send(
+            &mut content,
+            true,
+            Point::new(PAST_TEXT, row(2)),
+            vec![held(keyboard::Modifiers::empty()), press(mouse::Button::Left)],
+        );
+        assert!(!content.has_selection());
+        assert_eq!(content.cursor().position, at(2, 5));
+    }
+
+    #[test]
+    fn a_click_with_ctrl_also_says_what_was_clicked() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        let command = if cfg!(target_os = "macos") { keyboard::Modifiers::LOGO } else { keyboard::Modifiers::CTRL };
+        let said =
+            send(&mut content, true, Point::new(PAST_TEXT, row(0)), vec![held(command), press(mouse::Button::Left)]);
+        assert!(matches!(
+            said[..],
+            [Said::Did(Action::Click(_)), Said::CommandClicked(Position { line: 0, column: 3 })]
+        ));
+        assert_eq!(content.cursor().position, at(0, 3), "the cursor went there first");
+    }
+
+    #[test]
+    fn an_editor_behind_a_dialog_takes_no_input() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        for button in [mouse::Button::Left, mouse::Button::Right] {
+            assert_eq!(send(&mut content, false, Point::new(PAST_TEXT, row(0)), vec![press(button)]), []);
+        }
     }
 
     #[test]

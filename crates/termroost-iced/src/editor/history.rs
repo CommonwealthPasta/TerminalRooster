@@ -176,6 +176,16 @@ impl History {
         self.open = None;
     }
 
+    /// Whether there is a step to go back to.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether a step gone back from can be done again.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// The text to go back to from `current`, if any.
     pub fn undo(&mut self, current: Snapshot) -> Option<Snapshot> {
         let back = self.undo.pop()?;

@@ -34,7 +34,8 @@ pub fn binding(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<M
         Some(Action::EditorCopy) => return Some(Binding::Copy),
         Some(Action::EditorPaste) => return Some(Binding::Paste),
         Some(Action::EditorSelectAll) => return Some(Binding::SelectAll),
-        _ => {}
+        Some(action) => return editor(EditorMsg::Run(doc, action)),
+        None => {}
     }
     match keymap.action(&press.key, press.physical_key, mods) {
         // The terminal copy/paste shortcuts work here too (Ctrl+Insert, Shift+Insert).
@@ -90,6 +91,7 @@ mod tests {
             Some(Binding::Custom(Message::Editor(EditorMsg::Undo(_)))) => "undo".into(),
             Some(Binding::Custom(Message::Editor(EditorMsg::Redo(_)))) => "redo".into(),
             Some(Binding::Custom(Message::Editor(EditorMsg::Indent(_, back)))) => format!("indent back={back}"),
+            Some(Binding::Custom(Message::Editor(EditorMsg::Run(_, action)))) => format!("{action:?}"),
             Some(Binding::Insert(c)) => format!("insert {c}"),
             Some(Binding::Copy) => "copy".into(),
             Some(Binding::Paste) => "paste".into(),
@@ -127,6 +129,8 @@ mod tests {
         assert_eq!(b(named(Named::Tab, Code::Tab, Modifiers::empty())), "indent back=false");
         assert_eq!(b(named(Named::Tab, Code::Tab, Modifiers::SHIFT)), "indent back=true");
         assert_eq!(b(named(Named::Tab, Code::Tab, ctrl)), "none", "Ctrl+Tab is the next session");
+        assert_eq!(b(named(Named::F10, Code::F10, Modifiers::SHIFT)), "EditorMenu");
+        assert_eq!(b(named(Named::ContextMenu, Code::ContextMenu, Modifiers::empty())), "EditorMenu");
         let alt_gr = press(Key::Character("@".into()), Code::KeyQ, ctrl | Modifiers::ALT, Some("@"), true);
         assert_eq!(b(alt_gr), "insert @", "AltGr types");
         // On a Polish keyboard AltGr+C is ć, which iced alone would take for Copy.

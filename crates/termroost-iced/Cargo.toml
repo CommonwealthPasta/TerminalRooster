@@ -63,6 +63,8 @@ trash = "5.4"
 
 [dev-dependencies]
 tempfile = "3"
+# Mouse and keyboard input for widgets, without a window.
+iced_test = "0.14"
 
 # A test looks into the real Recycle Bin, and empties it of what it put there.
 [target.'cfg(windows)'.dev-dependencies]

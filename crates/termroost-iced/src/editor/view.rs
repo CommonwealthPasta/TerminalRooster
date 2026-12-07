@@ -136,7 +136,12 @@ impl App {
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
                 if self.dialog.is_none() {
-                    editor = editor.on_action(move |a| Message::Editor(EditorMsg::Action(id, a)));
+                    editor = editor
+                        .on_action(move |a| Message::Editor(EditorMsg::Action(id, a)))
+                        .on_right_press(move |at| Message::Editor(EditorMsg::RightPress(id, at)));
+                }
+                if let Some((popup, at)) = self.editor_popup_view(id, t) {
+                    editor = editor.popup(popup, at, Message::Editor(EditorMsg::ClosePopup));
                 }
                 // The banner goes below the text: above it, appearing moves the
                 // editor, which then loses the keyboard (seen with iced 0.14;
