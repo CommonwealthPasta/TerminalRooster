@@ -9,8 +9,9 @@ use super::{DocId, EditorMsg};
 use crate::app::Message;
 use crate::keymap::{Action, Keymap};
 
-/// What a key press does in the editor of file `doc`. Ctrl+S and the others
-/// are handled here and not as app shortcuts, so terminals keep those keys.
+/// What a key press does in the editor of file `doc`. The editor's own
+/// shortcuts (Ctrl+S and the others, as Settings has them) are handled here
+/// and not as app shortcuts, so terminals keep those keys.
 pub fn binding(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<Message>> {
     // iced's own bindings check this; a replacement has to as well, or an
     // editor without the keyboard would take keys.
@@ -18,24 +19,30 @@ pub fn binding(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<M
         return None;
     }
     let editor = |msg| Some(Binding::Custom(Message::Editor(msg)));
-    match keymap.action(&press.key, press.physical_key, press.modifiers) {
+    let mods = press.modifiers;
+    // AltGr arrives as Ctrl+Alt and types a character: no shortcut takes that.
+    let typed = press.text.as_deref().and_then(|t| t.chars().find(|c| !c.is_control()));
+    if let Some(c) = typed.filter(|_| mods.control() && mods.alt()) {
+        return Some(Binding::Insert(c));
+    }
+    // The editor's shortcuts win over the app's while it has the keyboard.
+    match keymap.editor_action(&press.key, press.physical_key, mods) {
+        Some(Action::EditorSave) => return editor(EditorMsg::Save(doc)),
+        Some(Action::EditorUndo) => return editor(EditorMsg::Undo(doc)),
+        Some(Action::EditorRedo) => return editor(EditorMsg::Redo(doc)),
+        Some(Action::EditorCut) => return Some(Binding::Cut),
+        Some(Action::EditorCopy) => return Some(Binding::Copy),
+        Some(Action::EditorPaste) => return Some(Binding::Paste),
+        Some(Action::EditorSelectAll) => return Some(Binding::SelectAll),
+        _ => {}
+    }
+    match keymap.action(&press.key, press.physical_key, mods) {
         // The terminal copy/paste shortcuts work here too (Ctrl+Insert, Shift+Insert).
         Some(Action::Copy) => return Some(Binding::Copy),
         Some(Action::Paste) => return Some(Binding::Paste),
-        // App shortcuts reach the app (iced's bindings take Ctrl+Shift+C/X/V/A).
+        // App shortcuts reach the app.
         Some(action) if !action.in_terminal() => return None,
         _ => {}
-    }
-    let mods = press.modifiers;
-    // Not with Alt: AltGr arrives as Ctrl+Alt and types characters.
-    if mods.command() && !mods.alt() {
-        match press.key.to_latin(press.physical_key) {
-            Some('s') => return editor(EditorMsg::Save(doc)),
-            Some('z') if mods.shift() => return editor(EditorMsg::Redo(doc)),
-            Some('z') => return editor(EditorMsg::Undo(doc)),
-            Some('y') => return editor(EditorMsg::Redo(doc)),
-            _ => {}
-        }
     }
     match press.key.as_ref() {
         // iced lets go of the keyboard on Escape, then typing goes nowhere.
@@ -43,6 +50,9 @@ pub fn binding(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<M
         Key::Named(Named::Tab) if !mods.control() && !mods.alt() && !mods.logo() => {
             editor(EditorMsg::Indent(doc, mods.shift()))
         }
+        // iced's own Ctrl+C, X, V and A: the shortcuts above stand in for
+        // them, so one that was changed or removed is gone from its old keys.
+        _ if mods.command() && matches!(press.key.to_latin(press.physical_key), Some('c' | 'x' | 'v' | 'a')) => None,
         _ => Binding::from_key_press(press),
     }
 }
@@ -87,6 +97,9 @@ mod tests {
         }
     }
 
+    /// What the editing shortcuts are held with.
+    const HELD: Modifiers = if cfg!(target_os = "macos") { Modifiers::LOGO } else { Modifiers::CTRL };
+
     #[test]
     fn editor_keys() {
         let keymap = Keymap::new(&BTreeMap::new());
@@ -94,10 +107,14 @@ mod tests {
         let b = |p| describe(binding(&keymap, doc, p));
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-        assert_eq!(b(letter("s", Code::KeyS, ctrl)), "save");
-        assert_eq!(b(letter("z", Code::KeyZ, ctrl)), "undo");
-        assert_eq!(b(letter("y", Code::KeyY, ctrl)), "redo");
-        assert_eq!(b(letter("z", Code::KeyZ, ctrl_shift)), "redo");
+        assert_eq!(b(letter("s", Code::KeyS, HELD)), "save");
+        assert_eq!(b(letter("z", Code::KeyZ, HELD)), "undo");
+        assert_eq!(b(letter("y", Code::KeyY, HELD)), "redo");
+        assert_eq!(b(letter("z", Code::KeyZ, HELD | Modifiers::SHIFT)), "redo");
+        assert_eq!(b(letter("c", Code::KeyC, HELD)), "copy");
+        assert_eq!(b(letter("v", Code::KeyV, HELD)), "paste");
+        assert_eq!(b(letter("x", Code::KeyX, HELD)), "Cut");
+        assert_eq!(b(letter("a", Code::KeyA, HELD)), "SelectAll");
         assert_eq!(b(letter("a", Code::KeyA, Modifiers::empty())), "insert a");
         assert_eq!(b(letter("f", Code::KeyF, ctrl_shift)), "none", "Show / hide files reaches the app");
         assert_eq!(b(letter("c", Code::KeyC, ctrl_shift)), "copy");
@@ -112,6 +129,24 @@ mod tests {
         assert_eq!(b(named(Named::Tab, Code::Tab, ctrl)), "none", "Ctrl+Tab is the next session");
         let alt_gr = press(Key::Character("@".into()), Code::KeyQ, ctrl | Modifiers::ALT, Some("@"), true);
         assert_eq!(b(alt_gr), "insert @", "AltGr types");
+        // On a Polish keyboard AltGr+C is ć, which iced alone would take for Copy.
+        let alt_gr_c = press(Key::Character("ć".into()), Code::KeyC, ctrl | Modifiers::ALT, Some("ć"), true);
+        assert_eq!(b(alt_gr_c), "insert ć");
+    }
+
+    #[test]
+    fn a_changed_shortcut_leaves_its_old_keys() {
+        let custom = BTreeMap::from([
+            ("editor_copy".to_owned(), vec!["F9".to_owned()]),
+            ("editor_save".to_owned(), vec!["Ctrl+Shift+F".to_owned()]),
+        ]);
+        let keymap = Keymap::new(&custom);
+        let b = |p| describe(binding(&keymap, DocId(1), p));
+        assert_eq!(b(letter("c", Code::KeyC, HELD)), "none", "iced's own Copy doesn't step in");
+        assert_eq!(b(press(Key::Named(Named::F9), Code::F9, Modifiers::empty(), None, true)), "copy");
+        assert_eq!(b(letter("s", Code::KeyS, HELD)), "none");
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(b(letter("f", Code::KeyF, ctrl_shift)), "save", "the editor's wins over Show / hide files");
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
 use crate::git_view::{GitViewMsg, LineAt};
 use crate::groups;
-use crate::keymap::{Action, Combo, Keymap};
+use crate::keymap::{Action, Combo, Keymap, Scope};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
 use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
@@ -2682,13 +2682,20 @@ impl App {
             return;
         }
         st.recording = None;
-        if self.keymap.owner(&combo) == Some(action) {
+        if self.keymap.owner(action.scope(), &combo) == Some(action) {
             st.shortcut_note = Some(format!("{combo} already does this."));
             return;
         }
         let mut combos = self.keymap.combos(action).to_vec();
         combos.push(combo);
-        let notes = self.set_shortcuts(action, combos);
+        let mut notes = self.set_shortcuts(action, combos);
+        // The same keys may do something else where this action doesn't apply.
+        if let Some(other) = self.keymap.elsewhere(action, &combo) {
+            notes.push(match action.scope() {
+                Scope::Editor => format!("Outside the editor, {combo} still does “{}”.", other.label()),
+                Scope::App => format!("In the editor, {combo} does “{}”.", other.label()),
+            });
+        }
         if let Some(st) = &mut self.settings {
             st.shortcut_note = (!notes.is_empty()).then(|| notes.join(" "));
         }
@@ -2826,6 +2833,14 @@ impl App {
             | Action::ScrollPageDown
             | Action::ScrollTop
             | Action::ScrollBottom => {}
+            // Handled by the built-in editor, while a file has the keyboard.
+            Action::EditorSave
+            | Action::EditorUndo
+            | Action::EditorRedo
+            | Action::EditorCut
+            | Action::EditorCopy
+            | Action::EditorPaste
+            | Action::EditorSelectAll => {}
         }
         Task::none()
     }

@@ -15,7 +15,7 @@ use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
 use crate::editor::FileEditor;
 use crate::icons::{Icon, icon};
-use crate::keymap::{Action, Combo};
+use crate::keymap::{Action, Combo, EDITOR_GROUP};
 use crate::notify::{Category, Level};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
@@ -966,7 +966,15 @@ impl App {
                     list = column![].spacing(2);
                 }
                 group = action.group();
-                list = list.push(container(subheading(group)).padding(Padding { bottom: 6.0, ..Padding::ZERO }));
+                let mut heading = column![subheading(group)].spacing(3);
+                if group == EDITOR_GROUP {
+                    heading = heading.push(
+                        text("While a file has the keyboard. There these win over the ones above.")
+                            .size(TEXT_SM)
+                            .style(ui::muted),
+                    );
+                }
+                list = list.push(container(heading).padding(Padding { bottom: 6.0, ..Padding::ZERO }));
             }
             list = list.push(self.shortcut_row(st, action));
         }
