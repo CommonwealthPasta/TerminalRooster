@@ -26,7 +26,8 @@ const INVALID_PARAMS: i64 = -32602;
 const INSTRUCTIONS: &str = "Terminal Rooster is the app whose terminals you may be running in. It groups \
                             terminals into sessions, each working in one folder of a project; a git worktree's \
                             sessions work in its folder. Remove a worktree with remove_worktree rather than with \
-                            git, so its sessions close with it.";
+                            git, so its sessions close with it. It has an editor too: open_file shows the user \
+                            a file there.";
 
 /// Serves MCP on standard input and output until input ends (the agent
 /// is done, or gone), passing tool calls to the app of `data_dir`. Returns
@@ -202,7 +203,7 @@ mod tests {
     #[test]
     fn tools_are_listed_and_called() {
         let reply = now(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
-        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(3));
+        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(4));
         assert_eq!(
             answer(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"close_session","arguments":{"session":9}}}"#
