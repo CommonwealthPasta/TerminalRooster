@@ -181,12 +181,14 @@ impl App {
             item("Show type and docs", Action::ShowInfo, served),
             item("Rename…", Action::RenameSymbol, served),
             item("Format file", Action::FormatFile, served),
+            rule(),
             item("Next problem", Action::NextProblem, !t.problems.items.is_empty()),
             item(
                 if self.lsp.problems_open { "Hide problems" } else { "Show problems" },
                 Action::ToggleProblems,
                 served
             ),
+            rule(),
             item("Go back", Action::GoBack, self.lsp.can_go_back()),
             item("Go forward", Action::GoForward, self.lsp.can_go_forward()),
             rule(),
