@@ -804,9 +804,14 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(300);
 /// It can't ask for passwords either, unless [`let_ask`] lets it.
 fn command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(git_program());
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
+    cmd.arg("-C").arg(dir);
+    // Git for Windows refuses paths past 260 characters unless told
+    // otherwise ("Filename too long"). Build tools make such paths: a
+    // worktree holding them lost its place in git but kept its folder when
+    // removed, and new files that deep were not counted as changes.
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
+    cmd.args(args)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         // A merging pull takes git's message instead of opening an editor.
@@ -1271,6 +1276,55 @@ mod tests {
         let branches = repo.branches().unwrap();
         assert_eq!(branches.worktrees.len(), 1);
         assert!(branches.local.contains(&"fix".to_owned()), "the branch is kept");
+    }
+
+    /// A folder nested past the 260 characters Windows allowed a path for
+    /// long, as build tools leave them.
+    fn deep_folder(top: &Path) -> PathBuf {
+        let deep = (1..=12).fold(top.to_path_buf(), |p, i| p.join(format!("a_rather_long_folder_name_{i}")));
+        assert!(deep.as_os_str().len() > 300, "{}", deep.display());
+        deep
+    }
+
+    /// Paths past that length are counted as changes, and go with the
+    /// worktree: git on Windows refuses them unless told otherwise, and then
+    /// forgets the worktree but leaves its folder. With git installed.
+    #[test]
+    fn removes_worktrees_with_long_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir(&root).unwrap();
+        let run = |args: &[&str]| git(&root, args);
+        if run(&["init", "-q", "-b", "main"]).is_err() {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        write(&root.join(".gitignore"), "build/\n");
+        run(&["add", "."]).unwrap();
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+        run(&[&who[..], &["commit", "-q", "-m", "first"]].concat()).unwrap();
+        let repo = Repo::discover(&root).unwrap();
+        let path = repo.suggest_worktree_path("fix").unwrap();
+        repo.add_worktree(&path, "fix", &Plan::NewBranch, None).unwrap();
+
+        // Ignored ones, such as a build's output, are no changes.
+        write(&deep_folder(&path.join("build")).join("out.bin"), "built");
+        assert_eq!(Repo::changes(&path), Ok(0));
+        // New work is, however deep.
+        let notes = deep_folder(&path.join("notes")).join("draft.txt");
+        write(&notes, "draft");
+        assert_eq!(Repo::changes(&path), Ok(1));
+        assert!(repo.remove_worktree(&path, false).is_err(), "a new file keeps it");
+        assert!(notes.is_file());
+
+        repo.remove_worktree(&path, true).unwrap();
+        assert!(!path.exists());
+        assert_eq!(repo.has_worktree(&path), Ok(false));
+
+        // What an earlier removal left of such a folder goes too.
+        write(&deep_folder(&path.join("build")).join("out.bin"), "built");
+        repo.remove_leftover(&path).unwrap();
+        assert!(!path.exists());
     }
 
     /// On Windows a program working in a worktree's folder keeps git from
