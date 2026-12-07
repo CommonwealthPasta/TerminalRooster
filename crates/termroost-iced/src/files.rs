@@ -681,7 +681,9 @@ impl App {
                 for folder in path.ancestors().skip(1).take_while(|f| *f != dir) {
                     self.files.expanded.insert(folder.to_path_buf());
                 }
-                let read = self.read_dirs(vec![dir]);
+                // With the folders on the way that were there, closed: what
+                // was read of them is old, if they were read at all.
+                let read = self.read_dirs(shown_dirs(&dir, &self.files));
                 // A file opens; a folder has nothing in it to show.
                 Task::batch([read, if folder { self.focus_active() } else { self.open_file(path) }])
             }
