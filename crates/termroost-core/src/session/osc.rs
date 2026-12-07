@@ -15,6 +15,9 @@
 //! * `OSC 7 ; file://<host>/<path>`, `OSC 9 ; 9 ; <path>` (ConEmu, Windows
 //!   Terminal) and `OSC 633 ; P ; Cwd=<path>` (VS Code): the shell's working
 //!   directory, so a restored terminal can start there again.
+//! * `OSC 1337 ; SetUserVar=<name>=<b64>` (iTerm2, WezTerm): a program sets a
+//!   variable of the terminal. Neovim, with Terminal Rooster's setup, says so
+//!   that it listed a name's usages for the right panel.
 //! * `CSI 2 J`, `CSI 3 J` and `ESC c` outside the alternate screen: the screen
 //!   was cleared (see `terminal::Pin`).
 
@@ -43,6 +46,8 @@ pub(crate) enum Signal {
     Cwd(PathBuf),
     /// The main screen was cleared, or the terminal reset.
     Cleared,
+    /// A program set a user variable of the terminal.
+    UserVar { name: String, value: String },
 }
 
 /// Longest OSC payload kept; longer ones (e.g. huge OSC 52 copies) are skipped.
@@ -226,6 +231,13 @@ impl OscScanner {
                 }
             }
             "99" => self.kitty(rest, out),
+            "1337" => {
+                if let Some((name, value)) = rest.strip_prefix("SetUserVar=").and_then(|var| var.split_once('='))
+                    && let Some(value) = decode_base64_utf8(value.trim())
+                {
+                    out.push(Signal::UserVar { name: name.to_owned(), value });
+                }
+            }
             "7501" => {
                 if rest.trim() == "?" {
                     out.push(Signal::StatusQuery);
@@ -512,6 +524,21 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn user_variables() {
+        // What Neovim writes with Terminal Rooster's setup, and iTerm2's own form.
+        assert_eq!(
+            scan(&[b"\x1b]1337;SetUserVar=terminalrooster_usages=Mw==\x1b\\"]),
+            vec![Signal::UserVar { name: "terminalrooster_usages".into(), value: "3".into() }]
+        );
+        assert_eq!(
+            scan(&[b"\x1b]1337;SetUserVar=who=aGk=\x07"]),
+            vec![Signal::UserVar { name: "who".into(), value: "hi".into() }]
+        );
+        // Other iTerm2 commands, and a value that isn't base64.
+        assert!(scan(&[b"\x1b]1337;CurrentDir=/tmp\x07\x1b]1337;SetUserVar=who=h!\x07"]).is_empty());
     }
 
     #[test]

@@ -181,7 +181,7 @@ impl Tracker {
                 self.progress_busy = true;
                 None
             }
-            Signal::Cwd(_) | Signal::Cleared | Signal::StatusQuery => None,
+            Signal::Cwd(_) | Signal::Cleared | Signal::StatusQuery | Signal::UserVar { .. } => None,
             Signal::Status { state, app, kind, message } => {
                 let agent = app.as_deref().and_then(AgentKind::parse);
                 let event = match state.as_str() {
