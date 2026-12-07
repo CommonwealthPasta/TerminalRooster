@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use iced::Task;
 use iced::widget::text_editor::{Action, Cursor, Edit, Position};
-use termroost_core::lsp::client::{Encoding, FileEdits, TextEdit, apply_edits, path_key};
+use termroost_core::lsp::client::{Encoding, FileEdits, TextEdit, WorkspaceEdit, apply_edits, path_key};
 
 use super::code::Content;
 use super::history::Snapshot;
@@ -121,12 +121,8 @@ impl App {
     /// Makes the changes a rename asked of file `asked` comes to: in the
     /// files open in the built-in editor to their text, in the others on
     /// disk, on a thread. What came of it is said under the text.
-    pub(super) fn rename_in_files(
-        &mut self,
-        asked: DocId,
-        changes: Vec<FileEdits>,
-        encoding: Encoding,
-    ) -> Task<Message> {
+    pub(super) fn rename_in_files(&mut self, asked: DocId, changes: WorkspaceEdit) -> Task<Message> {
+        let WorkspaceEdit { files: changes, encoding, more } = changes;
         let mut tasks = Vec::new();
         let mut on_disk = Vec::new();
         let mut in_editor = 0;
@@ -163,6 +159,9 @@ impl App {
             };
             if !failed.is_empty() {
                 said.push_str(&format!(" Not changed: {}.", failed.join("; ")));
+            }
+            if more {
+                said.push_str(" Files it would rename were left as they are.");
             }
             Message::Editor(EditorMsg::Said(asked, said))
         }));

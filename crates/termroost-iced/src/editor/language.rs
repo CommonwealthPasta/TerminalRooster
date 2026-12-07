@@ -388,13 +388,7 @@ impl App {
                     self.lsp.note = Some((id, "Not renamed: the text changed meanwhile.".into()));
                     return Task::none();
                 }
-                let more = changes.more;
-                let renamed = self.rename_in_files(id, changes.files, changes.encoding);
-                if more {
-                    // What it says once the files are written replaces this.
-                    self.lsp.note = Some((id, "Files this would rename were left as they are.".into()));
-                }
-                renamed
+                self.rename_in_files(id, changes)
             }
             (Waiting::Formatted { version }, Answer::Format(edits, encoding)) => {
                 if self.text_mut(id).is_some_and(|doc| doc.version != version) {
