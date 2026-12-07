@@ -377,6 +377,7 @@ pub enum Dialog {
 /// State of the settings page while it is open.
 #[derive(Clone, Debug, Default)]
 pub struct SettingsState {
+    pub section_query: String,
     /// Custom theme being edited.
     pub editing: Option<String>,
     /// Raw text of color fields (kept while not yet a valid color).
@@ -543,6 +544,8 @@ pub enum Message {
 
     OpenSettings,
     CloseSettings,
+    SettingsSectionQuery(String),
+    JumpToSettingsSection(&'static str),
     /// Open the file manager on one of Terminal Rooster's own folders (settings).
     OpenFolder(PathBuf),
     FolderOpened(Result<(), String>),
@@ -1908,6 +1911,15 @@ impl App {
                     self.error = Some(format!("Could not remove the Codex hook: {e}"));
                 }
                 self.codex_hook = self.core.codex_hook_status();
+            }
+            Message::SettingsSectionQuery(query) => {
+                if let Some(st) = &mut self.settings {
+                    st.section_query = query;
+                }
+            }
+            Message::JumpToSettingsSection(title) => {
+                self.shortcut_edit.recording = None;
+                return crate::settings::jump_to_section(title);
             }
             Message::CloseSettings => {
                 if self.settings.is_some() {

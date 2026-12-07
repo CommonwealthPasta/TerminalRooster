@@ -6,8 +6,10 @@
 
 use std::path::PathBuf;
 
+use iced::advanced::widget::{self, Operation, operation::Outcome};
+use iced::widget::operation::{AbsoluteOffset, scroll_to};
 use iced::widget::{Column, button, column, container, pick_list, row, slider, space, text, text_input, tooltip};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Border, Color, Element, Length, Padding, Rectangle, Task};
 use termroost_core::lsp::usages::View;
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
@@ -43,10 +45,45 @@ fn swatch<'a>(hex: Hex, size: f32) -> Element<'a, Message> {
         .into()
 }
 
-/// A section: its heading, over a card holding `rows` with a hairline between each.
-fn section<'a>(title: &'a str, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    let heading = container(text(title).size(TEXT).font(SEMIBOLD).style(ui::muted))
-        .padding(Padding { left: 4.0, ..Padding::ZERO });
+const SETTINGS_BODY: &str = "settings-body";
+const SETTINGS_SCROLL: &str = "settings-scroll";
+
+/// Read the heading's position in the current layout. Section heights vary
+/// with window width, theme editing and installed tools.
+pub(crate) fn jump_to_section(title: &'static str) -> Task<Message> {
+    struct SectionOffset {
+        body: widget::Id,
+        heading: widget::Id,
+        top: Option<f32>,
+        offset: Option<f32>,
+    }
+
+    impl Operation<f32> for SectionOffset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<f32>)) {
+            if self.offset.is_none() {
+                visit(self);
+            }
+        }
+
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            if id == Some(&self.body) {
+                self.top = Some(bounds.y);
+            } else if id == Some(&self.heading) {
+                self.offset = self.top.map(|top| bounds.y - top);
+            }
+        }
+
+        fn finish(&self) -> Outcome<f32> {
+            self.offset.map_or(Outcome::None, Outcome::Some)
+        }
+    }
+
+    widget::operate(SectionOffset { body: SETTINGS_BODY.into(), heading: title.into(), top: None, offset: None })
+        .then(|y| scroll_to(SETTINGS_SCROLL, AbsoluteOffset { x: None, y: Some(y) }))
+}
+
+/// A card holding the rows of a settings section.
+fn settings_card<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     let mut card = column![];
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
@@ -54,7 +91,7 @@ fn section<'a>(title: &'a str, rows: Vec<Element<'a, Message>>) -> Element<'a, M
         }
         card = card.push(r);
     }
-    column![heading, container(card).width(Length::Fill).style(theme::card)].spacing(10).into()
+    container(card).width(Length::Fill).style(theme::card).into()
 }
 
 /// What a setting is: its name, and a line or two about it.
@@ -161,24 +198,72 @@ impl App {
         .width(Length::Fill)
         .style(theme::side_column);
 
-        let body = column![
-            self.appearance_section(st),
-            self.terminal_section(st),
-            self.dictation_section(),
-            self.editor_section(st),
-            section("Languages", self.languages_rows()),
-            self.notifications_section(),
-            self.integrations_section(),
-            self.shortcuts_section(),
-            self.folder_buttons(st),
-        ]
-        .spacing(32)
-        .max_width(MAX_WIDTH);
+        let sections = [
+            ("Appearance", "interface theme system light dark terminal colors", self.appearance_section(st)),
+            ("Terminal", "font size default shell bash powershell", self.terminal_section(st)),
+            ("Dictation", "speech voice whisper model stop listening pause press enter", self.dictation_section()),
+            (
+                "Editor",
+                "edit files line numbers diffs terminal command neovim vim show usages",
+                self.editor_section(st),
+            ),
+            ("Languages", "language servers lsp install support", settings_card(self.languages_rows())),
+            (
+                "Notifications",
+                "coding agents failed commands alerts pop-up position shell integration quit",
+                self.notifications_section(),
+            ),
+            ("Integrations", "codex hook mcp server", self.integrations_section()),
+            ("Keyboard shortcuts", "keys bindings hotkeys", self.shortcuts_section()),
+            ("Folders", "data logs folder", self.folder_buttons(st)),
+        ];
+        let query = st.section_query.to_lowercase();
+        let mut search = ui::input("Search sections", &st.section_query).on_input(Message::SettingsSectionQuery);
+        let mut matches = Vec::new();
+        let mut body = column![].spacing(32).max_width(MAX_WIDTH);
+        for (title, keywords, content) in sections {
+            let name = title.to_lowercase();
+            if query.split_whitespace().all(|word| name.contains(word) || keywords.contains(word)) {
+                matches.push((title, name.contains(query.trim())));
+            }
+            let heading = container(text(title).size(TEXT).font(SEMIBOLD).style(ui::muted))
+                .id(title)
+                .padding(Padding { left: 4.0, ..Padding::ZERO });
+            body = body.push(column![heading, content].spacing(10));
+        }
+        // Put title matches first so Enter on "Terminal" opens Terminal.
+        matches.sort_by_key(|(_, title_match)| !title_match);
+        let index: Element<'_, Message> = if let Some(&(first, _)) = matches.first() {
+            search = search.on_submit(Message::JumpToSettingsSection(first));
+            let links = matches.into_iter().map(|(title, _)| {
+                button(text(title).size(TEXT))
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .style(theme::row_button)
+                    .on_press(Message::JumpToSettingsSection(title))
+                    .into()
+            });
+            Column::with_children(links).spacing(2).into()
+        } else {
+            muted_text("No matching sections").into()
+        };
+        let navigation = container(column![search, ui::scroll(index).height(Length::Fill)].spacing(10))
+            .padding([16, 10])
+            .width(174)
+            .height(Length::Fill)
+            .style(theme::side_column);
+        let content =
+            container(container(body).max_width(MAX_WIDTH).id(SETTINGS_BODY)).padding([20, 16]).center_x(Length::Fill);
 
         column![
             header,
             ui::divider(),
-            ui::scroll(container(body).padding([28, 32]).center_x(Length::Fill)).height(Length::Fill),
+            row![
+                navigation,
+                ui::vertical_divider(),
+                ui::scroll(content).id(SETTINGS_SCROLL).width(Length::Fill).height(Length::Fill)
+            ]
+            .height(Length::Fill),
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -231,18 +316,15 @@ impl App {
         if let Some(t) = st.editing.as_deref().and_then(|n| self.themes.find(n)) {
             themes = themes.push(self.theme_editor(st, t));
         }
-        section(
-            "Appearance",
-            vec![
-                setting(
-                    "Match the system's light/dark setting",
-                    Some(note),
-                    ui::switch(follow).on_toggle(Message::FollowSystem),
-                ),
-                block(themes),
-                block(self.terminal_colors()),
-            ],
-        )
+        settings_card(vec![
+            setting(
+                "Match the system's light/dark setting",
+                Some(note),
+                ui::switch(follow).on_toggle(Message::FollowSystem),
+            ),
+            block(themes),
+            block(self.terminal_colors()),
+        ])
     }
 
     /// Terminal colors can follow the interface theme or come from any theme,
@@ -433,60 +515,57 @@ impl App {
             setting(label, Some(help.to_owned()), ui::segmented(choices))
         };
         let integration = self.core.state().settings.shell_integration;
-        section(
-            "Notifications",
-            vec![
-                level_row(
-                    Category::Agent,
-                    "Coding agents",
-                    "Claude Code, Codex, Grok or Antigravity finishes its turn or waits for you. Programs that ask for \
+        settings_card(vec![
+            level_row(
+                Category::Agent,
+                "Coding agents",
+                "Claude Code, Codex, Grok or Antigravity finishes its turn or waits for you. Programs that ask for \
                      a notification count too.",
-                ),
-                setting(
-                    "Notify while sub-agents run",
-                    Some(
-                        "Claude Code and Grok can end a turn while sub-agents they started still work, and go on by \
+            ),
+            setting(
+                "Notify while sub-agents run",
+                Some(
+                    "Claude Code and Grok can end a turn while sub-agents they started still work, and go on by \
                          themselves when those report back."
-                            .to_owned(),
-                    ),
-                    ui::switch(self.prefs.notify_subagent_waits).on_toggle(Message::NotifySubagentWaits),
+                        .to_owned(),
                 ),
-                level_row(
-                    Category::Error,
-                    "Failed commands",
-                    "A command exits with an error status, or a terminal's shell does.",
-                ),
-                setting(
-                    "How alerts show",
-                    Some(
-                        "Subtle marks the terminal, its session and its project until you look at the terminal. \
+                ui::switch(self.prefs.notify_subagent_waits).on_toggle(Message::NotifySubagentWaits),
+            ),
+            level_row(
+                Category::Error,
+                "Failed commands",
+                "A command exits with an error status, or a terminal's shell does.",
+            ),
+            setting(
+                "How alerts show",
+                Some(
+                    "Subtle marks the terminal, its session and its project until you look at the terminal. \
                          Prominent also pops up a note when the terminal is out of view, and a desktop notification \
                          with a flashing taskbar entry while Terminal Rooster is in the background. The terminal you \
                          are looking at never notifies."
-                            .to_owned(),
-                    ),
-                    ui::small("Send a test notification", theme::button_secondary).on_press(Message::TestNotification),
+                        .to_owned(),
                 ),
-                setting("Pop-up position", None, position_picker(self.prefs.toast_position)),
-                setting(
-                    "Shell integration for bash and PowerShell",
-                    Some(
-                        "Gives each terminal its own command history, and lets Terminal Rooster see how each \
+                ui::small("Send a test notification", theme::button_secondary).on_press(Message::TestNotification),
+            ),
+            setting("Pop-up position", None, position_picker(self.prefs.toast_position)),
+            setting(
+                "Shell integration for bash and PowerShell",
+                Some(
+                    "Gives each terminal its own command history, and lets Terminal Rooster see how each \
                          command ends, which failed commands need. It is loaded \
                          when a terminal starts, from Terminal Rooster's own folder; your startup files are not \
                          changed. Other shells can report a command's status themselves with OSC 133;D. Applies to \
                          terminals started from now on."
-                            .to_owned(),
-                    ),
-                    ui::switch(integration).on_toggle(Message::ShellIntegration),
+                        .to_owned(),
                 ),
-                setting(
-                    "Ask before quitting while terminals run programs",
-                    None,
-                    ui::switch(self.prefs.confirm_quit).on_toggle(Message::ConfirmQuitPref),
-                ),
-            ],
-        )
+                ui::switch(integration).on_toggle(Message::ShellIntegration),
+            ),
+            setting(
+                "Ask before quitting while terminals run programs",
+                None,
+                ui::switch(self.prefs.confirm_quit).on_toggle(Message::ConfirmQuitPref),
+            ),
+        ])
     }
 
     /// What files from the Files tab open in, what lines of diffs open in,
@@ -563,7 +642,7 @@ impl App {
                 ui::segmented(views),
             ));
         }
-        section("Editor", rows)
+        settings_card(rows)
     }
 
     /// Dropdown of what lines of diffs open in: as files do, or an editor
@@ -652,29 +731,26 @@ impl App {
             (label, p.dictation_stop_after_ms == ms, Message::Dictation(DictationMsg::StopAfter(ms)))
         });
         let shortcut = self.keymap.combos(Action::Dictate).first().map(|c| format!(" or {c}")).unwrap_or_default();
-        section(
-            "Dictation",
-            vec![
-                setting(
-                    "Speech model",
-                    Some(format!(
-                        "Whisper turns what you say into text on this computer. Bigger models make fewer mistakes, \
+        settings_card(vec![
+            setting(
+                "Speech model",
+                Some(format!(
+                    "Whisper turns what you say into text on this computer. Bigger models make fewer mistakes, \
                          and take longer. {sizes}."
-                    )),
-                    ui::segmented(models),
-                ),
-                setting(
-                    "Stop listening after a pause",
-                    Some(format!("Never: it listens until you press Send{shortcut}.")),
-                    ui::segmented(pauses),
-                ),
-                setting(
-                    "Press Enter after the text",
-                    Some("Off: the text waits in the terminal for you to check it.".to_owned()),
-                    ui::switch(p.dictation_enter).on_toggle(|on| Message::Dictation(DictationMsg::PressEnter(on))),
-                ),
-            ],
-        )
+                )),
+                ui::segmented(models),
+            ),
+            setting(
+                "Stop listening after a pause",
+                Some(format!("Never: it listens until you press Send{shortcut}.")),
+                ui::segmented(pauses),
+            ),
+            setting(
+                "Press Enter after the text",
+                Some("Off: the text waits in the terminal for you to check it.".to_owned()),
+                ui::switch(p.dictation_enter).on_toggle(|on| Message::Dictation(DictationMsg::PressEnter(on))),
+            ),
+        ])
     }
 
     fn integrations_section(&self) -> Element<'_, Message> {
@@ -725,7 +801,7 @@ impl App {
             .spacing(24)
             .align_y(Alignment::Center)
             .padding(ROW_PADDING);
-        section("Integrations", vec![line.into(), self.mcp_row()])
+        settings_card(vec![line.into(), self.mcp_row()])
     }
 
     /// The MCP server's switch and, while it is on, how to add it to an agent.
@@ -809,7 +885,7 @@ impl App {
         if bundled_bash::SUPPORTED {
             rows.push(self.bundled_bash_row(&st.shell_input, &platform));
         }
-        section("Terminal", rows)
+        settings_card(rows)
     }
 
     /// Dropdown of the installed shells, showing the one `input` (or, when it
@@ -1072,7 +1148,7 @@ impl App {
             );
         }
         rows.push(block(fixed));
-        section("Keyboard shortcuts", rows)
+        settings_card(rows)
     }
 
     /// The dialog of the built-in editor's shortcuts, which its menu opens.
@@ -1120,5 +1196,38 @@ impl App {
             .align_y(Alignment::Center)
             .height(30)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use termroost_core::{AgentHomes, Config, Core};
+
+    #[test]
+    fn navigate_settings_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let application = iced::application(
+            move || {
+                let core = Core::open(Config {
+                    data_dir: Some(root.join("data")),
+                    agent_homes: AgentHomes {
+                        claude: root.join("claude"),
+                        codex: root.join("codex"),
+                        grok: root.join("grok"),
+                        antigravity: root.join("antigravity"),
+                    },
+                    ..Config::default()
+                })
+                .unwrap();
+                App::new(core, None).0
+            },
+            App::update,
+            App::view,
+        )
+        .default_font(theme::UI)
+        .settings(iced::Settings { default_text_size: TEXT.into(), ..Default::default() });
+        iced_test::run(application, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/settings")).unwrap();
     }
 }
