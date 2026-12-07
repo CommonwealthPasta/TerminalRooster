@@ -1,9 +1,9 @@
 //! The search dialog: finds text in the files of the session's folder.
 //!
-//! It opens over everything else, from a shortcut. Searches are kept in
-//! tabs, with what they found, until their tab is closed: opening the dialog
-//! again shows them as they were. Each folder searched has tabs of its own,
-//! so sessions in the same folder share them.
+//! It opens over everything else, from a shortcut or from the Files tab.
+//! Searches are kept in tabs, with what they found, until their tab is
+//! closed: opening the dialog again shows them as they were. Each folder
+//! searched has tabs of its own, so sessions in the same folder share them.
 //!
 //! A search starts a moment after the last key, runs on a thread (see
 //! [`engine`]) and lists what it finds as it goes: the matches, under their

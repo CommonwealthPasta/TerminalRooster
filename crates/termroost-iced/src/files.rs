@@ -46,7 +46,9 @@ use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
 use crate::icons::{Icon, icon};
+use crate::keymap::Action;
 use crate::reveal;
+use crate::search::SearchMsg;
 use crate::side_panel::SideTab;
 use crate::sidebar::{muted_text, short_dir};
 use crate::theme::{self, Tone};
@@ -977,8 +979,13 @@ impl App {
         let menu = matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root)
             .then(|| file_menu(root.clone(), true, false));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
-        let top = row![path, icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file")]
-            .align_y(Alignment::Center);
+        let search = self.keymap.tip("Search in files", Action::SearchFiles);
+        let top = row![
+            path,
+            icon_button(Icon::Search, Message::Search(SearchMsg::Open), search),
+            icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file"),
+        ]
+        .align_y(Alignment::Center);
         // Empty space below the entries is the folder's own: its menu opens
         // where it was right-clicked. Entries take their right-clicks first.
         let tree = mouse_area(follow(ui::scroll(lines).height(Length::Fill)))
