@@ -12,7 +12,12 @@
 //! That takes knowing where the pointer is (see [`crate::drag_pointer`]);
 //! where the system can't say, files dropped on the window go to the tree's
 //! own folder.
+//!
+//! A row is known again by what it shows (see [`RowId`]), not by where it
+//! is: when rows above it come and go, as they do while agents work, it
+//! keeps what it holds, such as the keyboard in a name being typed.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use iced::advanced::layout::{self, Layout};
@@ -28,9 +33,21 @@ use crate::theme;
 /// How far the pointer moves with the button held before a press becomes a drag.
 const DRAG_THRESHOLD: f32 = 5.0;
 
+/// What a row shows, by which it is known again once it has moved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    /// A file or folder.
+    Entry(PathBuf),
+    /// Something said about a folder, such as that it is being read.
+    Note(PathBuf),
+    /// The name of something new in a folder.
+    New(PathBuf),
+}
+
 /// What a row of the tree is, for dragging.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
+    pub id: RowId,
     /// The file or folder the row shows, which can be dragged.
     pub entry: Option<PathBuf>,
     /// The folder something let go over the row goes into: a folder's own,
@@ -74,6 +91,8 @@ struct State {
     drag: Option<Drag>,
     /// Files from another app are over the window.
     files_over: bool,
+    /// What each row showed when the rows were last looked at.
+    rows: Vec<RowId>,
 }
 
 impl State {
@@ -157,7 +176,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State { rows: self.slots.iter().map(|s| s.id.clone()).collect(), ..State::default() })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -165,7 +184,23 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileTree<'_, Message> {
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&self.rows);
+        let state = tree.state.downcast_mut::<State>();
+        // Mostly the rows are the ones they were.
+        if state.rows.iter().eq(self.slots.iter().map(|s| &s.id)) {
+            return tree.diff_children(&self.rows);
+        }
+        let now = self.slots.iter().map(|s| s.id.clone()).collect();
+        let before = std::mem::replace(&mut state.rows, now);
+        let mut known: HashMap<RowId, Tree> = before.into_iter().zip(std::mem::take(&mut tree.children)).collect();
+        tree.children = (self.rows.iter().zip(&self.slots))
+            .map(|(row, slot)| match known.remove(&slot.id) {
+                Some(mut tree) => {
+                    tree.diff(row);
+                    tree
+                }
+                None => Tree::new(row),
+            })
+            .collect();
     }
 
     fn size(&self) -> Size<Length> {
@@ -378,7 +413,8 @@ mod tests {
     use super::*;
 
     fn slot(entry: Option<&str>, folder: &str) -> Slot {
-        Slot { entry: entry.map(PathBuf::from), folder: folder.into() }
+        let id = entry.map_or_else(|| RowId::Note(folder.into()), |e| RowId::Entry(e.into()));
+        Slot { id, entry: entry.map(PathBuf::from), folder: folder.into() }
     }
 
     /// The tree of /r with src open: src, src/lib.rs, docs, x.md; rows 20 high.
@@ -391,6 +427,34 @@ mod tests {
         ];
         let rows = (0..slots.len()).map(|i| Rectangle::new(Point::new(0.0, i as f32 * 20.0), Size::new(100.0, 20.0)));
         (rows.collect(), slots)
+    }
+
+    #[test]
+    fn a_row_keeps_what_it_holds_when_rows_above_it_come_and_go() {
+        type Field = iced::widget::text_input::State<<iced::Renderer as iced::advanced::text::Renderer>::Paragraph>;
+        // Rows that each are a field, as a row whose name is being typed is.
+        fn rows(names: &[&str]) -> FileTree<'static, ()> {
+            let row = |name: &&str| (iced::widget::text_input("", "").into(), slot(Some(name), "/r"));
+            file_tree(names.iter().map(row), "/r".into(), |_, _| ())
+        }
+        fn widget<'a>(rows: &'a FileTree<'static, ()>) -> &'a dyn Widget<(), Theme, iced::Renderer> {
+            rows
+        }
+        let focused = |tree: &Tree| -> Vec<bool> {
+            tree.children.iter().map(|row| row.state.downcast_ref::<Field>().is_focused()).collect()
+        };
+
+        let before = rows(&["/r/b", "/r/c", "/r/d"]);
+        let mut tree = Tree::new(widget(&before));
+        tree.children[1].state.downcast_mut::<Field>().focus();
+        assert_eq!(focused(&tree), [false, true, false]);
+
+        widget(&rows(&["/r/a", "/r/b", "/r/c", "/r/d"])).diff(&mut tree);
+        assert_eq!(focused(&tree), [false, false, true, false], "a row came above it");
+        widget(&rows(&["/r/c", "/r/d"])).diff(&mut tree);
+        assert_eq!(focused(&tree), [true, false], "the rows above it went");
+        widget(&rows(&["/r/d"])).diff(&mut tree);
+        assert_eq!(focused(&tree), [false], "it went itself: what takes its place is another row");
     }
 
     #[test]

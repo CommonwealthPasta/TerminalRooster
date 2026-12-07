@@ -41,7 +41,7 @@ use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
 use crate::drag_pointer::follow;
 use crate::file_delete::{self, BIN, Gone, Kept};
-use crate::file_drag::{Slot, file_tree};
+use crate::file_drag::{RowId, Slot, file_tree};
 use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
 use crate::folder_watch::{self, Changes, FolderWatch};
@@ -382,14 +382,19 @@ fn slot(row: &Row<'_>) -> Slot {
         let folder = if entry.is_dir { Some(entry.path.as_path()) } else { entry.path.parent() };
         folder.unwrap_or(&entry.path).to_path_buf()
     };
+    let id = match row {
+        Row::Entry { entry, .. } | Row::Rename { entry, .. } => RowId::Entry(entry.path.clone()),
+        Row::Note { dir, .. } => RowId::Note(dir.clone()),
+        Row::NewFile { new, .. } => RowId::New(new.dir.clone()),
+    };
     match row {
         Row::Entry { entry, leaving, .. } => {
-            Slot { entry: (!leaving).then(|| entry.path.clone()), folder: folder_of(entry) }
+            Slot { id, entry: (!leaving).then(|| entry.path.clone()), folder: folder_of(entry) }
         }
-        Row::Note { dir, .. } => Slot { entry: None, folder: dir.clone() },
-        Row::NewFile { new, .. } => Slot { entry: None, folder: new.dir.clone() },
+        Row::Note { dir, .. } => Slot { id, entry: None, folder: dir.clone() },
+        Row::NewFile { new, .. } => Slot { id, entry: None, folder: new.dir.clone() },
         // Not dragged while its name is typed: a press there is the field's.
-        Row::Rename { entry, .. } => Slot { entry: None, folder: folder_of(entry) },
+        Row::Rename { entry, .. } => Slot { id, entry: None, folder: folder_of(entry) },
     }
 }
 
@@ -1223,7 +1228,8 @@ mod tests {
         assert_eq!(lines("/r", &state), ["0:[rename src \"lib\"]", "1:lib.rs", "0:x.md"]);
 
         let slots: Vec<Slot> = rows(Path::new("/r"), &state).iter().map(slot).collect();
-        assert_eq!(slots[0], Slot { entry: None, folder: "/r/src".into() }, "not dragged while it is named");
+        let src = Slot { id: RowId::Entry("/r/src".into()), entry: None, folder: "/r/src".into() };
+        assert_eq!(slots[0], src, "not dragged while it is named; known as the entry it is");
         assert_eq!(slots[1].entry, Some("/r/src/lib.rs".into()));
     }
 
