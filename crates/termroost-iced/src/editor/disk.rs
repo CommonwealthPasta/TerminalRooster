@@ -103,7 +103,8 @@ pub enum SaveError {
 }
 
 /// Writes `bytes` to `path`, unless the file changed since `known` and
-/// `force` isn't set. A deleted file is written again.
+/// `force` isn't set. A deleted file is written again, in its folder made
+/// again if that went too.
 pub fn write(path: &Path, bytes: &[u8], known: Option<&Stamp>, force: bool) -> Result<Stamp, SaveError> {
     if !force
         && let Some(known) = known
@@ -111,7 +112,13 @@ pub fn write(path: &Path, bytes: &[u8], known: Option<&Stamp>, force: bool) -> R
     {
         return Err(SaveError::Conflict);
     }
-    std::fs::write(path, bytes).map_err(|e| SaveError::Io(e.to_string()))?;
+    let written = match (std::fs::write(path, bytes), path.parent()) {
+        (Err(e), Some(folder)) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(folder).and_then(|()| std::fs::write(path, bytes))
+        }
+        (written, _) => written,
+    };
+    written.map_err(|e| SaveError::Io(e.to_string()))?;
     let meta = std::fs::metadata(path).map_err(|e| SaveError::Io(e.to_string()))?;
     Ok(Stamp::new(&meta, bytes))
 }
@@ -215,6 +222,24 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         write(&file, b"back\n", Some(&saved), false).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"back\n", "a deleted file is written again");
+    }
+
+    #[test]
+    fn a_file_is_saved_back_into_a_folder_that_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/deep/a.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "one\n").unwrap();
+        let known = read(&file).unwrap().stamp;
+        std::fs::remove_dir_all(dir.path().join("src")).unwrap();
+        assert_eq!(check(&file, &known), OnDisk::Deleted);
+
+        let saved = write(&file, b"mine\n", Some(&known), false).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine\n");
+        assert_eq!(check(&file, &saved), OnDisk::Same(saved));
+        // A file in the way of the folder is not made way for.
+        let under_a_file = file.join("b.rs");
+        assert!(matches!(write(&under_a_file, b"x", None, true), Err(SaveError::Io(_))));
     }
 
     #[test]
