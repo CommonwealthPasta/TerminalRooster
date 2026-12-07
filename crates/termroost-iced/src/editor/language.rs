@@ -44,6 +44,9 @@ enum Waiting {
     Formatted { version: u64 },
 }
 
+/// How many places jumped from are kept to go back to.
+const MAX_JUMPS: usize = 100;
+
 /// A place the cursor was at, to go back to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
@@ -435,6 +438,9 @@ impl App {
             // What could be gone forward to is another way now.
             self.lsp.jumps.truncate(self.lsp.jump_at);
             self.lsp.jumps.push(here);
+            // The oldest go once there are too many to walk back through.
+            let extra = self.lsp.jumps.len().saturating_sub(MAX_JUMPS);
+            self.lsp.jumps.drain(..extra);
             self.lsp.jump_at = self.lsp.jumps.len();
         }
         let start = place.range.start;
