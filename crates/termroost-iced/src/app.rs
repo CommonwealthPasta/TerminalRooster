@@ -2885,7 +2885,10 @@ impl App {
             | Action::GoForward
             | Action::ShowInfo
             | Action::RenameSymbol
-            | Action::FormatFile => {}
+            | Action::FormatFile
+            | Action::NextProblem
+            | Action::PrevProblem
+            | Action::ToggleProblems => {}
         }
         Task::none()
     }

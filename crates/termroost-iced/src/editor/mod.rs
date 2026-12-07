@@ -16,6 +16,7 @@ mod keys;
 mod language;
 mod menu;
 pub(crate) mod picture;
+mod problems;
 mod saved;
 mod text;
 mod view;
@@ -192,6 +193,8 @@ pub struct TextDoc {
     /// The `version` its language server last heard of; `None` until it has
     /// heard of the file at all.
     synced: Option<u64>,
+    /// What its language server finds wrong in it.
+    pub problems: problems::Problems,
 }
 
 /// How the file on disk went its own way.
@@ -306,6 +309,10 @@ pub enum EditorMsg {
     ServersTick,
     /// Go to one of the places a menu lists, by its number.
     JumpTo(DocId, usize),
+    /// Go to one of a file's problems, by its number.
+    GoToProblem(DocId, usize),
+    /// Show the list of problems under the text, or hide it.
+    ToggleProblems,
     /// A symbol's new name, as typed so far.
     RenameInput(String),
     /// The new name is typed: rename.
@@ -1083,6 +1090,7 @@ impl App {
                         conflict: None,
                         compared: changes::Compared::default(),
                         synced: None,
+                        problems: problems::Problems::default(),
                     }));
                 }
                 let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
@@ -1358,6 +1366,8 @@ impl App {
                 Task::none()
             }
             EditorMsg::RenameSubmit => self.submit_rename(),
+            EditorMsg::GoToProblem(id, index) => Task::batch([self.go_to_problem(id, index), self.focus_active()]),
+            EditorMsg::ToggleProblems => self.toggle_problems(),
             EditorMsg::Said(id, said) => {
                 if self.doc(id).is_some() {
                     self.lsp.note = Some((id, said));

@@ -74,6 +74,9 @@ pub enum Action {
     ShowInfo,
     RenameSymbol,
     FormatFile,
+    NextProblem,
+    PrevProblem,
+    ToggleProblems,
 }
 
 /// Static description of an action.
@@ -87,7 +90,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 46] = [
+    pub const ALL: [Action; 49] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -134,6 +137,9 @@ impl Action {
         Action::ShowInfo,
         Action::RenameSymbol,
         Action::FormatFile,
+        Action::NextProblem,
+        Action::PrevProblem,
+        Action::ToggleProblems,
     ];
 
     fn info(self) -> Info {
@@ -192,6 +198,9 @@ impl Action {
             Action::ShowInfo => ("show_info", "Show type and docs", EDITOR, &["Mod+I"]),
             Action::RenameSymbol => ("rename_symbol", "Rename", EDITOR, &["F2"]),
             Action::FormatFile => ("format_file", "Format file", EDITOR, &["Shift+Alt+F"]),
+            Action::NextProblem => ("next_problem", "Next problem", EDITOR, &["F8"]),
+            Action::PrevProblem => ("previous_problem", "Previous problem", EDITOR, &["Shift+F8"]),
+            Action::ToggleProblems => ("toggle_problems", "Show / hide problems", EDITOR, &["Shift+Alt+P"]),
         };
         Info { id, label, group, defaults }
     }

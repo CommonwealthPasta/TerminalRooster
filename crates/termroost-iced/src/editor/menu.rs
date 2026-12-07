@@ -92,6 +92,9 @@ impl App {
             Action::ShowInfo => self.show_info(id),
             Action::RenameSymbol => self.rename_symbol(id),
             Action::FormatFile => self.format_file(id),
+            Action::NextProblem => self.step_problem(id, false),
+            Action::PrevProblem => self.step_problem(id, true),
+            Action::ToggleProblems => self.toggle_problems(),
             Action::EditorMenu => {
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 let at = PopupAt::Text(doc.content.cursor().position);
@@ -178,6 +181,12 @@ impl App {
             item("Show type and docs", Action::ShowInfo, served),
             item("Rename…", Action::RenameSymbol, served),
             item("Format file", Action::FormatFile, served),
+            item("Next problem", Action::NextProblem, !t.problems.items.is_empty()),
+            item(
+                if self.lsp.problems_open { "Hide problems" } else { "Show problems" },
+                Action::ToggleProblems,
+                served
+            ),
             item("Go back", Action::GoBack, self.lsp.can_go_back()),
             item("Go forward", Action::GoForward, self.lsp.can_go_forward()),
             rule(),

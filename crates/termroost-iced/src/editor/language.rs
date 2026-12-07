@@ -68,6 +68,8 @@ pub struct Lsp {
     /// Something to say under the text of a file: what came of what was
     /// asked there.
     pub note: Option<(DocId, String)>,
+    /// The list of a file's problems shows under its text.
+    pub problems_open: bool,
 }
 
 impl Default for Lsp {
@@ -80,6 +82,7 @@ impl Default for Lsp {
             jumps: Vec::new(),
             jump_at: 0,
             note: None,
+            problems_open: false,
         }
     }
 }
@@ -316,7 +319,8 @@ impl App {
                 }
                 Event::Said { server, message, error: true } => self.lsp_say(format!("{server}: {message}")),
                 Event::Stopped { server, .. } => self.lsp_say(format!("{server} stopped.")),
-                Event::Said { .. } | Event::Diagnostics { .. } | Event::Changed => {}
+                Event::Diagnostics { path, items } => self.set_problems(&path, items),
+                Event::Said { .. } | Event::Changed => {}
             }
         }
         Task::batch(tasks)
@@ -433,6 +437,13 @@ impl App {
         }
         let start = place.range.start;
         self.open_at_column(place.path, start.line as usize, (start.character, place.encoding))
+    }
+
+    /// Moves the cursor of an open file to `line` (from 0), at `column` of
+    /// it.
+    pub(super) fn go_to_column(&mut self, id: DocId, line: usize, column: (u32, Encoding)) -> Task<Message> {
+        self.lsp.columns.insert(id, column);
+        self.go_to_line(id, u32::try_from(line + 1).unwrap_or(u32::MAX))
     }
 
     /// Opens a file with the cursor on `line` (from 0), at `column` of it.

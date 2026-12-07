@@ -133,6 +133,7 @@ impl App {
                     .size(self.prefs.font_size)
                     .line_numbers(self.prefs.line_numbers)
                     .changes(&t.compared.lines)
+                    .marks(&t.problems.marks)
                     .key_binding(move |press| keys::binding(&keymap, id, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
@@ -148,8 +149,14 @@ impl App {
                 // The banner goes below the text: above it, appearing moves the
                 // editor, which then loses the keyboard (seen with iced 0.14;
                 // cause not found). The text doesn't jump this way either.
-                column![editor, conflict_banner(id, t.conflict), self.language_note(doc), self.status_line(doc, t)]
-                    .into()
+                column![
+                    editor,
+                    conflict_banner(id, t.conflict),
+                    self.language_note(doc),
+                    self.problems_panel(id, t),
+                    self.status_line(doc, t)
+                ]
+                .into()
             }
         }
     }
@@ -285,7 +292,7 @@ impl App {
     }
 
     /// Under the editor: the file, where the cursor is, and how the file is stored.
-    fn status_line(&self, doc: &OpenFile, t: &TextDoc) -> Element<'_, Message> {
+    fn status_line<'a>(&'a self, doc: &'a OpenFile, t: &'a TextDoc) -> Element<'a, Message> {
         let at = t.content.cursor().position;
         let column = t.content.line(at.line).map_or(0, |l| char_column(&l.text, at.column));
         let mut info = vec![format!("Ln {}, Col {}", at.line + 1, column + 1), t.format.eol.label().to_owned()];
@@ -295,14 +302,14 @@ impl App {
         if t.saving {
             info.push("Saving…".to_owned());
         }
-        let mut line = row![
-            container(muted_text(self.doc_label(&doc.path)).wrapping(text::Wrapping::None))
-                .width(Length::Fill)
-                .clip(true),
-            muted_text(info.join("  ·  ")).wrapping(text::Wrapping::None),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+        // What is wrong where the cursor is, if anything; else the file.
+        let about: Element<'_, Message> = match self.problem_at_cursor(t) {
+            Some(problem) => problem,
+            None => muted_text(self.doc_label(&doc.path)).wrapping(text::Wrapping::None).into(),
+        };
+        let mut line = row![container(about).width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
+        line = line.push(self.problems_button(t));
+        line = line.push(muted_text(info.join("  ·  ")).wrapping(text::Wrapping::None));
         // An SVG's picture is drawn from the file, so it shows once saved.
         if picture::has_text(&doc.path) {
             let show = status_button("Show picture", theme::button_ghost);
