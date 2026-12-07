@@ -50,12 +50,23 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# The Files tab deletes into the Recycle Bin, through the shell: asked
+# through `trash`, it deletes for good what the bin can't take.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+# What `windows` makes of a type the shell calls back refers to this by name.
+windows-core = "0.62"
 
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4.19"
+# The Files tab deletes into the system's bin (the Trash).
+trash = "5.4"
 
 [dev-dependencies]
 tempfile = "3"
+
+# A test looks into the real Recycle Bin, and empties it of what it put there.
+[target.'cfg(windows)'.dev-dependencies]
+trash = "5.4"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

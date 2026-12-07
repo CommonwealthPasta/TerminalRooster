@@ -11,6 +11,7 @@ use termroost_core::{AgentKind, ProjectId};
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, RunningTerminal};
 use crate::archive::ArchiveMsg;
 use crate::editor::EditorMsg;
+use crate::file_delete::BIN;
 use crate::file_moves::Op;
 use crate::files::FilesMsg;
 use crate::groups::Row;
@@ -401,6 +402,19 @@ impl App {
                     .button(ui::secondary("Move").on_press(Message::Files(FilesMsg::Take(Op::Move))))
                     .button(ui::primary("Copy").on_press(Message::Files(FilesMsg::Take(Op::Copy))))
             }
+            Dialog::DeleteFile { path, is_dir, refused: None } => {
+                let body = if *is_dir {
+                    format!("The folder and everything in it go to the {BIN}.")
+                } else {
+                    format!("It goes to the {BIN}.")
+                };
+                DialogParts::new(format!("Delete “{}”?", file_name(path)), para(body)).confirm("Delete", true)
+            }
+            Dialog::DeleteFile { path, refused: Some(why), .. } => DialogParts::new(
+                format!("Delete “{}” for good?", file_name(path)),
+                para(format!("The {BIN} didn't take it: {why}.")),
+            )
+            .confirm("Delete for good", true),
             Dialog::CloseAllNotes { project, .. } => {
                 let n = s.notes_of(*project).count();
                 let title = if n == 1 { "Close the note?".to_owned() } else { format!("Close all {n} notes?") };

@@ -10,11 +10,15 @@
 //! every few seconds instead.
 //!
 //! Right-clicking an entry (or the folder at the top) opens a small menu that
-//! floats under it, for a new file there, to rename the entry, or to show it
-//! in the system's file manager. Right-clicking empty space opens the menu
-//! of the folder it is in, at the pointer.
+//! floats under it, for a new file there, to rename or delete the entry, or
+//! to show it in the system's file manager. Right-clicking empty space opens
+//! the menu of the folder it is in, at the pointer.
 //!
-//! An entry is renamed where it is shown: its name becomes a field.
+//! An entry is renamed where it is shown: its name becomes a field. A
+//! deleted entry goes to the system's bin (see [`file_delete`]), after a
+//! question; the files open from it close, unless they have changes that
+//! aren't saved. What the bin doesn't take is deleted for good only after
+//! another question.
 //!
 //! Entries are moved by dragging them into another folder (see
 //! [`crate::file_drag`]). Folders open inside a moved folder stay open, and
@@ -36,6 +40,7 @@ use iced::{Alignment, Element, Length, Task};
 use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
 use crate::drag_pointer::follow;
+use crate::file_delete::{self, BIN, Gone};
 use crate::file_drag::{Slot, file_tree};
 use crate::file_icons::{self, Hues};
 use crate::file_moves::{self, Op};
@@ -92,6 +97,8 @@ pub struct FilesState {
     new_file: Option<NewFile>,
     /// An entry being renamed, in place of its line.
     rename: Option<Rename>,
+    /// Entries being deleted, which can take a while for a big folder.
+    deleting: HashSet<PathBuf>,
     /// Hears of changes in the folders shown.
     pub(crate) watch: FolderWatch,
 }
@@ -178,6 +185,19 @@ pub enum FilesMsg {
     Renamed {
         from: PathBuf,
         result: Result<PathBuf, String>,
+    },
+    /// Ask whether to delete an entry.
+    AskDelete {
+        path: PathBuf,
+        is_dir: bool,
+    },
+    /// The entry is gone, into the system's bin or for good (which
+    /// `for_good` asked for), or why not.
+    Deleted {
+        path: PathBuf,
+        is_dir: bool,
+        for_good: bool,
+        result: Result<Gone, String>,
     },
     /// An entry was dragged into a folder.
     Move {
@@ -285,6 +305,9 @@ pub enum Row<'a> {
         dim: bool,
         /// Its menu is open.
         menu: bool,
+        /// It is being deleted, itself or as part of a folder: nothing can
+        /// be done with it.
+        leaving: bool,
     },
     /// "Loading…", an error, or how many entries are not shown, in `dir`.
     Note { text: String, depth: usize, dir: PathBuf },
@@ -297,7 +320,7 @@ pub enum Row<'a> {
 /// The tree under `root` as lines: each open folder's listing below it.
 pub fn rows<'a>(root: &Path, state: &'a FilesState) -> Vec<Row<'a>> {
     let mut out = Vec::new();
-    push_rows(root, 0, false, state, &mut out);
+    push_rows(root, 0, false, false, state, &mut out);
     out
 }
 
@@ -342,7 +365,9 @@ fn slot(row: &Row<'_>) -> Slot {
         folder.unwrap_or(&entry.path).to_path_buf()
     };
     match row {
-        Row::Entry { entry, .. } => Slot { entry: Some(entry.path.clone()), folder: folder_of(entry) },
+        Row::Entry { entry, leaving, .. } => {
+            Slot { entry: (!leaving).then(|| entry.path.clone()), folder: folder_of(entry) }
+        }
         Row::Note { dir, .. } => Slot { entry: None, folder: dir.clone() },
         Row::NewFile { new, .. } => Slot { entry: None, folder: new.dir.clone() },
         // Not dragged while its name is typed: a press there is the field's.
@@ -383,7 +408,8 @@ fn appeared(old: Option<&Listing>, new: &[Entry], expanded: &HashSet<PathBuf>) -
 
 /// `dim`: `dir` is ignored. Git's rules don't say so of the things inside an
 /// ignored folder (`target/` doesn't match `target/debug`), so they inherit it.
-fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out: &mut Vec<Row<'a>>) {
+/// `leaving`: `dir` is being deleted, and all in it with it.
+fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, leaving: bool, state: &'a FilesState, out: &mut Vec<Row<'a>>) {
     let new = state.new_file.as_ref().filter(|n| n.dir == dir);
     if let Some(new) = new {
         out.push(Row::NewFile { new, depth });
@@ -400,12 +426,13 @@ fn push_rows<'a>(dir: &Path, depth: usize, dim: bool, state: &'a FilesState, out
                 let open = entry.is_dir && state.expanded.contains(&entry.path);
                 let dim = dim || entry.ignored;
                 let menu = matches!(&state.menu, Some(Menu::Entry(p)) if *p == entry.path);
+                let leaving = leaving || state.deleting.contains(&entry.path);
                 match state.rename.as_ref().filter(|r| r.path == entry.path) {
                     Some(rename) => out.push(Row::Rename { entry, rename, depth, open }),
-                    None => out.push(Row::Entry { entry, depth, open, dim, menu }),
+                    None => out.push(Row::Entry { entry, depth, open, dim, menu, leaving }),
                 }
                 if open {
-                    push_rows(&entry.path, depth + 1, dim, state, out);
+                    push_rows(&entry.path, depth + 1, dim, leaving, state, out);
                 }
             }
             if entries.len() > MAX_ENTRIES {
@@ -689,6 +716,36 @@ impl App {
                 }
                 Task::none()
             }
+            FilesMsg::AskDelete { path, is_dir } => {
+                self.files.menu = None;
+                // Not over another question.
+                if self.dialog.is_none() {
+                    self.dialog = Some(Dialog::DeleteFile { path, is_dir, refused: None });
+                }
+                Task::none()
+            }
+            FilesMsg::Deleted { path, is_dir, for_good, result } => {
+                self.files.deleting.remove(&path);
+                match result {
+                    Ok(gone) => {
+                        // Not what was asked for, and too late to ask: said at least.
+                        if gone == Gone::ForGood && !for_good {
+                            let name = self.doc_label(&path);
+                            self.notice = Some(format!("{name} was too big for the {BIN}: it is deleted for good."));
+                        }
+                        self.forget_deleted(&path);
+                    }
+                    Err(e) if for_good => self.error = Some(format!("Can't delete {}: {e}", self.doc_label(&path))),
+                    // The bin didn't take it: it can still be deleted for
+                    // good, which is asked about. Not over another question.
+                    Err(why) if self.dialog.is_none() => {
+                        self.dialog = Some(Dialog::DeleteFile { path: path.clone(), is_dir, refused: Some(why) });
+                    }
+                    Err(e) => self.error = Some(format!("Can't move {} to the {BIN}: {e}", self.doc_label(&path))),
+                }
+                // Read either way: part of a folder may be gone.
+                self.read_dirs(path.parent().map(Path::to_path_buf).into_iter().collect())
+            }
             FilesMsg::Move { from, into } => {
                 self.files.menu = None;
                 // The press took the keyboard from the terminal.
@@ -784,6 +841,34 @@ impl App {
         self.follow_moved_docs(from, to);
     }
 
+    /// Moves an entry to the system's bin, or deletes it `for_good`, on a
+    /// thread: a big folder takes a while. Until it is gone, nothing else
+    /// can be done with it.
+    pub(crate) fn delete_entry(&mut self, path: PathBuf, is_dir: bool, for_good: bool) -> Task<Message> {
+        if !self.files.deleting.insert(path.clone()) {
+            return Task::none();
+        }
+        let target = path.clone();
+        let delete = move || match for_good {
+            true => file_delete::for_good(&target).map(|()| Gone::ForGood).map_err(|e| e.to_string()),
+            false => file_delete::to_bin(&target),
+        };
+        let deleted = try_on_thread(delete)
+            .map(move |result| Message::Files(FilesMsg::Deleted { path: path.clone(), is_dir, for_good, result }));
+        Task::batch([deleted, self.focus_active()])
+    }
+
+    /// An entry is gone: so is what the tree knew of it and of all in it,
+    /// and the files open from it close.
+    fn forget_deleted(&mut self, path: &Path) {
+        let files = &mut self.files;
+        files.expanded.retain(|dir| !dir.starts_with(path));
+        files.listings.retain(|dir, _| !dir.starts_with(path));
+        files.new_file.take_if(|new| new.dir.starts_with(path));
+        files.rename.take_if(|rename| rename.path.starts_with(path));
+        self.close_deleted_docs(path);
+    }
+
     /// Stops naming a new file or renaming an entry, if a name is being typed.
     pub(crate) fn cancel_naming(&mut self) -> bool {
         // Both are looked at: `|`, not `||`.
@@ -823,13 +908,15 @@ impl App {
 
 fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
     match r {
-        Row::Entry { entry, depth, open, dim, menu } => {
+        Row::Entry { entry, depth, open, dim, menu, leaving } => {
             let chevron: Element<'_, Message> = match (entry.is_dir, open) {
                 (true, true) => icon(Icon::ChevronDown, CHEVRON, theme::muted).into(),
                 (true, false) => icon(Icon::ChevronRight, CHEVRON, theme::muted).into(),
                 (false, _) => space::horizontal().width(CHEVRON).into(),
             };
             let look = if entry.is_dir { file_icons::folder(open) } else { file_icons::file(&entry.name) };
+            // On its way out, it looks it.
+            let dim = dim || leaving;
             let style = move |t: &iced::Theme| text::Style { color: dim.then(|| theme::muted(t)) };
             let label = row![
                 space::horizontal().width(depth as f32 * INDENT),
@@ -845,7 +932,10 @@ fn file_row(r: Row<'_>, hues: Hues) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .padding([3, 6])
                 .style(theme::row_button)
-                .on_press(Message::Files(press));
+                .on_press_maybe((!leaving).then(|| Message::Files(press)));
+            if leaving {
+                return line.into();
+            }
             let line = mouse_area(line).on_right_press(Message::Files(FilesMsg::Menu(entry.path.clone())));
             let menu = menu.then(|| file_menu(entry.path.clone(), entry.is_dir, true));
             // Lined up with the entry's icon, past the line's padding.
@@ -927,10 +1017,16 @@ fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool) -> Element<'a, Message>
             .on_press(Message::Files(msg))
             .into()
     };
+    // Between what makes something, what changes the entry, and the way out of the app.
+    let rule = || container(ui::divider()).padding([4, 0]).into();
     let dir = if is_dir { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
-    let mut items = vec![item("New file", FilesMsg::NewFile(dir))];
+    let mut items = vec![item("New file", FilesMsg::NewFile(dir)), rule()];
     if own {
-        items.push(item("Rename", FilesMsg::Rename { path: path.clone(), is_dir }));
+        items.extend([
+            item("Rename", FilesMsg::Rename { path: path.clone(), is_dir }),
+            item("Delete…", FilesMsg::AskDelete { path: path.clone(), is_dir }),
+            rule(),
+        ]);
     }
     items.push(item(reveal::label(is_dir), FilesMsg::Reveal { path, is_dir }));
     container(Column::with_children(items)).padding(4).width(220).style(theme::menu).into()
@@ -1020,7 +1116,7 @@ mod tests {
         rows(Path::new(root), state)
             .into_iter()
             .map(|r| match r {
-                Row::Entry { entry, depth, open, dim, menu } => {
+                Row::Entry { entry, depth, open, dim, menu, leaving } => {
                     let mark = match (entry.is_dir, open) {
                         (true, true) => "▾",
                         (true, false) => "▸",
@@ -1028,7 +1124,8 @@ mod tests {
                     };
                     let dim = if dim { "~" } else { "" };
                     let menu = if menu { "[menu]" } else { "" };
-                    format!("{depth}:{mark}{}{dim}{menu}", entry.name)
+                    let leaving = if leaving { "[leaving]" } else { "" };
+                    format!("{depth}:{mark}{}{dim}{menu}{leaving}", entry.name)
                 }
                 Row::Note { text, depth, .. } => format!("{depth}:({text})"),
                 Row::NewFile { new, depth } => format!("{depth}:[new file {:?}]", new.name),
@@ -1076,6 +1173,18 @@ mod tests {
         let slots: Vec<Slot> = rows(Path::new("/r"), &state).iter().map(slot).collect();
         assert_eq!(slots[0], Slot { entry: None, folder: "/r/src".into() }, "not dragged while it is named");
         assert_eq!(slots[1].entry, Some("/r/src/lib.rs".into()));
+    }
+
+    #[test]
+    fn what_is_being_deleted_is_left_alone() {
+        let mut state = FilesState::default();
+        state.listings.insert("/r".into(), Listing::Ready(vec![entry("/r/src", true), entry("/r/x.md", false)]));
+        state.listings.insert("/r/src".into(), Listing::Ready(vec![entry("/r/src/lib.rs", false)]));
+        state.expanded.insert("/r/src".into());
+        state.deleting.insert("/r/src".into());
+        assert_eq!(lines("/r", &state), ["0:▾src[leaving]", "1:lib.rs[leaving]", "0:x.md"], "with all in it");
+        let dragged: Vec<bool> = rows(Path::new("/r"), &state).iter().map(|r| slot(r).entry.is_some()).collect();
+        assert_eq!(dragged, [false, false, true]);
     }
 
     #[test]

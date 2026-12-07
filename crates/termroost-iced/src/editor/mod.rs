@@ -350,6 +350,28 @@ impl App {
         }
     }
 
+    /// A file or folder was deleted in the Files tab: the files open from it
+    /// close. Not those with changes that aren't saved, which can still be
+    /// saved (the file is written again), nor those in a terminal editor,
+    /// which keeps the file it opened.
+    pub(crate) fn close_deleted_docs(&mut self, path: &Path) {
+        let kept = |doc: &OpenFile| match &doc.kind {
+            DocKind::Text(text) => text.modified() || text.saving,
+            DocKind::Terminal { .. } => true,
+            _ => !doc.is_file(),
+        };
+        let gone: Vec<DocId> = self
+            .editors
+            .values()
+            .flat_map(|files| &files.open)
+            .filter(|doc| doc.path.starts_with(path) && !kept(doc))
+            .map(|doc| doc.id)
+            .collect();
+        for id in gone {
+            self.close_doc(id);
+        }
+    }
+
     /// Shows the visible session's terminals instead of a file.
     pub(crate) fn show_terminals(&mut self) {
         if let Some(files) = self.session_files_mut() {
@@ -1261,7 +1283,83 @@ fn indent(doc: &mut TextDoc, back: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use termroost_core::{Command, Outcome};
+
     use super::*;
+    use crate::files::FilesMsg;
+
+    /// An app on a database of its own in `dir`, with one project selected,
+    /// in the folder `root`, whose terminal runs a program that only waits.
+    fn app_with_a_project(dir: &Path, root: &Path) -> App {
+        let agents = dir.join("agent-homes");
+        let config = termroost_core::Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = termroost_core::Core::open(config).unwrap();
+        let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None };
+        let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
+        App::new(core, None).0
+    }
+
+    #[test]
+    fn files_of_a_deleted_folder_close_unless_they_have_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "notes.md"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        let mut app = app_with_a_project(dir.path(), &root);
+        // Opened and read, as from the Files tab.
+        let mut open = |file: &str| {
+            let path = root.join(file);
+            let _ = app.open_file(path.clone());
+            let id = app.session_files().unwrap().shown.unwrap();
+            let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&path))));
+            id
+        };
+        let (_a, b, notes) = (open("src/a.rs"), open("src/b.rs"), open("notes.md"));
+        let _ = app.update(Message::Editor(EditorMsg::Action(b, Action::Edit(Edit::Insert('y')))));
+
+        let src = root.join("src");
+        let _ = app.update(Message::Files(FilesMsg::AskDelete { path: src.clone(), is_dir: true }));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { path, .. }) if *path == src), "asked first");
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.session_files().unwrap().open.len(), 3, "nothing is deleted");
+
+        // As when the system's bin has taken the folder.
+        let gone = Ok(crate::file_delete::Gone::Binned);
+        let binned = FilesMsg::Deleted { path: src, is_dir: true, for_good: false, result: gone };
+        let _ = app.update(Message::Files(binned));
+        let left: Vec<DocId> = app.session_files().unwrap().open.iter().map(|d| d.id).collect();
+        assert_eq!(left, [b, notes], "a.rs closed; b.rs has changes that can be saved back");
+
+        // As when the bin didn't take a file: deleting it for good is asked about.
+        let file = root.join("notes.md");
+        let refused =
+            FilesMsg::Deleted { path: file.clone(), is_dir: false, for_good: false, result: Err("no".into()) };
+        let _ = app.update(Message::Files(refused));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { refused: Some(why), .. }) if why == "no"));
+        let _ = app.update(Message::Enter);
+        assert!(app.dialog.is_some() && file.exists(), "a yes to that is clicked, not typed");
+        let _ = app.update(Message::DialogSubmit);
+        assert!(app.dialog.is_none());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while file.exists() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!file.exists(), "deleted for good");
+    }
 
     #[test]
     fn a_tab_menu_closes_the_tabs_on_its_side() {

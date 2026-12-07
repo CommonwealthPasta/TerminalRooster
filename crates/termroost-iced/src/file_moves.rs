@@ -7,6 +7,8 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::file_delete::for_good as remove;
+
 /// What to do with files another app dropped on a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -105,7 +107,7 @@ pub fn renamed(path: &Path, name: &str) -> Result<PathBuf, String> {
 /// Renames `from` to `to`, unless something else has that name. Where names
 /// ignore case, `to` may be `from` in other letters, which is no one else's.
 #[cfg(unix)]
-fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     // `rename` would replace a file there, or an empty folder.
     if let Ok(there) = to.symlink_metadata() {
@@ -121,7 +123,7 @@ fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
 /// refuses a taken name by itself, and knows when `to` is `from` in other
 /// letters.
 #[cfg(windows)]
-fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_unless_taken(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let (from, to) = (wide(from)?, wide(to)?);
     // SAFETY: both are NUL-terminated and live through the call.
@@ -209,16 +211,6 @@ fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
         std::os::windows::fs::symlink_dir(std::fs::read_link(from)?, to)
     } else {
         std::fs::copy(from, to).map(drop)
-    }
-}
-
-/// Deletes a file, or a folder and all in it. A link is deleted, not what
-/// it points to.
-fn remove(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() || path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
     }
 }
 
@@ -422,9 +414,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("copy/b/c/y")).unwrap(), "y");
         assert!(root.join("a/b/c/y").exists(), "the original stays");
         assert!(copy_tree(&root.join("a"), &root.join("copy")).is_err(), "never over what is there");
-        remove(&root.join("copy")).unwrap();
-        assert!(!root.join("copy").exists());
-        remove(&root.join("a/x")).unwrap();
-        assert!(!root.join("a/x").exists());
     }
 }
