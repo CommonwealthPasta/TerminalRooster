@@ -4,18 +4,24 @@
 //! order they have in the list: what is recent decides which projects are
 //! there, not where, so rows only come and go. Under it is the whole list.
 
-use iced::widget::{Column, Row, column, container, mouse_area, row, space, text};
+use iced::widget::{Column, Row, button, column, container, mouse_area, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{PaneId, Project, ProjectId};
 
 use crate::app::{App, Message};
+use crate::context_menu::context_menu;
+use crate::icons::Icon;
 use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item};
 use crate::theme::{self, Tone};
-use crate::ui;
+use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button};
 
-/// How many projects the section shows.
-const COUNT: usize = 5;
+/// How many projects the section can show: the choices of its menu.
+pub const COUNTS: [usize; 4] = [3, 5, 7, 10];
+/// How many it shows until the user picks.
+pub const DEFAULT_COUNT: usize = 5;
 
+/// Width of the menu of how many to show.
+const COUNT_MENU_WIDTH: f32 = 110.0;
 /// Space around a heading's text, and around a recent project's name: less
 /// above and below than in the list, as they are one line.
 const LINE_PADDING: Padding = Padding { top: 5.0, bottom: 5.0, ..ITEM_PADDING };
@@ -34,6 +40,17 @@ const LEAST_ROOM: f32 = 64.0;
 pub enum RecentMsg {
     /// The user's typing moved to this terminal.
     Typed(PaneId),
+    /// Show this many projects.
+    Count(usize),
+    /// Open a menu, or close it (`None`).
+    Menu(Option<RecentMenu>),
+}
+
+/// A menu of the section, while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentMenu {
+    /// How many projects to show, under the heading's ⋯ button.
+    Count,
 }
 
 /// Puts `project` first among the `recent` ones; whether it wasn't.
@@ -58,13 +75,32 @@ fn heading_label<'a>(name: &'a str) -> Row<'a, Message> {
     row![ui::heading(name).width(Length::Fill)].align_y(Alignment::Center)
 }
 
-/// The room where a list item has its buttons, for an item of one line of
-/// text of `size` that has none. It is as tall as the line, and the item's
-/// selection bar with it: the bar is as tall as this place, not as the text
-/// beside it.
-fn beside_line<'a>(size: f32) -> Element<'a, Message> {
+/// What goes where a list item has its buttons, for an item of one line of
+/// text of `size`: `button`, or just the room. It is as tall as the line,
+/// and the item's selection bar with it: the bar is as tall as this place,
+/// not as the text beside it.
+fn beside_line<'a>(size: f32, button: Option<Element<'a, Message>>) -> Element<'a, Message> {
     let height = text::LineHeight::default().to_absolute(size.into()).0 + LINE_PADDING.top + LINE_PADDING.bottom;
-    space().width(ACTIONS_WIDTH).height(height).into()
+    match button {
+        Some(button) => container(button).center_y(height).into(),
+        None => space().width(ACTIONS_WIDTH).height(height).into(),
+    }
+}
+
+/// The menu of how many projects the section shows, the number it shows now
+/// checked.
+fn count_menu<'a>(now: usize) -> Element<'a, Message> {
+    let items = COUNTS.into_iter().map(|count| {
+        let check = text(if count == now { "✓" } else { "" }).size(13);
+        let label = row![text(format!("Show {count}")).size(13).width(Length::Fill), check].align_y(Alignment::Center);
+        button(label)
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(theme::row_button)
+            .on_press(Message::Recent(RecentMsg::Count(count)))
+            .into()
+    });
+    container(Column::with_children(items)).padding(4).width(COUNT_MENU_WIDTH).style(theme::menu).into()
 }
 
 impl App {
@@ -77,7 +113,8 @@ impl App {
             return Vec::new();
         }
         let listed: Vec<ProjectId> = s.projects.iter().map(|p| p.id).collect();
-        let shown = shown(&self.prefs.recent_projects, &listed, COUNT);
+        // Never none of them: the menu that says how many is in the section.
+        let shown = shown(&self.prefs.recent_projects, &listed, self.prefs.recent_count.max(1));
         shown.into_iter().filter_map(|p| s.project(p)).collect()
     }
 
@@ -112,6 +149,19 @@ impl App {
             RecentMsg::Typed(pane) => {
                 self.put_first(pane);
             }
+            RecentMsg::Count(count) => {
+                self.recent_menu = None;
+                self.prefs.recent_count = count;
+                self.mark_prefs();
+            }
+            RecentMsg::Menu(menu) => {
+                // The ⋯ button that opened the menu closes it.
+                let again = menu == Some(RecentMenu::Count) && menu == self.recent_menu;
+                self.recent_menu = if again { None } else { menu };
+                if self.recent_menu.is_some() {
+                    self.list_menu = None;
+                }
+            }
         }
     }
 
@@ -133,7 +183,7 @@ impl App {
         let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill))
             .on_press(Message::SelectProject(p.id));
         // The marks line up with the list's, which leaves room for buttons.
-        list_item(body, beside_line(NAME_SIZE), selected, false)
+        list_item(body, beside_line(NAME_SIZE, None), selected, false)
     }
 
     /// The Recent section and the heading of the list under it, for over
@@ -147,17 +197,23 @@ impl App {
 
         let label = heading_label("Recent");
         let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill));
+        let more =
+            icon_button(Icon::More, Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))), "How many to show");
+        let count_menu = (self.recent_menu == Some(RecentMenu::Count)).then(|| count_menu(self.prefs.recent_count));
+        // Its right edge under the button's.
+        let more = context_menu(more, count_menu, Message::Recent(RecentMsg::Menu(None)))
+            .indent(ICON_BUTTON_WIDTH - COUNT_MENU_WIDTH)
+            .content_toggles();
+        let more = beside_line(theme::TEXT_SM, Some(more.into()));
         let rows = Column::with_children(recent.iter().map(|p| self.recent_item(p))).spacing(LIST_SPACING);
-        let section = column![
-            list_item(body, beside_line(theme::TEXT_SM), false, false),
-            container(ui::scroll(rows)).max_height(self.recent_room())
-        ]
-        .spacing(LIST_SPACING);
+        let section =
+            column![list_item(body, more, false, false), container(ui::scroll(rows)).max_height(self.recent_room())]
+                .spacing(LIST_SPACING);
 
         let label = heading_label("All projects");
         let label = label.push(ui::badge(s.projects.len().to_string(), Tone::Neutral));
         let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill));
-        let all = list_item(body, beside_line(theme::TEXT_SM), false, false);
+        let all = list_item(body, beside_line(theme::TEXT_SM, None), false, false);
 
         let sections = column![section, space().height(SECTION_GAP), all];
         Some(
@@ -272,6 +328,9 @@ mod tests {
         let _ = app.update(Message::SelectProject(b));
         alert(&mut app, b);
         assert_eq!(app.prefs.recent_projects, [d, a, c]);
+
+        let _ = app.update(Message::Recent(RecentMsg::Count(2)));
+        assert_eq!(recent(&app), [a, d], "the two latest");
     }
 
     #[test]
@@ -304,6 +363,31 @@ mod tests {
     }
 
     #[test]
+    fn menus_of_the_list_close_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        typed(&mut app, projects[0]);
+        let count = Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count)));
+        let _ = app.update(count.clone());
+        assert_eq!(app.recent_menu, Some(RecentMenu::Count));
+        let _ = app.update(count.clone());
+        assert_eq!(app.recent_menu, None, "the button that opened it closes it");
+
+        let _ = app.update(count.clone());
+        let row = crate::sidebar::ListMenu { row: groups::Row::Project(projects[1]), at_pointer: true };
+        let _ = app.update(Message::ListMenu(Some(row)));
+        assert!(app.recent_menu.is_none() && app.list_menu.is_some());
+        let _ = app.update(count);
+        assert!(app.recent_menu.is_some() && app.list_menu.is_none());
+        let _ = app.update(Message::Escape);
+        assert!(app.recent_menu.is_none());
+
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))));
+        let _ = app.update(Message::Recent(RecentMsg::Count(7)));
+        assert!(app.recent_menu.is_none() && app.prefs.recent_count == 7);
+    }
+
+    #[test]
     fn archived_projects_come_back_recent_and_deleted_ones_are_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
@@ -326,12 +410,13 @@ mod tests {
 
     #[test]
     fn the_section_is_kept_with_the_preferences() {
-        let prefs = Prefs { recent_projects: ids(&[3, 1]), ..Prefs::default() };
+        let prefs = Prefs { recent_projects: ids(&[3, 1]), recent_count: 7, ..Prefs::default() };
         let saved = serde_json::to_string(&prefs).unwrap();
         let read: Prefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(read.recent_projects, ids(&[3, 1]));
+        assert!(read.recent_count == 7);
         // Preferences saved before there was a section.
         let old: Prefs = serde_json::from_str("{}").unwrap();
-        assert!(old.recent_projects.is_empty());
+        assert!(old.recent_projects.is_empty() && old.recent_count == DEFAULT_COUNT);
     }
 }

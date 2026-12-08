@@ -36,7 +36,7 @@ use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
-use crate::recent::RecentMsg;
+use crate::recent::{self, RecentMenu, RecentMsg};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
@@ -156,6 +156,8 @@ pub struct Prefs {
     /// The projects typed into or heard from, the latest first (see
     /// `recent`).
     pub recent_projects: Vec<ProjectId>,
+    /// How many of them the projects list shows over the others.
+    pub recent_count: usize,
 }
 
 impl Default for Prefs {
@@ -201,6 +203,7 @@ impl Default for Prefs {
             mcp_server: false,
             show_meter: false,
             recent_projects: Vec::new(),
+            recent_count: recent::DEFAULT_COUNT,
         }
     }
 }
@@ -776,6 +779,8 @@ pub struct App {
     pub(crate) project_search: String,
     /// The menu of a row of the projects list, while it is open.
     pub(crate) list_menu: Option<ListMenu>,
+    /// The menu of the list's Recent section, while it is open.
+    pub(crate) recent_menu: Option<RecentMenu>,
     pub(crate) dialog: Option<Dialog>,
     /// Questions from git and ssh, shown above any dialog.
     pub(crate) asks: Asks,
@@ -999,6 +1004,7 @@ impl App {
             rename: None,
             project_search: String::new(),
             list_menu: None,
+            recent_menu: None,
             dialog: None,
             asks: Asks::default(),
             askpass,
@@ -1454,6 +1460,7 @@ impl App {
         if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
             self.close_inbox();
             self.list_menu = None;
+            self.recent_menu = None;
         }
         self.sync_attention();
         let task = Task::batch([task, revived, refocus]);
@@ -1699,6 +1706,7 @@ impl App {
                 if self.task_drag.take().is_some()
                     || self.close_inbox()
                     || self.list_menu.take().is_some()
+                    || self.recent_menu.take().is_some()
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
@@ -1868,6 +1876,9 @@ impl App {
                 // The ⋯ button that opened it closes it.
                 let again = menu.is_some_and(|m| !m.at_pointer) && menu == self.list_menu;
                 self.list_menu = if again { None } else { menu };
+                if self.list_menu.is_some() {
+                    self.recent_menu = None;
+                }
             }
             Message::Archive(msg) => return self.update_archive(msg),
             Message::MoveTab(tab, to_index) => {
