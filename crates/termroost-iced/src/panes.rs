@@ -12,6 +12,7 @@ use crate::icons::Icon;
 use crate::keymap::Action;
 use crate::leave_room::leave_room;
 use crate::notify::Category;
+use crate::recent::RecentMsg;
 use crate::side_panel::SideTab;
 use crate::sidebar::{branch_label, muted_text, place_label, place_path};
 use crate::terminal_view::TerminalView;
@@ -192,6 +193,7 @@ impl App {
                 Message::FocusPane(pane),
                 Message::RestartPane(pane),
             )
+            .on_typed(self.last_typed.clone(), Message::Recent(RecentMsg::Typed(pane)))
             .into(),
             None => center(text("Starting…").style(ui::muted)).into(),
         };

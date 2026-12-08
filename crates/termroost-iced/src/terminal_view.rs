@@ -39,6 +39,8 @@ pub struct TerminalView<M> {
     font_size: f32,
     on_focus: M,
     on_restart: M,
+    /// What to send when the user's typing moves to this terminal.
+    typed: Option<(LastTyped, M)>,
 }
 
 impl<M: Clone> TerminalView<M> {
@@ -52,7 +54,24 @@ impl<M: Clone> TerminalView<M> {
         on_restart: M,
     ) -> Self {
         let id = widget_id(handle.pane());
-        Self { handle, keymap, focus, id, active, font_size, on_focus, on_restart }
+        Self { handle, keymap, focus, id, active, font_size, on_focus, on_restart, typed: None }
+    }
+
+    /// Sends `msg` when the user types or pastes into this terminal after
+    /// doing so in another one (or in none yet): `last` is the terminal
+    /// typed into last, shared by all of them.
+    pub fn on_typed(mut self, last: LastTyped, msg: M) -> Self {
+        self.typed = Some((last, msg));
+        self
+    }
+
+    /// The user typed or pasted into the terminal.
+    fn was_typed_into(&self, shell: &mut Shell<'_, M>) {
+        if let Some((last, msg)) = &self.typed
+            && last.moved_to(self.handle.pane())
+        {
+            shell.publish(msg.clone());
+        }
     }
 
     /// Takes key presses: it has the keyboard and is the focused pane of the visible session.
@@ -133,6 +152,25 @@ impl KeyboardFocus {
     }
 }
 
+/// The terminal the user typed into last, shared by the app and the terminal
+/// widgets as [`KeyboardFocus`] is. With it a widget tells the app when the
+/// typing moves to its terminal, and not at every key: typing does not go
+/// through app messages.
+#[derive(Clone, Debug, Default)]
+pub struct LastTyped(Rc<Cell<Option<core::PaneId>>>);
+
+impl LastTyped {
+    /// Notes that `pane` is typed into; whether it wasn't the last one.
+    fn moved_to(&self, pane: core::PaneId) -> bool {
+        self.0.replace(Some(pane)) != Some(pane)
+    }
+
+    /// Forgets the terminal, so the next key typed into it is told again.
+    pub(crate) fn forget(&self) {
+        self.0.set(None);
+    }
+}
+
 /// One terminal's keyboard focus, as iced's focus operations see it.
 struct PaneFocus<'a> {
     focus: &'a KeyboardFocus,
@@ -188,9 +226,10 @@ impl<M: Clone> TerminalView<M> {
         }
     }
 
-    fn paste_from(&self, clipboard: &mut dyn Clipboard, kind: ClipboardKind) {
+    fn paste_from(&self, clipboard: &mut dyn Clipboard, kind: ClipboardKind, shell: &mut Shell<'_, M>) {
         if let Some(t) = clipboard.read(kind).filter(|t| !t.is_empty()) {
             self.handle.paste(&t);
+            self.was_typed_into(shell);
         }
     }
 
@@ -272,7 +311,7 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
                         Action::Copy => {
                             self.copy_selection(clipboard);
                         }
-                        Action::Paste => self.paste_from(clipboard, ClipboardKind::Standard),
+                        Action::Paste => self.paste_from(clipboard, ClipboardKind::Standard, shell),
                         Action::ScrollPageUp => handle.scroll_page(true),
                         Action::ScrollPageDown => handle.scroll_page(false),
                         Action::ScrollTop => handle.scroll_lines(i32::MAX / 2, 0, 0),
@@ -293,6 +332,7 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
                 if let Some(input) = keymap::key_input(key, *physical_key, *modifiers, text.as_deref())
                     && handle.key(&input)
                 {
+                    self.was_typed_into(shell);
                     shell.capture_event();
                     shell.request_redraw();
                 }
@@ -332,13 +372,13 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
                             handle.select_start(col, row, right, kind);
                             state.selecting = true;
                         }
-                        CoreButton::Middle => self.paste_from(clipboard, ClipboardKind::Primary),
+                        CoreButton::Middle => self.paste_from(clipboard, ClipboardKind::Primary, shell),
                         CoreButton::Right => {
                             // Right click copies a selection, or pastes when there is none.
                             if self.copy_selection(clipboard) {
                                 handle.clear_selection();
                             } else {
-                                self.paste_from(clipboard, ClipboardKind::Standard);
+                                self.paste_from(clipboard, ClipboardKind::Standard, shell);
                             }
                         }
                     }
@@ -636,5 +676,17 @@ mod tests {
         focus_op(&focus, &[pane], Some(pane));
         let handed_to_new_widget = focus.clone();
         assert!(handed_to_new_widget.has(pane));
+    }
+
+    #[test]
+    fn typing_is_told_when_it_moves_to_another_terminal() {
+        let last = LastTyped::default();
+        let (a, b) = (core::PaneId(1), core::PaneId(2));
+        assert!(last.moved_to(a), "the first key anywhere");
+        assert!(!last.moved_to(a) && !last.moved_to(a), "the keys after it");
+        assert!(last.clone().moved_to(b), "another terminal's widget sees the same");
+        assert!(last.moved_to(a), "and back");
+        last.forget();
+        assert!(last.moved_to(a), "forgotten: told again");
     }
 }

@@ -36,12 +36,13 @@ use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
+use crate::recent::RecentMsg;
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
 use crate::sidebar::ListMenu;
 use crate::standing::{StandingRead, Standings};
-use crate::terminal_view::{self, KeyboardFocus};
+use crate::terminal_view::{self, KeyboardFocus, LastTyped};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
 use crate::toasts;
@@ -152,6 +153,9 @@ pub struct Prefs {
     /// The bar over the terminals says how busy the session's computer is
     /// (see `meter`).
     pub show_meter: bool,
+    /// The projects typed into or heard from, the latest first (see
+    /// `recent`).
+    pub recent_projects: Vec<ProjectId>,
 }
 
 impl Default for Prefs {
@@ -196,6 +200,7 @@ impl Default for Prefs {
             dictation_enter: true,
             mcp_server: false,
             show_meter: false,
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -729,6 +734,8 @@ pub enum Message {
     Standings(Vec<StandingRead>),
     /// The meter in the bar over the terminals: how busy the computer is.
     Meter(MeterMsg),
+    /// The projects used last (see `recent`).
+    Recent(RecentMsg),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
     LogRead(Box<LogRead>),
@@ -890,6 +897,8 @@ pub struct App {
     pub(crate) shortcut_edit: ShortcutEdit,
     /// Which terminal has the keyboard; shared with the terminals.
     pub(crate) keyboard_focus: KeyboardFocus,
+    /// Which terminal was typed into last; shared with the terminals.
+    pub(crate) last_typed: LastTyped,
     /// A task held with the mouse, to be dropped on a session.
     pub(crate) task_drag: Option<TaskDrag>,
     /// Alerts in terminals the user has not looked at since.
@@ -1051,6 +1060,7 @@ impl App {
             keymap,
             shortcut_edit: ShortcutEdit::default(),
             keyboard_focus: KeyboardFocus::default(),
+            last_typed: LastTyped::default(),
             task_drag: None,
             notices: HashMap::new(),
             toasts: Vec::new(),
@@ -2643,6 +2653,7 @@ impl App {
             }
             Message::Standings(reads) => return self.standings_read(reads),
             Message::Meter(msg) => return self.update_meter(msg),
+            Message::Recent(msg) => self.update_recent(msg),
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(*read),
@@ -2959,6 +2970,7 @@ impl App {
             return Task::none();
         }
         let entry = self.inbox.push(pane, notice.clone(), chrono::Local::now().timestamp());
+        self.project_used(pane);
         if level != Level::Prominent {
             return Task::none();
         }

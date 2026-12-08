@@ -43,6 +43,7 @@ mod notify;
 mod on_escape;
 mod panes;
 mod picture_view;
+mod recent;
 #[cfg(windows)]
 mod recycle_bin;
 mod remotes;
