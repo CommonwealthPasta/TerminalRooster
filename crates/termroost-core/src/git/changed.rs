@@ -259,7 +259,7 @@ mod tests {
         run(&repo, &["add", "-A"]);
         repo.commit("first", false).unwrap();
         let top = repo.worktree.clone();
-        assert_eq!(repo.changed().unwrap(), Changed::default());
+        assert_eq!(repo.changed().unwrap(), Changed::of(&top, []));
 
         write(&repo, "src/main.rs", "two\n");
         write(&repo, "src/git/app.cfg", "local\n");

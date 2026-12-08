@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod model;
 pub mod paths;
 pub mod remote;
+mod resources;
 pub mod search;
 pub mod session;
 pub mod store;
@@ -83,6 +84,11 @@ pub struct Config {
     pub host: Option<HostCommand>,
     /// How remote hosts are reached (over SSH, unless a test says otherwise).
     pub remote: remote::Transport,
+    /// How often a line goes to the record of what takes up the computer
+    /// (`logs/resources.log` in the data directory): memory, processes, what
+    /// the terminals' programs hold. More often while memory runs out. It is
+    /// there to read after the computer stopped answering. Zero: no record.
+    pub resource_record: Duration,
 }
 
 impl Default for Config {
@@ -94,6 +100,7 @@ impl Default for Config {
             agent_homes: AgentHomes::from_env(),
             host: None,
             remote: remote::Transport::default(),
+            resource_record: Duration::from_secs(60),
         }
     }
 }
@@ -141,6 +148,11 @@ pub struct Core {
     scratch: HashMap<PaneId, TerminalHandle>,
     next_scratch: i64,
     autosave: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    /// Keeps the record of what takes up the computer (see [`resources`]).
+    resources: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    /// Names this Terminal Rooster to the programs in its terminals (see
+    /// [`resources::INSTANCE_ENV`]).
+    instance: String,
     data_dir: PathBuf,
     homes: AgentHomes,
     host: Option<HostCommand>,
@@ -198,8 +210,9 @@ impl Core {
         }
 
         let (events_tx, events_rx) = async_channel::unbounded();
+        let instance = client_id(&data_dir);
         let remotes = Arc::new(Remotes::new(remote::client::Shared {
-            client: client_id(&data_dir),
+            client: instance.clone(),
             transport: config.remote,
             events: events_tx.clone(),
             keep: Mutex::new(HashMap::new()),
@@ -218,6 +231,10 @@ impl Core {
         codex_hook::set_running(&data_dir, true);
         let (stop_tx, stop_rx) = mpsc::channel();
         let autosave = bg.clone().spawn(stop_rx, config.autosave_interval);
+        let (stop_record, stopped) = mpsc::channel();
+        let record =
+            resources::Watch { sessions: bg.sessions.clone(), data_dir: data_dir.clone(), instance: instance.clone() };
+        let resources = record.spawn(stopped, config.resource_record).map(|thread| (stop_record, thread));
 
         let restored = state.panes.keys().copied().collect();
         let mut core = Core {
@@ -231,6 +248,8 @@ impl Core {
             scratch: HashMap::new(),
             next_scratch: 1,
             autosave: Some((stop_tx, autosave)),
+            resources,
+            instance,
             data_dir,
             homes: config.agent_homes,
             host: config.host,
@@ -1661,7 +1680,8 @@ impl Core {
         // Where the shell last was, unless that directory is gone.
         let cwd = record.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| self.state.tab_working_dir(tab));
         let mut env = base_env();
-        env.insert("TERMINALROOSTER_PANE_ID".to_owned(), pane.to_string());
+        env.insert(resources::PANE_ENV.to_owned(), pane.to_string());
+        env.insert(resources::INSTANCE_ENV.to_owned(), self.instance.clone());
         env.insert("TERMINALROOSTER_PROJECT".to_owned(), project.name.clone());
         if self.state.settings.shell_integration
             && let Some(dir) = &self.integration
@@ -1838,6 +1858,10 @@ impl Core {
         tracing::info!(terminals = self.bg.sessions.lock().unwrap().len(), "shutting down; saving scrollback");
         let _ = stop.send(());
         let _ = thread.join();
+        if let Some((stop, thread)) = self.resources.take() {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
         // Last look at what runs where, while the agents are still alive.
         for (pane, agent) in self.bg.scan_terminals() {
             self.record_agent(pane, agent.as_ref());

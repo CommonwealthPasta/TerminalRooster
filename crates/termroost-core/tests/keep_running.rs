@@ -253,7 +253,8 @@ fn a_new_helper_shows_one_prompt(dir: &Path, shell: &str, history: impl Fn(PaneI
     let pane = {
         let mut core = open(dir);
         core.dispatch(Command::SetDefaultShell(Some(shell.to_owned()))).unwrap();
-        core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None }).unwrap();
+        core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None, host: None })
+            .unwrap();
         let pane = core.state().active_tab().unwrap().layout.first_pane();
         core.dispatch(Command::SetKeepRunning { pane, on: true }).unwrap();
         wait_until("a helper", Duration::from_secs(20), || conn_file(dir, pane).exists());
