@@ -143,6 +143,8 @@ Editing a task (the pencil, or double-click its text) opens its text in a box th
 - **Show done** lists finished tasks too. Projects without tasks to show aren't listed.
 - Linking a task to a session is done in the **Tasks** tab.
 
+With the [MCP server](mcp.md) on, an agent can add a task to a project's list too, for example when you tell it to note something for later. You are [notified](notifications.md#tasks-added-by-agents) as of other things agents do, and the notification leads to the project's tasks.
+
 ## Notes
 
 The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for each project: it shows the selected project's notes.

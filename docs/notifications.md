@@ -22,6 +22,17 @@ The bell beside **Projects** keeps every alert (Subtle or Prominent), so you can
 
 Click the bell to open the list (newest first); seen alerts are dimmed. Click an entry to show its terminal, or **Clear** to empty the list. The list keeps the latest 100 alerts, drops those of closed terminals and of a kind set to **Off**, and is not kept across restarts.
 
+## Tasks added by agents
+
+A task an agent adds to a project's list through the [MCP server](mcp.md) is an agent alert too, at the level set for agents. It has no terminal to mark:
+
+- **Subtle:** It goes in the list under the bell.
+- **Prominent:** It also pops up in the window, whichever session is on screen, with the task's first line and the project. A project has one such pop-up at a time, for the task added last. While Terminal Rooster is in the background it is a desktop notification instead.
+
+**Show** on the pop-up, the entry under the bell, and a click on the desktop notification go to the project and open its **Tasks** tab, scrolled to the end, where new tasks are. A task linked to a session shows in that session. If **This session only** would leave the task out, it is unchecked. The keyboard stays with the terminal.
+
+The entry counts as seen once shown or dismissed, and goes when the task is deleted or its project is deleted or archived.
+
 ## How detection works
 
 No agent configuration is required.
