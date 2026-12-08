@@ -1,12 +1,23 @@
 //! Files opened from the Files tab. Each session has its own open files, and
 //! one of them can be shown in place of the session's terminals. A commit
-//! picked in the Git tab opens among them too (see `git_view`).
+//! picked in the Git tab opens among them too (see `git_view`). Pictures
+//! open in a viewer instead of the editor; an SVG can be switched between
+//! the two.
 
-mod disk;
+pub(crate) mod apps;
+mod changes;
+pub(crate) mod code;
+pub(crate) mod disk;
+mod edits;
 mod external;
-mod highlight;
+pub(crate) mod highlight;
 pub(crate) mod history;
+mod info;
 mod keys;
+mod language;
+mod menu;
+pub(crate) mod picture;
+mod problems;
 mod saved;
 mod text;
 mod view;
@@ -19,12 +30,17 @@ use iced::Task;
 use iced::widget::operation;
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use serde::{Deserialize, Serialize};
-use termroost_core::{GridSize, PaneId, RemoteStatus, TabId, TerminalHandle};
+use termroost_core::git::{Committed, LineChange};
+use termroost_core::{GridSize, PaneId, RemoteStatus, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
+pub use apps::EditorApp;
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 use history::{History, Snapshot};
+pub use language::Lsp;
+pub use menu::Popup;
+use picture::{FilePicture, PictureDoc, Zoom};
 pub use text::{Format, Indent};
 
 /// What files open in.
@@ -44,6 +60,47 @@ pub const FILE_EDITOR: &str = "file-editor";
 /// An open file, unique across sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DocId(u64);
+
+#[cfg(test)]
+impl DocId {
+    /// For tests elsewhere: any id.
+    pub fn of(n: u64) -> DocId {
+        DocId(n)
+    }
+}
+
+/// Lines the built-in editor shows above a line it goes to.
+const LINES_ABOVE: usize = 5;
+/// How far past a line the built-in editor first goes, to go back up to it:
+/// more lines than any window shows.
+const LINES_PAST: usize = 400;
+
+/// How the built-in editor goes to a line. It only scrolls as far as it
+/// must to show the cursor, so going straight down to a line would leave it
+/// at the bottom. Instead the cursor goes past it, then back up to a few
+/// lines above it (which the view then starts at), then onto it; each step
+/// once the editor has laid out the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoStep {
+    Past,
+    Above,
+    On,
+}
+
+/// The tab of the strip of open files whose menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuOf {
+    Terminals,
+    Doc(DocId),
+}
+
+/// Which tabs beside a tab of the strip its menu closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Both,
+}
 
 /// The files a session has open.
 #[derive(Debug, Default)]
@@ -80,6 +137,20 @@ impl OpenFile {
     pub fn is_file(&self) -> bool {
         !matches!(self.kind, DocKind::Commit(_) | DocKind::Changes(_))
     }
+
+    /// Whether it goes to a line it is sent to (see `App::go_to_line`):
+    /// text does, in the built-in editor, Neovim or Vim.
+    pub fn goes_to_lines(&self) -> bool {
+        match &self.kind {
+            DocKind::Text(_) | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => true,
+            // Read as its name says: as a picture, or as text.
+            DocKind::Loading => picture::kind_of(&self.path).is_none(),
+            DocKind::Terminal { name, .. } => external::is_vim(name),
+            DocKind::Picture(_) | DocKind::Restored(OpenAs::Picture) | DocKind::Commit(_) | DocKind::Changes(_) => {
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -87,17 +158,20 @@ pub enum DocKind {
     /// Being read.
     Loading,
     Text(Box<TextDoc>),
+    Picture(Box<PictureDoc>),
     /// Open before a restart, not read (or its editor not started) yet.
-    Restored {
-        /// It was open in a terminal editor.
-        terminal: bool,
-    },
+    Restored(OpenAs),
     /// A terminal editor (Neovim, Vim) has it open.
     Terminal {
         handle: TerminalHandle,
         /// The editor's name, e.g. `nvim`.
         name: String,
         started: Instant,
+        /// What serves the file's languages, in Terminal Rooster's setup.
+        languages: Vec<lsp::Package>,
+        /// The file a Neovim with Terminal Rooster's setup writes usages to,
+        /// for the right panel (see `usages`).
+        usages: Option<PathBuf>,
     },
     /// A commit of the repository at `path`.
     Commit(Box<CommitDoc>),
@@ -105,9 +179,19 @@ pub enum DocKind {
     Changes(Box<ChangesDoc>),
 }
 
+/// What a file was shown in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAs {
+    /// The built-in editor.
+    Text,
+    /// Neovim or Vim (or the editor command set).
+    Terminal,
+    Picture,
+}
+
 /// A text file in the built-in editor.
 pub struct TextDoc {
-    pub content: text_editor::Content,
+    pub content: code::Content,
     pub format: Format,
     pub indent: Indent,
     /// Changes the text so far, as a number unique to this state of it.
@@ -123,6 +207,13 @@ pub struct TextDoc {
     disk: Stamp,
     /// The file changed on disk in a way that needs the user to choose.
     pub conflict: Option<Conflict>,
+    /// What differs from the last commit.
+    pub compared: changes::Compared,
+    /// The `version` its language server last heard of; `None` until it has
+    /// heard of the file at all.
+    synced: Option<u64>,
+    /// What its language server finds wrong in it.
+    pub problems: problems::Problems,
 }
 
 /// How the file on disk went its own way.
@@ -180,15 +271,25 @@ pub enum EditorMsg {
     /// Close a file, asking first if it has unsaved changes. Neovim or Vim
     /// is asked to quit instead, and the file closes when it does.
     Close(DocId),
+    /// Close the files on one side of a tab of the strip, or on both (the
+    /// terminals' tab, `None`, has them all on its right), as `Close` would,
+    /// asking once about all those with unsaved changes. The tab is shown
+    /// if the file shown is closed.
+    CloseBeside(Option<DocId>, Side),
+    /// Open the menu of a tab of the strip, or close it (`None`).
+    Menu(Option<MenuOf>),
     /// Neovim or Vim was asked to quit a moment ago: if it hasn't (it has
     /// changes not saved, and says so), show it.
     QuitCheck(DocId),
-    /// Close a file without saving its changes.
-    Discard(DocId),
+    /// Close files without saving their changes.
+    Discard(Vec<DocId>),
     /// A file was read (or can't be edited, and why).
     Loaded(DocId, Result<FileText, String>),
     /// Something done in the editor: typing, moving, selecting, scrolling.
     Action(DocId, text_editor::Action),
+    /// Move the cursor of a file in the built-in editor to a line (from
+    /// 0), a step at a time.
+    GoTo(DocId, usize, GoStep),
     /// Tab (`false`) or Shift+Tab (`true`).
     Indent(DocId, bool),
     Undo(DocId),
@@ -207,13 +308,75 @@ pub enum EditorMsg {
     Reloaded(DocId, Result<FileText, String>),
     /// Keep the changes here over what changed on disk (until saved).
     KeepMine(DocId),
+    /// A picture was read (or can't be shown, and why).
+    PictureLoaded(DocId, Result<FilePicture, String>),
+    /// A picture that changed on disk was read again.
+    PictureReloaded(DocId, Result<FilePicture, String>),
+    /// A picture was zoomed or moved.
+    Zoom(DocId, Zoom),
+    /// Show an SVG's text instead of its picture.
+    AsText(DocId),
+    /// Show an SVG's picture instead of its text.
+    AsPicture(DocId),
+    /// Number the lines of files, or don't (from Settings).
+    LineNumbers(bool),
+    /// What a language server sent.
+    Server(termroost_core::lsp::client::Incoming),
+    /// Time to tell the language servers of what was typed.
+    SyncServers,
+    /// Time to end the language servers no file needs any more.
+    ServersTick,
+    /// Go to one of the places a menu lists, by its number.
+    JumpTo(DocId, usize),
+    /// Go to one of a file's problems, by its number.
+    GoToProblem(DocId, usize),
+    /// Show the list of problems under the text, or hide it.
+    ToggleProblems,
+    /// A symbol's new name, as typed so far.
+    RenameInput(String),
+    /// The new name is typed: rename.
+    RenameSubmit,
+    /// Say something under the text of a file.
+    Said(DocId, String),
+    /// The text of a file was right-clicked.
+    RightPress(DocId, code::Pointed),
+    /// Close what floats over the text.
+    ClosePopup,
+    /// Do one of the editor's actions, from its menu or a shortcut.
+    Run(DocId, crate::keymap::Action),
+    /// What the clipboard holds, to go in at a file's cursor.
+    Pasted(DocId, Option<String>),
+    /// Open the dialog of the editor's shortcuts.
+    Shortcuts,
+    /// Files were read as the last commit has them (`None` outside a
+    /// repository).
+    Bases(Vec<(DocId, Option<Committed>)>),
+    /// The lines of a file that differ from a commit, for its text at a
+    /// version.
+    Compared(DocId, u64, String, Vec<(usize, LineChange)>),
 }
 
 impl EditorMsg {
     /// Whether the message may be logged: some carry what is in a file or
-    /// what the user types.
+    /// what the user types. Zooming isn't, as it comes with every move of
+    /// the pointer while a picture is dragged.
     pub fn loggable(&self) -> bool {
-        !matches!(self, EditorMsg::Loaded(..) | EditorMsg::Action(..) | EditorMsg::Reloaded(..))
+        !matches!(
+            self,
+            EditorMsg::Loaded(..)
+                | EditorMsg::Action(..)
+                | EditorMsg::Reloaded(..)
+                | EditorMsg::PictureLoaded(..)
+                | EditorMsg::PictureReloaded(..)
+                | EditorMsg::Zoom(..)
+                | EditorMsg::Bases(..)
+                | EditorMsg::Compared(..)
+                | EditorMsg::Pasted(..)
+                | EditorMsg::Server(..)
+                | EditorMsg::SyncServers
+                | EditorMsg::RenameInput(..)
+                | EditorMsg::Said(..)
+        )
     }
 }
 
@@ -249,6 +412,56 @@ impl App {
     /// [`App::file_label`] for a file of the visible session.
     pub(crate) fn doc_label(&self, path: &Path) -> String {
         self.file_label(self.active_tab_id(), path)
+    }
+
+    /// A file or folder moved from `from` to `to` in the Files tab: the files
+    /// open from it go with it. Not those in a terminal editor, which keeps
+    /// the file it opened.
+    pub(crate) fn follow_moved_docs(&mut self, from: &Path, to: &Path) {
+        let mut moved = Vec::new();
+        for doc in self.editors.values_mut().flat_map(|f| &mut f.open) {
+            if !doc.is_file() || matches!(doc.kind, DocKind::Terminal { .. }) {
+                continue;
+            }
+            if let Some(path) = crate::file_moves::moved_path(&doc.path, from, to) {
+                let old = std::mem::replace(&mut doc.path, path);
+                self.open_files_dirty = true;
+                if matches!(doc.kind, DocKind::Text(_)) {
+                    moved.push((doc.id, old));
+                }
+            }
+        }
+        // Its language server knows a file by where it is: as one closed,
+        // and another opened.
+        for (id, old) in moved {
+            self.lsp.hub.close(&old);
+            let _ = self.lsp_open(id);
+        }
+    }
+
+    /// A file or folder was deleted in the Files tab: the files open from it
+    /// close. Not those with changes that aren't saved, which can still be
+    /// saved (the file is written again), nor those in a terminal editor,
+    /// which keeps the file it opened. Returns whether the file on screen
+    /// closed, which had the keyboard.
+    pub(crate) fn close_deleted_docs(&mut self, path: &Path) -> bool {
+        let kept = |doc: &OpenFile| match &doc.kind {
+            DocKind::Text(text) => text.modified() || text.saving,
+            DocKind::Terminal { .. } => true,
+            _ => !doc.is_file(),
+        };
+        let gone: Vec<DocId> = self
+            .editors
+            .values()
+            .flat_map(|files| &files.open)
+            .filter(|doc| doc.path.starts_with(path) && !kept(doc))
+            .map(|doc| doc.id)
+            .collect();
+        let on_screen = self.shown_doc().is_some_and(|shown| gone.contains(&shown.id));
+        for id in gone {
+            self.close_doc(id);
+        }
+        on_screen
     }
 
     /// Shows the visible session's terminals instead of a file.
@@ -291,32 +504,44 @@ impl App {
     pub(crate) const OPEN_FILES_KEY: &str = saved::KEY;
 
     /// A file brought back from before a restart is read, or its terminal
-    /// editor started, once it is shown. Called after every update, so no way
-    /// of showing a file misses it.
+    /// editor started, once it is shown; and one sent to a line while it was
+    /// off screen goes there. Called after every update, so no way of showing
+    /// a file misses it.
     pub(crate) fn revive_shown(&mut self) -> Task<Message> {
         let Some(tab) = self.active_tab_id() else { return Task::none() };
-        let Some(&OpenFile { id, ref path, kind: DocKind::Restored { terminal } }) = self.shown_doc() else {
-            return Task::none();
+        let Some(doc) = self.shown_doc() else { return Task::none() };
+        let id = doc.id;
+        let how = match doc.kind {
+            DocKind::Restored(how) => how,
+            DocKind::Text(_) => {
+                return self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
+            }
+            _ => return Task::none(),
         };
-        let path = path.clone();
-        if !terminal {
+        let path = doc.path.clone();
+        if how != OpenAs::Terminal {
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = DocKind::Loading;
             }
-            return self.read_doc(id, path);
+            return if how == OpenAs::Picture { self.read_picture(id, path) } else { self.read_doc(id, path) };
         }
-        match self.launch_editor(tab, &path) {
-            Some(kind) => {
+        let line = self.go_to.remove(&id);
+        let wanted = match self.launch_editor(tab, &path, line) {
+            Some((kind, wanted)) => {
                 if let Some(doc) = self.doc_mut(id) {
                     doc.kind = kind;
                 }
+                wanted
             }
-            None => self.close_doc(id),
-        }
-        self.focus_active()
+            None => {
+                self.close_unstarted(id);
+                Task::none()
+            }
+        };
+        Task::batch([self.focus_active(), wanted])
     }
 
-    fn doc(&self, id: DocId) -> Option<(TabId, &OpenFile)> {
+    pub(crate) fn doc(&self, id: DocId) -> Option<(TabId, &OpenFile)> {
         self.editors.iter().find_map(|(tab, f)| Some((*tab, f.open.iter().find(|d| d.id == id)?)))
     }
 
@@ -333,10 +558,18 @@ impl App {
         match &mut self.doc_mut(id)?.kind {
             DocKind::Text(t) => Some(t),
             DocKind::Loading
-            | DocKind::Restored { .. }
+            | DocKind::Picture(_)
+            | DocKind::Restored(_)
             | DocKind::Terminal { .. }
             | DocKind::Commit(_)
             | DocKind::Changes(_) => None,
+        }
+    }
+
+    fn picture_mut(&mut self, id: DocId) -> Option<&mut PictureDoc> {
+        match &mut self.doc_mut(id)?.kind {
+            DocKind::Picture(p) => Some(p),
+            _ => None,
         }
     }
 
@@ -366,11 +599,13 @@ impl App {
         }
     }
 
-    /// Running terminal editors, for asking before quitting: "nvim (src/main.rs)".
-    pub(crate) fn running_editors(&self) -> Vec<RunningTerminal> {
+    /// Running terminal editors of the sessions `of` picks, for asking
+    /// before quitting: "nvim (src/main.rs)".
+    pub(crate) fn running_editors(&self, of: impl Fn(TabId) -> bool) -> Vec<RunningTerminal> {
         let s = self.core.state();
         s.tabs
             .iter()
+            .filter(|t| of(t.id))
             .filter_map(|t| Some((t, self.editors.get(&t.id)?)))
             .flat_map(|(t, files)| {
                 files.open.iter().filter_map(move |d| match &d.kind {
@@ -403,14 +638,27 @@ impl App {
         Some(self.focus_active())
     }
 
-    /// Closes the files of a session that is going away, ending their terminal editors.
-    pub(crate) fn drop_session_files(&mut self, tab: TabId) {
+    /// Closes the files of a session that is going away, ending their terminal
+    /// editors. Returns the editors' process ids, to wait for when their
+    /// folder is being deleted.
+    pub(crate) fn drop_session_files(&mut self, tab: TabId) -> Vec<u32> {
         self.open_files_dirty = true;
+        let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
-            if let DocKind::Terminal { handle, .. } = doc.kind {
-                self.core.close_scratch_terminal(handle.pane());
+            self.lsp.forget(doc.id);
+            self.go_to.remove(&doc.id);
+            self.shown_before.remove(&doc.id);
+            match doc.kind {
+                DocKind::Terminal { handle, usages, .. } => {
+                    ended.extend(handle.shell_pid());
+                    self.core.close_scratch_terminal(handle.pane());
+                    self.forget_usages(doc.id, usages.as_deref());
+                }
+                DocKind::Text(_) => self.lsp_close(&doc.path),
+                _ => {}
             }
         }
+        ended
     }
 
     /// Files with unsaved changes, named for the quit dialog: "src/main.rs (agents)".
@@ -441,35 +689,123 @@ impl App {
         Some(match &self.shown_doc()?.kind {
             DocKind::Text(_) => operation::focus(FILE_EDITOR),
             DocKind::Terminal { handle, .. } => operation::focus(crate::terminal_view::widget_id(handle.pane())),
-            DocKind::Loading | DocKind::Restored { .. } | DocKind::Commit(_) | DocKind::Changes(_) => Task::none(),
+            DocKind::Loading
+            | DocKind::Picture(_)
+            | DocKind::Restored(_)
+            | DocKind::Commit(_)
+            | DocKind::Changes(_) => Task::none(),
         })
     }
 
     /// Opens a file in the visible session (or shows it, if it is open
     /// already), reading it on a thread.
     pub(crate) fn open_file(&mut self, path: PathBuf) -> Task<Message> {
+        self.open_file_at(path, None)
+    }
+
+    /// [`App::open_file`], at `line` (from 1) if given: the built-in editor,
+    /// Neovim and Vim go there, also when the file is open already.
+    pub(crate) fn open_file_at(&mut self, path: PathBuf, line: Option<u32>) -> Task<Message> {
         let Some(tab) = self.active_tab_id() else {
             self.error = Some("Files open in place of a session's terminals: start a session first.".into());
             return Task::none();
         };
+        match self.open_file_in(tab, path, line) {
+            // The keyboard goes to it: now, or once it is read.
+            (Some(_), opened) => Task::batch([self.focus_active(), opened]),
+            (None, opened) => opened,
+        }
+    }
+
+    /// Opens a file as [`App::open_file_at`] does, in session `tab`, which
+    /// need not be the visible one: the file is then shown once the session
+    /// is. The keyboard stays where it is. Returns the open file too, or
+    /// `None` when its editor didn't start (the banner says why).
+    pub(crate) fn open_file_in(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+        line: Option<u32>,
+    ) -> (Option<DocId>, Task<Message>) {
         self.open_files_dirty = true;
         let files = self.editors.entry(tab).or_default();
         if let Some(doc) = files.open.iter().find(|d| d.path == path) {
-            files.shown = Some(doc.id);
-            return self.focus_active();
+            let id = doc.id;
+            files.shown = Some(id);
+            let go = line.map_or_else(Task::none, |line| self.go_to_line(id, line));
+            return (Some(id), go);
         }
         let id = self.new_doc_id();
-        if self.prefs.file_editor == FileEditor::Terminal {
-            let Some(kind) = self.launch_editor(tab, &path) else { return Task::none() };
+        // Pictures open in the viewer, whichever editor files open in.
+        let picture = picture::kind_of(&path).is_some();
+        if self.prefs.file_editor == FileEditor::Terminal && !picture {
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return (None, Task::none()) };
             let files = self.editors.entry(tab).or_default();
             files.open.push(OpenFile { id, path, kind });
             files.shown = Some(id);
-            return self.focus_active();
+            return (Some(id), wanted);
         }
         let files = self.editors.entry(tab).or_default();
+        let before = files.shown.replace(id);
         files.open.push(OpenFile { id, path: path.clone(), kind: DocKind::Loading });
-        files.shown = Some(id);
-        self.read_doc(id, path)
+        self.shown_before.insert(id, before);
+        if picture {
+            return (Some(id), self.read_picture(id, path));
+        }
+        if let Some(line) = line {
+            self.go_to.insert(id, line);
+        }
+        (Some(id), self.read_doc(id, path))
+    }
+
+    /// Whether an open file is the one on screen, in place of the visible
+    /// session's terminals. Settings take the sessions' place.
+    fn on_screen(&self, id: DocId) -> bool {
+        self.settings.is_none() && self.session_files().is_some_and(|files| files.shown == Some(id))
+    }
+
+    /// Moves the keyboard to an open file if it is the one on screen. A
+    /// file of another session leaves the keyboard where the user has it.
+    fn focus_shown(&self, id: DocId) -> Task<Message> {
+        if self.on_screen(id) { self.focus_active() } else { Task::none() }
+    }
+
+    /// Closes a file whose editor didn't start. The banner says why, and so
+    /// does the answer to an agent that asked for the file.
+    fn close_unstarted(&mut self, id: DocId) {
+        self.close_doc(id);
+        let why = self.error.clone().unwrap_or_default();
+        self.tell_unopened(id, &why);
+    }
+
+    /// Moves an open file to `line` (from 1): its cursor in the built-in
+    /// editor, Neovim and Vim by typing into them. A file not read yet goes
+    /// there once it is, and one in the built-in editor once it is on
+    /// screen: it is led to the line as it lays its text out (see
+    /// [`GoStep`]).
+    fn go_to_line(&mut self, id: DocId, line: u32) -> Task<Message> {
+        let Some((_, doc)) = self.doc(id) else { return Task::none() };
+        match &doc.kind {
+            DocKind::Text(_) if !self.on_screen(id) => {
+                self.go_to.insert(id, line);
+            }
+            DocKind::Text(_) => {
+                // A line it waited to go to is not where it is sent now.
+                self.go_to.remove(&id);
+                let line = (line as usize).saturating_sub(1);
+                return Task::done(Message::Editor(EditorMsg::GoTo(id, line, GoStep::Past)));
+            }
+            DocKind::Terminal { handle, name, .. } => {
+                if let Some(keys) = external::line_keys(name, line) {
+                    handle.write(keys);
+                }
+            }
+            DocKind::Loading | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => {
+                self.go_to.insert(id, line);
+            }
+            DocKind::Restored(OpenAs::Picture) | DocKind::Picture(_) | DocKind::Commit(_) | DocKind::Changes(_) => {}
+        }
+        Task::none()
     }
 
     /// Reads a file for the built-in editor, on a thread.
@@ -484,25 +820,129 @@ impl App {
         })
     }
 
-    /// Starts Neovim or Vim (or the editor command set) on `path`, in a
-    /// terminal in session `tab`'s folder. `None`, with a banner saying why,
-    /// when it can't.
-    fn launch_editor(&mut self, tab: TabId, path: &Path) -> Option<DocKind> {
+    /// Reads and decodes a picture, on a thread.
+    fn read_picture(&self, id: DocId, path: PathBuf) -> Task<Message> {
+        self.read_picture_as(id, path, EditorMsg::PictureLoaded)
+    }
+
+    /// [`App::read_picture`], answered with `done`.
+    fn read_picture_as(
+        &self,
+        id: DocId,
+        path: PathBuf,
+        done: fn(DocId, Result<FilePicture, String>) -> EditorMsg,
+    ) -> Task<Message> {
+        let machine = self.doc_machine(id);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(picture::read(&machine, &path));
+        });
+        Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
+            Message::Editor(done(id, r))
+        })
+    }
+
+    /// Shows an open SVG's text, in the editor files open in.
+    fn show_as_text(&mut self, id: DocId) -> Task<Message> {
+        if !matches!(self.doc(id), Some((_, d)) if matches!(d.kind, DocKind::Picture(_))) {
+            return Task::none();
+        }
+        self.open_as_text(id)
+    }
+
+    /// Opens an open file's text in place of what it shows now.
+    fn open_as_text(&mut self, id: DocId) -> Task<Message> {
+        let Some((tab, doc)) = self.doc(id) else { return Task::none() };
+        let path = doc.path.clone();
+        let unread = matches!(doc.kind, DocKind::Loading);
+        self.open_files_dirty = true;
+        if self.prefs.file_editor == FileEditor::Terminal {
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else {
+                // A picture that could not be drawn has nothing left to show.
+                if unread {
+                    self.close_unstarted(id);
+                }
+                return Task::none();
+            };
+            if let Some(doc) = self.doc_mut(id) {
+                doc.kind = kind;
+            }
+            return Task::batch([self.focus_shown(id), wanted]);
+        }
+        if let Some(doc) = self.doc_mut(id) {
+            doc.kind = DocKind::Loading;
+        }
+        self.read_doc(id, path)
+    }
+
+    /// Shows an open SVG's picture instead of its text, once the text is saved.
+    fn show_as_picture(&mut self, id: DocId) -> Task<Message> {
+        let Some(doc) = self.doc_mut(id) else { return Task::none() };
+        if !matches!(&doc.kind, DocKind::Text(t) if !t.modified() && !t.saving) {
+            return Task::none();
+        }
+        doc.kind = DocKind::Loading;
+        let path = doc.path.clone();
+        self.open_files_dirty = true;
+        self.read_picture(id, path)
+    }
+
+    /// Whether Neovim runs with Terminal Rooster's setup: as the settings
+    /// say, else unless the user has a configuration of their own.
+    pub(crate) fn nvim_setup_on(&self) -> bool {
+        self.prefs.nvim_setup.unwrap_or_else(|| lsp::nvim::own_config().is_none())
+    }
+
+    /// Starts Neovim or Vim (or the editor command set) on `path`, at
+    /// `line` if given, in a terminal in session `tab`'s folder, and looks
+    /// at whether the file's languages have support. `None`, with a banner
+    /// saying why, when it can't.
+    fn launch_editor(&mut self, tab: TabId, path: &Path, line: Option<u32>) -> Option<(DocKind, Task<Message>)> {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
         let machine = self.core.tab_machine(tab);
+        // The setup is written on this computer, for the Neovim here.
+        let use_setup = self.nvim_setup_on() && !machine.is_remote();
+        self.nvim_setup_now = use_setup;
+        let settings = self.nvim_settings();
+        let mut with_setup = false;
+        let setup = || {
+            if !use_setup {
+                return None;
+            }
+            match lsp::nvim::prepare(settings) {
+                Ok(init) => {
+                    with_setup = true;
+                    Some(init)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not write Terminal Rooster's Neovim setup");
+                    None
+                }
+            }
+        };
         let launch = match machine.host() {
             // On the host, over SSH of its own: the editor there, in the folder there.
-            Some(host) => Ok(external::launch_over_ssh(host, path, &root)),
-            None => external::launch_here(&self.prefs.editor_command, path, &root),
+            Some(host) => Ok(external::launch_over_ssh(host, path, &root, line)),
+            None => external::launch_here(&self.prefs.editor_command, path, &root, setup).map(|l| match line {
+                Some(line) => l.at_line(line),
+                None => l,
+            }),
         };
-        let launch = match launch {
+        let mut launch = match launch {
             Ok(l) => l,
             Err(e) => {
                 self.error = Some(format!("Can't open {} in an editor: {e}.", self.file_label(Some(tab), path)));
                 return None;
             }
         };
+        // Language support is the setup's: Neovim with another configuration
+        // has none of it.
+        let languages = if with_setup { lsp::for_file(path) } else { Vec::new() };
+        let usages = if with_setup { self.new_usages_file() } else { None };
+        if let Some(file) = &usages {
+            launch.env.push((lsp::usages::FILE_ENV.to_owned(), file.display().to_string()));
+        }
         // A remote session's folder isn't here: ssh starts in this one's home.
         let here = if machine.is_remote() {
             directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default()
@@ -510,7 +950,11 @@ impl App {
             root
         };
         match self.core.open_program_terminal(&here, launch.command, launch.env, GridSize::default()) {
-            Ok(handle) => Some(DocKind::Terminal { handle, name: launch.name, started: Instant::now() }),
+            Ok(handle) => {
+                let wanted = self.languages_wanted(&languages);
+                let kind = DocKind::Terminal { handle, name: launch.name, started: Instant::now(), languages, usages };
+                Some((kind, wanted))
+            }
             Err(e) => {
                 self.error = Some(format!("Could not start {}: {e}", launch.name));
                 None
@@ -532,10 +976,10 @@ impl App {
         })
     }
 
-    /// Whether any open file is shown in the built-in editor (and so is
-    /// compared with the disk now and then).
-    pub(crate) fn has_text_docs(&self) -> bool {
-        self.editors.values().flat_map(|f| &f.open).any(|d| matches!(d.kind, DocKind::Text(_)))
+    /// Whether any open file is shown in the built-in editor or as a picture
+    /// (and so is compared with the disk now and then).
+    pub(crate) fn has_files_to_check(&self) -> bool {
+        self.editors.values().flat_map(|f| &f.open).any(|d| matches!(d.kind, DocKind::Text(_) | DocKind::Picture(_)))
     }
 
     /// Looks at every open file on disk, on a thread.
@@ -552,6 +996,7 @@ impl App {
             .flat_map(|(machine, f)| f.open.iter().map(move |d| (machine.clone(), d)))
             .filter_map(|(machine, d)| match &d.kind {
                 DocKind::Text(t) if !t.saving => Some((d.id, machine, d.path.clone(), t.disk)),
+                DocKind::Picture(p) => Some((d.id, machine, d.path.clone(), p.file.stamp)),
                 _ => None,
             })
             .collect();
@@ -567,27 +1012,95 @@ impl App {
             });
             let _ = tx.send_blocking(checked.collect());
         });
-        Task::perform(async move { rx.recv().await.unwrap_or_default() }, |c| {
+        let checked = Task::perform(async move { rx.recv().await.unwrap_or_default() }, |c| {
             Message::Editor(EditorMsg::DiskChecked(c))
-        })
+        });
+        Task::batch([checked, self.poll_bases()])
+    }
+
+    /// The text of a file in the built-in editor changed, in whatever way.
+    fn text_changed(&mut self, id: DocId) -> Task<Message> {
+        self.compare(id)
     }
 
     /// Closes a file; its session shows the file next to it, else its terminals.
-    /// A terminal editor is ended.
+    /// One never read (it could not be) gives the screen back to what it
+    /// took it from. A terminal editor is ended.
     fn close_doc(&mut self, id: DocId) {
         self.open_files_dirty = true;
+        if self.strip_menu == Some(MenuOf::Doc(id)) {
+            self.strip_menu = None;
+        }
+        self.go_to.remove(&id);
+        let before = self.shown_before.remove(&id);
+        if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
+            self.line_menu = None;
+        }
+        if self.editor_popup.as_ref().is_some_and(|p| p.doc == id) {
+            self.editor_popup = None;
+        }
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
-            closed = Some(files.open.remove(i));
+            let doc = files.open.remove(i);
             if files.shown == Some(id) {
-                files.shown = files.open.get(i).or_else(|| files.open.last()).map(|d| d.id);
+                files.shown = match before.filter(|_| matches!(doc.kind, DocKind::Loading)) {
+                    Some(before) => before.filter(|shown| files.open.iter().any(|d| d.id == *shown)),
+                    None => files.open.get(i).or_else(|| files.open.last()).map(|d| d.id),
+                };
             }
+            closed = Some(doc);
             break;
         }
-        if let Some(OpenFile { kind: DocKind::Terminal { handle, .. }, .. }) = closed {
-            self.core.close_scratch_terminal(handle.pane());
+        self.lsp.forget(id);
+        match closed {
+            Some(OpenFile { kind: DocKind::Terminal { handle, usages, .. }, .. }) => {
+                self.core.close_scratch_terminal(handle.pane());
+                self.forget_usages(id, usages.as_deref());
+            }
+            Some(OpenFile { path, kind: DocKind::Text(_), .. }) => self.lsp_close(&path),
+            _ => {}
         }
+    }
+
+    /// Closes files, or starts to: Neovim and Vim are asked to quit, and
+    /// one question asks what to do with all the files with unsaved changes.
+    fn close_docs(&mut self, ids: Vec<DocId>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let mut unsaved = Vec::new();
+        for id in ids {
+            let Some((tab, doc)) = self.doc(id) else { continue };
+            match &doc.kind {
+                DocKind::Terminal { handle, name, .. } if handle.exit_status().is_none() => {
+                    // Its own `:qa`, so changes not saved in it keep it open
+                    // (it says why); the file closes when it ends. Other
+                    // editors are just ended.
+                    if let Some(keys) = external::quit_keys(name) {
+                        handle.write(keys);
+                        tasks.push(quit_check(id));
+                        continue;
+                    }
+                }
+                _ if doc.modified() => {
+                    unsaved.push((id, self.file_label(Some(tab), &doc.path)));
+                    continue;
+                }
+                _ => {}
+            }
+            self.close_doc(id);
+        }
+        if unsaved.is_empty() {
+            tasks.push(self.focus_active());
+        } else {
+            let (docs, names) = unsaved.into_iter().unzip();
+            self.dialog = Some(Dialog::CloseFiles { docs, names });
+        }
+        Task::batch(tasks)
+    }
+
+    /// Closes the menu of a tab of the strip of open files, if one is open.
+    pub(crate) fn close_strip_menu(&mut self) -> bool {
+        self.strip_menu.take().is_some()
     }
 
     /// Writes a file with changes on a thread; `then_close` closes it after.
@@ -636,6 +1149,7 @@ impl App {
     pub(crate) fn update_editor(&mut self, msg: EditorMsg) -> Task<Message> {
         match msg {
             EditorMsg::Show(id) => {
+                self.editor_popup = None;
                 if let Some(files) = self.session_files_mut() {
                     files.shown = id.filter(|id| files.open.iter().any(|d| d.id == *id));
                     self.open_files_dirty = true;
@@ -643,26 +1157,23 @@ impl App {
                 self.focus_active()
             }
             EditorMsg::Close(id) => {
-                let Some((tab, doc)) = self.doc(id) else { return Task::none() };
-                match &doc.kind {
-                    DocKind::Terminal { handle, name, .. } if handle.exit_status().is_none() => {
-                        // Its own `:qa`, so changes not saved in it keep it open
-                        // (it says why); the file closes when it ends. Other
-                        // editors are just ended.
-                        if let Some(keys) = external::quit_keys(name) {
-                            handle.write(keys);
-                            return Task::batch([self.focus_active(), quit_check(id)]);
-                        }
-                    }
-                    _ if doc.modified() => {
-                        let name = self.file_label(Some(tab), &doc.path);
-                        self.dialog = Some(Dialog::CloseFile { doc: id, name });
-                        return Task::none();
-                    }
-                    _ => {}
+                self.strip_menu = None;
+                self.close_docs(vec![id])
+            }
+            EditorMsg::CloseBeside(tab, side) => {
+                self.strip_menu = None;
+                let Some(files) = self.session_files_mut() else { return Task::none() };
+                let open: Vec<DocId> = files.open.iter().map(|d| d.id).collect();
+                let Some(closing) = beside(&open, tab, side) else { return Task::none() };
+                if files.shown.is_some_and(|id| closing.contains(&id)) {
+                    files.shown = tab;
+                    self.open_files_dirty = true;
                 }
-                self.close_doc(id);
-                self.focus_active()
+                self.close_docs(closing)
+            }
+            EditorMsg::Menu(menu) => {
+                self.strip_menu = menu;
+                Task::none()
             }
             EditorMsg::QuitCheck(id) => {
                 let running = |d: &OpenFile| matches!(&d.kind, DocKind::Terminal { handle, .. } if handle.exit_status().is_none());
@@ -673,17 +1184,19 @@ impl App {
                 }
                 if Some(tab) == self.active_tab_id() { self.focus_active() } else { Task::none() }
             }
-            EditorMsg::Discard(id) => {
+            EditorMsg::Discard(ids) => {
                 self.dialog = None;
-                self.close_doc(id);
+                for id in ids {
+                    self.close_doc(id);
+                }
                 self.focus_active()
             }
             EditorMsg::Loaded(id, Ok(FileText { decoded, stamp })) => {
                 let version = self.next_version();
                 if let Some(doc) = self.doc_mut(id) {
-                    let mut content = text_editor::Content::with_text(&decoded.text);
+                    let mut content = code::Content::with_text(&decoded.text);
                     // It starts at the end of the text; files are read from the top.
-                    content.perform(Action::Move(text_editor::Motion::DocumentStart));
+                    code::to_start(&mut content);
                     doc.kind = DocKind::Text(Box::new(TextDoc {
                         content,
                         format: decoded.format,
@@ -695,19 +1208,37 @@ impl App {
                         history: History::default(),
                         disk: stamp,
                         conflict: None,
+                        compared: changes::Compared::default(),
+                        synced: None,
+                        problems: problems::Problems::default(),
                     }));
                 }
-                self.focus_active()
+                self.shown_before.remove(&id);
+                let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
+                // A file an agent asked for leaves the keyboard where the
+                // user has it: they may be typing.
+                let focus = if self.agent_asked_for(id) { Task::none() } else { self.focus_shown(id) };
+                Task::batch([focus, go, self.read_base(id), self.lsp_open(id)])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
                 self.close_doc(id);
                 if let Some(name) = name {
-                    self.error = Some(format!("Can't open {name}: {e}."));
+                    let why = format!("Can't open {name}: {e}.");
+                    // An agent may have asked for it.
+                    self.tell_unopened(id, &why);
+                    self.error = Some(why);
                 }
-                self.focus_active()
+                if refocus { self.focus_active() } else { Task::none() }
             }
             EditorMsg::Action(id, action) => {
+                // Whatever floats over the text is about where the cursor was,
+                // and so is what is said under it.
+                self.editor_popup = None;
+                if !matches!(action, Action::Scroll { .. }) {
+                    self.lsp.note = None;
+                }
                 let version = self.next_version();
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 match &action {
@@ -716,6 +1247,7 @@ impl App {
                         doc.keep_for_undo(kind);
                         doc.content.perform(action);
                         doc.version = version;
+                        return self.text_changed(id);
                     }
                     // Scrolling doesn't end what is being typed; moving the cursor does.
                     Action::Scroll { .. } => doc.content.perform(action),
@@ -725,6 +1257,33 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            EditorMsg::GoTo(id, line, step) => {
+                let Some(doc) = self.text_mut(id) else { return Task::none() };
+                let last = doc.content.line_count().saturating_sub(1);
+                let line = line.min(last);
+                let (at, next) = match step {
+                    GoStep::Past => ((line + LINES_PAST).min(last), Some(GoStep::Above)),
+                    GoStep::Above => (line.saturating_sub(LINES_ABOVE), Some(GoStep::On)),
+                    GoStep::On => (line, None),
+                };
+                // On it: where a language server said, else at the start of
+                // its text, past the indent.
+                let column = match next {
+                    None => {
+                        let text = self.text_mut(id).and_then(|d| d.content.line(at)).map(|l| l.text.into_owned());
+                        let text = text.unwrap_or_default();
+                        let named = self.lsp.take_column(id, &text);
+                        named.unwrap_or(text.len() - text.trim_start().len())
+                    }
+                    Some(_) => 0,
+                };
+                let Some(doc) = self.text_mut(id) else { return Task::none() };
+                doc.history.close_step();
+                doc.content.set_cursor(Position { line: at, column });
+                // The next step once this one is laid out, which happens
+                // before the next message.
+                next.map_or_else(Task::none, |next| Task::done(Message::Editor(EditorMsg::GoTo(id, line, next))))
             }
             EditorMsg::Indent(id, back) => {
                 let version = self.next_version();
@@ -736,7 +1295,7 @@ impl App {
                         doc.version = version;
                     }
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Undo(id) | EditorMsg::Redo(id) => {
                 let undo = matches!(msg, EditorMsg::Undo(_));
@@ -749,7 +1308,7 @@ impl App {
                         doc.version = target.version;
                     }
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Save(id) | EditorMsg::SaveAnyway(id) => {
                 let force = matches!(msg, EditorMsg::SaveAnyway(_));
@@ -770,7 +1329,9 @@ impl App {
                         doc.saved_version = version;
                         doc.disk = stamp;
                         doc.conflict = None;
-                        if doc.close_after_save {
+                        let close = doc.close_after_save;
+                        self.lsp_saved(id);
+                        if close {
                             self.close_doc(id);
                             return self.focus_active();
                         }
@@ -790,7 +1351,28 @@ impl App {
             EditorMsg::DiskChecked(checked) => {
                 self.disk_polling = false;
                 let mut reload = Vec::new();
+                let mut reload_pictures = Vec::new();
                 for (id, known, now) in checked {
+                    if let Some(p) = self.picture_mut(id) {
+                        if p.file.stamp != known {
+                            continue;
+                        }
+                        match now {
+                            OnDisk::Same(stamp) => {
+                                p.file.stamp = stamp;
+                                p.deleted = false;
+                            }
+                            OnDisk::Changed(stamp) => {
+                                // Read once per change, however long decoding takes.
+                                p.file.stamp = stamp;
+                                p.deleted = false;
+                                reload_pictures.push(id);
+                            }
+                            OnDisk::Deleted => p.deleted = true,
+                            OnDisk::Unreadable => {}
+                        }
+                        continue;
+                    }
                     let Some(doc) = self.text_mut(id) else { continue };
                     // Saved or reloaded meanwhile: this look is out of date.
                     if doc.saving || doc.disk != known {
@@ -810,7 +1392,12 @@ impl App {
                         Reaction::Nothing => {}
                     }
                 }
-                Task::batch(reload.into_iter().map(|id| self.reload_doc(id)))
+                let pictures: Vec<_> = reload_pictures
+                    .into_iter()
+                    .filter_map(|id| Some((id, self.doc(id)?.1.path.clone())))
+                    .map(|(id, path)| self.read_picture_as(id, path, EditorMsg::PictureReloaded))
+                    .collect();
+                Task::batch(reload.into_iter().map(|id| self.reload_doc(id)).chain(pictures))
             }
             EditorMsg::Reload(id) => {
                 self.dialog = None;
@@ -821,7 +1408,7 @@ impl App {
                 if let Some(doc) = self.text_mut(id) {
                     doc.replace_text(file, version);
                 }
-                Task::none()
+                self.text_changed(id)
             }
             EditorMsg::Reloaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path)).unwrap_or_default();
@@ -837,6 +1424,100 @@ impl App {
                 }
                 self.focus_active()
             }
+            EditorMsg::PictureLoaded(id, Ok(file)) => {
+                self.shown_before.remove(&id);
+                if let Some(doc) = self.doc_mut(id).filter(|d| matches!(d.kind, DocKind::Loading)) {
+                    doc.kind = DocKind::Picture(Box::new(PictureDoc { file, zoom: Zoom::default(), deleted: false }));
+                    // Kept as a picture across a restart, even if it was kept while being read.
+                    self.open_files_dirty = true;
+                }
+                Task::none()
+            }
+            EditorMsg::PictureLoaded(id, Err(e)) => {
+                let Some((tab, doc)) = self.doc(id) else { return Task::none() };
+                let name = self.file_label(Some(tab), &doc.path);
+                // An SVG that can't be drawn opens as text, to be put right.
+                if picture::has_text(&doc.path) {
+                    self.error = Some(format!("Can't show {name} as a picture: {e}."));
+                    return self.open_as_text(id);
+                }
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
+                self.close_doc(id);
+                let why = format!("Can't open {name}: {e}.");
+                self.tell_unopened(id, &why);
+                self.error = Some(why);
+                if refocus { self.focus_active() } else { Task::none() }
+            }
+            EditorMsg::PictureReloaded(id, result) => {
+                match (self.picture_mut(id), result) {
+                    // Same zoom, so a picture an agent keeps changing can be watched.
+                    (Some(p), Ok(file)) => p.file = file,
+                    // Likely read while still being written: the change that
+                    // finishes it is read too, and until then the last good
+                    // picture is better than an error.
+                    (Some(_), Err(e)) => tracing::debug!("picture not read again: {e}"),
+                    (None, _) => {}
+                }
+                Task::none()
+            }
+            EditorMsg::Zoom(id, zoom) => {
+                if let Some(p) = self.picture_mut(id) {
+                    p.zoom = zoom;
+                }
+                Task::none()
+            }
+            EditorMsg::AsText(id) => self.show_as_text(id),
+            EditorMsg::AsPicture(id) => self.show_as_picture(id),
+            EditorMsg::LineNumbers(on) => {
+                self.prefs.line_numbers = on;
+                self.mark_prefs();
+                Task::none()
+            }
+            EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
+            EditorMsg::SyncServers => {
+                self.lsp_sync();
+                Task::none()
+            }
+            EditorMsg::ServersTick => {
+                self.lsp.hub.tick();
+                Task::none()
+            }
+            EditorMsg::JumpTo(id, index) => {
+                let place = match &self.editor_popup {
+                    Some(Popup { doc, kind: menu::PopupKind::Places(places), .. }) if *doc == id => {
+                        places.get(index).cloned()
+                    }
+                    _ => None,
+                };
+                place.map_or_else(Task::none, |place| self.jump_to(id, place))
+            }
+            EditorMsg::RenameInput(typed) => {
+                if let Some(Popup { kind: menu::PopupKind::Rename { name, .. }, .. }) = &mut self.editor_popup {
+                    *name = typed;
+                }
+                Task::none()
+            }
+            EditorMsg::RenameSubmit => self.submit_rename(),
+            EditorMsg::GoToProblem(id, index) => Task::batch([self.go_to_problem(id, index), self.focus_active()]),
+            EditorMsg::ToggleProblems => self.toggle_problems(),
+            EditorMsg::Said(id, said) => {
+                if self.doc(id).is_some() {
+                    self.lsp.note = Some((id, said));
+                }
+                Task::none()
+            }
+            EditorMsg::RightPress(id, pointed) => self.editor_right_press(id, pointed),
+            EditorMsg::ClosePopup => {
+                self.editor_popup = None;
+                Task::none()
+            }
+            EditorMsg::Run(id, action) => self.run_editor_action(id, action),
+            EditorMsg::Pasted(id, text) => self.editor_pasted(id, text),
+            EditorMsg::Shortcuts => self.open_editor_shortcuts(),
+            EditorMsg::Bases(bases) => {
+                Task::batch(bases.into_iter().map(|(id, base)| self.set_base(id, base)).collect::<Vec<_>>())
+            }
+            EditorMsg::Compared(id, version, commit, lines) => self.compared(id, version, commit, lines),
         }
     }
 }
@@ -845,6 +1526,23 @@ impl App {
 const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// [`EditorMsg::QuitCheck`] once Neovim or Vim had time to quit.
+/// The tabs on `side` of tab `tab` among the `open` files, in order (the
+/// terminals' tab, `None`, is left of them all); `None` if `tab` is closed.
+fn beside(open: &[DocId], tab: Option<DocId>, side: Side) -> Option<Vec<DocId>> {
+    let at = match tab {
+        Some(id) => Some(open.iter().position(|d| *d == id)?),
+        None => None,
+    };
+    let keep = |i: usize| match (side, at) {
+        (Side::Left, None) => true,
+        (_, None) => false,
+        (Side::Left, Some(at)) => i >= at,
+        (Side::Right, Some(at)) => i <= at,
+        (Side::Both, Some(at)) => i == at,
+    };
+    Some(open.iter().enumerate().filter(|&(i, _)| !keep(i)).map(|(_, d)| *d).collect())
+}
+
 fn quit_check(id: DocId) -> Task<Message> {
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
@@ -875,4 +1573,152 @@ fn indent(doc: &mut TextDoc, back: bool) -> bool {
     doc.content
         .move_to(Cursor { position: Position { line: at.line, column: at.column.saturating_sub(n) }, selection: None });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use termroost_core::{Command, Outcome};
+
+    use super::*;
+    use crate::files::FilesMsg;
+
+    /// An app on a database of its own in `dir`, with one project selected,
+    /// in the folder `root`, whose terminal runs a program that only waits.
+    pub(crate) fn app_with_a_project(dir: &Path, root: &Path) -> App {
+        let agents = dir.join("agent-homes");
+        let config = termroost_core::Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = termroost_core::Core::open(config).unwrap();
+        let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None, host: None };
+        let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
+        App::new(core, None).0
+    }
+
+    /// Opens file `path` in the visible session, read as from the Files tab.
+    pub(crate) fn open(app: &mut App, path: &Path) -> DocId {
+        let _ = app.open_file(path.to_path_buf());
+        let id = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, path))));
+        id
+    }
+
+    #[test]
+    fn files_of_a_deleted_folder_close_unless_they_have_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "notes.md"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        let mut app = app_with_a_project(dir.path(), &root);
+        // Opened and read, as from the Files tab.
+        let mut open = |file: &str| {
+            let path = root.join(file);
+            let _ = app.open_file(path.clone());
+            let id = app.session_files().unwrap().shown.unwrap();
+            let _ =
+                app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path))));
+            id
+        };
+        let (_a, b, notes) = (open("src/a.rs"), open("src/b.rs"), open("notes.md"));
+        let _ = app.update(Message::Editor(EditorMsg::Action(b, Action::Edit(Edit::Insert('y')))));
+
+        let src = root.join("src");
+        // A name being typed is let go: Enter is the question's.
+        let _ = app.update(Message::Files(FilesMsg::Rename { path: root.join("notes.md"), is_dir: false }));
+        let _ = app.update(Message::Files(FilesMsg::AskDelete { path: src.clone(), is_dir: true }));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { path, .. }) if *path == src), "asked first");
+        assert!(!app.cancel_naming(), "no name is being typed any more");
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.session_files().unwrap().open.len(), 3, "nothing is deleted");
+
+        // As when the system's bin has taken the folder.
+        let gone = Ok(crate::file_delete::Gone::Binned);
+        let binned = FilesMsg::Deleted { path: src, is_dir: true, for_good: false, result: gone };
+        let _ = app.update(Message::Files(binned));
+        let left: Vec<DocId> = app.session_files().unwrap().open.iter().map(|d| d.id).collect();
+        assert_eq!(left, [b, notes], "a.rs closed; b.rs has changes that can be saved back");
+
+        // As when a file couldn't be deleted at all: there is no more to ask.
+        use crate::file_delete::Kept;
+        let file = root.join("notes.md");
+        let kept = |why| FilesMsg::Deleted { path: file.clone(), is_dir: false, for_good: false, result: Err(why) };
+        let _ = app.update(Message::Files(kept(Kept::Failed("in use".into()))));
+        assert!(app.dialog.is_none(), "deleting it for good would fail too");
+        assert!(app.error.as_deref().is_some_and(|e| e.ends_with("in use")), "{:?}", app.error);
+
+        // As when the bin can't take it: deleting it for good is asked about.
+        let _ = app.update(Message::Files(kept(Kept::NoBin("no".into()))));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteFile { refused: Some(why), .. }) if why == "no"));
+        let _ = app.update(Message::Enter);
+        assert!(app.dialog.is_some() && file.exists(), "a yes to that is clicked, not typed");
+        let _ = app.update(Message::DialogSubmit);
+        assert!(app.dialog.is_none());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while file.exists() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!file.exists(), "deleted for good");
+
+        // Its tab is the one on screen: the keyboard has to go elsewhere.
+        assert!(!app.close_deleted_docs(&root.join("src")), "b.rs stays, and isn't on screen");
+        assert!(app.close_deleted_docs(&file));
+    }
+
+    #[test]
+    fn a_tab_menu_closes_the_tabs_on_its_side() {
+        let [a, b, c] = [DocId(1), DocId(2), DocId(3)];
+        let open = [a, b, c];
+        assert_eq!(beside(&open, Some(b), Side::Left), Some(vec![a]));
+        assert_eq!(beside(&open, Some(b), Side::Right), Some(vec![c]));
+        assert_eq!(beside(&open, Some(b), Side::Both), Some(vec![a, c]));
+        assert_eq!(beside(&open, Some(a), Side::Left), Some(vec![]));
+        assert_eq!(beside(&open, Some(c), Side::Right), Some(vec![]));
+        // The terminals' tab is left of every file.
+        assert_eq!(beside(&open, None, Side::Both), Some(vec![a, b, c]));
+        assert_eq!(beside(&open, None, Side::Right), Some(vec![a, b, c]));
+        assert_eq!(beside(&open, None, Side::Left), Some(vec![]));
+        // A tab closed since its menu opened closes nothing.
+        assert_eq!(beside(&open, Some(DocId(9)), Side::Both), None);
+    }
+
+    /// The app is started by the task, which nothing runs here.
+    #[test]
+    fn a_line_of_a_diff_opens_in_the_app_set_for_it_or_as_files_do() {
+        use crate::git_view::GitViewMsg;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.rs");
+        std::fs::write(&file, "x\ny\nz\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let found = || Message::GitView(GitViewMsg::LineFound(file.clone(), Some(3)));
+        let open = |app: &App| app.session_files().map_or(0, |f| f.open.len());
+
+        let _ = app.update(Message::DiffEditor(Some(EditorApp::Notepad)));
+        let _ = app.update(found());
+        assert_eq!(open(&app), 0, "not opened here");
+        // An app that is gone, or doesn't start, says so.
+        let failed = GitViewMsg::AppStarted("a.rs".into(), Err("Notepad was not found.".into()));
+        let _ = app.update(Message::GitView(failed));
+        assert_eq!(app.error.take().as_deref(), Some("Can't open a.rs: Notepad was not found."));
+
+        let _ = app.update(Message::DiffEditor(None));
+        let _ = app.update(found());
+        assert_eq!(open(&app), 1);
+        let id = app.session_files().unwrap().shown.unwrap();
+        assert_eq!(app.go_to.get(&id), Some(&3), "at the line, once it is read");
+    }
 }

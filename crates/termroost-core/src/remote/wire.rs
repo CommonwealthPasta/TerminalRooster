@@ -96,6 +96,8 @@ pub(crate) enum Request {
     WriteFile { path: PathBuf, bytes: Bytes },
     /// Answers `Result<(), String>`.
     CreateFile(PathBuf),
+    /// Answers `Result<(), String>`.
+    CreateFolder(PathBuf),
     /// Answers `Result<PathBuf, String>`.
     ResolveDir(PathBuf),
     /// Answers `Vec<String>`.
@@ -119,7 +121,7 @@ pub(crate) enum GitOp {
     RemoveWorktree { path: PathBuf, force: bool },
     HasWorktree(PathBuf),
     RemoveLeftover(PathBuf),
-    Tracking { all: bool, limit: usize },
+    Tracking { all: bool, limit: usize, left: Option<String> },
     Remotes,
     Push,
     Pull { rebase: bool },

@@ -15,6 +15,7 @@ fn open(dir: &Path) -> Core {
             claude: agents.join("claude"),
             codex: agents.join("codex"),
             grok: agents.join("grok"),
+            antigravity: agents.join("antigravity"),
         },
         ..Default::default()
     })
@@ -147,6 +148,20 @@ fn check(shell: Shell) {
         next_alert(&mut core, pane, long),
         Alert::Agent { agent: Some(AgentKind::Codex), event: AgentEvent::Done, message: None }
     );
+
+    // Antigravity's lifecycle state (OSC 7501, with base64 detail message).
+    run(&(shell.print)(r"\e]7501;state=working:app=antigravity\a"));
+    wait_for_activity(&mut core, pane, "Antigravity working", |a| a.agent_working && !a.is_idle());
+    run(&(shell.print)(r"\e]7501;state=blocked:app=antigravity:kind=permission:msg=UnVuIHRlc3RzPw==\a"));
+    assert_eq!(
+        next_alert(&mut core, pane, long),
+        Alert::Agent {
+            agent: Some(AgentKind::Antigravity),
+            event: AgentEvent::Approval,
+            message: Some("Run tests?".into()),
+        }
+    );
+    assert!(!h.agent_working());
 
     // Claude Code's title, which it sets while it runs. (Not from two commands:
     // between them, Git Bash's prompt sets a title of its own.)

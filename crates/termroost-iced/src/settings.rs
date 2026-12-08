@@ -1,25 +1,32 @@
-//! The settings page: appearance (themes), terminal options and shortcuts.
+//! The settings page: appearance (themes), terminal options, dictation,
+//! integrations and shortcuts.
 //!
 //! Each section is a heading over a card of rows: what a setting is on the
 //! left, its control on the right, with a hairline between rows.
 
 use std::path::PathBuf;
 
+use iced::advanced::widget::{self, Operation, operation::Outcome};
+use iced::widget::operation::{AbsoluteOffset, scroll_to};
 use iced::widget::{Column, button, column, container, pick_list, row, slider, space, text, text_input, tooltip};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Border, Color, Element, Length, Padding, Rectangle, Task};
+use termroost_core::lsp::usages::View;
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
 
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
-use crate::editor::FileEditor;
+use crate::dialogs::DialogParts;
+use crate::editor::{EditorApp, EditorMsg, FileEditor};
 use crate::icons::{Icon, icon};
-use crate::keymap::{Action, Combo};
+use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
 use crate::notify::{Category, Level};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::themes::{ANSI_NAMES, ColorField, Hex, ThemeDef};
+use crate::toasts;
 use crate::ui::{self, tip};
+use crate::usages::UsagesMsg;
 
 /// How wide the sections get on a wide window.
 const MAX_WIDTH: f32 = 860.0;
@@ -38,10 +45,45 @@ fn swatch<'a>(hex: Hex, size: f32) -> Element<'a, Message> {
         .into()
 }
 
-/// A section: its heading, over a card holding `rows` with a hairline between each.
-fn section<'a>(title: &'a str, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    let heading = container(text(title).size(TEXT).font(SEMIBOLD).style(ui::muted))
-        .padding(Padding { left: 4.0, ..Padding::ZERO });
+const SETTINGS_BODY: &str = "settings-body";
+const SETTINGS_SCROLL: &str = "settings-scroll";
+
+/// Read the heading's position in the current layout. Section heights vary
+/// with window width, theme editing and installed tools.
+pub(crate) fn jump_to_section(title: &'static str) -> Task<Message> {
+    struct SectionOffset {
+        body: widget::Id,
+        heading: widget::Id,
+        top: Option<f32>,
+        offset: Option<f32>,
+    }
+
+    impl Operation<f32> for SectionOffset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<f32>)) {
+            if self.offset.is_none() {
+                visit(self);
+            }
+        }
+
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            if id == Some(&self.body) {
+                self.top = Some(bounds.y);
+            } else if id == Some(&self.heading) {
+                self.offset = self.top.map(|top| bounds.y - top);
+            }
+        }
+
+        fn finish(&self) -> Outcome<f32> {
+            self.offset.map_or(Outcome::None, Outcome::Some)
+        }
+    }
+
+    widget::operate(SectionOffset { body: SETTINGS_BODY.into(), heading: title.into(), top: None, offset: None })
+        .then(|y| scroll_to(SETTINGS_SCROLL, AbsoluteOffset { x: None, y: Some(y) }))
+}
+
+/// A card holding the rows of a settings section.
+fn settings_card<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     let mut card = column![];
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
@@ -49,7 +91,7 @@ fn section<'a>(title: &'a str, rows: Vec<Element<'a, Message>>) -> Element<'a, M
         }
         card = card.push(r);
     }
-    column![heading, container(card).width(Length::Fill).style(theme::card)].spacing(10).into()
+    container(card).width(Length::Fill).style(theme::card).into()
 }
 
 /// What a setting is: its name, and a line or two about it.
@@ -91,6 +133,23 @@ fn block<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
 /// A heading inside a section's card.
 fn subheading<'a>(label: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(label).size(14).font(SEMIBOLD)
+}
+
+/// The spots pop-ups can take, laid out as they sit in the window: the top
+/// row over the bottom one.
+fn position_picker<'a>(current: toasts::Position) -> Element<'a, Message> {
+    let spot = |at: toasts::Position| -> Element<'a, Message> {
+        let selected = at == current;
+        let font = if selected { SEMIBOLD } else { theme::UI };
+        button(text(at.label()).size(TEXT_SM).font(font).wrapping(text::Wrapping::None).center().width(Length::Fill))
+            .width(Length::Fill)
+            .padding([3, 10])
+            .style(theme::segment(selected))
+            .on_press(Message::ToastPosition(at))
+            .into()
+    };
+    let rows = toasts::Position::ALL.chunks(3).map(|spots| row(spots.iter().map(|&at| spot(at))).spacing(2).into());
+    container(Column::with_children(rows).spacing(2)).width(330).padding(2).style(theme::segment_tray).into()
 }
 
 /// A row of small swatches summarizing a theme.
@@ -139,22 +198,72 @@ impl App {
         .width(Length::Fill)
         .style(theme::side_column);
 
-        let body = column![
-            self.appearance_section(st),
-            self.terminal_section(st),
-            self.editor_section(st),
-            self.notifications_section(),
-            self.integrations_section(),
-            self.shortcuts_section(st),
-            self.folder_buttons(st),
-        ]
-        .spacing(32)
-        .max_width(MAX_WIDTH);
+        let sections = [
+            ("Appearance", "interface theme system light dark terminal colors", self.appearance_section(st)),
+            ("Terminal", "font size default shell bash powershell", self.terminal_section(st)),
+            ("Dictation", "speech voice whisper model stop listening pause press enter", self.dictation_section()),
+            (
+                "Editor",
+                "edit files line numbers diffs terminal command neovim vim show usages",
+                self.editor_section(st),
+            ),
+            ("Languages", "language servers lsp install support", settings_card(self.languages_rows())),
+            (
+                "Notifications",
+                "coding agents failed commands alerts pop-up position shell integration quit",
+                self.notifications_section(),
+            ),
+            ("Integrations", "codex hook mcp server", self.integrations_section()),
+            ("Keyboard shortcuts", "keys bindings hotkeys", self.shortcuts_section()),
+            ("Folders", "data logs folder", self.folder_buttons(st)),
+        ];
+        let query = st.section_query.to_lowercase();
+        let mut search = ui::input("Search sections", &st.section_query).on_input(Message::SettingsSectionQuery);
+        let mut matches = Vec::new();
+        let mut body = column![].spacing(32).max_width(MAX_WIDTH);
+        for (title, keywords, content) in sections {
+            let name = title.to_lowercase();
+            if query.split_whitespace().all(|word| name.contains(word) || keywords.contains(word)) {
+                matches.push((title, name.contains(query.trim())));
+            }
+            let heading = container(text(title).size(TEXT).font(SEMIBOLD).style(ui::muted))
+                .id(title)
+                .padding(Padding { left: 4.0, ..Padding::ZERO });
+            body = body.push(column![heading, content].spacing(10));
+        }
+        // Put title matches first so Enter on "Terminal" opens Terminal.
+        matches.sort_by_key(|(_, title_match)| !title_match);
+        let index: Element<'_, Message> = if let Some(&(first, _)) = matches.first() {
+            search = search.on_submit(Message::JumpToSettingsSection(first));
+            let links = matches.into_iter().map(|(title, _)| {
+                button(text(title).size(TEXT))
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .style(theme::row_button)
+                    .on_press(Message::JumpToSettingsSection(title))
+                    .into()
+            });
+            Column::with_children(links).spacing(2).into()
+        } else {
+            muted_text("No matching sections").into()
+        };
+        let navigation = container(column![search, ui::scroll(index).height(Length::Fill)].spacing(10))
+            .padding([16, 10])
+            .width(174)
+            .height(Length::Fill)
+            .style(theme::side_column);
+        let content =
+            container(container(body).max_width(MAX_WIDTH).id(SETTINGS_BODY)).padding([20, 16]).center_x(Length::Fill);
 
         column![
             header,
             ui::divider(),
-            ui::scroll(container(body).padding([28, 32]).center_x(Length::Fill)).height(Length::Fill),
+            row![
+                navigation,
+                ui::vertical_divider(),
+                ui::scroll(content).id(SETTINGS_SCROLL).width(Length::Fill).height(Length::Fill)
+            ]
+            .height(Length::Fill),
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -207,18 +316,15 @@ impl App {
         if let Some(t) = st.editing.as_deref().and_then(|n| self.themes.find(n)) {
             themes = themes.push(self.theme_editor(st, t));
         }
-        section(
-            "Appearance",
-            vec![
-                setting(
-                    "Match the system's light/dark setting",
-                    Some(note),
-                    ui::switch(follow).on_toggle(Message::FollowSystem),
-                ),
-                block(themes),
-                block(self.terminal_colors()),
-            ],
-        )
+        settings_card(vec![
+            setting(
+                "Match the system's light/dark setting",
+                Some(note),
+                ui::switch(follow).on_toggle(Message::FollowSystem),
+            ),
+            block(themes),
+            block(self.terminal_colors()),
+        ])
     }
 
     /// Terminal colors can follow the interface theme or come from any theme,
@@ -409,53 +515,61 @@ impl App {
             setting(label, Some(help.to_owned()), ui::segmented(choices))
         };
         let integration = self.core.state().settings.shell_integration;
-        section(
-            "Notifications",
-            vec![
-                level_row(
-                    Category::Agent,
-                    "Coding agents",
-                    "Claude Code, Codex or Grok finishes its turn or waits for you. Programs that ask for a \
-                     notification count too.",
+        settings_card(vec![
+            level_row(
+                Category::Agent,
+                "Coding agents",
+                "Claude Code, Codex, Grok or Antigravity finishes its turn or waits for you. Programs that ask for \
+                     a notification count too.",
+            ),
+            setting(
+                "Notify while sub-agents run",
+                Some(
+                    "Claude Code and Grok can end a turn while sub-agents they started still work, and go on by \
+                         themselves when those report back."
+                        .to_owned(),
                 ),
-                level_row(
-                    Category::Error,
-                    "Failed commands",
-                    "A command exits with an error status, or a terminal's shell does.",
-                ),
-                setting(
-                    "How alerts show",
-                    Some(
-                        "Subtle marks the terminal, its session and its project until you look at the terminal. \
+                ui::switch(self.prefs.notify_subagent_waits).on_toggle(Message::NotifySubagentWaits),
+            ),
+            level_row(
+                Category::Error,
+                "Failed commands",
+                "A command exits with an error status, or a terminal's shell does.",
+            ),
+            setting(
+                "How alerts show",
+                Some(
+                    "Subtle marks the terminal, its session and its project until you look at the terminal. \
                          Prominent also pops up a note when the terminal is out of view, and a desktop notification \
                          with a flashing taskbar entry while Terminal Rooster is in the background. The terminal you \
                          are looking at never notifies."
-                            .to_owned(),
-                    ),
-                    ui::small("Send a test notification", theme::button_secondary).on_press(Message::TestNotification),
+                        .to_owned(),
                 ),
-                setting(
-                    "Shell integration for bash and PowerShell",
-                    Some(
-                        "Gives each terminal its own command history, and lets Terminal Rooster see how each \
+                ui::small("Send a test notification", theme::button_secondary).on_press(Message::TestNotification),
+            ),
+            setting("Pop-up position", None, position_picker(self.prefs.toast_position)),
+            setting(
+                "Shell integration for bash and PowerShell",
+                Some(
+                    "Gives each terminal its own command history, and lets Terminal Rooster see how each \
                          command ends, which failed commands need. It is loaded \
                          when a terminal starts, from Terminal Rooster's own folder; your startup files are not \
                          changed. Other shells can report a command's status themselves with OSC 133;D. Applies to \
                          terminals started from now on."
-                            .to_owned(),
-                    ),
-                    ui::switch(integration).on_toggle(Message::ShellIntegration),
+                        .to_owned(),
                 ),
-                setting(
-                    "Ask before quitting while terminals run programs",
-                    None,
-                    ui::switch(self.prefs.confirm_quit).on_toggle(Message::ConfirmQuitPref),
-                ),
-            ],
-        )
+                ui::switch(integration).on_toggle(Message::ShellIntegration),
+            ),
+            setting(
+                "Ask before quitting while terminals run programs",
+                None,
+                ui::switch(self.prefs.confirm_quit).on_toggle(Message::ConfirmQuitPref),
+            ),
+        ])
     }
 
-    /// What files from the Files tab open in, and the terminal editor's command.
+    /// What files from the Files tab open in, what lines of diffs open in,
+    /// and the terminal editor's command.
     fn editor_section<'a>(&'a self, st: &'a SettingsState) -> Element<'a, Message> {
         let current = self.prefs.file_editor;
         let choices = [("Built-in editor", FileEditor::Builtin), ("Neovim or Vim", FileEditor::Terminal)]
@@ -464,26 +578,97 @@ impl App {
             Some(p) => format!("Empty: {}", p.display()),
             None => "Empty: Neovim or Vim (none found)".to_owned(),
         };
+        let apps: Vec<&str> =
+            EditorApp::ALL.into_iter().filter(|app| app.for_this_system()).map(EditorApp::name).collect();
+        let listed = match apps.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => apps.concat(),
+        };
+        let mut diff_help = format!(
+            "Right-click a line of a commit or of the changes: Open at this line. Lists {listed} when installed."
+        );
+        if let Some(app) = self.prefs.diff_editor.filter(|app| !app.goes_to_lines()) {
+            diff_help.push_str(&format!(" {} opens the file at its top.", app.name()));
+        }
         let mut rows = vec![
             setting(
                 "Edit files with",
                 Some("Files you open from the Files tab show in place of the session's terminals.".to_owned()),
                 ui::segmented(choices),
             ),
+            setting("Open lines of diffs with", Some(diff_help), self.diff_editor_picker(st)),
             stacked(
                 "Terminal editor command",
                 Some(
-                    "Neovim or Vim runs in a terminal, with your own configuration; quitting it (:q) closes the file. \
-                     The file's path is added to the command. Leave it empty to use Neovim, or Vim when there is no \
-                     Neovim. Ctrl+Shift shortcuts and Alt+arrows stay with Terminal Rooster; every other key goes to \
-                     the editor."
+                    "Neovim or Vim runs in a terminal; quitting it (:q) closes the file. A command set here runs with \
+                     your own configuration. The file's path is added to the command. Leave it empty to use Neovim, \
+                     or Vim when there is no Neovim. Ctrl+Shift shortcuts and Alt+arrows stay with Terminal Rooster; \
+                     every other key goes to the editor."
                         .to_owned(),
                 ),
                 ui::input(&placeholder, &self.prefs.editor_command).on_input(Message::EditorCommand),
             ),
         ];
+        rows.insert(
+            1,
+            setting(
+                "Line numbers",
+                Some("In the built-in editor.".to_owned()),
+                ui::switch(self.prefs.line_numbers).on_toggle(|on| Message::Editor(EditorMsg::LineNumbers(on))),
+            ),
+        );
         rows.push(self.neovim_row(st));
-        section("Editor", rows)
+        rows.push(setting(
+            "Terminal Rooster's Neovim setup",
+            Some(
+                "Language servers (see Languages), completion and diagnostics. Off: Neovim runs your own \
+                 configuration."
+                    .to_owned(),
+            ),
+            ui::switch(st.nvim_setup).on_toggle(Message::NvimSetup),
+        ));
+        // The setup's: Neovim with another configuration shows them its own way.
+        if st.nvim_setup {
+            let shown = self.prefs.usages;
+            let views = [(View::List, "List below"), (View::Popup, "Popup"), (View::Panel, "Right panel")]
+                .map(|(view, label)| (label.to_owned(), shown == view, Message::Usages(UsagesMsg::Show(view))));
+            rows.push(setting(
+                "Show usages in",
+                Some(
+                    "What refers to the name under the cursor: grr in Neovim, or Show usages in its right-click \
+                     menu. In a list below the file, a popup at the cursor, or the right panel here."
+                        .to_owned(),
+                ),
+                ui::segmented(views),
+            ));
+        }
+        settings_card(rows)
+    }
+
+    /// Dropdown of what lines of diffs open in: as files do, or an editor
+    /// app that is installed. The app set stays listed when it no longer
+    /// is, and says so once the apps have been looked for.
+    fn diff_editor_picker<'a>(&self, st: &SettingsState) -> Element<'a, Message> {
+        let current = self.prefs.diff_editor;
+        let mut choices = vec![DiffEditorChoice { app: None, label: "Same as files".to_owned() }];
+        for app in EditorApp::ALL {
+            let installed = st.editor_apps.as_ref().map(|apps| apps.contains(&app));
+            if installed == Some(true) || current == Some(app) {
+                let label = match installed {
+                    Some(false) => format!("{} (not found)", app.name()),
+                    _ => app.name().to_owned(),
+                };
+                choices.push(DiffEditorChoice { app: Some(app), label });
+            }
+        }
+        let picked = choices.iter().find(|c| c.app == current).cloned();
+        pick_list(choices, picked, |c: DiffEditorChoice| Message::DiffEditor(c.app))
+            .text_size(TEXT)
+            .padding([6, 10])
+            .width(200)
+            .style(theme::dropdown)
+            .menu_style(theme::dropdown_menu)
+            .into()
     }
 
     /// Getting Neovim: on Windows Terminal Rooster can install it for itself;
@@ -518,6 +703,54 @@ impl App {
             "Could not install Neovim",
             Message::InstallNvim,
         )
+    }
+
+    fn dictation_section(&self) -> Element<'_, Message> {
+        use termroost_core::dictation::Model;
+
+        use crate::dictation::{DictationMsg, model_name};
+
+        let p = &self.prefs;
+        let models = Model::ALL.map(|m| {
+            let label = match m {
+                Model::Tiny => "Fast",
+                Model::Base => "Balanced",
+                Model::Small => "Accurate",
+            };
+            (label.to_owned(), p.dictation_model == m, Message::Dictation(DictationMsg::UseModel(m)))
+        });
+        let sizes = Model::ALL
+            .map(|m| {
+                let mb = m.download_size().div_ceil(1_000_000);
+                let have = if m.installed().is_some() { ", downloaded" } else { "" };
+                format!("{} {mb} MB{have}", model_name(m))
+            })
+            .join(" · ");
+        let pauses = [Some(1000), Some(2000), Some(3000), Some(5000), None].map(|ms| {
+            let label = ms.map_or_else(|| "Never".to_owned(), |ms| format!("{} s", ms / 1000));
+            (label, p.dictation_stop_after_ms == ms, Message::Dictation(DictationMsg::StopAfter(ms)))
+        });
+        let shortcut = self.keymap.combos(Action::Dictate).first().map(|c| format!(" or {c}")).unwrap_or_default();
+        settings_card(vec![
+            setting(
+                "Speech model",
+                Some(format!(
+                    "Whisper turns what you say into text on this computer. Bigger models make fewer mistakes, \
+                         and take longer. {sizes}."
+                )),
+                ui::segmented(models),
+            ),
+            setting(
+                "Stop listening after a pause",
+                Some(format!("Never: it listens until you press Send{shortcut}.")),
+                ui::segmented(pauses),
+            ),
+            setting(
+                "Press Enter after the text",
+                Some("Off: the text waits in the terminal for you to check it.".to_owned()),
+                ui::switch(p.dictation_enter).on_toggle(|on| Message::Dictation(DictationMsg::PressEnter(on))),
+            ),
+        ])
     }
 
     fn integrations_section(&self) -> Element<'_, Message> {
@@ -568,7 +801,51 @@ impl App {
             .spacing(24)
             .align_y(Alignment::Center)
             .padding(ROW_PADDING);
-        section("Integrations", vec![line.into()])
+        settings_card(vec![line.into(), self.mcp_row()])
+    }
+
+    /// The MCP server's switch and, while it is on, how to add it to an agent.
+    fn mcp_row(&self) -> Element<'_, Message> {
+        use crate::mcp::McpMsg;
+
+        let on = self.prefs.mcp_server;
+        let switch = ui::switch(on).on_toggle(|on| Message::Mcp(McpMsg::Enable(on)));
+        let help =
+            "Lets coding agents list sessions, close them, remove worktrees with their sessions, and show you files.";
+        let mut col = column![
+            row![container(about("MCP server", Some(help.to_owned()))).width(Length::Fill), switch]
+                .spacing(24)
+                .align_y(Alignment::Center)
+        ]
+        .spacing(12);
+        if let Some(e) = &self.mcp_error {
+            col = col.push(ui::note_text(Tone::Danger, e));
+        }
+        if on {
+            let exe = self.mcp_exe.as_ref().map_or_else(|| "terminalrooster".to_owned(), |p| p.display().to_string());
+            let commands = [
+                ("Claude Code", format!("claude mcp add --scope user terminalrooster -- \"{exe}\" mcp")),
+                ("Codex", format!("codex mcp add terminalrooster -- \"{exe}\" mcp")),
+            ];
+            let mut lines = column![text("Run once to add it to an agent:").size(TEXT_SM).style(ui::muted)].spacing(6);
+            for (agent, command) in commands {
+                let shown = container(text(command.clone()).size(TEXT_SM).font(MONO))
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(theme::list_box);
+                lines = lines.push(
+                    row![
+                        text(agent).size(TEXT_SM).width(88),
+                        shown,
+                        ui::icon_button(Icon::Copy, Message::CopyText(command), "Copy")
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            col = col.push(lines);
+        }
+        container(col).padding(ROW_PADDING).width(Length::Fill).into()
     }
 
     fn terminal_section<'a>(&'a self, st: &'a SettingsState) -> Element<'a, Message> {
@@ -609,7 +886,7 @@ impl App {
         if bundled_bash::SUPPORTED {
             rows.push(self.bundled_bash_row(&st.shell_input, &platform));
         }
-        section("Terminal", rows)
+        settings_card(rows)
     }
 
     /// Dropdown of the installed shells, showing the one `input` (or, when it
@@ -661,6 +938,20 @@ impl App {
             "Could not install bash",
             Message::InstallBash,
         )
+    }
+}
+
+/// A choice of what lines of diffs open in: an editor app, or (`None`) the
+/// editor files open in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffEditorChoice {
+    app: Option<EditorApp>,
+    label: String,
+}
+
+impl std::fmt::Display for DiffEditorChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
     }
 }
 
@@ -801,7 +1092,7 @@ fn key_cap<'a>(content: impl Into<Element<'a, Message>>, right: f32) -> Element<
 }
 
 impl App {
-    fn shortcuts_section<'a>(&'a self, st: &'a SettingsState) -> Element<'a, Message> {
+    fn shortcuts_section(&self) -> Element<'_, Message> {
         let changed = !self.prefs.shortcuts.is_empty();
         let mut intro = column![
             row![
@@ -819,7 +1110,7 @@ impl App {
             .align_y(Alignment::Center),
         ]
         .spacing(10);
-        if let Some(note) = &st.shortcut_note {
+        if let Some(note) = &self.shortcut_edit.note {
             intro = intro.push(ui::note(Tone::Accent, text(note).size(TEXT_SM)));
         }
         let mut rows = vec![block(intro)];
@@ -832,9 +1123,17 @@ impl App {
                     list = column![].spacing(2);
                 }
                 group = action.group();
-                list = list.push(container(subheading(group)).padding(Padding { bottom: 6.0, ..Padding::ZERO }));
+                let mut heading = column![subheading(group)].spacing(3);
+                if group == EDITOR_GROUP {
+                    heading = heading.push(
+                        text("While a file has the keyboard. There these win over the ones above.")
+                            .size(TEXT_SM)
+                            .style(ui::muted),
+                    );
+                }
+                list = list.push(container(heading).padding(Padding { bottom: 6.0, ..Padding::ZERO }));
             }
-            list = list.push(self.shortcut_row(st, action));
+            list = list.push(self.shortcut_row(action));
         }
         rows.push(block(list));
         let mut fixed =
@@ -850,14 +1149,31 @@ impl App {
             );
         }
         rows.push(block(fixed));
-        section("Keyboard shortcuts", rows)
+        settings_card(rows)
     }
 
-    fn shortcut_row<'a>(&'a self, st: &'a SettingsState, action: Action) -> Element<'a, Message> {
+    /// The dialog of the built-in editor's shortcuts, which its menu opens.
+    pub(crate) fn view_editor_shortcuts(&self) -> DialogParts<'_> {
+        let rows = Action::ALL.into_iter().filter(|a| a.scope() == Scope::Editor).map(|a| self.shortcut_row(a));
+        let mut body = column![
+            text("While a file has the keyboard. Click + and press the keys for a new shortcut, or ✕ to remove one.")
+                .size(TEXT_SM)
+                .style(ui::muted),
+        ]
+        .spacing(12);
+        if let Some(note) = &self.shortcut_edit.note {
+            body = body.push(ui::note(Tone::Accent, text(note).size(TEXT_SM)));
+        }
+        let list = Column::with_children(rows).spacing(2).padding(Padding { right: 10.0, ..Padding::ZERO });
+        body = body.push(container(ui::scroll(list)).max_height(420));
+        DialogParts::new("Editor shortcuts", body).button(ui::primary("Done").on_press(Message::DialogCancel))
+    }
+
+    fn shortcut_row(&self, action: Action) -> Element<'_, Message> {
         let mut keys = row(self.keymap.combos(action).iter().map(|&c| key_chip(c, Message::RemoveShortcut(action, c))))
             .spacing(6)
             .align_y(Alignment::Center);
-        keys = keys.push(if st.recording == Some(action) {
+        keys = keys.push(if self.shortcut_edit.recording == Some(action) {
             ui::small("Press the keys… (Esc cancels)", theme::button_primary)
                 .on_press(Message::RecordShortcut(None))
                 .into()
@@ -871,7 +1187,7 @@ impl App {
                 tooltip::Position::Bottom,
             )
         });
-        let reset: Element<'a, Message> = if self.prefs.shortcuts.contains_key(action.id()) {
+        let reset: Element<'_, Message> = if self.prefs.shortcuts.contains_key(action.id()) {
             ui::small("Reset", theme::button_link(Tone::Neutral)).on_press(Message::ResetShortcuts(Some(action))).into()
         } else {
             space().into()
@@ -881,5 +1197,38 @@ impl App {
             .align_y(Alignment::Center)
             .height(30)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use termroost_core::{AgentHomes, Config, Core};
+
+    #[test]
+    fn navigate_settings_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let application = iced::application(
+            move || {
+                let core = Core::open(Config {
+                    data_dir: Some(root.join("data")),
+                    agent_homes: AgentHomes {
+                        claude: root.join("claude"),
+                        codex: root.join("codex"),
+                        grok: root.join("grok"),
+                        antigravity: root.join("antigravity"),
+                    },
+                    ..Config::default()
+                })
+                .unwrap();
+                App::new(core, None).0
+            },
+            App::update,
+            App::view,
+        )
+        .default_font(theme::UI)
+        .settings(iced::Settings { default_text_size: TEXT.into(), ..Default::default() });
+        iced_test::run(application, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/settings")).unwrap();
     }
 }

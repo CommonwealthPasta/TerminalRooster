@@ -1,6 +1,7 @@
 //! Build automation for TerminalRooster.
 //!
 //! ```text
+//! cargo xtask setup [--check]                 find or install what building needs
 //! cargo xtask package [deb|rpm|all|windows]   build release packages into dist/
 //! cargo xtask remote                           build the static helper for remote hosts
 //! ```
@@ -12,8 +13,8 @@
 //! (`rustup target add x86_64-unknown-linux-musl`) and a C compiler for the
 //! bundled SQLite: `musl-gcc` (Debian/Ubuntu `musl-tools`), else `clang`.
 //!
-//! With no format, Windows builds the installer and other systems build the
-//! `.deb` and `.rpm` (`all`).
+//! `setup` is in `setup.rs`. With no format, `package` builds the installer on
+//! Windows and the `.deb` and `.rpm` (`all`) elsewhere.
 //!
 //! Linux packaging builds the release binary and the static helper for remote
 //! hosts, stages every installed file under `target/release/packaging-root/`
@@ -23,6 +24,8 @@
 //! `crates/termroost-iced/Cargo.toml`.
 //!
 //! The Windows installer is built by NSIS from `packaging/windows/terminalrooster.nsi`.
+
+mod setup;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -36,6 +39,8 @@ type Result<T> = std::result::Result<T, String>;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["setup"] => setup::setup(false),
+        ["setup", "--check"] => setup::setup(true),
         ["package"] if cfg!(windows) => package_windows(),
         ["package"] | ["package", "all"] => package(true, true),
         ["package", "deb"] => package(true, false),
@@ -43,7 +48,9 @@ fn main() -> ExitCode {
         ["package", "windows"] => package_windows(),
         ["remote"] => build_remote().map(drop),
         _ => {
-            eprintln!("usage: cargo xtask package [deb|rpm|all|windows] | cargo xtask remote");
+            eprintln!("usage: cargo xtask setup [--check]");
+            eprintln!("       cargo xtask package [deb|rpm|all|windows]");
+            eprintln!("       cargo xtask remote");
             return ExitCode::from(2);
         }
     };

@@ -158,6 +158,14 @@ impl Machine {
         }
     }
 
+    /// See [`crate::files::create_folder`].
+    pub fn create_folder(&self, path: &Path) -> Result<(), String> {
+        match self {
+            Machine::Local => crate::files::create_folder(path),
+            Machine::Remote(h) => h.call(Request::CreateFolder(path.into()), FILES_TIMEOUT).and_then(|r| r),
+        }
+    }
+
     /// See [`crate::files::resolve_dir`]. Connecting to a host that can't
     /// be reached fails with why.
     pub fn resolve_dir(&self, path: &Path) -> Result<PathBuf, String> {

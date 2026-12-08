@@ -54,14 +54,26 @@ pub struct FileText {
 
 /// Reads `path` as text, or says why it can't be edited.
 pub fn read(machine: &Machine, path: &Path) -> Result<FileText, String> {
+    let (bytes, stamp) = read_bytes(machine, path, text::MAX_SIZE, text::too_large)?;
+    Ok(FileText { decoded: text::decode(bytes)?, stamp })
+}
+
+/// Reads the file at `path`, if it is no larger than `max` bytes (else
+/// `too_large` says so), with its stamp.
+pub fn read_bytes(
+    machine: &Machine,
+    path: &Path,
+    max: u64,
+    too_large: impl FnOnce() -> String,
+) -> Result<(Vec<u8>, Stamp), String> {
     // The metadata is from before reading: a change in between then shows up
     // as a change later.
-    let (meta, bytes) = machine.read_file(path, text::MAX_SIZE).map_err(|e| match e {
-        FsError::TooLarge => text::too_large(),
+    let (meta, bytes) = machine.read_file(path, max).map_err(|e| match e {
+        FsError::TooLarge => too_large(),
         e => e.to_string(),
     })?;
     let stamp = Stamp::new(&meta, &bytes);
-    Ok(FileText { decoded: text::decode(bytes)?, stamp })
+    Ok((bytes, stamp))
 }
 
 /// How a file on disk compares to what was read or written last.
@@ -106,7 +118,8 @@ pub enum SaveError {
 }
 
 /// Writes `bytes` to `path`, unless the file changed since `known` and
-/// `force` isn't set. A deleted file is written again.
+/// `force` isn't set. A deleted file is written again, in its folder made
+/// again if that went too.
 pub fn write(
     machine: &Machine,
     path: &Path,
@@ -150,6 +163,19 @@ pub fn react(modified: bool, on_disk: OnDisk) -> Reaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files of `/proc` say they are empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_is_read_no_further_than_its_limit() {
+        let file = Path::new("/proc/self/stat");
+        if !std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            return;
+        }
+        assert!(!std::fs::read(file).unwrap().is_empty());
+        assert_eq!(read_bytes(&Machine::Local, file, 4, || "too large".into()).unwrap_err(), "too large");
+        assert!(read_bytes(&Machine::Local, file, 1 << 20, || "too large".into()).is_ok());
+    }
 
     #[test]
     fn reading_checks_the_file() {
@@ -223,6 +249,24 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         write(&Machine::Local, &file, b"back\n", Some(&saved), false).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"back\n", "a deleted file is written again");
+    }
+
+    #[test]
+    fn a_file_is_saved_back_into_a_folder_that_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/deep/a.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "one\n").unwrap();
+        let known = read(&Machine::Local, &file).unwrap().stamp;
+        std::fs::remove_dir_all(dir.path().join("src")).unwrap();
+        assert_eq!(check(&Machine::Local, &file, &known), OnDisk::Deleted);
+
+        let saved = write(&Machine::Local, &file, b"mine\n", Some(&known), false).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine\n");
+        assert_eq!(check(&Machine::Local, &file, &saved), OnDisk::Same(saved));
+        // A file in the way of the folder is not made way for.
+        let under_a_file = file.join("b.rs");
+        assert!(matches!(write(&Machine::Local, &under_a_file, b"x", None, true), Err(SaveError::Io(_))));
     }
 
     #[test]

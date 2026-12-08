@@ -4,6 +4,7 @@
 //! in Terminal Rooster's helper there.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -15,6 +16,8 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// It is a link to what it shows as: a folder, if `is_dir`.
+    pub link: bool,
     /// Git's ignore rules leave it out.
     pub ignored: bool,
 }
@@ -87,13 +90,13 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         .map(|e| {
             let path = e.path();
             // The listing knows the type for free; only links need a look at their target.
-            let is_dir = match e.file_type() {
-                Ok(t) if t.is_symlink() => path.is_dir(),
-                Ok(t) => t.is_dir(),
-                Err(_) => false,
+            let (is_dir, link) = match e.file_type() {
+                Ok(t) if t.is_symlink() => (path.is_dir(), true),
+                Ok(t) => (t.is_dir(), false),
+                Err(_) => (false, false),
             };
             let ignored = !kept.contains(&path);
-            Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, ignored }
+            Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, link, ignored }
         })
         .collect();
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
@@ -104,7 +107,9 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
 /// (`docs/notes.md`), but not out of `dir`.
 pub fn new_file_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
-    let plain = Path::new(name).components().all(|c| matches!(c, Component::Normal(_)));
+    // Not a part Windows would name otherwise (`notes.` becomes `notes`).
+    let kept = |part: &std::ffi::OsStr| !changed_by_system(&part.to_string_lossy());
+    let plain = Path::new(name).components().all(|c| matches!(c, Component::Normal(part) if kept(part)));
     if name.is_empty() || !plain || name.ends_with(std::path::is_separator) {
         return Err("Not a file name".into());
     }
@@ -129,6 +134,23 @@ pub fn create_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Creates the folder at `path`, and the folders it goes in. What is there
+/// already is left alone.
+pub fn create_folder(path: &Path) -> Result<(), String> {
+    // `create_dir_all` is content with a folder that is there.
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    std::fs::create_dir_all(path).map_err(|e| e.to_string())
+}
+
+/// Whether the system would give something named `name` another name:
+/// Windows drops the dots and spaces a name ends with, so the name asked for
+/// is then not the name on disk.
+pub fn changed_by_system(name: &str) -> bool {
+    cfg!(windows) && name.ends_with(['.', ' '])
+}
+
 /// What the file at `path` is like.
 pub fn metadata(path: &Path) -> Result<FileMeta, FsError> {
     Ok(FileMeta::of(&std::fs::metadata(path)?))
@@ -144,12 +166,26 @@ pub fn read_file(path: &Path, max: u64) -> Result<(FileMeta, Vec<u8>), FsError> 
     if meta.len > max {
         return Err(FsError::TooLarge);
     }
-    Ok((meta, std::fs::read(path)?))
+    // No further than `max`, whatever size it gave: a file of `/proc` says it
+    // is empty and may go on for gigabytes.
+    let mut bytes = Vec::with_capacity(meta.len as usize);
+    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(FsError::TooLarge);
+    }
+    Ok((meta, bytes))
 }
 
 /// Writes `bytes` to `path` and says what the file is like now.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<FileMeta, FsError> {
-    std::fs::write(path, bytes)?;
+    match (std::fs::write(path, bytes), path.parent()) {
+        // Its folder went too: made again.
+        (Err(e), Some(folder)) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(folder)?;
+            std::fs::write(path, bytes)?;
+        }
+        (written, _) => written?,
+    }
     metadata(path)
 }
 

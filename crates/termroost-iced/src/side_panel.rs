@@ -1,5 +1,6 @@
 //! The right panel: the project's tasks, the git log of the session on
-//! screen, the files of the session's folder, or the notes.
+//! screen, the files of the session's folder, the notes, or the usages
+//! Neovim listed.
 
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
@@ -23,10 +24,15 @@ pub enum SideTab {
     #[serde(alias = "files")]
     Files,
     Notes,
+    // Stored as "Tasks": a build from before this tab reads none of the
+    // preferences when it finds a tab it doesn't know. Nothing is listed
+    // after a restart anyway.
+    #[serde(rename(serialize = "Tasks"))]
+    Usages,
 }
 
 impl SideTab {
-    pub const ALL: [SideTab; 4] = [SideTab::Tasks, SideTab::Git, SideTab::Files, SideTab::Notes];
+    pub const ALL: [SideTab; 5] = [SideTab::Tasks, SideTab::Git, SideTab::Files, SideTab::Notes, SideTab::Usages];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +40,7 @@ impl SideTab {
             SideTab::Git => "Git",
             SideTab::Files => "Files",
             SideTab::Notes => "Notes",
+            SideTab::Usages => "Usages",
         }
     }
 
@@ -41,7 +48,7 @@ impl SideTab {
     pub fn action(self) -> Option<Action> {
         match self {
             SideTab::Tasks => Some(Action::ToggleTasks),
-            SideTab::Git => None,
+            SideTab::Git | SideTab::Usages => None,
             SideTab::Files => Some(Action::ToggleFiles),
             SideTab::Notes => Some(Action::ToggleNotes),
         }
@@ -49,20 +56,27 @@ impl SideTab {
 }
 
 impl App {
-    /// The tab on screen. The Git tab needs a session in a repository;
-    /// without one the panel shows the tasks.
-    pub(crate) fn shown_side_tab(&self) -> SideTab {
-        match self.prefs.side_tab {
-            SideTab::Git if !self.in_repo() => SideTab::Tasks,
-            tab => tab,
+    /// Whether the panel has `tab`: the Git tab needs a session in a
+    /// repository, the Usages tab Neovim showing usages in the panel.
+    pub(crate) fn has_side_tab(&self, tab: SideTab) -> bool {
+        match tab {
+            SideTab::Git => self.in_repo(),
+            SideTab::Usages => self.usages_in_panel(),
+            SideTab::Tasks | SideTab::Files | SideTab::Notes => true,
         }
+    }
+
+    /// The tab on screen: the tasks, when the panel doesn't have the one
+    /// last shown.
+    pub(crate) fn shown_side_tab(&self) -> SideTab {
+        Some(self.prefs.side_tab).filter(|tab| self.has_side_tab(*tab)).unwrap_or(SideTab::Tasks)
     }
 
     pub(crate) fn view_side_panel(&self) -> Element<'_, Message> {
         let current = self.shown_side_tab();
         let tabs = SideTab::ALL
             .into_iter()
-            .filter(|tab| *tab != SideTab::Git || self.in_repo())
+            .filter(|tab| self.has_side_tab(*tab))
             .map(|tab| (tab.label().to_owned(), tab == current, Message::ShowPanel(tab)));
         let hide = match current.action() {
             Some(action) => self.keymap.tip("Hide panel", action),
@@ -77,6 +91,7 @@ impl App {
             SideTab::Git => self.view_git_log(),
             SideTab::Files => self.view_files(),
             SideTab::Notes => self.view_notes(),
+            SideTab::Usages => self.view_usages(),
         };
         container(column![header, body].spacing(12).padding([10, 12]))
             .width(300)
@@ -102,6 +117,17 @@ mod tests {
             ("\"files\"", SideTab::Files),
         ] {
             assert_eq!(serde_json::from_str::<SideTab>(stored).unwrap(), tab, "{stored}");
+        }
+    }
+
+    #[test]
+    fn earlier_builds_read_what_is_stored() {
+        // They know these four; the Usages tab, which came later, is stored
+        // as one of them.
+        let known = ["\"Tasks\"", "\"Git\"", "\"Files\"", "\"Notes\""];
+        for tab in SideTab::ALL {
+            let stored = serde_json::to_string(&tab).unwrap();
+            assert!(known.contains(&stored.as_str()), "{tab:?} is stored as {stored}");
         }
     }
 }

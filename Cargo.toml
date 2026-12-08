@@ -8,7 +8,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["Emma Davenport <davenport.physics@gmail.com>"]
-rust-version = "1.89"
+rust-version = "1.95"
 
 [workspace.dependencies]
 termroost-core = { path = "crates/termroost-core" }
@@ -22,7 +22,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-iced = { version = "0.14", features = ["advanced", "tokio", "svg", "highlighter"] }
+iced = { version = "0.14", features = ["advanced", "tokio", "svg", "highlighter", "image-without-codecs"] }
 rfd = "0.18"
 
 [profile.release]

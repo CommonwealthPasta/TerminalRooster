@@ -1,10 +1,12 @@
 //! What is not committed yet in a session's repository, shown in place of
-//! its terminals: files with conflicts, changes not staged, new files, and
-//! staged changes. Whole files, single hunks or all of a section are staged
+//! its terminals: files with conflicts, staged changes, changes not staged,
+//! and new files. Whole files, single hunks or all of a section are staged
 //! and unstaged from here, and so are lines chosen in a hunk: pressed one
 //! by one, dragged over, or with Shift for a range and Ctrl for one more.
-//! What is staged is then committed with a message written above it (or
-//! added to the last commit, amending it).
+//! A hunk not staged, or lines of it, can be reverted instead: taken out of
+//! the file, which the note that says so can undo. What is staged is then
+//! committed with a message written above it (or added to the last commit,
+//! amending it).
 //!
 //! While it is on screen, it is read again at every git poll, since agents
 //! change files all the time. Each read is numbered: a read that started
@@ -12,11 +14,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use iced::widget::operation::{self, RelativeOffset};
 use iced::widget::text_editor;
 use iced::{Task, keyboard};
 use termroost_core::git::{FileDiff, FileStatus, Hunk, LineKind, Repo, WorkingChanges};
 
-use super::{GitViewMsg, starts_folded};
+use super::{CHANGES_SCROLL, GitViewMsg, starts_folded};
 use crate::app::{App, Message};
 use crate::editor::{DocId, DocKind, OpenFile};
 
@@ -28,15 +31,21 @@ const FOLD_UNTRACKED: usize = 20;
 pub enum Section {
     /// Files with a merge conflict.
     Conflicts,
+    Staged,
     /// Changes not staged yet.
     Unstaged,
     /// Files git doesn't track yet.
     Untracked,
-    Staged,
+    /// Changes not staged that the user ignored: never staged with the rest.
+    Ignored,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [Section::Conflicts, Section::Unstaged, Section::Untracked, Section::Staged];
+    /// In the order shown: conflicts first, as they stop a commit, then what
+    /// the next commit takes, under its message, then what it doesn't yet,
+    /// and last what it never will.
+    pub const ALL: [Section; 5] =
+        [Section::Conflicts, Section::Staged, Section::Unstaged, Section::Untracked, Section::Ignored];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -44,6 +53,7 @@ impl Section {
             Section::Unstaged => "Unstaged changes",
             Section::Untracked => "Untracked files",
             Section::Staged => "Staged changes",
+            Section::Ignored => "Ignored changes",
         }
     }
 
@@ -55,6 +65,7 @@ impl Section {
             Section::Unstaged => Box::new(changes.unstaged.iter().filter(move |f| !conflict(f))),
             Section::Untracked => Box::new(changes.untracked.iter()),
             Section::Staged => Box::new(changes.staged.iter()),
+            Section::Ignored => Box::new(changes.ignored.iter()),
         }
     }
 }
@@ -103,6 +114,15 @@ fn find_hunk<'a>(changes: &'a WorkingChanges, section: Section, path: &str, hunk
     section.files(changes).find(|f| f.path == path && f.splittable())?.hunks.get(hunk)
 }
 
+/// Files marked as ignored before that a commit takes whole (marked under
+/// its message, too): that is settled, and once committed nothing is left
+/// to mark. A file with some of it left unstaged stays marked.
+fn settled_by_commit(changes: &WorkingChanges) -> Vec<String> {
+    let unstaged = |p: &String| changes.unstaged.iter().any(|f| &f.path == p);
+    let staged = changes.staged.iter().map(|f| &f.path);
+    staged.filter(|p| changes.was_ignored.contains(*p) && !unstaged(p)).cloned().collect()
+}
+
 /// The changed lines of `hunk` from `a` to `b`, either way round.
 fn changed_between(hunk: &Hunk, a: usize, b: usize) -> BTreeSet<usize> {
     (a.min(b)..=a.max(b)).filter(|i| hunk.lines.get(*i).is_some_and(|l| l.kind != LineKind::Context)).collect()
@@ -114,8 +134,15 @@ pub struct ChangesDoc {
     pub repo: Repo,
     /// `None` until first read.
     pub changes: Option<Result<WorkingChanges, String>>,
-    /// Files the user folded or unfolded (big ones start folded).
+    /// Files the user folded or unfolded (big ones, and staged ones, start
+    /// folded).
     toggled: HashSet<(Section, String)>,
+    /// Every file folded (by Collapse all) or unfolded (by Expand all),
+    /// those that come later too, instead of as they start. Files toggled
+    /// since are the exceptions.
+    all_folded: Option<bool>,
+    /// Sections showing only their title.
+    folded_sections: HashSet<Section>,
     /// Reads started so far, and the number of the one shown.
     reads: u64,
     shown_read: u64,
@@ -125,8 +152,12 @@ pub struct ChangesDoc {
     pub busy: bool,
     /// Why the last stage, unstage or commit failed, until the next one.
     pub error: Option<String>,
-    /// What the last commit did ("Committed 1a2b3c4."), until the next change.
+    /// What the last commit or revert did ("Committed 1a2b3c4."), until
+    /// the next change.
     pub done: Option<String>,
+    /// The patch the last revert took out of the working tree, to put back
+    /// while its note shows.
+    pub undo: Option<String>,
     /// Lines chosen in one hunk.
     pub chosen: Option<Chosen>,
     /// The message of the next commit.
@@ -146,12 +177,15 @@ impl ChangesDoc {
             repo,
             changes: None,
             toggled: HashSet::new(),
+            all_folded: None,
+            folded_sections: HashSet::new(),
             reads: 0,
             shown_read: 0,
             reading: false,
             busy: false,
             error: None,
             done: None,
+            undo: None,
             chosen: None,
             message: text_editor::Content::new(),
             amend: false,
@@ -167,9 +201,69 @@ impl ChangesDoc {
         !self.busy && (staged || self.amend) && !self.message.text().trim().is_empty()
     }
 
+    /// Whether a file shows only its header. Staged files start folded: a
+    /// list of what the next commit takes, under its message, which grows
+    /// by a line (not a whole diff) for each file staged further down.
+    /// Ignored ones do too, being out of the way.
     pub fn folded(&self, section: Section, file: &FileDiff, files_in_section: usize) -> bool {
-        let starts = starts_folded(file) || (section == Section::Untracked && files_in_section > FOLD_UNTRACKED);
+        let starts = self.all_folded.unwrap_or_else(|| {
+            starts_folded(file)
+                || matches!(section, Section::Staged | Section::Ignored)
+                || (section == Section::Untracked && files_in_section > FOLD_UNTRACKED)
+        });
         starts != self.toggled.contains(&(section, file.path.clone()))
+    }
+
+    /// Folds a file, or unfolds it.
+    fn toggle_file(&mut self, section: Section, path: String) {
+        let key = (section, path);
+        if !self.toggled.remove(&key) {
+            self.toggled.insert(key);
+        }
+    }
+
+    /// Folds every file, or unfolds every file.
+    fn fold_all(&mut self, fold: bool) {
+        self.all_folded = Some(fold);
+        self.toggled.clear();
+    }
+
+    /// Whether a file of a section not folded shows its changes (of those
+    /// shown, the first `max` of each section): Collapse all would fold it.
+    pub fn any_unfolded(&self, changes: &WorkingChanges, max: usize) -> bool {
+        Section::ALL.into_iter().filter(|s| !self.section_folded(*s)).any(|s| {
+            let n = s.files(changes).count();
+            s.files(changes).take(max).any(|f| !self.folded(s, f, n))
+        })
+    }
+
+    pub fn section_folded(&self, section: Section) -> bool {
+        self.folded_sections.contains(&section)
+    }
+
+    /// Folds a section, or unfolds it.
+    fn toggle_section(&mut self, section: Section) {
+        if !self.folded_sections.remove(&section) {
+            self.folded_sections.insert(section);
+        }
+    }
+
+    /// A stage, unstage, revert or commit starts: the lines chosen and the
+    /// last one's note go, and polls wait for it. The number of the read
+    /// that ends it.
+    fn begin(&mut self) -> u64 {
+        self.chosen = None;
+        self.busy = true;
+        self.dismiss_note();
+        self.reads += 1;
+        self.reads
+    }
+
+    /// The note of the last change goes, and with it the chance to undo it.
+    fn dismiss_note(&mut self) {
+        self.error = None;
+        self.done = None;
+        self.undo = None;
     }
 
     /// Takes in a read numbered `n`, unless a later one is shown already.
@@ -321,13 +415,14 @@ impl App {
 
     /// Stages what is picked (or unstages it, from the staged changes) on a
     /// thread, then reads the changes again there.
-    fn move_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
+    pub(super) fn move_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
         let Some(c) = self.changes_doc_mut(doc) else { return Task::none() };
         let Some(Ok(changes)) = &c.changes else { return Task::none() };
-        if c.busy {
+        let section = pick.section();
+        // Ignored changes are only staged once they are not ignored.
+        if c.busy || section == Section::Ignored {
             return Task::none();
         }
-        let section = pick.section();
         let unstage = section == Section::Staged;
         // What the user saw: the hunk is applied as it was shown.
         let files: Vec<FileDiff> = match &pick {
@@ -344,12 +439,7 @@ impl App {
             Pick::Lines(_, _, i, lines) => (Some(i), Some(lines)),
             Pick::All(_) | Pick::File(..) => (None, None),
         };
-        c.chosen = None;
-        c.busy = true;
-        c.error = None;
-        c.done = None;
-        c.reads += 1;
-        let n = c.reads;
+        let n = c.begin();
         let repo = c.repo.clone();
         let chosen = lines.as_ref().map(BTreeSet::len);
         tracing::info!(repo = %repo.worktree.display(), ?section, files = files.len(), ?hunk, ?chosen, "staging changes");
@@ -367,6 +457,99 @@ impl App {
         Task::perform(
             async move {
                 let stopped = || Err("staging stopped".to_owned());
+                rx.recv().await.unwrap_or_else(|_| (stopped(), Err("reading the changes stopped".into())))
+            },
+            move |(done, read)| Message::GitView(GitViewMsg::Moved(doc, n, done, Box::new(read))),
+        )
+    }
+
+    /// Takes what is picked out of the working tree (a hunk of the unstaged
+    /// changes, or lines of it), as it was shown, on a thread, then reads
+    /// the changes again there. It can be undone while its note shows.
+    pub(super) fn revert_pick(&mut self, doc: DocId, pick: Pick) -> Task<Message> {
+        let Some(c) = self.changes_doc_mut(doc) else { return Task::none() };
+        let Some(Ok(changes)) = &c.changes else { return Task::none() };
+        let (path, hunk, lines) = match pick {
+            Pick::Hunk(Section::Unstaged, path, i) => (path, i, None),
+            Pick::Lines(Section::Unstaged, path, i, lines) => (path, i, Some(lines)),
+            _ => return Task::none(),
+        };
+        let file = Section::Unstaged.files(changes).find(|f| f.path == path).cloned();
+        let Some(file) = file.filter(|_| !c.busy) else { return Task::none() };
+        let what = match lines.as_ref().map(BTreeSet::len) {
+            None => "a hunk".to_owned(),
+            Some(1) => "a line".to_owned(),
+            Some(n) => format!("{n} lines"),
+        };
+        let note = format!("Reverted {what} of {path}.");
+        let n = c.begin();
+        let repo = c.repo.clone();
+        tracing::info!(repo = %repo.worktree.display(), hunk, chosen = ?lines.as_ref().map(BTreeSet::len), "reverting changes");
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let done = repo.revert_hunk(&file, hunk, lines.as_ref()).map(|patch| (note, patch));
+            let _ = tx.send_blocking((done, repo.working_changes()));
+        });
+        Task::perform(
+            async move {
+                let stopped = || Err("reverting stopped".to_owned());
+                rx.recv().await.unwrap_or_else(|_| (stopped(), Err("reading the changes stopped".into())))
+            },
+            move |(done, read)| Message::GitView(GitViewMsg::Reverted(doc, n, done, Box::new(read))),
+        )
+    }
+
+    /// Puts back what the last revert took out, on a thread, then reads the
+    /// changes again there.
+    fn undo_revert(&mut self, doc: DocId) -> Task<Message> {
+        let Some(c) = self.changes_doc_mut(doc).filter(|c| !c.busy) else { return Task::none() };
+        let Some(patch) = c.undo.take() else { return Task::none() };
+        let n = c.begin();
+        let repo = c.repo.clone();
+        tracing::info!(repo = %repo.worktree.display(), "undoing a revert");
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let done = repo.unrevert(&patch).map_err(|e| format!("Could not undo the revert: {e}"));
+            let _ = tx.send_blocking((done, repo.working_changes()));
+        });
+        Task::perform(
+            async move {
+                let stopped = || Err("undoing stopped".to_owned());
+                rx.recv().await.unwrap_or_else(|_| (stopped(), Err("reading the changes stopped".into())))
+            },
+            move |(done, read)| Message::GitView(GitViewMsg::Moved(doc, n, done, Box::new(read))),
+        )
+    }
+
+    /// Ignores the change of file `path` of the unstaged changes, as it was
+    /// shown; or (`ignore` false) stops ignoring it, or marking it as ignored
+    /// before. On a thread, then the changes are read again there.
+    fn set_ignored(&mut self, doc: DocId, path: String, ignore: bool) -> Task<Message> {
+        let Some(c) = self.changes_doc_mut(doc) else { return Task::none() };
+        let Some(Ok(changes)) = &c.changes else { return Task::none() };
+        if c.busy {
+            return Task::none();
+        }
+        let file = if ignore {
+            let Some(f) = Section::Unstaged.files(changes).find(|f| f.path == path) else { return Task::none() };
+            Some(f.clone())
+        } else {
+            None
+        };
+        let n = c.begin();
+        let repo = c.repo.clone();
+        tracing::info!(repo = %repo.worktree.display(), ignore, "ignoring a change");
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let done = match &file {
+                Some(file) => repo.ignore_change(file),
+                None => repo.stop_ignoring([path.as_str()]),
+            };
+            let _ = tx.send_blocking((done, repo.working_changes()));
+        });
+        Task::perform(
+            async move {
+                let stopped = || Err("ignoring stopped".to_owned());
                 rx.recv().await.unwrap_or_else(|_| (stopped(), Err("reading the changes stopped".into())))
             },
             move |(done, read)| Message::GitView(GitViewMsg::Moved(doc, n, done, Box::new(read))),
@@ -408,18 +591,22 @@ impl App {
         }
         let message = c.message.text();
         let amend = c.amend;
-        c.busy = true;
+        let settled = match &c.changes {
+            Some(Ok(w)) => settled_by_commit(w),
+            _ => Vec::new(),
+        };
         c.committing = true;
-        c.error = None;
-        c.done = None;
-        c.chosen = None;
-        c.reads += 1;
-        let n = c.reads;
+        let n = c.begin();
         let repo = c.repo.clone();
         tracing::info!(repo = %repo.worktree.display(), amend, "committing");
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let done = repo.commit(&message, amend);
+            if done.is_ok()
+                && let Err(e) = repo.stop_ignoring(settled.iter().map(String::as_str))
+            {
+                tracing::warn!(repo = %repo.worktree.display(), error = %e, "forgetting ignored changes failed");
+            }
             let _ = tx.send_blocking((done, repo.working_changes()));
         });
         Task::perform(
@@ -441,13 +628,23 @@ impl App {
             }
             GitViewMsg::ToggleChange(doc, section, path) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
-                    let key = (section, path);
-                    if !c.toggled.remove(&key) {
-                        c.toggled.insert(key);
-                    }
+                    c.toggle_file(section, path);
                 }
             }
-            GitViewMsg::Move(doc, pick) => return self.move_pick(doc, pick),
+            GitViewMsg::ToggleSection(doc, section) => {
+                if let Some(c) = self.changes_doc_mut(doc) {
+                    c.toggle_section(section);
+                }
+            }
+            GitViewMsg::FoldAll(doc, fold) => {
+                if let Some(c) = self.changes_doc_mut(doc) {
+                    c.fold_all(fold);
+                }
+                // What was in view has moved: start from the top.
+                return operation::snap_to(CHANGES_SCROLL, RelativeOffset::START);
+            }
+            GitViewMsg::Ignore(doc, path) => return self.set_ignored(doc, path, true),
+            GitViewMsg::Unignore(doc, path) => return self.set_ignored(doc, path, false),
             GitViewMsg::Moved(doc, n, done, read) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
                     c.busy = false;
@@ -458,6 +655,23 @@ impl App {
                     c.take(n, *read);
                 }
             }
+            GitViewMsg::Reverted(doc, n, done, read) => {
+                if let Some(c) = self.changes_doc_mut(doc) {
+                    c.busy = false;
+                    match done {
+                        Ok((note, patch)) => {
+                            c.done = Some(note);
+                            c.undo = Some(patch);
+                        }
+                        Err(e) => {
+                            tracing::warn!(repo = %c.repo.worktree.display(), error = %e, "reverting failed");
+                            c.error = Some(e);
+                        }
+                    }
+                    c.take(n, *read);
+                }
+            }
+            GitViewMsg::UndoRevert(doc) => return self.undo_revert(doc),
             GitViewMsg::ChooseLine(doc, section, path, hunk, line, mods) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
                     c.choose(section, path, hunk, line, mods);
@@ -475,8 +689,7 @@ impl App {
             }
             GitViewMsg::DismissNote(doc) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
-                    c.error = None;
-                    c.done = None;
+                    c.dismiss_note();
                 }
             }
             GitViewMsg::MessageEdit(doc, action) => {
@@ -516,8 +729,8 @@ impl App {
                     }
                 }
                 c.take(n, *read);
-                // The log shows the new commit.
-                return self.refresh_log();
+                // The log shows the new commit, and less is left to commit.
+                return Task::batch([self.refresh_log(), self.reread_standings()]);
             }
             _ => {}
         }
@@ -555,6 +768,7 @@ mod tests {
             binary: false,
             large: false,
             mode: None,
+            blobs: Some(("1111111".into(), "2222222".into())),
             hunks: vec![hunk],
             lossy: false,
         };
@@ -623,5 +837,142 @@ mod tests {
         changes.unstaged[0].hunks[0].lines[1].text = "b2".into();
         d.take(2, Ok(changes));
         assert_eq!(d.chosen, None);
+    }
+
+    #[test]
+    fn staged_files_start_folded() {
+        let mut d = doc();
+        let Some(Ok(changes)) = d.changes.clone() else { unreachable!() };
+        let file = &changes.unstaged[0];
+        assert!(!d.folded(Section::Unstaged, file, 1));
+        assert!(d.folded(Section::Staged, file, 1));
+        assert!(d.folded(Section::Ignored, file, 1));
+        // Unfolded by hand, a staged file stays so; the same file unstaged is apart.
+        d.toggle_file(Section::Staged, file.path.clone());
+        assert!(!d.folded(Section::Staged, file, 1));
+        assert!(!d.folded(Section::Unstaged, file, 1));
+    }
+
+    #[test]
+    fn a_commit_settles_files_ignored_before_that_it_takes_whole() {
+        let Some(Ok(mut changes)) = doc().changes else { unreachable!() };
+        let file = changes.unstaged.remove(0);
+        let other = FileDiff { path: "other.txt".into(), ..file.clone() };
+        changes.staged = vec![file.clone(), other];
+        // (Not staged: not committed.)
+        changes.was_ignored = ["f.txt".to_owned(), "unstaged.txt".to_owned()].into();
+        assert_eq!(settled_by_commit(&changes), vec!["f.txt"]);
+        // Some of it is left unstaged: it stays marked.
+        changes.unstaged.push(file);
+        assert!(settled_by_commit(&changes).is_empty());
+    }
+
+    #[test]
+    fn every_file_folds_and_unfolds_at_once() {
+        let mut d = doc();
+        let Some(Ok(mut changes)) = d.changes.clone() else { unreachable!() };
+        let file = changes.unstaged[0].clone();
+        assert!(d.any_unfolded(&changes, 200));
+
+        d.fold_all(true);
+        assert!(d.folded(Section::Unstaged, &file, 1));
+        assert!(!d.any_unfolded(&changes, 200));
+        // Files that come later fold too.
+        let later = FileDiff { path: "later.txt".into(), ..file.clone() };
+        changes.unstaged.push(later.clone());
+        assert!(d.folded(Section::Unstaged, &later, 2));
+        // One unfolded by hand is the exception, until all unfold.
+        d.toggle_file(Section::Unstaged, later.path.clone());
+        assert!(!d.folded(Section::Unstaged, &later, 2));
+        assert!(d.any_unfolded(&changes, 200));
+        d.fold_all(false);
+        assert!(!d.folded(Section::Unstaged, &file, 2));
+        assert!(!d.folded(Section::Unstaged, &later, 2));
+        assert!(!d.folded(Section::Staged, &file, 1));
+        // Folded by hand after that, a file stays folded.
+        d.toggle_file(Section::Unstaged, file.path.clone());
+        assert!(d.folded(Section::Unstaged, &file, 2));
+
+        // Files of folded sections don't count as showing their changes.
+        d.fold_all(false);
+        d.toggle_section(Section::Unstaged);
+        assert!(!d.any_unfolded(&changes, 200));
+        d.toggle_section(Section::Unstaged);
+        assert!(d.any_unfolded(&changes, 200));
+    }
+
+    #[test]
+    fn a_lines_menu_acts_on_its_hunk_or_the_lines_chosen_in_it() {
+        use termroost_core::git::Version;
+
+        use super::super::changes_view::hunk_items;
+        use super::super::{LineAt, Place};
+
+        let doc_id = DocId::of(1);
+        let at = |section| LineAt {
+            place: Place { doc: doc_id, section, version: Version::WorkTree },
+            path: "f.txt".into(),
+            hunk: 0,
+            index: 1,
+            line: 1,
+        };
+        let items = |d: &ChangesDoc, section| {
+            hunk_items(d, &at(section))
+                .into_iter()
+                .map(|(label, press)| {
+                    let pick = match press {
+                        Some(Message::GitView(GitViewMsg::Move(_, p) | GitViewMsg::Revert(_, p))) => Some(p),
+                        _ => None,
+                    };
+                    (label, pick)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut d = doc();
+        let hunk = Pick::Hunk(Section::Unstaged, "f.txt".into(), 0);
+        assert_eq!(
+            items(&d, Some(Section::Unstaged)),
+            vec![("Stage hunk".into(), Some(hunk.clone())), ("Revert hunk".into(), Some(hunk))]
+        );
+
+        // With lines chosen in it, just those.
+        d.choose(Section::Unstaged, "f.txt".into(), 0, 1, keyboard::Modifiers::empty());
+        d.choose(Section::Unstaged, "f.txt".into(), 0, 2, keyboard::Modifiers::SHIFT);
+        let lines = Pick::Lines(Section::Unstaged, "f.txt".into(), 0, BTreeSet::from([1, 2]));
+        assert_eq!(
+            items(&d, Some(Section::Unstaged)),
+            vec![("Stage 2 lines".into(), Some(lines.clone())), ("Revert 2 lines".into(), Some(lines))]
+        );
+
+        // Busy: there, but not to be pressed.
+        d.busy = true;
+        assert!(items(&d, Some(Section::Unstaged)).iter().all(|(_, pick)| pick.is_none()));
+        d.busy = false;
+
+        // Staged: unstaged, not reverted.
+        let Some(Ok(changes)) = &mut d.changes else { unreachable!() };
+        changes.staged = std::mem::take(&mut changes.unstaged);
+        let staged = Pick::Hunk(Section::Staged, "f.txt".into(), 0);
+        assert_eq!(items(&d, Some(Section::Staged)), vec![("Unstage hunk".into(), Some(staged))]);
+        assert!(items(&d, Some(Section::Unstaged)).is_empty(), "not a file of that section");
+
+        // Not for a commit, nor for a file that goes whole.
+        assert!(items(&d, None).is_empty());
+        let Some(Ok(changes)) = &mut d.changes else { unreachable!() };
+        changes.staged[0].status = FileStatus::Added;
+        assert!(items(&d, Some(Section::Staged)).is_empty());
+    }
+
+    #[test]
+    fn a_revert_can_be_undone_until_its_note_goes() {
+        let mut d = doc();
+        d.done = Some("Reverted a hunk of f.txt.".into());
+        d.undo = Some("patch".into());
+        // The next change starts: its note and undo go.
+        d.begin();
+        assert_eq!((d.done.as_deref(), d.undo.as_deref(), d.busy), (None, None, true));
+        d.undo = Some("patch".into());
+        d.dismiss_note();
+        assert_eq!(d.undo, None);
     }
 }

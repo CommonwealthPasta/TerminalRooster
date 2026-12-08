@@ -1,23 +1,26 @@
 //! What changed, file by file and hunk by hunk: in a commit, or in a working
 //! tree (staged, not staged yet, and new files git doesn't track yet). And
 //! the other way round: staging and unstaging whole files, single hunks or
-//! chosen lines of a hunk, and committing what is staged.
+//! chosen lines of a hunk, reverting those in the working tree, and
+//! committing what is staged.
 //!
 //! Hunks are staged by handing `git apply --cached` a patch of just that
 //! hunk. A hunk of the unstaged changes compares the index with the working
 //! tree, so its old side is the index exactly as it is; a staged hunk
 //! compares HEAD with the index, so its new side is, and it is unstaged by
 //! applying it in reverse. Either way the patch fits the index as it stands,
-//! whatever happens to the other hunks.
+//! whatever happens to the other hunks. A hunk not staged is reverted the
+//! same way, applied in reverse to the working tree, its new side.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Repo, command, git, spawn_error};
+use super::ignored::set_aside;
+use super::{Repo, command, git, let_ask, spawn_error};
 use crate::remote::wire::GitOp;
 
 /// How a file changed.
@@ -65,6 +68,9 @@ pub struct FileDiff {
     pub large: bool,
     /// Its mode changed, such as made executable: (old, new).
     pub mode: Option<(String, String)>,
+    /// The ids of its blobs before and after, whole (git's `index` line).
+    /// None for a conflict, a change of mode alone, or an untracked file.
+    pub blobs: Option<(String, String)>,
     pub hunks: Vec<Hunk>,
     /// Its text is not UTF-8: it shows with replacement characters, and its
     /// hunks can't be staged on their own (the patch would not fit).
@@ -80,9 +86,20 @@ impl FileDiff {
             binary: false,
             large: false,
             mode: None,
+            blobs: None,
             hunks: Vec::new(),
             lossy: false,
         }
+    }
+
+    /// What the change is, exactly: both sides' blobs, and the modes when
+    /// they changed. Changing the file again, or what it is compared with,
+    /// makes another. `None` when git gave neither (an untracked file).
+    pub fn fingerprint(&self) -> Option<String> {
+        let blobs = self.blobs.as_ref().map(|(old, new)| format!("{old}..{new}"));
+        let mode = self.mode.as_ref().map(|(old, new)| format!("{old}->{new}"));
+        let parts: Vec<String> = [blobs, mode].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     /// Lines added and removed, over all hunks.
@@ -136,6 +153,62 @@ impl Hunk {
     pub fn header(&self) -> String {
         format!("@@ -{},{} +{},{} @@", self.old_start, self.old_lines, self.new_start, self.new_lines)
     }
+
+    /// Where line `i` of the hunk is in the new version: its own number,
+    /// or for a removed line, the number of the line that now follows where
+    /// it was.
+    pub fn new_line(&self, i: usize) -> Option<u32> {
+        let line = self.lines.get(i)?;
+        if line.new.is_some() {
+            return line.new;
+        }
+        if self.new_lines == 0 {
+            // Nothing is left: `new_start` is the line before the gap.
+            return Some(self.new_start + 1);
+        }
+        let before = self.lines[..i].iter().filter(|l| l.new.is_some()).count();
+        Some(self.new_start + before as u32)
+    }
+}
+
+/// The files of a repository as some version has them, which line numbers
+/// count in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Version {
+    /// As a commit (by id) has them.
+    Commit(String),
+    /// As staged.
+    Index,
+    /// As they are in the working tree.
+    WorkTree,
+}
+
+/// Where line `line` of the old side of a diff is on its new side, by the
+/// diff's hunks (made without lines around the changes). A line that was
+/// changed goes to what took its place, or where it was when removed.
+fn follow(hunks: &[Hunk], line: u32) -> u32 {
+    let mut shift = 0i64;
+    for h in hunks {
+        if h.old_lines == 0 {
+            // Lines added after old line `old_start`.
+            if h.old_start >= line {
+                break;
+            }
+            shift += i64::from(h.new_lines);
+            continue;
+        }
+        if line < h.old_start {
+            break;
+        }
+        if line < h.old_start + h.old_lines {
+            if h.new_lines == 0 {
+                return h.new_start + 1;
+            }
+            return h.new_start + (line - h.old_start).min(h.new_lines - 1);
+        }
+        shift += i64::from(h.new_lines) - i64::from(h.old_lines);
+    }
+    u32::try_from((i64::from(line) + shift).max(1)).unwrap_or(line)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,10 +261,17 @@ pub struct CommitDetails {
 pub struct WorkingChanges {
     /// Staged: the index against HEAD.
     pub staged: Vec<FileDiff>,
-    /// Not staged: the working tree against the index, conflicts included.
+    /// Not staged: the working tree against the index, conflicts included,
+    /// ignored changes not.
     pub unstaged: Vec<FileDiff>,
     /// Files git doesn't track yet; the first few have their text read.
     pub untracked: Vec<FileDiff>,
+    /// Changes not staged that the user ignored, exactly as they are (see
+    /// [`Repo::ignore_change`]).
+    pub ignored: Vec<FileDiff>,
+    /// Paths of staged or unstaged files whose change was ignored, and has
+    /// changed since (or was staged): no longer ignored.
+    pub was_ignored: BTreeSet<String>,
     /// HEAD has no commit yet (a new repository): a commit would be the first.
     pub unborn: bool,
 }
@@ -206,9 +286,18 @@ const UNTRACKED_MAX_BYTES: u64 = 256 << 10;
 
 /// Options that make git's diffs look the same whatever the user set up:
 /// paths as they are, `a/` and `b/` in front of them, three lines around
-/// every change, no external programs.
-const DIFF_ARGS: [&str; 7] =
-    ["--no-color", "--no-ext-diff", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "--no-textconv"];
+/// every change, no external programs, and whole blob ids (abbreviated ones
+/// grow with the repository, and would change a change's fingerprint).
+const DIFF_ARGS: [&str; 8] = [
+    "--no-color",
+    "--no-ext-diff",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-U3",
+    "--no-textconv",
+    "--full-index",
+];
 
 impl Repo {
     /// The commit `id` (anything `git show` takes), its message and what it
@@ -257,7 +346,90 @@ impl Repo {
             .enumerate()
             .map(|(i, path)| untracked_file(&self.worktree, path, i < UNTRACKED_READ))
             .collect();
-        Ok(WorkingChanges { staged, unstaged, untracked, unborn: self.head_commit_id().is_none() })
+        let unborn = self.head_commit_id().is_none();
+        let mut changes = WorkingChanges { staged, unstaged, untracked, unborn, ..WorkingChanges::default() };
+        set_aside(&mut changes, &self.ignored()?);
+        Ok(changes)
+    }
+
+    /// The changes not staged of the files at `paths` (from the top of the
+    /// working tree), without the lines around them. For a check in the
+    /// background: it never takes the index lock (see [`Repo::changes`]).
+    pub(super) fn unstaged_of(&self, paths: &[&str]) -> Result<Vec<FileDiff>, String> {
+        let specs: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+        let mut args = vec!["--no-optional-locks", "-c", "core.quotePath=false", "diff"];
+        args.extend(DIFF_ARGS.iter().filter(|a| **a != "-U3"));
+        args.extend(["-U0", "--no-renames", "--end-of-options", "--"]);
+        args.extend(specs.iter().map(String::as_str));
+        git_bytes(&self.worktree, &args).map(|out| parse_diff(&out))
+    }
+
+    /// Where line `line` (from 1) of file `path` (relative to the top of
+    /// the working tree) in `version` is in the working tree: changes made
+    /// since move it up or down. A line changed since goes to what took its
+    /// place.
+    pub fn line_now(&self, version: &Version, path: &str, line: u32) -> Result<u32, String> {
+        let since = match version {
+            Version::WorkTree => return Ok(line),
+            Version::Index => None,
+            Version::Commit(id) => Some(id.as_str()),
+        };
+        let spec = format!(":(literal){path}");
+        let mut args = vec!["diff"];
+        args.extend(DIFF_ARGS.iter().filter(|a| **a != "-U3"));
+        args.extend(["-U0", "--no-renames", "--end-of-options"]);
+        args.extend(since);
+        args.extend(["--", &spec]);
+        let out = git_bytes(&self.worktree, &args)?;
+        let hunks = parse_diff(&out).into_iter().next().map(|f| f.hunks).unwrap_or_default();
+        Ok(follow(&hunks, line))
+    }
+
+    /// The contents of these blobs (by whole id, as [`FileDiff::blobs`]
+    /// has them), as git keeps them. Those git doesn't have (a working
+    /// tree's side of a change is often only hashed) and those bigger than
+    /// `max_bytes` are left out. Two runs of git, however many there are.
+    pub fn blobs(&self, ids: &[&str], max_bytes: u64) -> Result<HashMap<String, Vec<u8>>, String> {
+        let mut blobs = HashMap::new();
+        // Ids only: `cat-file` would take `HEAD:path` and the like too.
+        let ids: Vec<&str> =
+            ids.iter().copied().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        if ids.is_empty() {
+            return Ok(blobs);
+        }
+        let list =
+            |ids: &[&str]| ids.iter().flat_map(|id| [id.as_bytes(), b"\n"]).flatten().copied().collect::<Vec<u8>>();
+        // Their sizes first, a line each: "<id> blob <size>", or "<id> missing".
+        let sizes = git_bytes_with_input(&self.worktree, &["cat-file", "--batch-check"], &list(&ids))?;
+        let sizes = String::from_utf8_lossy(&sizes);
+        let wanted: Vec<&str> = sizes
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split(' ');
+                let (id, kind, size) = (f.next()?, f.next()?, f.next()?.parse::<u64>().ok()?);
+                (kind == "blob" && size <= max_bytes).then_some(id)
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(blobs);
+        }
+        // Each one: "<id> blob <size>", that many bytes, and a line break.
+        let out = git_bytes_with_input(&self.worktree, &["cat-file", "--batch"], &list(&wanted))?;
+        let mut rest = &out[..];
+        while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+            let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+            let mut f = header.split(' ');
+            let (Some(id), Some(_), Some(size)) = (f.next(), f.next(), f.next().and_then(|s| s.parse::<usize>().ok()))
+            else {
+                // Gone since it was measured: "<id> missing".
+                rest = &rest[end + 1..];
+                continue;
+            };
+            let body = rest.get(end + 1..end + 1 + size).ok_or("git cat-file stopped short")?;
+            blobs.insert(id.to_owned(), body.to_vec());
+            rest = rest.get(end + 2 + size..).unwrap_or_default();
+        }
+        Ok(blobs)
     }
 
     /// Stages these files whole, as they are in the working tree: changed,
@@ -313,16 +485,32 @@ impl Repo {
         lines: Option<&BTreeSet<usize>>,
         reverse: bool,
     ) -> Result<(), String> {
-        if !file.splittable() {
-            return Err(format!("{} can only be staged or unstaged whole.", file.path));
-        }
-        let hunk = file.hunks.get(hunk).ok_or("That hunk is gone; the changes were read again.")?;
-        let patch = hunk_patch(&file.path, hunk, lines, reverse).ok_or("No changed lines are chosen.")?;
+        let patch = patch_of(file, hunk, lines, reverse, "staged or unstaged")?;
         let mut args = vec!["apply", "--cached", "--recount", "--whitespace=nowarn"];
         if reverse {
             args.push("--reverse");
         }
         args.push("-");
+        git_with_input(&self.worktree, &args, patch.as_bytes()).map(drop)
+    }
+
+    /// Takes one hunk of `file`, a file of the unstaged changes, out of the
+    /// working tree, leaving those lines as they are staged; with `lines`,
+    /// only those lines of it. Returns the patch taken out, which
+    /// [`Repo::unrevert`] puts back.
+    pub fn revert_hunk(&self, file: &FileDiff, hunk: usize, lines: Option<&BTreeSet<usize>>) -> Result<String, String> {
+        // The working tree is the new side of the hunk, as the index is of
+        // a staged one: the same patch, applied in reverse there.
+        let patch = patch_of(file, hunk, lines, true, "reverted")?;
+        let args = ["apply", "--reverse", "--recount", "--whitespace=nowarn", "-"];
+        git_with_input(&self.worktree, &args, patch.as_bytes())?;
+        Ok(patch)
+    }
+
+    /// Puts back in the working tree what [`Repo::revert_hunk`] took out,
+    /// if the lines around it are still as they were.
+    pub fn unrevert(&self, patch: &str) -> Result<(), String> {
+        let args = ["apply", "--recount", "--whitespace=nowarn", "-"];
         git_with_input(&self.worktree, &args, patch.as_bytes()).map(drop)
     }
 
@@ -340,7 +528,8 @@ impl Repo {
         if amend {
             args.push("--amend");
         }
-        git_with_input(&self.worktree, &args, message.as_bytes())?;
+        // Signing the commit may need a key's passphrase.
+        run_with_input(let_ask(command(&self.worktree, &args)), &args, message.as_bytes())?;
         let made = git(&self.worktree, &["log", "-1", "--format=%h"]).unwrap_or_default();
         let verb = if amend { "Amended" } else { "Committed" };
         Ok(format!("{verb} {}.", made.trim()))
@@ -416,6 +605,23 @@ fn untracked_file(worktree: &Path, path: &str, read: bool) -> FileDiff {
         _ => {}
     }
     file
+}
+
+/// The patch of hunk `hunk` of `file` (or of `lines` of it), as
+/// [`hunk_patch`] makes it, or why there is none. `what` is done to the
+/// hunks ("staged or unstaged"), for when a file only goes whole.
+fn patch_of(
+    file: &FileDiff,
+    hunk: usize,
+    lines: Option<&BTreeSet<usize>>,
+    reverse: bool,
+    what: &str,
+) -> Result<String, String> {
+    if !file.splittable() {
+        return Err(format!("{} can only be {what} whole.", file.path));
+    }
+    let hunk = file.hunks.get(hunk).ok_or("That hunk is gone; the changes were read again.")?;
+    hunk_patch(&file.path, hunk, lines, reverse).ok_or_else(|| "No changed lines are chosen.".to_owned())
 }
 
 /// A patch of one hunk of `path`, or of the lines of it in `chosen`. The
@@ -663,6 +869,10 @@ fn parse_file(chunk: &[u8]) -> Option<FileDiff> {
             old_mode = Some(m.to_owned());
         } else if let Some(m) = line.strip_prefix("new mode ") {
             file.mode = Some((old_mode.take().unwrap_or_default(), m.to_owned()));
+        } else if let Some(rest) = line.strip_prefix("index ") {
+            // `<old>..<new>`, then the mode when it is the same on both sides.
+            let ids = rest.split_whitespace().next().unwrap_or_default();
+            file.blobs = ids.split_once("..").map(|(old, new)| (old.to_owned(), new.to_owned()));
         } else if let Some(p) = line.strip_prefix("rename from ") {
             old_path = Some(unquote_path(p));
             file.status = FileStatus::Renamed;
@@ -738,12 +948,23 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 
 /// Runs git in `dir` with `input` on its standard input.
 fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, String> {
-    let mut child = command(dir, args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(spawn_error)?;
+    run_with_input(command(dir, args), args, input)
+}
+
+/// Like [`git_with_input`], its output as it is.
+fn git_bytes_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    run_bytes_with_input(command(dir, args), args, input)
+}
+
+/// Runs `cmd` (git with `args`) with `input` on its standard input.
+fn run_with_input(cmd: std::process::Command, args: &[&str], input: &[u8]) -> Result<String, String> {
+    run_bytes_with_input(cmd, args, input).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Like [`run_with_input`], its output as it is.
+fn run_bytes_with_input(mut cmd: std::process::Command, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child =
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(spawn_error)?;
     let mut stdin = child.stdin.take().ok_or("could not write to git")?;
     // Written on a thread: git may answer before it read all of it, and a
     // full pipe would then stall both.
@@ -754,7 +975,7 @@ fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, Str
     let out = child.wait_with_output().map_err(|e| format!("could not run git: {e}"))?;
     let _ = writer.join();
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        return Ok(out.stdout);
     }
     Err(failure(args, out.status, &out.stdout, &out.stderr))
 }
@@ -768,4 +989,4 @@ fn failure(args: &[&str], status: std::process::ExitStatus, stdout: &[u8], stder
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

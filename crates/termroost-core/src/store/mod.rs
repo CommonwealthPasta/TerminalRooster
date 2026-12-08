@@ -28,6 +28,8 @@ const KV_GUI_PREFIX: &str = "gui:";
 pub enum StoreOp {
     UpsertProject(Project),
     DeleteProject(ProjectId),
+    /// Archives a project (`Some`: when), or restores it.
+    ArchiveProject(ProjectId, Option<i64>),
     UpsertGroup(ProjectGroup),
     DeleteGroup(GroupId),
     UpsertTab(Tab),
@@ -41,7 +43,11 @@ pub enum StoreOp {
     SelectedProject(Option<ProjectId>),
     Settings(Settings),
     Gui(String, String),
-    Scrollback { pane: PaneId, data: Vec<u8>, saved_at: i64 },
+    Scrollback {
+        pane: PaneId,
+        data: Vec<u8>,
+        saved_at: i64,
+    },
 }
 
 enum Msg {
@@ -86,6 +92,7 @@ impl Store {
         let mut conn = Connection::open(path)?;
         schema::configure(&conn)?;
         schema::migrate(&mut conn)?;
+        schema::adopt_notes(&conn)?;
         let state = load(&conn)?;
 
         let reader = Connection::open(path)?;
@@ -122,6 +129,12 @@ impl Store {
                 tracing::warn!("loading scrollback of pane {pane}: {e}");
                 None
             })
+    }
+
+    /// The highest note id saved, counting notes of no project, which aren't
+    /// loaded: a new id must not be one of theirs.
+    pub fn max_note_id(&self) -> Result<i64> {
+        Ok(self.reader.query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |r| r.get(0))?)
     }
 }
 
@@ -188,6 +201,9 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         }
         StoreOp::DeleteProject(id) => {
             c.execute("DELETE FROM projects WHERE id = ?1", [id.0])?;
+        }
+        StoreOp::ArchiveProject(id, at) => {
+            c.execute("UPDATE projects SET archived_at = ?2 WHERE id = ?1", params![id.0, at])?;
         }
         StoreOp::UpsertGroup(g) => {
             c.execute(
@@ -271,10 +287,10 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         }
         StoreOp::UpsertNote(n) => {
             c.execute(
-                "INSERT INTO notes (id, title, body, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET title = excluded.title, body = excluded.body,
-                   sort_order = excluded.sort_order",
-                params![n.id.0, n.title, n.text, n.sort_order, n.created_at],
+                "INSERT INTO notes (id, project_id, title, body, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title,
+                   body = excluded.body, sort_order = excluded.sort_order",
+                params![n.id.0, n.project.0, n.title, n.text, n.sort_order, n.created_at],
             )?;
         }
         StoreOp::DeleteNote(id) => {
@@ -314,11 +330,13 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
     let mut state = AppState::default();
 
     let mut stmt = c.prepare(
-        "SELECT id, name, working_dir, shell, sort_order, active_tab_id, group_id, created_at, host FROM projects",
+        "SELECT id, name, working_dir, shell, sort_order, active_tab_id, group_id, created_at, archived_at, host \
+         FROM projects",
     )?;
+    let mut archived: Vec<(ProjectId, i64)> = Vec::new();
     state.projects = stmt
         .query_map([], |r| {
-            Ok(Project {
+            let project = Project {
                 id: ProjectId(r.get(0)?),
                 name: r.get(1)?,
                 working_dir: PathBuf::from(r.get::<_, String>(2)?),
@@ -327,9 +345,16 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 active_tab: r.get::<_, Option<i64>>(5)?.map(TabId),
                 group: r.get::<_, Option<i64>>(6)?.map(GroupId),
                 created_at: r.get(7)?,
-                host: r.get(8)?,
-            })
+                host: r.get(9)?,
+            };
+            Ok((project, r.get::<_, Option<i64>>(8)?))
         })?
+        .map(|row| {
+            row.map(|(project, at)| {
+                archived.extend(at.map(|at| (project.id, at)));
+                project
+            })
+        })
         .collect::<rusqlite::Result<_>>()?;
 
     let mut stmt = c.prepare("SELECT id, name, collapsed, created_at FROM project_groups")?;
@@ -412,15 +437,19 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut stmt = c.prepare("SELECT id, title, body, sort_order, created_at FROM notes")?;
+    // Notes of no project wait for one (see `schema::adopt_notes`).
+    let mut stmt = c.prepare(
+        "SELECT id, project_id, title, body, sort_order, created_at FROM notes WHERE project_id IS NOT NULL",
+    )?;
     state.notes = stmt
         .query_map([], |r| {
             Ok(Note {
                 id: NoteId(r.get(0)?),
-                title: r.get(1)?,
-                text: r.get(2)?,
-                sort_order: r.get(3)?,
-                created_at: r.get(4)?,
+                project: ProjectId(r.get(1)?),
+                title: r.get(2)?,
+                text: r.get(3)?,
+                sort_order: r.get(4)?,
+                created_at: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -439,6 +468,10 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
     }
 
     state.sort();
+    archived.sort_by_key(|&(project, at)| (at, project));
+    for (project, at) in archived {
+        state.take_into_archive(project, at);
+    }
     Ok(state)
 }
 
@@ -620,11 +653,47 @@ mod tests {
     }
 
     #[test]
+    fn archived_projects_keep_everything_out_of_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = sample(dir.path());
+        let note = Note {
+            id: NoteId(30),
+            project: ProjectId(1),
+            title: "Note 1".into(),
+            text: "kept".into(),
+            sort_order: 0,
+            created_at: 3,
+        };
+        store.write(vec![StoreOp::UpsertNote(note.clone()), StoreOp::ArchiveProject(ProjectId(1), Some(42))]);
+        store.flush();
+        drop(store);
+        let (store, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        assert!(state.projects.is_empty() && state.tabs.is_empty() && state.panes.is_empty());
+        assert!(state.tasks.is_empty() && state.notes.is_empty());
+        let [a] = state.archived.as_slice() else { panic!("{:?}", state.archived) };
+        assert_eq!((a.project.name.as_str(), a.archived_at), ("api", 42));
+        assert_eq!(a.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [TabId(10)]);
+        assert_eq!(a.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [PaneId(100)]);
+        assert_eq!(a.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [TaskId(5)]);
+        assert_eq!(a.notes, [note]);
+        assert_eq!(store.load_scrollback(PaneId(100)), Some((b"hello".to_vec(), 7)));
+
+        store.write(vec![StoreOp::ArchiveProject(ProjectId(1), None)]);
+        store.flush();
+        drop(store);
+        let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        assert!(state.archived.is_empty());
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!((state.tabs.len(), state.panes.len(), state.tasks.len(), state.notes.len()), (1, 1, 1, 1));
+    }
+
+    #[test]
     fn notes_round_trip_until_closed() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = sample(dir.path());
         let note = |id, title: &str, text: &str, sort_order| Note {
             id: NoteId(id),
+            project: ProjectId(1),
             title: title.into(),
             text: text.into(),
             sort_order,
@@ -637,8 +706,26 @@ mod tests {
         store.write(vec![StoreOp::UpsertNote(kept.clone()), StoreOp::DeleteNote(NoteId(31))]);
         store.flush();
         drop(store);
-        let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        let (store, state) = Store::open(&dir.path().join("t.db")).unwrap();
         assert_eq!(state.notes, [kept], "the text exactly as it was, and no closed note");
+
+        store.write(vec![StoreOp::DeleteProject(ProjectId(1))]);
+        store.flush();
+        drop(store);
+        let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
+        assert!(state.notes.is_empty(), "gone with their project");
+    }
+
+    #[test]
+    fn a_note_of_no_project_waits_and_keeps_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        drop(Store::open(&path).unwrap());
+        let old = "INSERT INTO notes (id, title, body, created_at) VALUES (77, 'Note 1', 'x', 0)";
+        Connection::open(&path).unwrap().execute_batch(old).unwrap();
+        let (store, state) = Store::open(&path).unwrap();
+        assert!(state.notes.is_empty(), "no project to show it in");
+        assert_eq!(store.max_note_id().unwrap(), 77, "a new id is not its");
     }
 
     #[test]

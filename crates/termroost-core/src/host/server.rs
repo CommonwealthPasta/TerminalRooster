@@ -16,12 +16,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as AEvent, EventListener, OnResize};
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{self, Term};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{Processor, Rgb as ARgb};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
 use super::proto::{self, ConnInfo, Exited, Hello, Refusal, Spec, Welcome};
+use crate::session::osc::{self, OscScanner, Signal};
 use crate::session::render::Palette;
 use crate::session::{GridSize, snapshot};
 
@@ -108,6 +110,12 @@ struct Clients {
 struct Hub {
     /// Locked before `clients`.
     term: Mutex<Term<Listener>>,
+    /// How long the history was when the program started under earlier
+    /// output, until its first prompt was looked at (see
+    /// [`snapshot::drop_repeated_prompt`]). Locked after `term`.
+    earlier: Mutex<Option<usize>>,
+    /// History kept by the term.
+    scrollback_lines: usize,
     clients: Mutex<Clients>,
     shared: Arc<Shared>,
     commands: Sender<Command>,
@@ -125,6 +133,8 @@ struct Hub {
 struct Shared {
     /// A client is attached; it answers the program's queries then.
     attached: AtomicBool,
+    /// The program last reported `OSC 7501 state=working`.
+    status_busy: AtomicBool,
     commands: Sender<Command>,
     poller: Arc<Poller>,
     title: Mutex<Option<String>>,
@@ -171,6 +181,7 @@ fn run(spec: Spec) -> io::Result<()> {
     let (commands, command_rx) = mpsc::channel();
     let shared = Arc::new(Shared {
         attached: AtomicBool::new(false),
+        status_busy: AtomicBool::new(false),
         commands: commands.clone(),
         poller: poller.clone(),
         title: Mutex::new(None),
@@ -178,12 +189,14 @@ fn run(spec: Spec) -> io::Result<()> {
     });
     let config = term::Config { scrolling_history: spec.scrollback_lines, ..Default::default() };
     let mut term = Term::new(config, &spec.size, Listener(shared.clone()));
+    let mut earlier = None;
     if let Some(preload) = &spec.preload {
         snapshot::replay(&mut term, preload.as_bytes());
         // ConPTY clears the screen as it starts: the earlier output goes
         // into the history first (as `make_room_for_conpty` does).
         if cfg!(windows) {
-            snapshot::replay(&mut term, b"\x1b[0m\x1b[2J\x1b[H");
+            snapshot::screen_to_history(&mut term);
+            earlier = Some(term.grid().history_size()).filter(|h| *h > 0);
         }
     }
 
@@ -208,6 +221,8 @@ fn run(spec: Spec) -> io::Result<()> {
     let (told, told_rx) = mpsc::channel();
     let hub = Arc::new(Hub {
         term: Mutex::new(term),
+        earlier: Mutex::new(earlier),
+        scrollback_lines: spec.scrollback_lines,
         clients: Mutex::new(Clients::default()),
         shared,
         commands,
@@ -282,8 +297,12 @@ fn show(hub: &Hub, term: &mut Term<Listener>, clients: &mut Clients, client: Cli
     // The PTY follows (it repaints then).
     let _ = hub.commands.send(Command::Resize(client.size));
     let _ = hub.poller.notify();
-    let welcome =
-        Welcome { version: proto::VERSION, shell_pid: hub.shell_pid, title: hub.shared.title.lock().unwrap().clone() };
+    let welcome = Welcome {
+        version: proto::VERSION,
+        shell_pid: hub.shell_pid,
+        title: hub.shared.title.lock().unwrap().clone(),
+        status_busy: hub.shared.status_busy.load(Ordering::Acquire),
+    };
     client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
     client.send(proto::OUTPUT, snapshot::serialize_state(term));
     tracing::info!(client = client.id, "client shows the terminal");
@@ -322,6 +341,8 @@ fn pump(
     ready: &mut Option<impl FnOnce() -> io::Result<()>>,
 ) -> io::Result<Ending> {
     let mut parser: Processor = Processor::new();
+    let mut scanner = OscScanner::default();
+    let mut signals = Vec::new();
     let mut interest = PollEvent::readable(0);
     // SAFETY: the PTY is deregistered before it is dropped.
     unsafe { pty.register(poller, interest, PollMode::Level)? };
@@ -359,7 +380,7 @@ fn pump(
         if end {
             break Ok(Ending::Ended);
         }
-        match read_output(pty, hub, &mut parser, &mut buf) {
+        match read_output(pty, hub, &mut parser, &mut scanner, &mut signals, &mut buf) {
             Ok(clear) => cleared |= clear,
             Err(e) => break Err(e),
         }
@@ -368,7 +389,7 @@ fn pump(
         }
         if let Some(ChildEvent::Exited(status)) = pty.next_child_event() {
             // What it printed last.
-            let _ = read_output(pty, hub, &mut parser, &mut buf);
+            let _ = read_output(pty, hub, &mut parser, &mut scanner, &mut signals, &mut buf);
             break Ok(Ending::Exited(status.and_then(|s| s.code())));
         }
         let writable = !pending.is_empty();
@@ -385,7 +406,14 @@ fn pump(
 
 /// Reads what the program wrote, into the screen copy and to the client.
 /// Returns whether that cleared the screen.
-fn read_output(pty: &mut Pty, hub: &Hub, parser: &mut Processor, buf: &mut [u8]) -> io::Result<bool> {
+fn read_output(
+    pty: &mut Pty,
+    hub: &Hub,
+    parser: &mut Processor,
+    scanner: &mut OscScanner,
+    signals: &mut Vec<Signal>,
+    buf: &mut [u8],
+) -> io::Result<bool> {
     let mut cleared = false;
     loop {
         let n = match pty.reader().read(buf) {
@@ -402,7 +430,19 @@ fn read_output(pty: &mut Pty, hub: &Hub, parser: &mut Processor, buf: &mut [u8])
         // Both locked: a client attaching gets either the screen before
         // these bytes and then the bytes, or the screen after them.
         let mut term = hub.term.lock().unwrap();
+        scanner.feed(&buf[..n], signals);
+        for signal in signals.drain(..) {
+            match signal {
+                Signal::Status { state, .. } => {
+                    hub.shared.status_busy.store(state == "working", Ordering::Release);
+                }
+                Signal::StatusQuery => hub.shared.reply(osc::STATUS_QUERY_REPLY.to_vec()),
+                _ => {}
+            }
+        }
         parser.advance(&mut *term, &buf[..n]);
+        // The client, which gets the same bytes, does the same to its copy.
+        snapshot::drop_repeated_prompt(&mut term, &mut hub.earlier.lock().unwrap(), hub.scrollback_lines);
         if let Some(c) = &hub.clients.lock().unwrap().active {
             c.send(proto::OUTPUT, buf[..n].to_vec());
         }
@@ -432,7 +472,6 @@ fn resize(pty: &mut Pty, hub: &Hub, size: GridSize) {
 }
 
 fn resize_term(term: &mut Term<Listener>, size: GridSize) {
-    use alacritty_terminal::grid::Dimensions;
     if term.columns() == size.cols as usize && term.screen_lines() == size.rows as usize {
         return;
     }
@@ -551,7 +590,7 @@ fn attach(hub: &Hub, client: Client, steal: bool) -> bool {
     let mut clients = hub.clients.lock().unwrap();
     if let Some(code) = *hub.exited.lock().unwrap() {
         // What the program left on the screen, and that it ended.
-        let welcome = Welcome { version: proto::VERSION, shell_pid: hub.shell_pid, title: None };
+        let welcome = Welcome { version: proto::VERSION, shell_pid: hub.shell_pid, title: None, status_busy: false };
         client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
         client.send(proto::OUTPUT, snapshot::serialize_state(&term));
         tell_exit(&client, code);
@@ -639,6 +678,9 @@ struct ShellProcess {
     pid: u32,
     #[cfg(windows)]
     handle: Option<std::os::windows::io::OwnedHandle>,
+    /// Its own, with everything it started (see `detect::own_job`).
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl ShellProcess {
@@ -649,7 +691,9 @@ impl ShellProcess {
         let pid = watcher.pid().map_or(0, |p| p.get());
         // SAFETY: the handle is valid while the PTY is; the copy outlives it.
         let handle = unsafe { BorrowedHandle::borrow_raw(watcher.raw_handle() as RawHandle) };
-        Self { pid, handle: handle.try_clone_to_owned().ok() }
+        let handle = handle.try_clone_to_owned().ok();
+        let job = handle.as_ref().and_then(crate::detect::own_job);
+        Self { pid, handle, job }
     }
 
     #[cfg(not(windows))]
@@ -662,7 +706,7 @@ impl ShellProcess {
     fn end_if_running(&self) {
         #[cfg(windows)]
         if let Some(handle) = &self.handle
-            && crate::detect::end_unless_exited(self.pid, handle, Duration::from_secs(5))
+            && crate::detect::end_unless_exited(self.pid, handle, self.job.as_ref(), Duration::from_secs(5))
         {
             tracing::info!(pid = self.pid, "ended a program that outlived its terminal");
         }

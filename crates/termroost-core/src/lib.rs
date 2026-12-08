@@ -15,19 +15,25 @@
 
 pub mod agent;
 pub mod alert;
+pub mod askpass;
 pub mod codex_hook;
 pub mod command;
 pub mod detect;
+#[cfg(feature = "dictation")]
+pub mod dictation;
 pub mod error;
 pub mod files;
 pub mod git;
 pub mod host;
 pub mod layout;
+pub mod lsp;
+pub mod mcp;
 pub mod model;
 pub mod paths;
 pub mod remote;
 pub mod session;
 pub mod store;
+pub mod subagents;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -68,7 +74,7 @@ pub struct Config {
     /// How often changed scrollback is saved and terminals are checked for
     /// agents and other programs.
     pub autosave_interval: Duration,
-    /// Where Claude Code, Codex and Grok keep their session records.
+    /// Where Claude Code, Codex, Grok and Antigravity keep their session records.
     pub agent_homes: AgentHomes,
     /// How to start the helper process a terminal that keeps running when
     /// TerminalRooster quits runs under (see [`host`]). Without one, such
@@ -176,14 +182,18 @@ impl Core {
             .map_err(|e| tracing::warn!(error = %e, "could not write the shell integration scripts"))
             .ok();
 
-        let mut next_id = max_id(&state) + 1;
+        let mut next_id = max_id(&state).max(store.max_note_id()?) + 1;
         let repairs = repair(&mut state, &mut next_id);
         if !repairs.is_empty() {
             tracing::warn!("repaired {} inconsistencies in saved state", repairs.len());
             store.write(repairs);
         }
         if let Some(dir) = &integration {
-            session::integration::forget_history(dir, |pane| state.panes.contains_key(&pane));
+            // Archived terminals keep their history for when they are back.
+            let archived: HashSet<PaneId> = state.archived.iter().flat_map(|a| a.panes.iter().map(|p| p.id)).collect();
+            session::integration::forget_history(dir, |pane| {
+                state.panes.contains_key(&pane) || archived.contains(&pane)
+            });
         }
 
         let (events_tx, events_rx) = async_channel::unbounded();
@@ -232,6 +242,7 @@ impl Core {
         tracing::info!(
             data_dir = %core.data_dir.display(),
             projects = core.state.projects.len(),
+            archived = core.state.archived.len(),
             tabs = core.state.tabs.len(),
             terminals = core.state.panes.len(),
             tasks = core.state.tasks.len(),
@@ -392,7 +403,7 @@ impl Core {
             self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
         }
         if let Some(h) = self.terminal(pane) {
-            h.set_agent(observed.map(|o| o.kind));
+            h.observe_agent(observed, &self.homes);
         }
         self.sync_resume(pane);
     }
@@ -427,6 +438,19 @@ impl Core {
         );
         found.sort_by_key(|(p, _)| *p);
         found
+    }
+
+    /// The command that would install `kind` in `pane`'s terminal, when the
+    /// agent isn't installed and can be installed from that terminal's shell
+    /// (not from WSL, say): show it before [`Command::InstallAgent`]. `None`:
+    /// start the agent with [`Command::StartAgent`].
+    pub fn agent_install_command(&self, pane: PaneId, kind: AgentKind) -> Option<String> {
+        let shell = agent::install::InstallShell::of(&self.pane_shell(pane)?)?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if agent::install::is_installed(kind, &path) {
+            return None;
+        }
+        Some(agent::install::install_command(kind, shell.windows))
     }
 
     /// Leaves a directory that is about to be deleted, such as a git worktree.
@@ -478,6 +502,7 @@ impl Core {
         stopped.extend(running_strays.iter().filter(|(p, _)| !busy.contains(p)).map(|(_, pid)| *pid));
         let pids = detect::process_trees(&stopped);
 
+        self.show_staying(&closed);
         for tab in &closed {
             if let Err(e) = self.dispatch(Command::DeleteTab(*tab)) {
                 tracing::warn!(%tab, error = %e, "could not close a session in a folder being removed");
@@ -491,8 +516,8 @@ impl Core {
                 self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
             }
             if let Some(handle) = self.terminal(*pane).filter(|h| h.is_running()) {
-                handle.print_notice(&format!("─── left {}, which is being removed ───", dir.display()));
-                self.start_process(*pane, &handle, false);
+                let notice = format!("─── left {}, which is being removed ───", dir.display());
+                self.start_process(*pane, &handle, false, Some(&notice));
             }
         }
         // And so does this process.
@@ -505,6 +530,33 @@ impl Core {
         }
         tracing::info!(dir = %dir.display(), closed = closed.len(), busy = busy.len(), "left a directory");
         LeftDir { closed, busy, pids }
+    }
+
+    /// Shows, in each project showing one of the tabs `closing`, the nearest
+    /// tab that stays (or none), which is where deleting them one after
+    /// another ends up. Deleting them that way would show each in turn,
+    /// starting the terminals of those not started yet just as they close.
+    fn show_staying(&mut self, closing: &[TabId]) {
+        let shown: Vec<(ProjectId, TabId)> = self
+            .state
+            .projects
+            .iter()
+            .filter_map(|p| Some((p.id, p.active_tab.filter(|t| closing.contains(t))?)))
+            .collect();
+        for (project, tab) in shown {
+            let siblings: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+            let at = siblings.iter().position(|t| *t == tab).unwrap_or(0);
+            let (before, after) = siblings.split_at(at);
+            let next = after.iter().chain(before.iter().rev()).find(|t| !closing.contains(t)).copied();
+            let p = self.state.project_mut(project).expect("listed");
+            p.active_tab = next;
+            self.store.write(vec![StoreOp::UpsertProject(p.clone())]);
+            if self.state.selected_project == Some(project)
+                && let Some(next) = next
+            {
+                self.activate_tab(next);
+            }
+        }
     }
 
     /// Blocks until all queued database writes are committed.
@@ -589,27 +641,25 @@ impl Core {
                 Ok(Outcome::None)
             }
             C::DeleteProject(project) => {
-                let index =
-                    self.state.projects.iter().position(|p| p.id == project).ok_or(Error::NotFound("project"))?;
-                let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
-                for tab in &tabs {
-                    self.stop_tab_sessions(*tab);
+                if self.state.archived(project).is_some() {
+                    self.delete_archived(&[project], ops);
+                } else {
+                    self.state.project(project).ok_or(Error::NotFound("project"))?;
+                    self.take_out(&[project], ops, |core, project, ops| core.delete_listed(project, ops));
                 }
-                self.state.panes.retain(|_, p| !tabs.contains(&p.tab));
-                self.state.tabs.retain(|t| t.project != project);
-                self.state.tasks.retain(|t| t.project != project);
-                self.state.projects.remove(index);
-                ops.push(StoreOp::DeleteProject(project));
-                self.drop_empty_groups(ops);
-                if self.state.selected_project == Some(project) {
-                    let next = self
-                        .state
-                        .projects
-                        .get(index)
-                        .or_else(|| index.checked_sub(1).and_then(|i| self.state.projects.get(i)))
-                        .map(|p| p.id);
-                    self.select_project(next, ops);
+                Ok(Outcome::None)
+            }
+            C::ArchiveProject(project) => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                self.archive(&[project], ops);
+                Ok(Outcome::None)
+            }
+            C::RestoreProject(project) => {
+                let dir = &self.state.archived(project).ok_or(Error::NotFound("archived project"))?.project.working_dir;
+                if !dir.is_dir() {
+                    return Err(Error::Invalid(format!("{} no longer exists", dir.display())));
                 }
+                self.restore(&[project], ops)?;
                 Ok(Outcome::None)
             }
             C::MoveProject { project, to_index, group } => {
@@ -674,6 +724,46 @@ impl Core {
                 }
                 Ok(Outcome::None)
             }
+            C::ArchiveGroup(group) => {
+                self.state.group(group).ok_or(Error::NotFound("group"))?;
+                let listed: Vec<ProjectId> = self.state.projects_in(group).map(|p| p.id).collect();
+                if listed.is_empty() {
+                    return Err(Error::Invalid("the group has no projects in the list".into()));
+                }
+                self.archive(&listed, ops);
+                Ok(Outcome::None)
+            }
+            C::RestoreGroup(group) => {
+                self.state.group(group).ok_or(Error::NotFound("group"))?;
+                let found: Vec<ProjectId> = self
+                    .state
+                    .archived_in(group)
+                    .filter(|a| a.project.working_dir.is_dir())
+                    .map(|a| a.project.id)
+                    .collect();
+                if found.is_empty() {
+                    return Err(Error::Invalid("the group has no archived project whose directory exists".into()));
+                }
+                self.restore(&found, ops)?;
+                Ok(Outcome::None)
+            }
+            C::DeleteGroup { group, archived } => {
+                self.state.group(group).ok_or(Error::NotFound("group"))?;
+                if archived {
+                    let projects: Vec<ProjectId> = self.state.archived_in(group).map(|a| a.project.id).collect();
+                    if projects.is_empty() {
+                        return Err(Error::Invalid("the group has no archived projects".into()));
+                    }
+                    self.delete_archived(&projects, ops);
+                } else {
+                    let listed: Vec<ProjectId> = self.state.projects_in(group).map(|p| p.id).collect();
+                    if listed.is_empty() {
+                        return Err(Error::Invalid("the group has no projects in the list".into()));
+                    }
+                    self.take_out(&listed, ops, |core, project, ops| core.delete_listed(project, ops));
+                }
+                Ok(Outcome::None)
+            }
 
             C::CreateTab { project, title, working_dir } => {
                 self.state.project(project).ok_or(Error::NotFound("project"))?;
@@ -732,8 +822,8 @@ impl Core {
                 }
                 for (pane, handle) in running {
                     if !stay.contains(&pane) {
-                        handle.print_notice(&format!("─── moved to {} ───", working_dir.display()));
-                        self.start_process(pane, &handle, false);
+                        let notice = format!("─── moved to {} ───", working_dir.display());
+                        self.start_process(pane, &handle, false, Some(&notice));
                     }
                     // Terminals that stay get nothing printed: it would garble a running program's screen.
                 }
@@ -872,28 +962,8 @@ impl Core {
                 self.sync_resume(pane);
                 Ok(Outcome::None)
             }
-            C::StartAgent { pane, kind, args } => {
-                self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
-                let handle = self.ensure_session(pane, GridSize::default());
-                let fresh = !handle.is_running();
-                if fresh {
-                    self.start_process(pane, &handle, false);
-                }
-                let session = AgentSession::new(kind, args);
-                tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, "starting agent");
-                let line = session.launch_command();
-                if fresh {
-                    type_later(&handle, line)
-                } else {
-                    handle.write(format!("{line}\r"))
-                }
-                handle.set_agent(Some(kind));
-                let p = self.state.panes.get_mut(&pane).expect("checked");
-                p.agent = Some(session);
-                ops.push(StoreOp::UpsertPane(p.clone()));
-                self.sync_resume(pane);
-                Ok(Outcome::None)
-            }
+            C::StartAgent { pane, kind, args } => self.start_agent(pane, kind, args, false, ops),
+            C::InstallAgent { pane, kind, args } => self.start_agent(pane, kind, args, true, ops),
             C::ClearAgent(pane) => {
                 let p = self.state.panes.get_mut(&pane).ok_or(Error::NotFound("pane"))?;
                 p.agent = None;
@@ -924,12 +994,12 @@ impl Core {
                     if handle.is_shown_elsewhere() {
                         self.end_helper(pane);
                     }
-                    handle.print_notice(if on {
+                    let notice = if on {
                         "─── keeps running when Terminal Rooster quits ───"
                     } else {
                         "─── stops when Terminal Rooster quits ───"
-                    });
-                    self.start_process(pane, &handle, true);
+                    };
+                    self.start_process(pane, &handle, true, Some(notice));
                 } else if !on && self.remote_of(pane).is_none() {
                     // Its session isn't open: the helper from an earlier run.
                     self.end_helper(pane);
@@ -940,8 +1010,7 @@ impl Core {
                 self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
                 match self.terminal(pane) {
                     Some(handle) => {
-                        handle.print_notice("─── restarted ───");
-                        self.start_process(pane, &handle, true);
+                        self.start_process(pane, &handle, true, Some("─── restarted ───"));
                     }
                     None => {
                         self.ensure_session(pane, GridSize::default());
@@ -1017,14 +1086,15 @@ impl Core {
                 Ok(Outcome::None)
             }
 
-            C::CreateNote { title } => {
+            C::CreateNote { project, title } => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
                 let title = title
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| new_note_title(&self.state.notes));
+                    .unwrap_or_else(|| new_note_title(self.state.notes_of(project)));
                 let id = NoteId(self.alloc());
-                let sort_order = self.state.notes.iter().map(|n| n.sort_order + 1).max().unwrap_or(0);
-                let note = Note { id, title, text: String::new(), sort_order, created_at: model::now() };
+                let sort_order = self.state.notes_of(project).map(|n| n.sort_order + 1).max().unwrap_or(0);
+                let note = Note { id, project, title, text: String::new(), sort_order, created_at: model::now() };
                 ops.push(StoreOp::UpsertNote(note.clone()));
                 self.state.notes.push(note);
                 self.state.sort();
@@ -1054,8 +1124,12 @@ impl Core {
                 ops.push(StoreOp::DeleteNote(note));
                 Ok(Outcome::None)
             }
-            C::CloseAllNotes => {
-                ops.extend(self.state.notes.drain(..).map(|n| StoreOp::DeleteNote(n.id)));
+            C::CloseAllNotes(project) => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                let (closed, kept): (Vec<Note>, _) =
+                    std::mem::take(&mut self.state.notes).into_iter().partition(|n| n.project == project);
+                self.state.notes = kept;
+                ops.extend(closed.into_iter().map(|n| StoreOp::DeleteNote(n.id)));
                 Ok(Outcome::None)
             }
 
@@ -1191,15 +1265,117 @@ impl Core {
         Ok(())
     }
 
+    /// Deletes the groups no project is in, listed or archived.
     fn drop_empty_groups(&mut self, ops: &mut Vec<StoreOp>) {
-        let projects = &self.state.projects;
+        let s = &self.state;
+        let used: HashSet<GroupId> =
+            s.projects.iter().map(|p| p.group).chain(s.archived.iter().map(|a| a.project.group)).flatten().collect();
         self.state.groups.retain(|g| {
-            let used = projects.iter().any(|p| p.group == Some(g.id));
-            if !used {
+            if !used.contains(&g.id) {
                 ops.push(StoreOp::DeleteGroup(g.id));
             }
-            used
+            used.contains(&g.id)
         });
+    }
+
+    /// Takes listed `projects` out of the list with `take`, which deletes or
+    /// archives each. Groups left without projects are deleted. If the
+    /// selected project goes, the first after it that stays is selected,
+    /// else the last before it.
+    fn take_out(
+        &mut self,
+        projects: &[ProjectId],
+        ops: &mut Vec<StoreOp>,
+        mut take: impl FnMut(&mut Self, ProjectId, &mut Vec<StoreOp>),
+    ) {
+        let order: Vec<ProjectId> = self.state.projects.iter().map(|p| p.id).collect();
+        for &project in projects {
+            take(self, project, ops);
+        }
+        self.drop_empty_groups(ops);
+        if let Some(selected) = self.state.selected_project.filter(|p| projects.contains(p)) {
+            let at = order.iter().position(|p| *p == selected).unwrap_or(0);
+            let stays = |p: &&ProjectId| !projects.contains(p);
+            let next = order[at..].iter().find(stays).or_else(|| order[..at].iter().rev().find(stays)).copied();
+            self.select_project(next, ops);
+        }
+    }
+
+    /// Deletes a listed project; see [`Core::take_out`].
+    fn delete_listed(&mut self, project: ProjectId, ops: &mut Vec<StoreOp>) {
+        let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+        for tab in &tabs {
+            self.stop_tab_sessions(*tab);
+        }
+        self.state.panes.retain(|_, p| !tabs.contains(&p.tab));
+        self.state.tabs.retain(|t| t.project != project);
+        self.state.tasks.retain(|t| t.project != project);
+        self.state.notes.retain(|n| n.project != project);
+        self.state.projects.retain(|p| p.id != project);
+        ops.push(StoreOp::DeleteProject(project));
+    }
+
+    /// Deletes archived projects, and groups left without projects.
+    fn delete_archived(&mut self, projects: &[ProjectId], ops: &mut Vec<StoreOp>) {
+        self.state.archived.retain(|a| !projects.contains(&a.project.id));
+        ops.extend(projects.iter().map(|p| StoreOp::DeleteProject(*p)));
+        self.drop_empty_groups(ops);
+    }
+
+    /// Moves listed `projects` into the archive, each with its place in the
+    /// list as its `sort_order`, for restoring it there. Their terminals
+    /// stop, their scrollback saved first.
+    fn archive(&mut self, projects: &[ProjectId], ops: &mut Vec<StoreOp>) {
+        // A last look at which conversation each agent is in, as on quitting.
+        for (pane, agent) in self.bg.scan_terminals() {
+            self.record_agent(pane, agent.as_ref());
+        }
+        let places: HashMap<ProjectId, usize> =
+            self.state.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let at = model::now();
+        self.take_out(projects, ops, |core, project, ops| {
+            let tabs: Vec<TabId> = core.state.tabs_of(project).map(|t| t.id).collect();
+            let panes: Vec<PaneId> =
+                core.state.panes.values().filter(|p| tabs.contains(&p.tab)).map(|p| p.id).collect();
+            core.bg.save_now(&panes);
+            for tab in &tabs {
+                core.stop_tab_sessions(*tab);
+            }
+            let p = core.state.project_mut(project).expect("listed");
+            p.sort_order = places[&project] as i64;
+            ops.push(StoreOp::UpsertProject(p.clone()));
+            ops.push(StoreOp::ArchiveProject(project, Some(at)));
+            core.state.take_into_archive(project, at);
+        });
+        tracing::info!(projects = ?projects, "archived");
+    }
+
+    /// Puts archived `projects` back in the list, each about where it was
+    /// and in its group, and selects the first. Their terminals start as
+    /// after a restart: with their saved scrollback and resume commands.
+    fn restore(&mut self, projects: &[ProjectId], ops: &mut Vec<StoreOp>) -> Result<()> {
+        // In the order they were listed in.
+        let mut restoring: Vec<(i64, ProjectId)> =
+            projects.iter().filter_map(|p| Some((self.state.archived(*p)?.project.sort_order, *p))).collect();
+        restoring.sort();
+        for &(was, project) in &restoring {
+            let mut ids: Vec<ProjectId> = self.state.projects.iter().map(|p| p.id).collect();
+            let groups: Vec<Option<GroupId>> = self.state.projects.iter().map(|p| p.group).collect();
+            let archived_at = self.state.take_from_archive(project).expect("archived");
+            // An older version may have deleted its group.
+            let group = self.state.project(project).and_then(|p| p.group).filter(|g| self.state.group(*g).is_some());
+            ids.insert(restore_place(&groups, group, was.max(0) as usize), project);
+            if let Err(e) = self.arrange(ids, &[(project, group)], None, ops) {
+                self.state.take_into_archive(project, archived_at);
+                return Err(e);
+            }
+            ops.push(StoreOp::ArchiveProject(project, None));
+            let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+            self.restored.extend(self.state.panes.values().filter(|p| tabs.contains(&p.tab)).map(|p| p.id));
+        }
+        tracing::info!(projects = ?projects, "restored from the archive");
+        self.select_project(restoring.first().map(|r| r.1), ops);
+        Ok(())
     }
 
     /// Starts the terminals of a tab that are not running yet.
@@ -1257,7 +1433,7 @@ impl Core {
             .and_then(|file| host::proto::read_conn(&file).map(|info| (file, info)));
         match running {
             Some(existing) => self.attach_running(pane, &handle, existing, restored),
-            None => self.start_process(pane, &handle, restored),
+            None => self.start_process(pane, &handle, restored, None),
         }
         handle
     }
@@ -1410,11 +1586,52 @@ impl Core {
         }
     }
 
+    /// [`Command::StartAgent`], and with `install` [`Command::InstallAgent`].
+    fn start_agent(
+        &mut self,
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+        install: bool,
+        ops: &mut Vec<StoreOp>,
+    ) -> Result<Outcome> {
+        self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
+        let handle = self.ensure_session(pane, GridSize::default());
+        let fresh = !handle.is_running();
+        if fresh {
+            self.start_process(pane, &handle, false, None);
+        }
+        let session = AgentSession::new(kind, args);
+        tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
+        let mut line = session.launch_command();
+        if install && let Some(shell) = self.pane_shell(pane).as_ref().and_then(agent::install::InstallShell::of) {
+            line = agent::install::install_line(kind, shell, &line);
+        }
+        if fresh {
+            type_later(&handle, line)
+        } else {
+            handle.write(format!("{line}\r"))
+        }
+        handle.set_agent(Some(kind));
+        let p = self.state.panes.get_mut(&pane).expect("checked");
+        p.agent = Some(session);
+        ops.push(StoreOp::UpsertPane(p.clone()));
+        self.sync_resume(pane);
+        Ok(Outcome::None)
+    }
+
+    /// The shell `pane`'s terminal starts.
+    fn pane_shell(&self, pane: PaneId) -> Option<session::shell::ShellCommand> {
+        let tab = self.state.tab(self.state.pane(pane)?.tab)?;
+        let project = self.state.project(tab.project)?;
+        Some(session::shell::resolve(project.shell.as_deref(), self.state.settings.default_shell.as_deref()))
+    }
+
     fn spawn_spec(&self, pane: PaneId) -> Option<SpawnSpec> {
         let record = self.state.pane(pane)?;
         let tab = self.state.tab(record.tab)?;
         let project = self.state.project(tab.project)?;
-        let mut shell = session::shell::resolve(project.shell.as_deref(), self.state.settings.default_shell.as_deref());
+        let mut shell = self.pane_shell(pane)?;
         // Where the shell last was, unless that directory is gone.
         let cwd = record.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| self.state.tab_working_dir(tab));
         let mut env = base_env();
@@ -1495,15 +1712,24 @@ impl Core {
 
     /// Starts the pane's shell, ending what ran in the terminal before.
     /// `resume`: types the pane's resume command (its agent's, say) once
-    /// the shell runs.
-    fn start_process(&mut self, pane: PaneId, handle: &TerminalHandle, resume: bool) {
+    /// the shell runs. `notice`: printed first, below what ran before.
+    fn start_process(&mut self, pane: PaneId, handle: &TerminalHandle, resume: bool, notice: Option<&str>) {
         if let Some(host) = handle.remote().cloned() {
             // Ends the program there, then starts it anew.
             handle.shutdown();
+            if let Some(notice) = notice {
+                handle.print_notice(notice);
+            }
             self.attach_remote(pane, handle, host, OpenMode::New, resume);
             return;
         }
         let Some(spec) = self.process_spec(pane, handle) else { return };
+        if let Some(notice) = notice {
+            // The program it replaces stops first: what it still sent would
+            // land below the notice, or over it.
+            handle.shutdown();
+            handle.print_notice(notice);
+        }
         let line = if resume { self.resume_line(pane) } else { None };
         if let Some(new) = self.new_host(pane, &spec, handle, line.clone()) {
             tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell under a helper");
@@ -1656,11 +1882,60 @@ fn client_id(data_dir: &std::path::Path) -> String {
 
 /// Environment every terminal gets.
 fn base_env() -> HashMap<String, String> {
+    let mut env = base_env_with(|k| std::env::var_os(k).is_some());
+    let path = terminal_path();
+    // An agent installed while Terminal Rooster runs is found right away,
+    // also in the terminal that installed it (see `agent::install`).
+    let path = agent::install::path_with_install_dirs(&path, &agent::install::install_dirs()).unwrap_or(path);
+    if let Ok(path) = path.into_string() {
+        env.insert("PATH".to_owned(), path);
+    }
+    env
+}
+
+/// `PATH` as terminals get it: without the folders cargo adds (see
+/// [`without_cargo_build_dirs`]).
+pub(crate) fn terminal_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let exe = std::env::current_exe().ok();
+    exe.and_then(|exe| without_cargo_build_dirs(&path, &exe)).unwrap_or(path)
+}
+
+/// `path` without the folders `cargo run` and `cargo test` put in front of
+/// it, those of build scripts' native libraries, when `exe` runs from a
+/// cargo target folder; `None` when it has none. whisper.cpp's build alone
+/// adds some 16,000 characters, more than cmd.exe takes (it then finds no
+/// programs), and none of them belong in a user's shell.
+fn without_cargo_build_dirs(path: &std::ffi::OsStr, exe: &std::path::Path) -> Option<std::ffi::OsString> {
+    // The profile folder (target/debug) holds cargo's lock file.
+    let profile = exe.ancestors().find(|a| a.join(".cargo-lock").is_file())?;
+    let key = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.trim_end_matches('/');
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() }
+    };
+    let build = key(&profile.join("build")) + "/";
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let kept: Vec<&PathBuf> = dirs.iter().filter(|d| !(key(d) + "/").starts_with(&build)).collect();
+    if kept.len() == dirs.len() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
+}
+
+fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
     let mut env = HashMap::new();
     #[cfg(not(windows))]
     env.insert("TERM".to_owned(), "xterm-256color".to_owned());
     env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
     env.insert("TERM_PROGRAM".to_owned(), "terminalrooster".to_owned());
+    // Antigravity (`agy`) probes OSC 7501 with `OSC 7501;?` before emitting
+    // status updates, and Windows ConPTY drops OSC replies sent back on the
+    // PTY input stream. Tell it this terminal reads OSC 7501 unless the user
+    // already set the variable (e.g. `AGY_CLI_OSC7501=off`).
+    if !is_set("AGY_CLI_OSC7501") {
+        env.insert("AGY_CLI_OSC7501".to_owned(), "on".to_owned());
+    }
     env
 }
 
@@ -1702,6 +1977,26 @@ fn together(groups: &[Option<GroupId>]) -> bool {
     true
 }
 
+/// Where a project restored from the archive goes in a list whose projects
+/// are in `groups`: at `was`, its place when it was archived, if that is
+/// among its group's projects (when the list has some) or between groups;
+/// else as near as that allows.
+fn restore_place(groups: &[Option<GroupId>], group: Option<GroupId>, was: usize) -> usize {
+    let was = was.min(groups.len());
+    if let Some(g) = group
+        && let Some(first) = groups.iter().position(|x| *x == Some(g))
+    {
+        let last = groups.iter().rposition(|x| *x == Some(g)).expect("found");
+        return was.clamp(first, last + 1);
+    }
+    // Not between two projects of a group, but past them.
+    let mut at = was;
+    while at > 0 && at < groups.len() && groups[at].is_some() && groups[at - 1] == groups[at] {
+        at += 1;
+    }
+    at
+}
+
 fn max_id(s: &AppState) -> i64 {
     let p = s.projects.iter().map(|x| x.id.0);
     let g = s.groups.iter().map(|x| x.id.0);
@@ -1709,18 +2004,29 @@ fn max_id(s: &AppState) -> i64 {
     let pa = s.panes.keys().map(|x| x.0);
     let ta = s.tasks.iter().map(|x| x.id.0);
     let n = s.notes.iter().map(|x| x.id.0);
-    p.chain(g).chain(t).chain(pa).chain(ta).chain(n).max().unwrap_or(0)
+    let a = s.archived.iter().flat_map(|a| {
+        let ids = a.tabs.iter().map(|x| x.id.0).chain(a.panes.iter().map(|x| x.id.0));
+        let ids = ids.chain(a.tasks.iter().map(|x| x.id.0)).chain(a.notes.iter().map(|x| x.id.0));
+        std::iter::once(a.project.id.0).chain(ids)
+    });
+    p.chain(g).chain(t).chain(pa).chain(ta).chain(n).chain(a).max().unwrap_or(0)
 }
 
 /// "Note N", with the lowest N none of `notes` is named.
-fn new_note_title(notes: &[Note]) -> String {
-    let taken: HashSet<&str> = notes.iter().map(|n| n.title.as_str()).collect();
+fn new_note_title<'a>(notes: impl Iterator<Item = &'a Note>) -> String {
+    let taken: HashSet<&str> = notes.map(|n| n.title.as_str()).collect();
     (1..).map(|n| format!("Note {n}")).find(|t| !taken.contains(t.as_str())).expect("a free number")
 }
 
 /// Fixes saved state that does not hang together (e.g. after a crash between
 /// writes or a manual database edit). Returns the writes that persist the fixes.
 fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
+    // Archived projects are repaired with the others, so that they are whole
+    // when they come back.
+    let archived: Vec<(ProjectId, i64)> = state.archived.iter().map(|a| (a.project.id, a.archived_at)).collect();
+    for (project, _) in &archived {
+        state.take_from_archive(*project);
+    }
     let mut ops = Vec::new();
     let project_ids: HashSet<ProjectId> = state.projects.iter().map(|p| p.id).collect();
     state.tabs.retain(|t| project_ids.contains(&t.project));
@@ -1806,8 +2112,13 @@ fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
         used
     });
     state.sort();
+    // Each goes in first: the last one first keeps them in their order.
+    for (project, at) in archived.into_iter().rev() {
+        state.take_into_archive(project, at);
+    }
 
-    let selected_ok = state.selected_project.is_some_and(|p| project_ids.contains(&p));
+    // Not an archived one, which an older version may have selected.
+    let selected_ok = state.selected_project.is_some_and(|p| state.project(p).is_some());
     if !selected_ok {
         let first = state.projects.first().map(|p| p.id);
         if first != state.selected_project {
@@ -1816,4 +2127,59 @@ fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
         }
     }
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_env_enables_agy_osc7501_unless_already_set() {
+        let env = base_env_with(|_| false);
+        assert_eq!(env.get("AGY_CLI_OSC7501").map(String::as_str), Some("on"));
+
+        let env = base_env_with(|k| k == "AGY_CLI_OSC7501");
+        assert!(!env.contains_key("AGY_CLI_OSC7501"));
+    }
+
+    #[test]
+    fn restored_projects_go_back_where_they_were_unless_that_splits_a_group() {
+        const G: Option<GroupId> = Some(GroupId(1));
+        const H: Option<GroupId> = Some(GroupId(2));
+        // a, then G's b and c, then d.
+        let list = [None, G, G, None];
+        assert_eq!(restore_place(&list, None, 0), 0);
+        assert_eq!(restore_place(&list, None, 1), 1, "just before a group");
+        assert_eq!(restore_place(&list, None, 2), 3, "not inside a group: past it");
+        assert_eq!(restore_place(&list, None, 9), 4, "past the end: last");
+        assert_eq!(restore_place(&list, G, 2), 2, "in its group, where it was");
+        assert_eq!(restore_place(&list, G, 0), 1, "in its group: its first");
+        assert_eq!(restore_place(&list, G, 4), 3, "in its group: its last");
+        assert_eq!(restore_place(&list, H, 2), 3, "its group isn't listed: as if it had none");
+        assert_eq!(restore_place(&[], G, 5), 0);
+    }
+
+    #[test]
+    fn terminals_get_no_cargo_build_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("target").join("debug");
+        std::fs::create_dir_all(&profile).unwrap();
+        let system = if cfg!(windows) { PathBuf::from(r"C:\Windows\System32") } else { PathBuf::from("/usr/bin") };
+        let lib = profile.join("build").join("whisper-rs-sys").join("0e6a60d55a18773e").join("out").join("build");
+        // Not a build script's: kept.
+        let deps = profile.join("deps");
+        let builder = root.path().join("buildtools");
+        let path = std::env::join_paths([&lib, &deps, &system, &builder]).unwrap();
+        let exe = profile.join("terminalrooster.exe");
+
+        assert_eq!(without_cargo_build_dirs(&path, &exe), None, "not in a cargo target folder");
+        std::fs::write(profile.join(".cargo-lock"), "").unwrap();
+        let kept = without_cargo_build_dirs(&path, &exe).unwrap();
+        assert_eq!(std::env::split_paths(&kept).collect::<Vec<_>>(), [deps, system, builder]);
+        // Tests run from inside the build folder.
+        let test_exe = profile.join("build").join("termroost-core").join("1a2b").join("out").join("core.exe");
+        assert!(without_cargo_build_dirs(&path, &test_exe).is_some());
+        let clean = std::env::join_paths([root.path().join("bin")]).unwrap();
+        assert_eq!(without_cargo_build_dirs(&clean, &exe), None);
+    }
 }

@@ -8,7 +8,12 @@ use termroost_core::*;
 /// Agent state directories inside the test's temp dir, never the user's real ones.
 fn test_homes(dir: &Path) -> AgentHomes {
     let agents = dir.join("agent-homes");
-    AgentHomes { claude: agents.join("claude"), codex: agents.join("codex"), grok: agents.join("grok") }
+    AgentHomes {
+        claude: agents.join("claude"),
+        codex: agents.join("codex"),
+        grok: agents.join("grok"),
+        antigravity: agents.join("antigravity"),
+    }
 }
 
 fn open(dir: &Path) -> Core {
@@ -212,6 +217,32 @@ fn agents_resume_their_exact_session() {
 }
 
 #[test]
+fn agents_are_installed_before_they_start() {
+    use termroost_core::agent::install::{InstallShell, Syntax, install_line};
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    // The shell only shows what is typed; nothing is installed.
+    core.dispatch(Command::SetDefaultShell(Some(printer("ready", None)))).unwrap();
+    core.dispatch(Command::CreateProject { name: "a".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    wait_for_text(&mut core, pane, "ready");
+    core.dispatch(Command::InstallAgent { pane, kind: AgentKind::Grok, args: "--yolo".into() }).unwrap();
+    let id = core.state().pane(pane).unwrap().agent.clone().unwrap().session_id.unwrap();
+    let windows = cfg!(windows);
+    let shell = InstallShell { syntax: if windows { Syntax::Cmd } else { Syntax::Posix }, windows };
+    let line = install_line(AgentKind::Grok, shell, &format!("grok --session-id {id} --yolo"));
+    // The line wraps on screen.
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    wait_for(&mut core, Duration::from_secs(20), |c, _| {
+        let text = screen_text(c, pane);
+        assert!(Instant::now() < deadline, "timed out waiting for {line:?} on the screen:\n{text}");
+        squeeze(&text).contains(&squeeze(&line))
+    });
+}
+
+#[test]
 fn second_instance_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let _core = open(dir.path());
@@ -270,38 +301,54 @@ fn delete_semantics() {
 fn notes_stay_until_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path());
-    let create = |core: &mut Core, title: Option<&str>| match core
-        .dispatch(Command::CreateNote { title: title.map(Into::into) })
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let project = |core: &mut Core, name: &str| match core
+        .dispatch(Command::CreateProject { name: name.into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap()
+    {
+        Outcome::Project(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let (p, other) = (project(&mut core, "p"), project(&mut core, "other"));
+    let create = |core: &mut Core, project, title: Option<&str>| match core
+        .dispatch(Command::CreateNote { project, title: title.map(Into::into) })
         .unwrap()
     {
         Outcome::Note(id) => id,
         other => panic!("{other:?}"),
     };
-    let first = create(&mut core, None);
-    let second = create(&mut core, None);
-    let named = create(&mut core, Some("  links  "));
-    let titles = |core: &Core| core.state().notes.iter().map(|n| n.title.clone()).collect::<Vec<_>>();
-    assert_eq!(titles(&core), ["Note 1", "Note 2", "links"]);
+    let first = create(&mut core, p, None);
+    let elsewhere = create(&mut core, other, None);
+    let second = create(&mut core, p, None);
+    let named = create(&mut core, p, Some("  links  "));
+    let titles = |core: &Core, project| core.state().notes_of(project).map(|n| n.title.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&core, p), ["Note 1", "Note 2", "links"]);
+    assert_eq!(titles(&core, other), ["Note 1"], "each project counts its own");
+    assert!(core.dispatch(Command::CreateNote { project: ProjectId(9999), title: None }).is_err());
 
     core.dispatch(Command::SetNoteText { note: second, text: "token: abc\n  indented\n".into() }).unwrap();
     core.dispatch(Command::RenameNote { note: second, title: "keep".into() }).unwrap();
     assert!(core.dispatch(Command::RenameNote { note: second, title: " ".into() }).is_err());
     core.dispatch(Command::CloseNote(first)).unwrap();
     assert!(core.dispatch(Command::CloseNote(first)).is_err(), "already closed");
-    let third = create(&mut core, None);
+    let third = create(&mut core, p, None);
     assert_eq!(core.state().note(third).unwrap().title, "Note 1", "a closed note's name is free again");
-    assert_eq!(titles(&core), ["keep", "links", "Note 1"], "new notes go last");
+    assert_eq!(titles(&core, p), ["keep", "links", "Note 1"], "new notes go last");
     drop(core);
 
     let mut core = open(dir.path());
-    assert_eq!(titles(&core), ["keep", "links", "Note 1"]);
+    assert_eq!(titles(&core, p), ["keep", "links", "Note 1"]);
+    assert_eq!(titles(&core, other), ["Note 1"]);
     assert_eq!(core.state().note(second).unwrap().text, "token: abc\n  indented\n");
     assert!(core.state().note(named).unwrap().text.is_empty());
-    let after = create(&mut core, None);
+    let after = create(&mut core, p, None);
     assert!(after > third, "ids of notes are not reused");
 
-    core.dispatch(Command::CloseAllNotes).unwrap();
-    assert!(core.state().notes.is_empty());
+    core.dispatch(Command::CloseAllNotes(p)).unwrap();
+    assert_eq!(core.state().notes_of(p).count(), 0);
+    assert!(core.state().note(elsewhere).is_some(), "another project's notes stay");
+    core.dispatch(Command::DeleteProject(other)).unwrap();
+    assert!(core.state().notes.is_empty(), "a project's notes go with it");
     drop(core);
     assert!(open(dir.path()).state().notes.is_empty());
 }
@@ -419,6 +466,164 @@ fn groups_keep_their_projects_together() {
     let core = open(dir.path());
     assert!(core.state().groups.is_empty());
     assert_eq!(list(&core), [(d, None), (c, None)]);
+}
+
+fn create_project(core: &mut Core, name: &str, dir: &Path) -> ProjectId {
+    match core
+        .dispatch(Command::CreateProject { name: name.into(), working_dir: dir.into(), shell: None, host: None })
+        .unwrap()
+    {
+        Outcome::Project(p) => p,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn listed(core: &Core) -> Vec<ProjectId> {
+    core.state().projects.iter().map(|p| p.id).collect()
+}
+
+fn archived(core: &Core) -> Vec<ProjectId> {
+    core.state().archived.iter().map(|a| a.project.id).collect()
+}
+
+#[test]
+fn archived_projects_come_back_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, p, b, tab, pane) = {
+        let mut core = open(dir.path());
+        core.dispatch(Command::SetDefaultShell(Some(printer("marker-arch", None)))).unwrap();
+        let a = create_project(&mut core, "a", dir.path());
+        let p = create_project(&mut core, "p", dir.path());
+        let b = create_project(&mut core, "b", dir.path());
+        core.dispatch(Command::SelectProject(p)).unwrap();
+        let tab = core.state().active_tab().unwrap().id;
+        let pane = only_pane(&core);
+        core.dispatch(Command::CreateTab { project: p, title: Some("second".into()), working_dir: None }).unwrap();
+        core.dispatch(Command::SelectTab(tab)).unwrap();
+        core.dispatch(Command::SetResumeCommand { pane, command: Some("echo resumed-ok".into()) }).unwrap();
+        core.dispatch(Command::CreateTask { project: p, title: "t".into(), tab: Some(tab) }).unwrap();
+        core.dispatch(Command::CreateNote { project: p, title: None }).unwrap();
+        wait_for_text(&mut core, pane, "marker-arch");
+        core.terminal(pane).unwrap().text("typed-ok\r");
+        wait_for_text(&mut core, pane, "typed-ok");
+
+        core.dispatch(Command::ArchiveProject(p)).unwrap();
+        assert_eq!(listed(&core), [a, b]);
+        assert_eq!(archived(&core), [p]);
+        assert!(core.terminal(pane).is_none(), "its terminals stop");
+        assert_eq!(core.state().selected_project, Some(b), "the next one is selected");
+        let s = core.state();
+        assert!(s.tab(tab).is_none() && s.pane(pane).is_none() && s.tasks.is_empty() && s.notes.is_empty());
+        let kept = s.archived(p).unwrap();
+        assert_eq!((kept.tabs.len(), kept.tasks.len(), kept.notes.len()), (2, 1, 1));
+        assert!(core.dispatch(Command::SelectProject(p)).is_err(), "not in the list");
+        assert!(core.dispatch(Command::CreateTab { project: p, title: None, working_dir: None }).is_err());
+        assert!(core.dispatch(Command::ArchiveProject(p)).is_err(), "archived already");
+        (a, p, b, tab, pane)
+    };
+
+    let mut core = open(dir.path());
+    assert_eq!(listed(&core), [a, b]);
+    assert_eq!(archived(&core), [p]);
+    assert_eq!(core.state().selected_project, Some(b));
+
+    core.dispatch(Command::RestoreProject(p)).unwrap();
+    assert_eq!(listed(&core), [a, p, b], "where it was");
+    assert!(core.state().archived.is_empty());
+    assert_eq!(core.state().selected_project, Some(p), "and selected");
+    assert_eq!(core.state().active_tab().unwrap().id, tab);
+    assert_eq!(core.state().tasks_of(p).count(), 1);
+    assert_eq!(core.state().notes_of(p).count(), 1);
+    // Its terminal starts as after a restart: its old screen, then its resume command.
+    wait_for_text(&mut core, pane, "typed-ok");
+    wait_for_text(&mut core, pane, "resumed-ok");
+    assert!(core.dispatch(Command::RestoreProject(p)).is_err(), "restored already");
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(listed(&core), [a, p, b]);
+    assert!(core.state().archived.is_empty());
+}
+
+#[test]
+fn archived_projects_whose_folder_is_gone_stay_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("gone");
+    std::fs::create_dir(&folder).unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let a = create_project(&mut core, "a", dir.path());
+    let gone = create_project(&mut core, "gone", &folder);
+    core.dispatch(Command::ArchiveProject(gone)).unwrap();
+    assert_eq!(core.state().selected_project, Some(a), "the one before, when it was last");
+    // Windows keeps the folder while the stopped shell is still on its way out.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(e) = std::fs::remove_dir(&folder) {
+        assert!(Instant::now() < deadline, "{e}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(core.dispatch(Command::RestoreProject(gone)).is_err());
+    assert_eq!(archived(&core), [gone]);
+
+    // It can still be deleted.
+    core.dispatch(Command::DeleteProject(gone)).unwrap();
+    assert!(core.state().archived.is_empty());
+    assert_eq!(listed(&core), [a]);
+    drop(core);
+    let core = open(dir.path());
+    assert!(core.state().archived.is_empty());
+    assert_eq!(listed(&core), [a]);
+}
+
+#[test]
+fn groups_are_archived_restored_and_deleted_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let [a, b, c, d, e, f] = ["a", "b", "c", "d", "e", "f"].map(|n| create_project(&mut core, n, dir.path()));
+    let Outcome::Group(g) = core.dispatch(Command::GroupProjects { project: c, with: b }).unwrap() else { panic!() };
+    let Outcome::Group(h) = core.dispatch(Command::GroupProjects { project: f, with: e }).unwrap() else { panic!() };
+    core.dispatch(Command::SelectProject(c)).unwrap();
+
+    core.dispatch(Command::ArchiveGroup(g)).unwrap();
+    assert_eq!(listed(&core), [a, d, e, f]);
+    assert_eq!(core.state().selected_project, Some(d), "the project after the group");
+    assert!(core.state().group(g).is_some(), "the group stays, for its archived projects");
+    assert!(core.dispatch(Command::ArchiveGroup(g)).is_err(), "nothing of it is listed");
+    drop(core);
+
+    let mut core = open(dir.path());
+    assert_eq!(listed(&core), [a, d, e, f]);
+    let mut kept = archived(&core);
+    kept.sort();
+    assert_eq!(kept, [b, c]);
+    assert!(core.state().archived.iter().all(|x| x.project.group == Some(g)));
+    core.dispatch(Command::RestoreGroup(g)).unwrap();
+    assert_eq!(listed(&core), [a, b, c, d, e, f], "back where they were, together");
+    assert!(core.state().projects_in(g).count() == 2);
+    assert_eq!(core.state().selected_project, Some(b));
+
+    // A group's archived projects stay when its listed ones are deleted.
+    core.dispatch(Command::ArchiveProject(e)).unwrap();
+    core.dispatch(Command::DeleteGroup { group: h, archived: false }).unwrap();
+    assert_eq!(listed(&core), [a, b, c, d]);
+    assert_eq!(archived(&core), [e]);
+    assert!(core.state().group(h).is_some());
+    // Restored, one comes back into its group.
+    core.dispatch(Command::RestoreProject(e)).unwrap();
+    assert_eq!(core.state().project(e).unwrap().group, Some(h));
+    assert_eq!(listed(&core), [a, b, c, d, e]);
+
+    core.dispatch(Command::ArchiveProject(e)).unwrap();
+    core.dispatch(Command::DeleteGroup { group: h, archived: true }).unwrap();
+    assert!(core.state().archived.is_empty());
+    assert!(core.state().group(h).is_none(), "gone with its last project");
+    core.dispatch(Command::DeleteGroup { group: g, archived: false }).unwrap();
+    assert_eq!(listed(&core), [a, d]);
+    assert!(core.state().groups.is_empty());
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(listed(&core), [a, d]);
+    assert!(core.state().groups.is_empty() && core.state().archived.is_empty());
 }
 
 const CRASH_CHILD_ENV: &str = "TERMINALROOSTER_TEST_CRASH_CHILD";
@@ -561,6 +766,7 @@ fn agents_started_by_hand_are_detected_and_resumed_exactly() {
         claude: dir.path().join("claude-home"),
         codex: dir.path().join("codex-home"),
         grok: dir.path().join("grok-home"),
+        antigravity: dir.path().join("antigravity-home"),
     };
     let fake = fake_claude(dir.path(), &homes);
     let open_with_homes = || {
@@ -697,6 +903,72 @@ fn codex_hook_reports_pin_threads_to_the_right_terminal() {
 
     core.remove_codex_hook().unwrap();
     assert!(!hooks_file.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn antigravity_started_by_hand_is_detected_and_resumed_exactly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let homes = test_homes(dir.path());
+    let presence = homes.antigravity.join("presence");
+    let conversations = homes.antigravity.join("conversations");
+    std::fs::create_dir_all(&presence).unwrap();
+    std::fs::create_dir_all(&conversations).unwrap();
+
+    // A stand-in `agy` that holds its presence lock open, just like the real CLI.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("agy");
+    let script = format!(
+        "#!/bin/sh\nexec 9>\"{}/$1.lock\"\necho \"FAKE-AGY running $1\"\nwhile :; do sleep 1; done\n",
+        presence.display()
+    );
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agent_of = |c: &Core, pane: PaneId| c.state().pane(pane).and_then(|p| p.agent.clone());
+    const A: &str = "5b161d7d-f369-4bf2-a5f5-37aced5dee01";
+    const B: &str = "5b161d7d-f369-4bf2-a5f5-37aced5dee02";
+
+    let pane;
+    {
+        let mut core = open(dir.path());
+        core.dispatch(Command::SetDefaultShell(Some("sh".into()))).unwrap();
+        core.dispatch(Command::CreateProject {
+            name: "p".into(),
+            working_dir: dir.path().into(),
+            shell: None,
+            host: None,
+        })
+        .unwrap();
+        pane = only_pane(&core);
+        let term = core.terminal(pane).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        term.text(&format!("{} {A}\r", fake.display()));
+        wait_for_text(&mut core, pane, &format!("FAKE-AGY running {A}"));
+        wait_for(&mut core, Duration::from_secs(20), |c, _| {
+            agent_of(c, pane).is_some_and(|a| a.kind == AgentKind::Antigravity && a.session_id.as_deref() == Some(A))
+        });
+
+        // Quitting `agy` clears it.
+        term.write(vec![3u8]);
+        wait_for(&mut core, Duration::from_secs(20), |c, _| agent_of(c, pane).is_none());
+
+        // Start a second conversation with a saved `.db` file so it resumes.
+        std::fs::write(conversations.join(format!("{B}.db")), "").unwrap();
+        term.text(&format!("{} {B}\r", fake.display()));
+        wait_for_text(&mut core, pane, &format!("FAKE-AGY running {B}"));
+        wait_for(&mut core, Duration::from_secs(20), |c, _| {
+            agent_of(c, pane).is_some_and(|a| a.kind == AgentKind::Antigravity && a.session_id.as_deref() == Some(B))
+        });
+    }
+
+    let mut core = open(dir.path());
+    assert_eq!(agent_of(&core, pane).and_then(|a| a.session_id).as_deref(), Some(B));
+    wait_for_text(&mut core, pane, &format!("agy --resume {B}"));
 }
 
 /// Windows builds the command line by joining the program and its arguments:
@@ -923,6 +1195,113 @@ fn restored_terminals_keep_their_own_powershell_history() {
     }
 }
 
+/// The lines on the screen that are a prompt with nothing typed at it.
+#[cfg(windows)]
+fn empty_prompts(core: &Core, pane: PaneId) -> usize {
+    screen_text(core, pane).lines().filter(|l| l.trim_end().ends_with(['$', '>'])).count()
+}
+
+/// Restarts with the terminal's saved output, and waits until the new shell
+/// has drawn its prompt: its output came and then stopped.
+#[cfg(windows)]
+fn restart_to_prompt(dir: &Path, pane: PaneId) -> Core {
+    let mut core = open(dir);
+    let started = Instant::now();
+    let mut last = None;
+    wait_for(&mut core, Duration::from_secs(30), |_, e| {
+        if matches!(e, Some(Event::TerminalDirty(p)) if *p == pane) {
+            last = Some(Instant::now());
+        }
+        started.elapsed() > Duration::from_secs(3) && last.is_some_and(|l| l.elapsed() > Duration::from_secs(2))
+    });
+    core
+}
+
+/// A restored terminal's output ends with the old shell's prompt. The new
+/// shell's prompt takes its place when nothing was typed at it, however
+/// often the terminal is restored. `shell` starts the shell; `history` is the
+/// pane's history file; `command(x)` prints `<x>-42`.
+#[cfg(windows)]
+fn restored_terminals_show_one_prompt(
+    dir: &Path,
+    shell: &str,
+    history: impl Fn(PaneId) -> std::path::PathBuf,
+    command: impl Fn(&str) -> String,
+) {
+    let wait = Duration::from_secs(15);
+    // Typed as by the user (only then is the output saved), once the shell
+    // has its own history file: nothing ends up in the user's.
+    let run = |core: &mut Core, pane: PaneId, x: &str| {
+        wait_for(core, wait, |_, _| history(pane).is_file());
+        core.terminal(pane).unwrap().text(&format!("{}\r", command(x)));
+        wait_for_text(core, pane, &format!("{x}-42"));
+        wait_for(core, wait, |c, _| empty_prompts(c, pane) >= 1);
+    };
+    let pane = {
+        let mut core = open(dir);
+        core.dispatch(Command::SetDefaultShell(Some(shell.to_owned()))).unwrap();
+        core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None, host: None })
+            .unwrap();
+        let pane = only_pane(&core);
+        run(&mut core, pane, "first");
+        pane
+    };
+    // Nothing typed, twice over: the saved output stays as it was.
+    for _ in 0..2 {
+        let core = restart_to_prompt(dir, pane);
+        let text = screen_text(&core, pane);
+        assert!(text.contains("first-42"), "{text}");
+        assert_eq!(empty_prompts(&core, pane), 1, "{text}");
+    }
+    // Typed at the restored terminal's prompt: saved without the old one.
+    {
+        let mut core = restart_to_prompt(dir, pane);
+        run(&mut core, pane, "second");
+    }
+    let core = restart_to_prompt(dir, pane);
+    let text = screen_text(&core, pane);
+    assert!(text.contains("first-42") && text.contains("second-42"), "{text}");
+    assert_eq!(empty_prompts(&core, pane), 1, "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn restored_bash_shows_one_prompt() {
+    use termroost_core::session::shell;
+    let Some(bash) = shell::detect_shells().into_iter().find(|o| o.name.to_lowercase().contains("bash")) else {
+        eprintln!("no bash installed; skipping");
+        return;
+    };
+    let bash = shell::split_command_line(&bash.command).unwrap().program;
+    eprintln!("using {bash}");
+    let dir = tempfile::tempdir().unwrap();
+    let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+    // bash's usual history, in the test's folder instead of the user's.
+    let rc = dir.path().join("bashrc");
+    std::fs::write(&rc, format!("HISTFILE='{}'\n", slashes(&dir.path().join("bash_history")))).unwrap();
+    let shell = shell::join_command_line(&[bash.as_str(), "--rcfile", &slashes(&rc), "-i"]);
+    let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.bash_history"));
+    restored_terminals_show_one_prompt(dir.path(), &shell, history, |x| format!("echo {x}-$((6*7))"));
+}
+
+#[cfg(windows)]
+#[test]
+fn restored_powershell_shows_one_prompt() {
+    use termroost_core::session::shell;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for exe in ["powershell", "pwsh"] {
+        let Some(program) = shell::find_program(exe, &path) else {
+            eprintln!("{exe} not installed; skipping it");
+            continue;
+        };
+        eprintln!("using {}", program.display());
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell::join_command_line(&[program.display().to_string().as_str(), "-NoLogo", "-NoProfile"]);
+        let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.ps_history"));
+        restored_terminals_show_one_prompt(dir.path(), &shell, history, |x| format!("echo \"{x}-$(6*7)\""));
+    }
+}
+
 /// Git Bash's `bin\bash.exe` runs the real bash as a child; an idle Git Bash
 /// must still count as idle when its session moves. Skipped without Git Bash.
 #[cfg(windows)]
@@ -1059,6 +1438,76 @@ fn leaving_a_folder_frees_it_for_deletion() {
     wait_for_text(&mut core, idle, "being removed");
 
     assert!(left.wait(Duration::from_secs(10)), "the stopped shells exit");
+    std::fs::remove_dir_all(&worktree).unwrap();
+}
+
+/// Closing the sessions of a folder never shows one of them on the way:
+/// a session not started yet would start its terminals there just as the
+/// folder goes, and (on Windows) a shell closed while it starts keeps
+/// running in it.
+#[test]
+fn leaving_a_folder_starts_none_of_its_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    let worktree = dir.path().join("app-wt");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    // Each shell leaves a mark where it starts.
+    let shell = if cfg!(windows) {
+        "cmd /c \"type nul > started-%RANDOM%%RANDOM%.mark & more\""
+    } else {
+        "sh -c \"touch started-$$.mark; exec cat\""
+    };
+    let marks = || {
+        std::fs::read_dir(&worktree)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension() == Some("mark".as_ref()))
+            .count()
+    };
+    let (project, shown, other) = {
+        let mut core = open(dir.path());
+        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        let Outcome::Project(project) = core
+            .dispatch(Command::CreateProject {
+                name: "p".into(),
+                working_dir: project_dir.clone(),
+                shell: None,
+                host: None,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut new = || {
+            let cmd = Command::CreateTab { project, title: None, working_dir: Some(worktree.clone()) };
+            let Outcome::Tab(tab) = core.dispatch(cmd).unwrap() else { panic!() };
+            tab
+        };
+        let (shown, other) = (new(), new());
+        core.dispatch(Command::SelectTab(shown)).unwrap();
+        (project, shown, other)
+    };
+    for entry in std::fs::read_dir(&worktree).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    // After a restart only the shown session runs; the one after it in the
+    // list, also in the folder, has not started.
+    let mut core = open(dir.path());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while marks() == 0 {
+        assert!(Instant::now() < deadline, "the shown session's shell starts");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let left = core.leave_dir(None, &worktree);
+    assert_eq!(left.closed, vec![shown, other]);
+    let s = core.state();
+    assert_eq!(s.project(project).unwrap().active_tab, s.tabs_of(project).next().map(|t| t.id));
+    assert!(left.wait(Duration::from_secs(10)), "the stopped shells exit");
+    // Long enough for a shell started on the way to have left its mark.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(marks(), 1, "only the shown session's shell started");
+    assert_eq!(termroost_core::detect::processes_in(&worktree, &[]), Vec::new());
     std::fs::remove_dir_all(&worktree).unwrap();
 }
 

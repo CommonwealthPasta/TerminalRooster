@@ -33,6 +33,7 @@ fn open(dir: &Path) -> Core {
             claude: agents.join("claude"),
             codex: agents.join("codex"),
             grok: agents.join("grok"),
+            antigravity: agents.join("antigravity"),
         },
         host: Some(host_command()),
         ..Default::default()
@@ -46,21 +47,25 @@ struct Helpers(PathBuf);
 
 impl Drop for Helpers {
     fn drop(&mut self) {
-        let Ok(entries) = std::fs::read_dir(self.0.join("hosts")) else { return };
-        for entry in entries.flatten() {
-            let Ok(info) = std::fs::read(entry.path()) else { continue };
-            let Some(pid) = serde_json::from_slice::<serde_json::Value>(&info).ok().and_then(|v| v["pid"].as_u64())
-            else {
-                continue;
-            };
-            let pid = pid.to_string();
-            #[cfg(windows)]
-            let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).output();
-            #[cfg(unix)]
-            let _ = std::process::Command::new("kill").args(["-9", &pid]).output();
-        }
-        std::thread::sleep(Duration::from_millis(300));
+        kill_helpers(&self.0);
     }
+}
+
+/// Ends the helpers of the core in `dir` the hard way, their programs too.
+fn kill_helpers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir.join("hosts")) else { return };
+    for entry in entries.flatten() {
+        let Ok(info) = std::fs::read(entry.path()) else { continue };
+        let Some(pid) = serde_json::from_slice::<serde_json::Value>(&info).ok().and_then(|v| v["pid"].as_u64()) else {
+            continue;
+        };
+        let pid = pid.to_string();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).output();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-9", &pid]).output();
+    }
+    std::thread::sleep(Duration::from_millis(300));
 }
 
 /// Prints `start`, then after a while `late-output`, then echoes what is typed.
@@ -198,4 +203,117 @@ fn switching_keep_running_off_ends_the_helper() {
     assert!(screen_text(&core, pane).contains("stops when Terminal Rooster quits"));
     core.terminal(pane).unwrap().write("still-typing\r");
     wait_for_text(&mut core, pane, "still-typing");
+}
+
+/// The lines on the screen that are a prompt with nothing typed at it.
+#[cfg(windows)]
+fn empty_prompts(core: &Core, pane: PaneId) -> usize {
+    screen_text(core, pane).lines().filter(|l| l.trim_end().ends_with(['$', '>'])).count()
+}
+
+/// Opens the core and waits until the terminal's shell runs and its output
+/// came and then stopped.
+#[cfg(windows)]
+fn open_settled(dir: &Path, pane: PaneId) -> Core {
+    let mut core = open(dir);
+    let events = core.events();
+    let started = Instant::now();
+    let mut last = None;
+    let mut taken = false;
+    wait_until("the terminal's output", Duration::from_secs(30), || {
+        while let Ok(e) = events.try_recv() {
+            if matches!(e, Event::TerminalDirty(p) if p == pane) {
+                last = Some(Instant::now());
+            }
+            core.apply_event(&e);
+        }
+        // The core closed before may still hold on to the helper (it is in
+        // this process, which goes on).
+        if !taken && core.terminal(pane).is_some_and(|h| h.is_shown_elsewhere()) {
+            core.bring_back(pane);
+            taken = true;
+        }
+        // Connected to its helper, too.
+        let runs = core.terminal(pane).and_then(|h| h.shell_pid()).is_some();
+        runs && started.elapsed() > Duration::from_secs(3)
+            && last.is_some_and(|l: Instant| l.elapsed() > Duration::from_secs(2))
+    });
+    core
+}
+
+/// A helper that starts anew under a terminal's saved output (the old one
+/// ended with the computer) shows the shell's prompt once when nothing was
+/// typed at the old one: in the terminal, and in the helper's own copy of
+/// the screen, which a terminal gets when it shows the program again.
+/// `shell` starts the shell; `history` is the pane's history file; `command`
+/// prints `first-42`.
+#[cfg(windows)]
+fn a_new_helper_shows_one_prompt(dir: &Path, shell: &str, history: impl Fn(PaneId) -> PathBuf, command: &str) {
+    let _helpers = Helpers(dir.to_path_buf());
+    let pane = {
+        let mut core = open(dir);
+        core.dispatch(Command::SetDefaultShell(Some(shell.to_owned()))).unwrap();
+        core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None }).unwrap();
+        let pane = core.state().active_tab().unwrap().layout.first_pane();
+        core.dispatch(Command::SetKeepRunning { pane, on: true }).unwrap();
+        wait_until("a helper", Duration::from_secs(20), || conn_file(dir, pane).exists());
+        // Typed as by the user (only then is the output saved), once the
+        // shell has its own history file: nothing ends up in the user's.
+        wait_until("the shell's history file", Duration::from_secs(20), || history(pane).is_file());
+        core.terminal(pane).unwrap().text(&format!("{command}\r"));
+        wait_for_text(&mut core, pane, "first-42");
+        wait_until("the prompt", Duration::from_secs(20), || empty_prompts(&core, pane) >= 1);
+        core.shutdown();
+        pane
+    };
+    kill_helpers(dir);
+
+    let mut core = open_settled(dir, pane);
+    let text = screen_text(&core, pane);
+    assert!(text.contains("first-42"), "{text}");
+    assert_eq!(empty_prompts(&core, pane), 1, "{text}");
+    core.shutdown();
+    drop(core);
+
+    // The same helper, shown again: its screen, with the earlier output
+    // above it.
+    let core = open_settled(dir, pane);
+    core.terminal(pane).unwrap().scroll_lines(10, 0, 0);
+    let text = screen_text(&core, pane);
+    assert!(text.contains("first-42"), "{text}");
+    assert_eq!(empty_prompts(&core, pane), 1, "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_helper_shows_bash_prompt_once() {
+    use termroost_core::session::shell;
+    let Some(bash) = shell::detect_shells().into_iter().find(|o| o.name.to_lowercase().contains("bash")) else {
+        eprintln!("no bash installed; skipping");
+        return;
+    };
+    let bash = shell::split_command_line(&bash.command).unwrap().program;
+    let dir = tempfile::tempdir().unwrap();
+    let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+    // bash's usual history, in the test's folder instead of the user's.
+    let rc = dir.path().join("bashrc");
+    std::fs::write(&rc, format!("HISTFILE='{}'\n", slashes(&dir.path().join("bash_history")))).unwrap();
+    let shell = shell::join_command_line(&[bash.as_str(), "--rcfile", &slashes(&rc), "-i"]);
+    let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.bash_history"));
+    a_new_helper_shows_one_prompt(dir.path(), &shell, history, "echo first-$((6*7))");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_helper_shows_powershell_prompt_once() {
+    use termroost_core::session::shell;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(program) = shell::find_program("powershell", &path) else {
+        eprintln!("powershell not installed; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let shell = shell::join_command_line(&[program.display().to_string().as_str(), "-NoLogo", "-NoProfile"]);
+    let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.ps_history"));
+    a_new_helper_shows_one_prompt(dir.path(), &shell, history, "echo \"first-$(6*7)\"");
 }

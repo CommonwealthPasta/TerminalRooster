@@ -25,10 +25,20 @@ pub enum Icon {
     Copy,
     Terminal,
     Branch,
+    Bell,
+    Archive,
+    More,
+    Mic,
+    Tasks,
+    Refresh,
+    /// A file with changes: uncommitted ones are counted beside it.
+    Modified,
+    /// A commit on its line of history.
+    Commit,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 17] = [
+const SOURCES: [&[u8]; 25] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -46,6 +56,14 @@ const SOURCES: [&[u8]; 17] = [
     include_bytes!("../icons/ui/copy.svg"),
     include_bytes!("../icons/ui/terminal.svg"),
     include_bytes!("../icons/ui/branch.svg"),
+    include_bytes!("../icons/ui/bell.svg"),
+    include_bytes!("../icons/ui/archive.svg"),
+    include_bytes!("../icons/ui/more.svg"),
+    include_bytes!("../icons/ui/mic.svg"),
+    include_bytes!("../icons/ui/tasks.svg"),
+    include_bytes!("../icons/ui/refresh.svg"),
+    include_bytes!("../icons/ui/modified.svg"),
+    include_bytes!("../icons/ui/commit.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized

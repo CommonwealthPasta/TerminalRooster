@@ -6,15 +6,18 @@
 //!   `OSC 633 ; E ; <command>` names the command.
 //! * `OSC 9 ; 4 ; <state> ; <percent>`: a progress indicator (ConEmu, Windows
 //!   Terminal). Agents such as Grok show one while they work.
-//! * `OSC 7501 ; state=<state>:app=<name>[:kind=<why>]`: a program's
-//!   lifecycle state (`working`, `done`, `error`, `blocked`, `idle`, `clear`).
-//!   Codex sends it to every terminal.
+//! * `OSC 7501 ; state=<state>:app=<name>[:kind=<why>][:msg=<b64>]`: a program's
+//!   lifecycle state (`working`, `done`, `error`, `blocked`, `idle`, `clear`),
+//!   and `OSC 7501 ; ?` to query support. Codex and Antigravity (`agy`) send it.
 //! * `OSC 9 ; <text>` (iTerm2), `OSC 777 ; notify ; <title> ; <body>`
 //!   (urxvt, Ghostty, VTE) and `OSC 99` (kitty): a program asks for a desktop
 //!   notification, e.g. Codex or Grok at the end of a turn.
 //! * `OSC 7 ; file://<host>/<path>`, `OSC 9 ; 9 ; <path>` (ConEmu, Windows
 //!   Terminal) and `OSC 633 ; P ; Cwd=<path>` (VS Code): the shell's working
 //!   directory, so a restored terminal can start there again.
+//! * `OSC 1337 ; SetUserVar=<name>=<b64>` (iTerm2, WezTerm): a program sets a
+//!   variable of the terminal. Neovim, with Terminal Rooster's setup, says so
+//!   that it listed a name's usages for the right panel.
 //! * `CSI 2 J`, `CSI 3 J` and `ESC c` outside the alternate screen: the screen
 //!   was cleared (see `terminal::Pin`).
 
@@ -32,20 +35,30 @@ pub(crate) enum Signal {
     /// `OSC 9;4` progress: 0 clears it, 1–4 show it (normal, error, busy, paused).
     Progress(u8),
     /// `OSC 7501` program state, e.g. `working` or `done`, with the program's
-    /// name and, for `blocked`, what it waits for (`permission`, `question`, `auth`).
-    Status { state: String, app: Option<String>, kind: Option<String> },
+    /// name, what it waits for (`permission`, `question`, `auth`) when
+    /// `blocked`, and any optional detail message (`msg=`).
+    Status { state: String, app: Option<String>, kind: Option<String>, message: Option<String> },
+    /// `OSC 7501 ; ?`: a program probing whether the terminal supports OSC 7501.
+    StatusQuery,
     /// A program asked for a desktop notification.
     Notify { title: Option<String>, body: String },
     /// The shell's working directory, as an absolute path of this system.
     Cwd(PathBuf),
     /// The main screen was cleared, or the terminal reset.
     Cleared,
+    /// A program set a user variable of the terminal.
+    UserVar { name: String, value: String },
 }
 
 /// Longest OSC payload kept; longer ones (e.g. huge OSC 52 copies) are skipped.
 const MAX_OSC: usize = 4096;
 /// Longest CSI parameter list kept; the ones of interest are a few bytes.
 const MAX_CSI: usize = 32;
+
+/// Reply to `OSC 7501 ; ?` telling programs which states and blocked kinds
+/// this terminal understands.
+pub(crate) const STATUS_QUERY_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
@@ -218,18 +231,32 @@ impl OscScanner {
                 }
             }
             "99" => self.kitty(rest, out),
+            "1337" => {
+                if let Some((name, value)) = rest.strip_prefix("SetUserVar=").and_then(|var| var.split_once('='))
+                    && let Some(value) = decode_base64_utf8(value.trim())
+                {
+                    out.push(Signal::UserVar { name: name.to_owned(), value });
+                }
+            }
             "7501" => {
-                let (mut state, mut app, mut kind) = (None, None, None);
+                if rest.trim() == "?" {
+                    out.push(Signal::StatusQuery);
+                    return;
+                }
+                let (mut state, mut app, mut kind, mut msg) = (None, None, None, None);
                 for kv in rest.split(':') {
                     match kv.split_once('=') {
                         Some(("state", v)) => state = Some(v.trim().to_owned()),
                         Some(("app", v)) => app = Some(v.trim().to_owned()),
                         Some(("kind", v)) => kind = Some(v.trim().to_owned()),
+                        Some(("msg", v)) => {
+                            msg = decode_base64_utf8(v.trim()).map(|s| clean(&s)).filter(|s| !s.is_empty());
+                        }
                         _ => {}
                     }
                 }
                 if let Some(state) = state.filter(|s| !s.is_empty()) {
-                    out.push(Signal::Status { state, app, kind });
+                    out.push(Signal::Status { state, app, kind, message: msg });
                 }
             }
             _ => {}
@@ -359,6 +386,37 @@ fn windows_path(path: &str) -> String {
     if converted.len() == 2 && converted.ends_with(':') { converted + "\\" } else { converted }
 }
 
+/// Turns a `file://` URL into an absolute path of this system.
+pub(crate) fn file_url_to_path(url: &str) -> Option<PathBuf> {
+    file_url_path(url).and_then(|p| cwd(&p))
+}
+
+/// Decodes standard (or URL-safe, padded or unpadded) base64 into UTF-8.
+fn decode_base64_utf8(s: &str) -> Option<String> {
+    let mut buf = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Notification text without control characters, trimmed and kept short.
 fn clean(s: &str) -> String {
     let s: String = s.chars().filter(|c| !c.is_control()).collect();
@@ -421,15 +479,66 @@ mod tests {
         // What Codex writes.
         assert_eq!(
             scan(&[b"\x1b]7501;state=working:app=codex\x1b\\"]),
-            vec![Signal::Status { state: "working".into(), app: Some("codex".into()), kind: None }]
+            vec![Signal::Status { state: "working".into(), app: Some("codex".into()), kind: None, message: None }]
         );
         assert_eq!(
             scan(&[b"\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\\x1b]7501;state=clear\x1b\\"]),
             vec![
-                Signal::Status { state: "blocked".into(), app: Some("codex".into()), kind: Some("permission".into()) },
-                Signal::Status { state: "clear".into(), app: None, kind: None },
+                Signal::Status {
+                    state: "blocked".into(),
+                    app: Some("codex".into()),
+                    kind: Some("permission".into()),
+                    message: None,
+                },
+                Signal::Status { state: "clear".into(), app: None, kind: None, message: None },
             ]
         );
+        // Capability probe and Antigravity status with a base64 message.
+        assert_eq!(scan(&[b"\x1b]7501;?\x07"]), vec![Signal::StatusQuery]);
+        assert_eq!(
+            scan(&[b"\x1b]7501;state=blocked:app=agy:kind=permission:msg=UnVuIHRlc3RzPw==\x1b\\"]),
+            vec![Signal::Status {
+                state: "blocked".into(),
+                app: Some("agy".into()),
+                kind: Some("permission".into()),
+                message: Some("Run tests?".into()),
+            }]
+        );
+        // Live Antigravity (`agy`) sequences: BEL-terminated with `app=antigravity`.
+        assert_eq!(
+            scan(&[
+                b"\x1b]7501;state=working:app=antigravity\x07\x1b]7501;state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbiByZXF1aXJlZA==\x07"
+            ]),
+            vec![
+                Signal::Status {
+                    state: "working".into(),
+                    app: Some("antigravity".into()),
+                    kind: None,
+                    message: None,
+                },
+                Signal::Status {
+                    state: "blocked".into(),
+                    app: Some("antigravity".into()),
+                    kind: Some("auth".into()),
+                    message: Some("Sign in required".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn user_variables() {
+        // What Neovim writes with Terminal Rooster's setup, and iTerm2's own form.
+        assert_eq!(
+            scan(&[b"\x1b]1337;SetUserVar=terminalrooster_usages=Mw==\x1b\\"]),
+            vec![Signal::UserVar { name: "terminalrooster_usages".into(), value: "3".into() }]
+        );
+        assert_eq!(
+            scan(&[b"\x1b]1337;SetUserVar=who=aGk=\x07"]),
+            vec![Signal::UserVar { name: "who".into(), value: "hi".into() }]
+        );
+        // Other iTerm2 commands, and a value that isn't base64.
+        assert!(scan(&[b"\x1b]1337;CurrentDir=/tmp\x07\x1b]1337;SetUserVar=who=h!\x07"]).is_empty());
     }
 
     #[test]

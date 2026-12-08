@@ -8,18 +8,19 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as AEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{self, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Rgb as ARgb;
 
 use crate::agent::AgentKind;
-use crate::alert::{Alert, Tracker};
+use crate::alert::{AgentEvent, Alert, Tracker};
 use crate::command::Event;
-use crate::detect::Program;
+use crate::detect::{AgentHomes, ObservedAgent, Program};
 use crate::host::client::{self, Connected, Connection, Duplex, HostCommand, HostLink, LinkQueue};
 use crate::host::proto::{self, ConnInfo, Exited, FrameReader, Refusal, Spec, Welcome};
 use crate::model::PaneId;
@@ -216,12 +217,18 @@ pub(crate) struct Shared {
     palette: SharedPalette,
     /// Turns what the program sends into alerts (failed commands, finished agents).
     tracker: Mutex<Tracker>,
+    /// Where to look up the sub-agents of the agent running here.
+    subagents: Mutex<Option<Arc<crate::subagents::Watch>>>,
     /// What runs below the shell, as the background scan last saw it.
     programs: Mutex<Vec<Program>>,
     /// The directory the shell last reported (shells report it at every prompt).
     cwd: Mutex<Option<PathBuf>>,
     /// Locked after the term, never before.
     pin: Mutex<Pin>,
+    /// How long the history was when the shell started under earlier output,
+    /// until its first prompt was looked at (see [`Shared::drop_repeated_prompt`]).
+    /// Locked after the term, never before.
+    earlier: Mutex<Option<usize>>,
     /// PTYs of the core's terminals that are open, or closed with their shell
     /// not seen gone yet (see `tap::EndShell`).
     pub(crate) ptys: Arc<std::sync::atomic::AtomicUsize>,
@@ -238,10 +245,27 @@ impl Shared {
     }
 
     fn alert(&self, alert: Option<Alert>) {
-        if let Some(alert) = alert {
-            tracing::debug!(pane = %self.pane, ?alert, "alert");
-            self.send(Event::Alert { pane: self.pane, alert });
+        let Some(alert) = alert else { return };
+        // The end of a Claude Code or Grok turn may only mean it waits for its
+        // sub-agents. Their records take a moment to read: not on this thread.
+        if let Alert::Agent { agent: Some(kind), event: AgentEvent::Done, message } = &alert
+            && let Some(watch) = self.subagents.lock().unwrap().clone().filter(|w| w.kind() == *kind)
+        {
+            let (events, pane, ended) = (self.events.clone(), self.pane, std::time::SystemTime::now());
+            let (kind, message) = (*kind, message.clone());
+            let spawned = std::thread::Builder::new().name("terminalrooster-subagents".into()).spawn(move || {
+                let event = if watch.running(ended) { AgentEvent::WaitingOnSubagents } else { AgentEvent::Done };
+                let alert = Alert::Agent { agent: Some(kind), event, message };
+                tracing::debug!(%pane, ?alert, "alert");
+                let _ = events.try_send(Event::Alert { pane, alert });
+            });
+            match spawned {
+                Ok(_) => return,
+                Err(e) => tracing::warn!(error = %e, "could not look up sub-agents"),
+            }
         }
+        tracing::debug!(pane = %self.pane, ?alert, "alert");
+        self.send(Event::Alert { pane: self.pane, alert });
     }
 
     /// A sequence found in the output by the PTY tap. Runs while the PTY
@@ -257,6 +281,16 @@ impl Shared {
                 }
             }
             Signal::Cleared => self.pin.lock().unwrap().screen_cleared(),
+            Signal::StatusQuery => {
+                // OSC 7501 capability response so agents like Antigravity (`agy`)
+                // know this terminal reads their status sequences.
+                self.write(Cow::Borrowed(crate::session::osc::STATUS_QUERY_REPLY));
+            }
+            Signal::UserVar { name, .. } => {
+                if name == crate::lsp::usages::USER_VAR {
+                    self.send(Event::UsagesListed(self.pane));
+                }
+            }
             signal => {
                 let alert = self.track(|t| t.signal(signal));
                 self.alert(alert);
@@ -290,6 +324,13 @@ impl Shared {
 
     fn bump(&self) {
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Takes the old shell's last prompt out of the earlier output if the
+    /// new shell's first one reads the same (see
+    /// [`snapshot::drop_repeated_prompt`]). Returns whether it did.
+    fn drop_repeated_prompt(&self, term: &mut Term<Proxy>) -> bool {
+        snapshot::drop_repeated_prompt(term, &mut self.earlier.lock().unwrap(), self.scrollback_lines)
     }
 
     fn wake(&self) {
@@ -464,9 +505,11 @@ impl TerminalHandle {
             size: Mutex::new(size),
             palette,
             tracker: Mutex::new(Tracker::default()),
+            subagents: Mutex::new(None),
             programs: Mutex::new(Vec::new()),
             cwd: Mutex::new(None),
             pin: Mutex::new(Pin::Off),
+            earlier: Mutex::new(None),
             ptys,
             remote: std::sync::OnceLock::new(),
             resume: Mutex::new(Resume::default()),
@@ -527,15 +570,11 @@ impl TerminalHandle {
         if cfg!(windows) {
             self.make_room_for_conpty();
         }
-        let pty = tty::new(&options, size.window_size(), shared.pane.0 as u64)?;
-        #[cfg(not(windows))]
-        let shell_pid = pty.child().id();
-        #[cfg(windows)]
-        let shell_pid = pty.child_watcher().pid().map_or(0, |p| p.get());
-        shared.shell_pid.store(shell_pid, Ordering::Release);
+        // At once: on Windows the shell gets a job of its own (see `TapPty`).
+        let pty = TapPty::new(tty::new(&options, size.window_size(), shared.pane.0 as u64)?, shared.clone());
+        shared.shell_pid.store(pty.shell_pid(), Ordering::Release);
         shared.track(Tracker::reset);
         shared.set_programs(Vec::new());
-        let pty = TapPty::new(pty, shared.clone());
         let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let proxy = Proxy { shared: shared.clone(), run: Some(run) };
         let event_loop = EventLoop::new(self.0.term.clone(), proxy, pty, true, false)?;
@@ -629,10 +668,9 @@ impl TerminalHandle {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return;
         }
-        // Scrolls everything up to the last non-blank line into the history.
-        snapshot::replay(&mut term, b"\x1b[0m\x1b[2J\x1b[H");
-        let pin = if term.grid().history_size() > 0 { Pin::starting() } else { Pin::Off };
+        let pin = room_for_conpty(&mut term);
         *self.0.shared.pin.lock().unwrap() = pin;
+        *self.0.shared.earlier.lock().unwrap() = Some(term.grid().history_size()).filter(|h| *h > 0);
         drop(term);
         self.0.shared.bump();
     }
@@ -695,6 +733,20 @@ impl TerminalHandle {
     /// bell, progress, notifications) count as the agent finishing a turn.
     pub(crate) fn set_agent(&self, agent: Option<AgentKind>) {
         self.0.shared.tracker.lock().unwrap().agent = agent;
+        let mut watch = self.0.shared.subagents.lock().unwrap();
+        if watch.as_ref().is_some_and(|w| Some(w.kind()) != agent) {
+            *watch = None;
+        }
+    }
+
+    /// Records the agent the background scan saw running in the terminal (see
+    /// [`Self::set_agent`]), whose sub-agents are looked up when its turn ends.
+    pub(crate) fn observe_agent(&self, agent: Option<&ObservedAgent>, homes: &AgentHomes) {
+        self.set_agent(agent.map(|a| a.kind));
+        let mut watch = self.0.shared.subagents.lock().unwrap();
+        if !matches!((watch.as_deref(), agent), (Some(w), Some(a)) if w.is_for(a)) {
+            *watch = agent.and_then(|a| crate::subagents::Watch::new(a, homes)).map(Arc::new);
+        }
     }
 
     /// The agent in this terminal is working on a turn, as far as its own
@@ -754,7 +806,10 @@ impl TerminalHandle {
     fn on_user_input(&self) {
         self.0.shared.typed.store(true, Ordering::Relaxed);
         let mut term = self.0.term.lock();
-        let mut changed = term.selection.take().is_some();
+        // Before what is typed changes the prompt; after it, no more.
+        let mut changed = self.0.shared.drop_repeated_prompt(&mut term);
+        *self.0.shared.earlier.lock().unwrap() = None;
+        changed |= term.selection.take().is_some();
         let offset = term.grid().display_offset();
         if offset != 0 {
             term.scroll_display(Scroll::Bottom);
@@ -831,7 +886,9 @@ impl TerminalHandle {
         {
             let mut term = self.0.term.lock();
             resize_grid(&mut term, size);
-            apply_pin(&mut term, &mut self.0.shared.pin.lock().unwrap(), false);
+            let mut pin = self.0.shared.pin.lock().unwrap();
+            pin.resized();
+            apply_pin(&mut term, &mut pin, false);
         }
         if let Some(link) = self.0.shared.link.lock().unwrap().as_ref() {
             link.resize(size);
@@ -954,6 +1011,7 @@ impl TerminalHandle {
         let mut cache = self.0.render.lock().unwrap();
         if cache.0 != generation {
             let mut term = self.0.term.lock();
+            self.0.shared.drop_repeated_prompt(&mut term);
             // The output moved on: the pinned view follows it.
             apply_pin(&mut term, &mut self.0.shared.pin.lock().unwrap(), false);
             cache.1.rebuild(&term, &self.0.shared.palette.read().unwrap());
@@ -964,8 +1022,21 @@ impl TerminalHandle {
 
     /// Serialized scrollback, or `None` while the alternate screen is active.
     pub(crate) fn snapshot(&self, max_lines: usize) -> Option<Vec<u8>> {
-        snapshot::serialize(&*self.0.term.lock(), max_lines)
+        let mut term = self.0.term.lock();
+        // A terminal that was not shown since its shell started.
+        if self.0.shared.drop_repeated_prompt(&mut term) {
+            self.0.shared.bump();
+        }
+        snapshot::serialize(&*term, max_lines)
     }
+}
+
+/// Moves what is on the screen into the history (see
+/// [`TerminalHandle::make_room_for_conpty`]). Returns the pin that keeps it
+/// in sight, if there is any earlier output.
+fn room_for_conpty<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>) -> Pin {
+    snapshot::screen_to_history(term);
+    if term.grid().history_size() > 0 { Pin::starting() } else { Pin::Off }
 }
 
 /// Resizes a term the way its PTY resizes the program's screen.
@@ -1216,6 +1287,7 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
         let config = term::Config { scrolling_history: shared.scrollback_lines, ..Default::default() };
         *session.term.lock() = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
         *shared.pin.lock().unwrap() = Pin::Off;
+        *shared.earlier.lock().unwrap() = None;
     }
     shared.shell_pid.store(welcome.shell_pid, Ordering::Release);
     shared.elsewhere.store(false, Ordering::Release);
@@ -1225,6 +1297,7 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
         let _ = shared.track(|tracker| tracker.title(&title));
         shared.send(Event::TitleChanged { pane: shared.pane, title });
     }
+    shared.track(|tracker| tracker.set_status_busy(welcome.status_busy));
     size
 }
 
@@ -1259,6 +1332,8 @@ fn read_host(
         let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
         let _ = reader.get_ref().set_read_timeout(timeout);
         let frame = match reader.next() {
+            // The terminal let go of the helper (see below).
+            Ok(Some(_)) if link.is_detached() => return HostEnd::Done,
             Ok(Some(frame)) => frame,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 parser.stop_sync(&mut *session.term.lock());
@@ -1292,6 +1367,12 @@ fn read_host(
                     }
                 }
                 let mut term = session.term.lock();
+                // What a helper sent before the terminal let go of it (to
+                // run another program, after a notice) would land on that.
+                // Looked at with the term locked, as the notice is printed.
+                if link.is_detached() {
+                    return HostEnd::Done;
+                }
                 parser.advance(&mut *term, &frame.payload);
                 if let Some(size) = screen.take() {
                     // The view changed size while the screen came.
@@ -1302,8 +1383,9 @@ fn read_host(
                     if std::mem::take(&mut restored) && cfg!(windows) && term.grid().history_size() > 0 {
                         // ConPTY's own clear went by in the helper.
                         let mut pin = shared.pin.lock().unwrap();
-                        *pin = Pin::On { follow: true, cleared: true };
+                        *pin = Pin::On { follow: true, cleared: true, end: 0 };
                         apply_pin(&mut term, &mut pin, false);
+                        *shared.earlier.lock().unwrap() = Some(term.grid().history_size());
                     }
                 }
                 drop(term);
@@ -1332,17 +1414,21 @@ fn read_host(
 /// [`TerminalHandle::make_room_for_conpty`]). The new shell's first prompt
 /// would then sit at the top of an empty screen. Instead, while the new
 /// output has not reached the bottom row, the view stays scrolled back just
-/// far enough that it ends at the cursor's row, with the earlier output right
-/// above, as if the screen had never been cleared.
+/// far enough that it ends at the output's last row (see [`output_end`]),
+/// with the earlier output right above, as if the screen had never been
+/// cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pin {
     Off,
     /// `follow`: the view stays with the newest output (the user has not
     /// scrolled further back). `cleared`: ConPTY's clear of its first frame
-    /// has come by; the next clear is a program's.
+    /// has come by; the next clear is a program's. `end`: the lowest row the
+    /// output reached. The view keeps showing it after what was there goes
+    /// (a menu that closed), as a screen that had scrolled for it would.
     On {
         follow: bool,
         cleared: bool,
+        end: usize,
     },
     /// A program cleared the screen: the view goes back to the live screen.
     Ending {
@@ -1352,23 +1438,30 @@ pub(crate) enum Pin {
 
 impl Pin {
     fn starting() -> Pin {
-        Pin::On { follow: true, cleared: false }
+        Pin::On { follow: true, cleared: false, end: 0 }
     }
 
     /// The output cleared the screen or reset the terminal.
     fn screen_cleared(&mut self) {
         *self = match *self {
-            Pin::On { follow, cleared: false } => Pin::On { follow, cleared: true },
-            Pin::On { follow, cleared: true } => Pin::Ending { follow },
+            Pin::On { follow, cleared: false, end } => Pin::On { follow, cleared: true, end },
+            Pin::On { follow, cleared: true, .. } => Pin::Ending { follow },
             other => other,
         };
+    }
+
+    /// The screen changed size, and its program draws it anew.
+    fn resized(&mut self) {
+        if let Pin::On { end, .. } = self {
+            *end = 0;
+        }
     }
 }
 
 /// Moves the view to where the pin keeps it. `user`: the user just moved the
 /// view, which decides whether it follows the output from now on.
 fn apply_pin<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, pin: &mut Pin, user: bool) {
-    let follow = match *pin {
+    let (follow, end) = match *pin {
         Pin::Off => return,
         Pin::Ending { follow } => {
             if follow {
@@ -1379,11 +1472,12 @@ fn apply_pin<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, pi
         }
         // Full-screen programs draw on a screen of their own.
         Pin::On { .. } if term.mode().contains(TermMode::ALT_SCREEN) => return,
-        Pin::On { follow, .. } => follow,
+        Pin::On { follow, end, .. } => (follow, end),
     };
     let grid = term.grid();
-    // How far back the view must be for its last row to be the cursor's.
-    let below = term.screen_lines().saturating_sub(1).saturating_sub(grid.cursor.point.line.0.max(0) as usize);
+    let end = end.max(output_end(grid));
+    // How far back the view must be for its last row to be the output's.
+    let below = term.screen_lines().saturating_sub(1).saturating_sub(end);
     let floor = below.min(grid.history_size());
     let offset = grid.display_offset();
     let follow = if user { offset <= floor } else { follow };
@@ -1398,9 +1492,18 @@ fn apply_pin<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, pi
     if follow || offset < floor {
         term.scroll_display(Scroll::Delta(floor as i32 - offset as i32));
     }
-    if let Pin::On { follow: f, .. } = pin {
+    if let Pin::On { follow: f, end: e, .. } = pin {
         *f = follow;
+        *e = end;
     }
+}
+
+/// The lowest screen row the output reached: the cursor's, or a row below
+/// it with something on it. (Claude Code keeps the cursor in its input box,
+/// above its status line.)
+fn output_end(grid: &Grid<Cell>) -> usize {
+    let cursor = grid.cursor.point.line.0.max(0) as usize;
+    (cursor + 1..grid.screen_lines()).rev().find(|&row| !grid[Line(row as i32)].is_clear()).unwrap_or(cursor)
 }
 
 /// Resizes the way ConPTY resizes its screen, which it then redraws from the
@@ -1454,7 +1557,7 @@ mod tests {
         use alacritty_terminal::term::{self, Term};
         use alacritty_terminal::vte::ansi::Processor;
 
-        use super::super::{GridSize, Pin, apply_pin, resize_like_conpty};
+        use super::super::{GridSize, Pin, apply_pin, resize_like_conpty, room_for_conpty};
 
         fn term(cols: u16, rows: u16) -> Term<VoidListener> {
             let size = GridSize { cols, rows, cell_width: 1, cell_height: 1 };
@@ -1485,8 +1588,7 @@ mod tests {
                 feed(&mut t, &format!("old-{i}\r\n"));
             }
             feed(&mut t, "-- restored --\r\n");
-            feed(&mut t, "\x1b[0m\x1b[2J\x1b[H");
-            let mut pin = Pin::starting();
+            let mut pin = room_for_conpty(&mut t);
             pin.screen_cleared();
             feed(&mut t, "\x1b[2J\x1b[H\r\n$ ");
             apply_pin(&mut t, &mut pin, false);
@@ -1519,6 +1621,13 @@ mod tests {
         }
 
         #[test]
+        fn a_new_terminal_is_not_pinned() {
+            let mut t = term(20, 6);
+            assert_eq!(room_for_conpty(&mut t), Pin::Off);
+            assert_eq!(t.grid().history_size(), 0);
+        }
+
+        #[test]
         fn a_program_clearing_the_screen_ends_the_pin() {
             let (mut t, mut pin) = restored();
             pin.screen_cleared();
@@ -1544,6 +1653,51 @@ mod tests {
             apply_pin(&mut t, &mut pin, true);
             assert_eq!(view(&t)[5], "$");
             assert_eq!(view(&t)[0], "old-7");
+        }
+
+        #[test]
+        fn output_below_the_cursor_stays_in_sight() {
+            let (mut t, mut pin) = restored();
+            // Claude Code keeps the cursor in its input box, above its status line.
+            feed(&mut t, "claude\r\n> \r\nstatus\x1b[A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(view(&t), ["old-8", "-- restored --", "", "$ claude", ">", "status"]);
+
+            // Scrolling down still ends there.
+            t.scroll_display(Scroll::Bottom);
+            apply_pin(&mut t, &mut pin, true);
+            assert_eq!(view(&t)[5], "status");
+
+            // A menu opening below moves the view up. Closing, it leaves its
+            // row in the view, as on a screen that had scrolled for it.
+            feed(&mut t, "\x1b[2B\r\x1b[Kmenu\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(view(&t), ["-- restored --", "", "$ claude", ">", "status", "menu"]);
+            feed(&mut t, "\x1b[2B\r\x1b[K\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(view(&t), ["-- restored --", "", "$ claude", ">", "status", ""]);
+
+            // Output below the cursor reaching the bottom row ends the pin.
+            feed(&mut t, "\x1b[3B\r\x1b[Kmore\x1b[3A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            assert_eq!(pin, Pin::Off);
+            assert_eq!(view(&t)[5], "more");
+        }
+
+        #[test]
+        fn a_resize_measures_the_output_anew() {
+            let (mut t, mut pin) = restored();
+            feed(&mut t, "claude\r\n> \r\nstatus\r\nmenu\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+            feed(&mut t, "\x1b[2B\r\x1b[K\x1b[2A\x1b[3G");
+            apply_pin(&mut t, &mut pin, false);
+
+            // One row less: the row the menu left would be the bottom one.
+            resize_like_conpty(&mut t, GridSize { cols: 20, rows: 5, cell_width: 1, cell_height: 1 });
+            pin.resized();
+            apply_pin(&mut t, &mut pin, false);
+            assert!(matches!(pin, Pin::On { .. }));
+            assert_eq!(view(&t), ["-- restored --", "", "$ claude", ">", "status"]);
         }
 
         #[test]

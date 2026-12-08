@@ -84,13 +84,8 @@ fn main() -> ExitCode {
         (None, _) => None,
     };
 
-    // Terminals started from here must not believe they run inside another
-    // Claude Code session (when this was itself started from one).
     // SAFETY: no other threads exist yet.
-    unsafe {
-        std::env::remove_var("CLAUDECODE");
-        std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
-    }
+    unsafe { termroost_core::agent::clear_agent_env() };
     let _log = logging::init(termroost_core::paths::default_data_dir().ok().as_deref());
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "terminalrooster-tui starting");
 

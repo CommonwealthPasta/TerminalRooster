@@ -1,0 +1,1003 @@
+//! Coding agents acting on the app through its MCP server (see
+//! `termroost_core::mcp`), while it is turned on in Settings: they list
+//! the sessions, close one, remove a git worktree with its sessions, as
+//! the Worktrees dialog does, or show the user a file as the Files tab
+//! does.
+
+use std::hash::{Hash, Hasher};
+use std::path::{Component, Path, PathBuf};
+
+use iced::Task;
+use serde_json::{Value, json};
+use termroost_core::detect;
+use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
+use termroost_core::mcp::{BranchChoice, Call, Listener, Tool, ToolResult};
+use termroost_core::{AppState, Command, Tab, TabId};
+
+use crate::app::{App, Message};
+use crate::branches::unmerged_label;
+use crate::editor::{DocId, DocKind};
+use crate::sidebar::display_dir;
+use crate::worktree_remove::{RemovalPlan, program_list};
+
+/// The MCP server while it is on.
+pub(crate) struct McpServer {
+    _listener: Listener,
+    calls: async_channel::Receiver<Call>,
+    /// Tells this run of the server from earlier ones, whose calls ended.
+    run: u64,
+}
+
+/// Hashable wrapper for where an [`McpServer`]'s calls arrive.
+pub(crate) struct Calls(pub async_channel::Receiver<Call>, u64);
+
+impl Hash for Calls {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        "terminalrooster-mcp".hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl McpServer {
+    pub fn calls(&self) -> Calls {
+        Calls(self.calls.clone(), self.run)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum McpMsg {
+    /// Settings: the MCP server is on.
+    Enable(bool),
+    /// An agent calls a tool.
+    Call(Call),
+    /// A worktree an agent asked to remove, as looked over on a thread.
+    Checked(Call, PathBuf, Result<Box<Checked>, String>),
+    /// A file an agent asked to open in a session, at a line if given, as
+    /// looked for on a thread: the file as the session names it, or why it
+    /// can't be opened.
+    Found(Call, TabId, Option<u32>, Result<PathBuf, String>),
+}
+
+/// A worktree an agent may remove, and what goes with it.
+#[derive(Clone, Debug)]
+pub struct Checked {
+    repo: Repo,
+    head: Option<Head>,
+    discard: bool,
+    /// The branch to delete with it, at the commit it was looked up at.
+    branch: Option<(Branch, String)>,
+    /// Why its branch stays, when it does.
+    kept: Option<String>,
+}
+
+/// An agent's request to remove a worktree, while git is at it.
+#[derive(Clone, Debug)]
+pub(crate) struct McpRemoval {
+    call: Call,
+    /// The sessions that were closed.
+    closed: Vec<String>,
+    /// Why its branch stays, when it does.
+    kept: Option<String>,
+}
+
+/// An agent's request to open a file, until the file is read.
+#[derive(Clone, Debug)]
+pub(crate) struct McpOpening {
+    call: Call,
+    doc: DocId,
+    /// What the agent hears once the file is there to see.
+    opened: String,
+}
+
+impl App {
+    /// Starts the MCP server if it is turned on, or says why it can't.
+    pub(crate) fn start_mcp(&mut self) {
+        self.mcp = None;
+        self.mcp_error = None;
+        if !self.prefs.mcp_server {
+            return;
+        }
+        self.mcp_exe = server_exe(self.core.data_dir());
+        match Listener::start(self.core.data_dir()) {
+            Ok((listener, calls)) => {
+                self.mcp_runs += 1;
+                self.mcp = Some(McpServer { _listener: listener, calls, run: self.mcp_runs });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start the MCP server");
+                self.mcp_error = Some(format!("Could not start: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn update_mcp(&mut self, m: McpMsg) -> Task<Message> {
+        match m {
+            McpMsg::Enable(on) => {
+                self.prefs.mcp_server = on;
+                self.mark_prefs();
+                self.start_mcp();
+            }
+            McpMsg::Call(call) => match call.tool.clone() {
+                Tool::ListSessions => call.answer(self.list_sessions(&call.ancestors)),
+                Tool::CloseSession { session } => return self.agent_closes(&call, session),
+                Tool::RemoveWorktree { path, discard_changes, branch } => {
+                    return self.check_worktree(call, path, discard_changes, branch);
+                }
+                Tool::OpenFile { path, line } => return self.find_file(call, path, line),
+            },
+            McpMsg::Checked(call, path, checked) => return self.agent_removes(call, path, checked),
+            McpMsg::Found(call, tab, line, found) => return self.agent_opens(call, tab, line, found),
+        }
+        Task::none()
+    }
+
+    /// The session whose terminal the agent runs in, if it is one of ours.
+    fn caller(&self, ancestors: &[u32]) -> Option<TabId> {
+        let s = self.core.state();
+        let shells: Vec<(u32, TabId)> =
+            s.panes.values().filter_map(|p| Some((self.core.terminal(p.id)?.shell_pid()?, p.tab))).collect();
+        ancestors.iter().find_map(|pid| shells.iter().find(|(shell, _)| shell == pid).map(|(_, tab)| *tab))
+    }
+
+    fn list_sessions(&self, ancestors: &[u32]) -> ToolResult {
+        let s = self.core.state();
+        let yours = self.caller(ancestors);
+        let sessions: Vec<Value> = s
+            .tabs
+            .iter()
+            .map(|t| {
+                let folder = s.tab_working_dir(t);
+                let mut panes: Vec<_> = s.panes.values().filter(|p| p.tab == t.id).collect();
+                panes.sort_by_key(|p| p.id);
+                let agents: Vec<&str> = panes.iter().filter_map(|p| Some(p.agent.as_ref()?.kind.label())).collect();
+                let mut session = json!({
+                    "id": t.id.0,
+                    "title": t.title,
+                    "project": s.project(t.project).map(|p| p.name.as_str()),
+                    "folder": folder,
+                });
+                if !agents.is_empty() {
+                    session["agents"] = json!(agents);
+                }
+                if self.gone.contains(&self.tab_place(t)) {
+                    session["folder_deleted"] = json!(true);
+                }
+                if yours == Some(t.id) {
+                    session["yours"] = json!(true);
+                }
+                session
+            })
+            .collect();
+        ToolResult::ok(serde_json::to_string_pretty(&json!({ "sessions": sessions })).expect("serializes"))
+    }
+
+    fn agent_closes(&mut self, call: &Call, tab: TabId) -> Task<Message> {
+        let s = self.core.state();
+        let Some(name) = s.tab(tab).map(|t| session_name(s, t)) else {
+            call.answer(ToolResult::error(format!("There is no session {tab}. list_sessions gives their ids.")));
+            return Task::none();
+        };
+        if self.dispatch(Command::DeleteTab(tab)).is_none() {
+            let why = self.error.clone().unwrap_or_default();
+            call.answer(ToolResult::error(format!("Could not close the session {name}: {why}")));
+            return Task::none();
+        }
+        tracing::info!(%tab, "an agent closed a session");
+        self.grids.remove(&tab);
+        self.activity.remove(&tab);
+        self.drop_session_files(tab);
+        self.notice = Some(format!("An agent closed the session {name}."));
+        // The agent's own session included: it may be gone before this arrives.
+        call.answer(ToolResult::ok(format!("Closed the session {name}.")));
+        self.after_select()
+    }
+
+    /// Looks the worktree over on a thread, as the Remove dialog does
+    /// before it lets it go.
+    fn check_worktree(&mut self, call: Call, path: PathBuf, discard: bool, branch: BranchChoice) -> Task<Message> {
+        if self.removal(&path).is_some_and(|r| r.failed.is_none()) {
+            call.answer(ToolResult::error(format!("git is removing {} already.", path.display())));
+            return Task::none();
+        }
+        let shells = self.core.shell_pids();
+        let (tx, rx) = async_channel::bounded(1);
+        let dir = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(check(&dir, discard, branch, &shells));
+        });
+        Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |checked| {
+            Message::Mcp(McpMsg::Checked(call.clone(), path.clone(), checked))
+        })
+    }
+
+    /// Removes the worktree an agent asked to remove, once it passed.
+    fn agent_removes(&mut self, call: Call, path: PathBuf, checked: Result<Box<Checked>, String>) -> Task<Message> {
+        let checked = match checked {
+            Ok(c) => *c,
+            Err(why) => {
+                call.answer(ToolResult::error(why));
+                return Task::none();
+            }
+        };
+        // Started meanwhile.
+        if self.removal(&path).is_some_and(|r| r.failed.is_none()) {
+            call.answer(ToolResult::error(format!("git is removing {} already.", path.display())));
+            return Task::none();
+        }
+        // Someone was asked whether to remove it: that's answered now.
+        if self.remove_form().is_some_and(|f| git::same_path(&f.path, &path)) {
+            self.cancel_remove();
+        }
+        let s = self.core.state();
+        let closed: Vec<String> = s
+            .tabs
+            .iter()
+            .filter(|t| git::is_within(&s.tab_working_dir(t), &path))
+            .map(|t| session_name(s, t))
+            .collect();
+        tracing::info!(path = %path.display(), sessions = closed.len(), "an agent removes a worktree");
+        let name = path.file_name().map_or_else(|| display_dir(&path), |n| n.to_string_lossy().into_owned());
+        self.notice = Some(match closed.as_slice() {
+            [] => format!("An agent is removing the worktree {name}."),
+            [one] => format!("An agent is removing the worktree {name}, and closed its session {one}."),
+            many => format!("An agent is removing the worktree {name}, and closed its sessions {}.", many.join(", ")),
+        });
+        let plan = RemovalPlan {
+            repo: checked.repo,
+            path,
+            head: checked.head,
+            end: Vec::new(),
+            force: checked.discard,
+            leftover: false,
+            branch: checked.branch,
+        };
+        // A dialog about its sessions, or a Git tab question about it, goes
+        // as the update ends (see `App::update`).
+        let removed = self.start_removal(plan, Some(McpRemoval { call, closed, kept: checked.kept }));
+        Task::batch([removed, self.after_select()])
+    }
+}
+
+impl App {
+    /// Looks for the file an agent asked to see, on a thread: its drive may
+    /// be slow. It is to open in the agent's own session, where the user
+    /// asked for it; an agent started elsewhere gets the visible session.
+    fn find_file(&mut self, call: Call, path: PathBuf, line: Option<u32>) -> Task<Message> {
+        let Some((tab, root)) = self.opens_in(&call.ancestors) else {
+            call.answer(ToolResult::error(
+                "Terminal Rooster has no session to open it in: files open in place of a session's terminals.",
+            ));
+            return Task::none();
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(find(&path, &root));
+        });
+        Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |found| {
+            Message::Mcp(McpMsg::Found(call.clone(), tab, line, found.clone()))
+        })
+    }
+
+    /// The session a file opens in for the agent with `ancestors`, and the
+    /// folder it works in.
+    fn opens_in(&self, ancestors: &[u32]) -> Option<(TabId, PathBuf)> {
+        let s = self.core.state();
+        let session = s.tab(self.caller(ancestors).or_else(|| self.active_tab_id())?)?;
+        Some((session.id, s.tab_working_dir(session)))
+    }
+
+    /// Opens the file an agent asked to see, once it was found, as a click
+    /// in the Files tab does: in the editor files open in, in place of the
+    /// terminals of session `tab`. The keyboard stays where the user has
+    /// it: they may be typing, to the agent itself as likely as not.
+    fn agent_opens(
+        &mut self,
+        call: Call,
+        tab: TabId,
+        line: Option<u32>,
+        found: Result<PathBuf, String>,
+    ) -> Task<Message> {
+        let path = match found {
+            Ok(path) => path,
+            Err(why) => {
+                call.answer(ToolResult::error(why));
+                return Task::none();
+            }
+        };
+        let s = self.core.state();
+        let Some(session) = s.tab(tab) else {
+            call.answer(ToolResult::error("The session it was to open in closed meanwhile."));
+            return Task::none();
+        };
+        // Named as the session has it open, when it does: a file outside
+        // the session's folder may be written in more than one way.
+        let open = self.editors.get(&tab).and_then(|files| {
+            files.open.iter().find(|doc| doc.is_file() && git::same_path(&doc.path, &path)).map(|doc| doc.path.clone())
+        });
+        let path = open.unwrap_or(path);
+        let name = self.file_label(Some(tab), &path);
+        let session = session_name(s, session);
+        tracing::info!(%tab, at_line = line.is_some(), "an agent opens a file");
+        let (doc, reading) = self.open_file_in(tab, path, line);
+        let Some((doc, goes_to_lines)) = doc.and_then(|id| Some((id, self.doc(id)?.1.goes_to_lines()))) else {
+            call.answer(ToolResult::error(self.error.clone().unwrap_or_default()));
+            return reading;
+        };
+        let mut opened = match line {
+            Some(line) if goes_to_lines => format!("Opened {name} at line {line} in the session {session}."),
+            _ => format!("Opened {name} in the session {session}."),
+        };
+        if line.is_some() && !goes_to_lines {
+            opened.push_str(
+                " Not at the line: pictures have none, and an editor other than Neovim or Vim opens a file at its top.",
+            );
+        }
+        if self.active_tab_id() != Some(tab) {
+            opened.push_str(" That session is not the one on screen: the file shows once the user selects it.");
+        }
+        // Answered as the update ends, or once the file is read (see
+        // `tell_opened`).
+        self.mcp_opening.push(McpOpening { call, doc, opened });
+        reading
+    }
+
+    /// Whether an agent asked for file `doc`, which is still being read.
+    pub(crate) fn agent_asked_for(&self, doc: DocId) -> bool {
+        self.mcp_opening.iter().any(|opening| opening.doc == doc)
+    }
+
+    /// Tells the agents whose files are there to see now that they are.
+    /// One still being read is waited for; one closed meanwhile is let go
+    /// of, which tells its agent that nothing was done. Called after every
+    /// update.
+    pub(crate) fn tell_opened(&mut self) {
+        if self.mcp_opening.is_empty() {
+            return;
+        }
+        let editors = &self.editors;
+        let kind = |doc: DocId| editors.values().flat_map(|files| &files.open).find(|d| d.id == doc).map(|d| &d.kind);
+        self.mcp_opening.retain(|opening| match kind(opening.doc) {
+            Some(DocKind::Loading) => true,
+            Some(_) => {
+                opening.call.answer(ToolResult::ok(opening.opened.as_str()));
+                false
+            }
+            None => false,
+        });
+    }
+
+    /// Tells the agents that asked for file `doc` why it can't be shown.
+    pub(crate) fn tell_unopened(&mut self, doc: DocId, why: &str) {
+        self.mcp_opening.retain(|opening| {
+            if opening.doc == doc {
+                opening.call.answer(ToolResult::error(why));
+            }
+            opening.doc != doc
+        });
+    }
+}
+
+impl McpRemoval {
+    /// Tells the agent how removing the worktree at `path` went.
+    pub(crate) fn answer(
+        self,
+        path: &Path,
+        result: &Result<(), String>,
+        leftover: bool,
+        branch: Option<&(String, Result<(), String>)>,
+    ) {
+        let mut lines = vec![match result {
+            Ok(()) => format!("Removed the worktree {}.", path.display()),
+            Err(e) if leftover => {
+                format!("git no longer has the worktree {}, but part of its folder is left: {e}", path.display())
+            }
+            Err(e) => format!("git did not remove the worktree {}: {e}", path.display()),
+        }];
+        match self.closed.as_slice() {
+            [] => {}
+            [one] => lines.push(format!("Closed its session {one}.")),
+            many => lines.push(format!("Closed its sessions {}.", many.join(", "))),
+        }
+        match branch {
+            Some((name, Ok(()))) => lines.push(format!("Deleted the branch {name}.")),
+            Some((name, Err(e))) => lines.push(format!("Did not delete the branch {name}: {e}")),
+            // Only said when the worktree went.
+            None if result.is_ok() => lines.extend(self.kept),
+            None => {}
+        }
+        let text = lines.join(" ");
+        self.call.answer(if result.is_ok() { ToolResult::ok(text) } else { ToolResult::error(text) });
+    }
+}
+
+/// The program agents start as their MCP server, with the argument `mcp`.
+///
+/// On Windows it is a copy of this executable in the data folder: an agent
+/// keeps its MCP server running as long as the agent runs, and a running
+/// executable can't be replaced, so running the original would block
+/// updating or rebuilding it. The copy is refreshed once this executable
+/// changed; one that agents still run is renamed out of the way (Windows
+/// allows that) and deleted on a later refresh.
+fn server_exe(data_dir: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| tracing::warn!(error = %e, "can't find this executable")).ok()?;
+    #[cfg(windows)]
+    let exe = refresh_copy(&exe, &data_dir.join("mcp")).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "can't copy this executable for agents; they run the original");
+        exe
+    });
+    #[cfg(not(windows))]
+    let _ = data_dir;
+    Some(exe)
+}
+
+/// Keeps `dir/terminalrooster-mcp.exe` a copy of `exe` (see [`server_exe`]).
+#[cfg(windows)]
+fn refresh_copy(exe: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    use std::time::UNIX_EPOCH;
+
+    let meta = std::fs::metadata(exe)?;
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let stamp = format!("{} {modified}\n", meta.len());
+    let target = dir.join("terminalrooster-mcp.exe");
+    let stamp_file = dir.join("terminalrooster-mcp.stamp");
+    if target.is_file() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(dir)?;
+    if target.exists() {
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::fs::rename(&target, dir.join(format!("terminalrooster-mcp.{now}.old")))?;
+    }
+    let tmp = dir.join(format!("terminalrooster-mcp.{}.tmp", std::process::id()));
+    std::fs::copy(exe, &tmp)?;
+    std::fs::rename(&tmp, &target)?;
+    std::fs::write(&stamp_file, stamp)?;
+    tracing::info!(copy = %target.display(), "copied this executable for agents' MCP servers");
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        // One an agent still runs can't be deleted; it goes next time.
+        if entry.path().extension().is_some_and(|e| e == "old") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(target)
+}
+
+/// The file at `path` for a session working in `root` to open, named as
+/// the session names its files (see [`as_listed`]), or why there is none to
+/// open. An editor given a path with nothing at it would start a new file
+/// there. Blocks on the disk.
+fn find(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let shown = path.display();
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(as_listed(path, root)),
+        Ok(meta) if meta.is_dir() => Err(format!("{shown} is a folder, not a file.")),
+        Ok(_) => Err(format!("{shown} is not a file.")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("There is no file {shown}.")),
+        Err(e) => Err(format!("Can't read {shown}: {e}")),
+    }
+}
+
+/// The file at `path` as the Files tab of a session working in `root`
+/// names it: under `root` as that is written, by whichever way the agent
+/// came to it (through a link to the folder, with `..` in the path, in
+/// other letter case on Windows). The same file opened from either then is
+/// one open file. A file outside `root` keeps its path. Blocks on the disk.
+fn as_listed(path: &Path, root: &Path) -> PathBuf {
+    let plain = !path.components().any(|part| part == Component::ParentDir);
+    if plain && path.starts_with(root) {
+        return path.to_path_buf();
+    }
+    let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize()) else { return path.to_path_buf() };
+    match real.strip_prefix(&real_root) {
+        Ok(inside) if !inside.as_os_str().is_empty() => root.join(inside),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// "agents (TermRoost)".
+fn session_name(s: &AppState, t: &Tab) -> String {
+    match s.project(t.project) {
+        Some(p) => format!("{} ({})", t.title, p.name),
+        None => t.title.clone(),
+    }
+}
+
+/// Whether the worktree at `path` may go, as the Remove dialog would let it,
+/// and what goes with it. `shells`: the terminals' shells, whose programs
+/// stop with their sessions. Blocks on git.
+fn check(path: &Path, discard: bool, choice: BranchChoice, shells: &[u32]) -> Result<Box<Checked>, String> {
+    let shown = path.display();
+    if !path.is_dir() {
+        return Err(format!("There is no folder {shown}."));
+    }
+    let repo = Repo::discover(path).ok_or_else(|| format!("{shown} is not in a git repository."))?;
+    if !git::same_path(&repo.worktree, path) {
+        return Err(format!("{shown} is inside the worktree {}. Give its top folder.", repo.worktree.display()));
+    }
+    if !repo.is_linked() {
+        return Err(format!("{shown} is the repository's main working tree, which isn't removed."));
+    }
+    match repo.changes(path) {
+        Ok(n) if n > 0 && !discard => {
+            let s = if n == 1 { "" } else { "s" };
+            return Err(format!(
+                "It has {n} uncommitted change{s}: edited files, or new files git does not ignore. Commit them, or \
+                 call again with discard_changes to delete them."
+            ));
+        }
+        // When git can't count them, it checks again as it removes.
+        _ => {}
+    }
+    let others = detect::processes_in(path, shells);
+    if !others.is_empty() {
+        return Err(format!(
+            "Programs outside Terminal Rooster's terminals work in it, and it can't be deleted while they run: {}. \
+             Stop them first.",
+            program_list(others.iter().map(|p| p.name.as_str()))
+        ));
+    }
+    let head = repo.head();
+    let (branch, kept) = match &head {
+        Some(Head::Branch(name)) => branch_fate(name, repo.branch_standing(name), choice),
+        _ => (None, None),
+    };
+    Ok(Box::new(Checked { repo, head, discard, branch, kept }))
+}
+
+/// Whether the worktree's branch `name` goes too (at the commit it was
+/// looked up at), or why it stays.
+fn branch_fate(
+    name: &str,
+    standing: Result<BranchStanding, String>,
+    choice: BranchChoice,
+) -> (Option<(Branch, String)>, Option<String>) {
+    let s = match standing {
+        Ok(s) => s,
+        Err(e) => return (None, Some(format!("Kept the branch {name}: could not check it: {e}"))),
+    };
+    let keep = |why: String| (None, Some(format!("Kept the branch {name}{why}.")));
+    if s.kept {
+        return keep(": it is marked main or Keep in Terminal Rooster".to_owned());
+    }
+    match (choice, s.unmerged) {
+        (BranchChoice::Keep, _) => keep(String::new()),
+        (BranchChoice::Delete, _) | (BranchChoice::DeleteIfMerged, Some(0)) => {
+            (Some((Branch { remote: None, name: name.to_owned() }, s.commit)), None)
+        }
+        (BranchChoice::DeleteIfMerged, Some(n)) => keep(format!(": it has {}", unmerged_label(n, &s.mains))),
+        (BranchChoice::DeleteIfMerged, None) => {
+            keep(": there is no main branch to tell whether it is merged".to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use termroost_core::{Config, Core, Outcome, ProjectId};
+
+    use super::*;
+    use crate::editor::{EditorMsg, FileEditor, OpenAs, OpenFile, disk, picture};
+
+    /// An app with a project in each of the folders `dir/<name>`, each with
+    /// a session whose terminal runs a program that only waits.
+    fn app_with(dir: &Path, names: &[&str]) -> (App, Vec<ProjectId>) {
+        let agents = dir.join("agent-homes");
+        let config = Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = Core::open(config).unwrap();
+        let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let projects = names
+            .iter()
+            .map(|name| {
+                let root = dir.join(name);
+                std::fs::create_dir_all(&root).unwrap();
+                let created =
+                    Command::CreateProject { name: (*name).into(), working_dir: root, shell: None, host: None };
+                let Ok(Outcome::Project(p)) = core.dispatch(created) else { panic!("no project") };
+                p
+            })
+            .collect();
+        (App::new(core, None).0, projects)
+    }
+
+    /// The session of `project`, and what the MCP server of an agent
+    /// running in its terminal has above it.
+    fn session_of(app: &App, project: ProjectId) -> (TabId, Vec<u32>) {
+        let s = app.core.state();
+        let tab = s.tabs_of(project).next().expect("a session").id;
+        let pane = s.panes.values().find(|p| p.tab == tab).expect("a terminal").id;
+        let shell = app.core.terminal(pane).and_then(|t| t.shell_pid()).expect("a shell");
+        // The agent, then the shell it was started from. No process has these ids.
+        (tab, vec![u32::MAX, u32::MAX - 1, shell])
+    }
+
+    /// An agent with `ancestors` asks to see `path`, which is looked for as
+    /// the thread would. Returns where its answer arrives.
+    fn asks_for(
+        app: &mut App,
+        path: &Path,
+        line: Option<u32>,
+        ancestors: &[u32],
+    ) -> async_channel::Receiver<ToolResult> {
+        let (call, answered) = Call::new(Tool::OpenFile { path: path.into(), line }, ancestors.to_vec());
+        let msg = match app.opens_in(ancestors) {
+            Some((tab, root)) => McpMsg::Found(call, tab, line, find(path, &root)),
+            // Answered at once.
+            None => McpMsg::Call(call),
+        };
+        let _ = app.update(Message::Mcp(msg));
+        answered
+    }
+
+    /// The file shown in session `tab`, read as the thread would read it.
+    fn read_shown(app: &mut App, tab: TabId) -> DocId {
+        let files = &app.editors[&tab];
+        let doc = files.open.iter().find(|d| Some(d.id) == files.shown).expect("a file is shown");
+        let (id, path) = (doc.id, doc.path.clone());
+        let read = match picture::kind_of(&path) {
+            Some(_) => EditorMsg::PictureLoaded(id, picture::read(&termroost_core::Machine::Local, &path)),
+            None => EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path)),
+        };
+        let _ = app.update(Message::Editor(read));
+        id
+    }
+
+    #[test]
+    fn an_agent_shows_a_file_in_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let [a, b] = projects[..] else { unreachable!() };
+        let main = dir.path().join("a").join("src").join("main.rs");
+        let notes = dir.path().join("b").join("notes.md");
+        let other = dir.path().join("b").join("other.md");
+        std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+        for file in [&main, &notes, &other] {
+            std::fs::write(file, "one\ntwo\nthree\n").unwrap();
+        }
+        let _ = app.update(Message::SelectProject(a));
+        let (in_a, from_a) = session_of(&app, a);
+        let (in_b, from_b) = session_of(&app, b);
+        let name = |app: &App, tab| {
+            let s = app.core.state();
+            session_name(s, s.tab(tab).unwrap())
+        };
+        assert_eq!(app.active_tab_id(), Some(in_a));
+
+        // Asked for from the session on screen, its path written the long
+        // way: answered once it is read, and named as the Files tab has it.
+        let dotted = main.parent().unwrap().join("..").join("src").join("main.rs");
+        let answered = asks_for(&mut app, &dotted, Some(2), &from_a);
+        assert!(answered.try_recv().is_err(), "it is still being read");
+        let doc = read_shown(&mut app, in_a);
+        let opened = format!("Opened src/main.rs at line 2 in the session {}.", name(&app, in_a));
+        assert_eq!(answered.try_recv().unwrap(), ToolResult::ok(opened));
+        assert!(app.go_to.is_empty(), "sent to the line");
+        assert_eq!(app.editors[&in_a].open[0].path.as_os_str(), main.as_os_str());
+
+        // Open already: shown again, at once, and a click in the Files tab
+        // finds the same open file.
+        let _ = app.update(Message::Editor(EditorMsg::Show(None)));
+        let answered = asks_for(&mut app, &main, None, &from_a);
+        let opened = format!("Opened src/main.rs in the session {}.", name(&app, in_a));
+        assert_eq!(answered.try_recv().unwrap(), ToolResult::ok(opened));
+        let _ = app.open_file(main.clone());
+        let files = &app.editors[&in_a];
+        assert_eq!((files.open.len(), files.shown), (1, Some(doc)));
+
+        // Asked for by the agent of a session that is not on screen: the
+        // user is left where they are, and the file waits there.
+        let answered = asks_for(&mut app, &notes, Some(3), &from_b);
+        assert_eq!(app.active_tab_id(), Some(in_a));
+        let waiting = read_shown(&mut app, in_b);
+        let opened = format!(
+            "Opened notes.md at line 3 in the session {}. That session is not the one on screen: the file shows \
+             once the user selects it.",
+            name(&app, in_b)
+        );
+        assert_eq!(answered.try_recv().unwrap(), ToolResult::ok(opened));
+        assert_eq!(app.go_to.get(&waiting), Some(&3), "the built-in editor goes to a line on screen only");
+        let _ = app.update(Message::SelectProject(b));
+        assert!(app.go_to.is_empty(), "sent to the line as it comes on screen");
+
+        // An agent started outside the terminals: the session on screen.
+        let answered = asks_for(&mut app, &main, None, &[u32::MAX]);
+        let _ = read_shown(&mut app, in_b);
+        let opened = answered.try_recv().unwrap();
+        assert!(!opened.is_error && opened.text.ends_with(&format!(" in the session {}.", name(&app, in_b))));
+        assert_eq!((app.editors[&in_a].open.len(), app.editors[&in_b].open.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_line_that_waited_gives_way_to_where_the_user_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let [a, b] = projects[..] else { unreachable!() };
+        let notes = dir.path().join("b").join("notes.md");
+        let other = dir.path().join("b").join("other.md");
+        for file in [&notes, &other] {
+            std::fs::write(file, "one\ntwo\nthree\n").unwrap();
+        }
+        let _ = app.update(Message::SelectProject(a));
+        let (in_b, from_b) = session_of(&app, b);
+
+        // Two files opened off screen: the first waits behind the second.
+        let _ = asks_for(&mut app, &notes, Some(3), &from_b);
+        let waiting = read_shown(&mut app, in_b);
+        let _ = asks_for(&mut app, &other, None, &from_b);
+        let _ = read_shown(&mut app, in_b);
+        let _ = app.update(Message::SelectProject(b));
+        assert_eq!(app.go_to.get(&waiting), Some(&3), "it is not the file on screen yet");
+
+        // The user goes to another of its lines, as from a search.
+        let _ = app.open_file_at(notes.clone(), Some(1));
+        assert!(app.go_to.is_empty(), "the line it waited for would win otherwise");
+        assert_eq!(app.editors[&in_b].shown, Some(waiting));
+    }
+
+    #[test]
+    fn a_line_waits_while_settings_are_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a"]);
+        let file = dir.path().join("a").join("a.rs");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let (tab, from) = session_of(&app, projects[0]);
+        let _ = app.update(Message::OpenSettings);
+        let answered = asks_for(&mut app, &file, Some(3), &from);
+        let doc = read_shown(&mut app, tab);
+        assert!(!answered.try_recv().unwrap().is_error);
+        assert_eq!(app.go_to.get(&doc), Some(&3), "the editor is not laid out behind the settings");
+        let _ = app.update(Message::CloseSettings);
+        assert!(app.go_to.is_empty());
+    }
+
+    #[test]
+    fn an_agent_hears_what_can_not_be_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a"]);
+        let root = dir.path().join("a");
+        let (tab, from) = session_of(&app, projects[0]);
+        let open = |app: &App| app.editors.get(&tab).map_or(0, |files| files.open.len());
+
+        // Not there, or not a file: nothing opens.
+        let missing = root.join("gone.rs");
+        let refused = asks_for(&mut app, &missing, Some(4), &from).try_recv().unwrap();
+        assert_eq!(refused, ToolResult::error(format!("There is no file {}.", missing.display())));
+        let refused = asks_for(&mut app, &root, None, &from).try_recv().unwrap();
+        assert_eq!(refused, ToolResult::error(format!("{} is a folder, not a file.", root.display())));
+        assert_eq!(open(&app), 0);
+
+        // Not text: said once it was read, as the banner says it. The
+        // terminals are back, not the file open beside them.
+        let text = root.join("a.rs");
+        std::fs::write(&text, "x\n").unwrap();
+        let _ = asks_for(&mut app, &text, None, &from);
+        let beside = read_shown(&mut app, tab);
+        let _ = app.update(Message::Editor(EditorMsg::Show(None)));
+        let blob = root.join("blob.bin");
+        std::fs::write(&blob, [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+        let answered = asks_for(&mut app, &blob, None, &from);
+        read_shown(&mut app, tab);
+        let refused = answered.try_recv().unwrap();
+        assert!(refused.is_error && refused.text.starts_with("Can't open blob.bin: "), "{refused:?}");
+        assert_eq!(app.error.take(), Some(refused.text));
+        assert_eq!((open(&app), app.editors[&tab].shown), (1, None));
+        assert!(app.shown_before.is_empty());
+
+        // Closed while it was read: let go of, which says nothing was done.
+        let _ = app.update(Message::Editor(EditorMsg::Show(Some(beside))));
+        let late = root.join("b.rs");
+        std::fs::write(&late, "x\n").unwrap();
+        let answered = asks_for(&mut app, &late, None, &from);
+        let doc = app.editors[&tab].shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::Close(doc)));
+        assert!(answered.is_closed() && answered.is_empty());
+        assert!(app.mcp_opening.is_empty());
+        assert_eq!(app.editors[&tab].shown, Some(beside), "what it took the place of is back");
+        let _ = app.update(Message::Editor(EditorMsg::Discard(vec![beside])));
+
+        // An editor that does not start.
+        app.prefs.file_editor = FileEditor::Terminal;
+        app.prefs.editor_command = "no-such-editor-anywhere".into();
+        let refused = asks_for(&mut app, &text, None, &from).try_recv().unwrap();
+        assert!(refused.is_error && refused.text.contains("no-such-editor-anywhere"), "{refused:?}");
+        assert_eq!(open(&app), 0);
+
+        // Nor does it for a picture that can't be drawn, which would open
+        // as text.
+        let drawing = root.join("drawing.svg");
+        std::fs::write(&drawing, "<svg").unwrap();
+        let answered = asks_for(&mut app, &drawing, None, &from);
+        read_shown(&mut app, tab);
+        let refused = answered.try_recv().unwrap();
+        assert!(refused.is_error && refused.text.contains("no-such-editor-anywhere"), "{refused:?}");
+        assert_eq!(open(&app), 0);
+
+        // Nor for a file kept open from before a restart.
+        let kept = DocId::of(900);
+        let files = app.editors.entry(tab).or_default();
+        files.open.push(OpenFile { id: kept, path: text.clone(), kind: DocKind::Restored(OpenAs::Terminal) });
+        let refused = asks_for(&mut app, &text, None, &from).try_recv().unwrap();
+        assert!(refused.is_error && refused.text.contains("no-such-editor-anywhere"), "{refused:?}");
+        assert_eq!(open(&app), 0);
+
+        // No session to open it in.
+        let (mut empty, _) = app_with(&dir.path().join("empty"), &[]);
+        let refused = asks_for(&mut empty, &text, None, &from).try_recv().unwrap();
+        assert!(refused.is_error && refused.text.starts_with("Terminal Rooster has no session"), "{refused:?}");
+    }
+
+    #[test]
+    fn an_agent_hears_when_the_line_is_not_gone_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a"]);
+        let root = dir.path().join("a");
+        let (tab, from) = session_of(&app, projects[0]);
+        let not_at = " Not at the line: pictures have none, and an editor other than Neovim or Vim opens a file at \
+                      its top.";
+
+        let drawing = root.join("drawing.svg");
+        std::fs::write(&drawing, r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#).unwrap();
+        let answered = asks_for(&mut app, &drawing, Some(12), &from);
+        read_shown(&mut app, tab);
+        let opened = answered.try_recv().unwrap();
+        assert!(!opened.is_error, "{opened:?}");
+        assert!(opened.text.starts_with("Opened drawing.svg in the session ") && opened.text.ends_with(not_at));
+
+        // An editor command of the user's own, which ends right away here.
+        if cfg!(unix) {
+            let text = root.join("a.rs");
+            std::fs::write(&text, "x\n").unwrap();
+            app.prefs.file_editor = FileEditor::Terminal;
+            app.prefs.editor_command = "cat".into();
+            let opened = asks_for(&mut app, &text, Some(3), &from).try_recv().unwrap();
+            assert!(!opened.is_error, "{opened:?}");
+            assert!(opened.text.starts_with("Opened a.rs in the session ") && opened.text.ends_with(not_at));
+        }
+    }
+
+    #[test]
+    fn a_file_is_named_as_its_session_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        let file = root.join("src").join("main.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x\n").unwrap();
+        let listed = |path: &Path| find(path, &root).unwrap();
+        assert_eq!(listed(&file).as_os_str(), file.as_os_str());
+        let dotted = root.join("src").join("..").join("src").join("main.rs");
+        assert_eq!(listed(&dotted).as_os_str(), file.as_os_str());
+
+        // Outside the session's folder: as the agent wrote it.
+        let outside = dir.path().join("notes.md");
+        std::fs::write(&outside, "x\n").unwrap();
+        assert_eq!(listed(&outside).as_os_str(), outside.as_os_str());
+        let around = root.join("..").join("notes.md");
+        assert_eq!(listed(&around).as_os_str(), around.as_os_str());
+
+        // The folder reached through a link, as a home folder may be.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            let through = link.join("src").join("main.rs");
+            assert_eq!(listed(&through).as_os_str(), file.as_os_str());
+            // And the other way: the session works in the link.
+            assert_eq!(find(&file, &link).unwrap().as_os_str(), through.as_os_str());
+            assert_eq!(find(&through, &link).unwrap().as_os_str(), through.as_os_str());
+        }
+        #[cfg(windows)]
+        {
+            let shouted = PathBuf::from(file.to_string_lossy().to_uppercase());
+            assert_eq!(listed(&shouted).as_os_str(), file.as_os_str());
+        }
+    }
+
+    fn standing(kept: bool, unmerged: Option<usize>) -> Result<BranchStanding, String> {
+        Ok(BranchStanding { commit: "abc".into(), kept, unmerged, mains: vec!["master".into()] })
+    }
+
+    #[test]
+    fn branches_go_as_asked() {
+        let gone = (Some((Branch { remote: None, name: "feature".into() }, "abc".to_owned())), None);
+        let fate = |s, c| branch_fate("feature", s, c);
+        assert_eq!(fate(standing(false, Some(0)), BranchChoice::DeleteIfMerged), gone);
+        assert_eq!(fate(standing(false, Some(2)), BranchChoice::Delete), gone);
+        assert_eq!(fate(standing(false, None), BranchChoice::Delete), gone);
+        assert_eq!(
+            fate(standing(false, Some(2)), BranchChoice::DeleteIfMerged),
+            (None, Some("Kept the branch feature: it has 2 commits not in master.".into()))
+        );
+        assert_eq!(
+            fate(standing(false, None), BranchChoice::DeleteIfMerged),
+            (None, Some("Kept the branch feature: there is no main branch to tell whether it is merged.".into()))
+        );
+        assert_eq!(fate(standing(false, Some(0)), BranchChoice::Keep), (None, Some("Kept the branch feature.".into())));
+        assert_eq!(
+            fate(standing(true, Some(0)), BranchChoice::Delete),
+            (None, Some("Kept the branch feature: it is marked main or Keep in Terminal Rooster.".into()))
+        );
+        assert_eq!(
+            fate(Err("broken marks".into()), BranchChoice::Delete),
+            (None, Some("Kept the branch feature: could not check it: broken marks".into()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agents_run_a_copy_that_follows_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("terminalrooster.exe");
+        let copies = dir.path().join("mcp");
+        std::fs::write(&exe, "build 1").unwrap();
+        let copy = refresh_copy(&exe, &copies).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 1");
+        // The same build: left as it is.
+        std::fs::write(&copy, "as it is").unwrap();
+        assert_eq!(refresh_copy(&exe, &copies).unwrap(), copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "as it is");
+        // Rebuilt: copied again, and the old copy, which nothing runs, is gone.
+        std::fs::write(&exe, "build 2!").unwrap();
+        assert_eq!(refresh_copy(&exe, &copies).unwrap(), copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 2!");
+        let mut names: Vec<String> = std::fs::read_dir(&copies)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["terminalrooster-mcp.exe", "terminalrooster-mcp.stamp"]);
+    }
+
+    #[test]
+    fn only_linked_worktrees_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nothing-here");
+        let refused = |p: &Path| check(p, false, BranchChoice::Keep, &[]).unwrap_err();
+        assert!(refused(&missing).starts_with("There is no folder"));
+        assert!(refused(dir.path()).ends_with("is not in a git repository."), "{}", refused(dir.path()));
+    }
+
+    /// What the agent hears once git is done.
+    fn heard(
+        closed: &[&str],
+        kept: Option<&str>,
+        result: Result<(), String>,
+        branch: Option<(&str, Result<(), String>)>,
+    ) -> ToolResult {
+        let path = PathBuf::from("app-feature");
+        let (call, answered) = Call::new(Tool::ListSessions, Vec::new());
+        let asked =
+            McpRemoval { call, closed: closed.iter().map(|s| s.to_string()).collect(), kept: kept.map(Into::into) };
+        let branch = branch.map(|(name, r)| (name.to_owned(), r));
+        asked.answer(&path, &result, false, branch.as_ref());
+        answered.try_recv().unwrap()
+    }
+
+    #[test]
+    fn answers() {
+        assert_eq!(
+            heard(&["agents (app)"], None, Ok(()), Some(("feature", Ok(())))),
+            ToolResult::ok(
+                "Removed the worktree app-feature. Closed its session agents (app). Deleted the branch feature."
+            )
+        );
+        assert_eq!(
+            heard(&["a (app)", "b (app)"], Some("Kept the branch feature."), Ok(()), None),
+            ToolResult::ok(
+                "Removed the worktree app-feature. Closed its sessions a (app), b (app). Kept the branch feature."
+            )
+        );
+        assert_eq!(
+            heard(&[], Some("Kept the branch feature."), Err("Permission denied".into()), None),
+            ToolResult::error("git did not remove the worktree app-feature: Permission denied")
+        );
+    }
+}

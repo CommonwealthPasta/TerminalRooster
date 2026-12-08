@@ -1,12 +1,13 @@
-//! A menu that floats under the widget it belongs to, over whatever is below
-//! it, instead of taking room in the layout and pushing that down.
+//! A menu that floats under the widget it belongs to (or under the pointer,
+//! where the widget was right-clicked), over whatever is below it, instead
+//! of taking room in the layout and pushing that down.
 //!
 //! Pressing a mouse button anywhere else, or turning the wheel, closes it;
 //! the press still does what it does there.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
-use iced::advanced::widget::{self, Tree, Widget};
+use iced::advanced::widget::{self, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Theme, Vector, mouse};
 
@@ -17,7 +18,15 @@ pub struct ContextMenu<'a, Message> {
     content: Element<'a, Message, Theme, iced::Renderer>,
     menu: Option<Element<'a, Message, Theme, iced::Renderer>>,
     indent: f32,
+    at_pointer: bool,
+    content_toggles: bool,
     on_close: Message,
+}
+
+#[derive(Default)]
+struct State {
+    /// Where the content was last right-clicked, from its top left corner.
+    right_click: Option<Vector>,
 }
 
 /// `content`, with `menu` floating under it while there is one. `on_close`
@@ -27,7 +36,7 @@ pub fn context_menu<'a, Message>(
     menu: Option<Element<'a, Message>>,
     on_close: Message,
 ) -> ContextMenu<'a, Message> {
-    ContextMenu { content: content.into(), menu, indent: 0.0, on_close }
+    ContextMenu { content: content.into(), menu, indent: 0.0, at_pointer: false, content_toggles: false, on_close }
 }
 
 impl<Message> ContextMenu<'_, Message> {
@@ -36,9 +45,31 @@ impl<Message> ContextMenu<'_, Message> {
         self.indent = indent;
         self
     }
+
+    /// The menu opens where the content was last right-clicked, rather
+    /// than under it: for content much bigger than a menu.
+    pub fn at_pointer(mut self) -> Self {
+        self.at_pointer = true;
+        self
+    }
+
+    /// A press on the content doesn't close the menu: for a button that
+    /// opens and closes it, which would otherwise open it again at once.
+    pub fn content_toggles(mut self) -> Self {
+        self.content_toggles = true;
+        self
+    }
 }
 
 impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         std::iter::once(&self.content).chain(&self.menu).map(Tree::new).collect()
     }
@@ -85,6 +116,13 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, 
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Noted before the content sees it: what was right-clicked may
+        // take the press for itself, to open the menu.
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && let Some(at) = cursor.position_over(layout.bounds())
+        {
+            tree.state.downcast_mut::<State>().right_click = Some(at - layout.bounds().position());
+        }
         let content = layout.children().next().unwrap();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -132,13 +170,18 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, 
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let bounds = layout.bounds();
+        // A point the size of nothing, for the menu to go under.
+        let pointer = tree.state.downcast_ref::<State>().right_click.filter(|_| self.at_pointer);
+        let anchor = pointer.map_or(bounds, |at| Rectangle::new(bounds.position() + at, Size::ZERO));
         let (content_tree, menu_tree) = tree.children.split_first_mut()?;
         match (&mut self.menu, menu_tree.first_mut()) {
             (Some(menu), Some(tree)) => Some(overlay::Element::new(Box::new(MenuOverlay {
                 menu,
                 tree,
-                anchor: layout.bounds() + translation,
+                anchor: anchor + translation,
                 indent: self.indent,
+                content_toggles: self.content_toggles,
                 on_close: self.on_close.clone(),
             }))),
             _ => {
@@ -155,23 +198,43 @@ impl<'a, Message: Clone + 'a> From<ContextMenu<'a, Message>> for Element<'a, Mes
     }
 }
 
-struct MenuOverlay<'a, 'b, Message> {
+/// A menu floating under `anchor` (or over it, without room below), which
+/// asks to be closed when a mouse button is pressed elsewhere.
+pub(crate) struct MenuOverlay<'a, 'b, Message> {
     menu: &'a mut Element<'b, Message, Theme, iced::Renderer>,
     tree: &'a mut Tree,
     /// Where the widget the menu belongs to is in the window.
     anchor: Rectangle,
     indent: f32,
+    content_toggles: bool,
     on_close: Message,
+}
+
+impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
+    /// `menu`, with its state in `tree`, under `anchor` of the window;
+    /// `on_close` is sent when it should close.
+    pub(crate) fn new(
+        menu: &'a mut Element<'b, Message, Theme, iced::Renderer>,
+        tree: &'a mut Tree,
+        anchor: Rectangle,
+        on_close: Message,
+    ) -> Self {
+        MenuOverlay { menu, tree, anchor, indent: 0.0, content_toggles: false, on_close }
+    }
 }
 
 impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'_, '_, Message> {
     fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> layout::Node {
-        let node = self.menu.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, bounds));
-        let size = node.size();
-        // Under the widget, or over it when there is no room below; in the window either way.
         let below = self.anchor.y + self.anchor.height + GAP;
-        let above = self.anchor.y - GAP - size.height;
-        let y = if below + size.height <= bounds.height || above < 0.0 { below } else { above };
+        let room_below = (bounds.height - below).max(0.0);
+        let room_above = (self.anchor.y - GAP).max(0.0);
+        // No taller than the room on the roomier side, so a menu that scrolls
+        // stays in the window.
+        let max = Size::new(bounds.width, room_below.max(room_above));
+        let node = self.menu.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, max));
+        let size = node.size();
+        // Under the widget, or over it when there is no room below.
+        let y = if size.height <= room_below { below } else { self.anchor.y - GAP - size.height };
         let x = (self.anchor.x + self.indent).min(bounds.width - size.width).max(0.0);
         node.move_to(Point::new(x, y))
     }
@@ -187,6 +250,11 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
         self.menu.as_widget().draw(self.tree, renderer, theme, style, layout, cursor, &layout.bounds());
     }
 
+    /// So a field in the menu can be given the keyboard.
+    fn operate(&mut self, layout: Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn widget::Operation) {
+        self.menu.as_widget_mut().operate(self.tree, layout, renderer, operation);
+    }
+
     fn update(
         &mut self,
         event: &Event,
@@ -200,7 +268,9 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
         let over = cursor.is_over(layout.bounds());
         if press && !over {
             // Not captured: the press still reaches what it's on.
-            shell.publish(self.on_close.clone());
+            if !(self.content_toggles && cursor.is_over(self.anchor)) {
+                shell.publish(self.on_close.clone());
+            }
             return;
         }
         self.menu.as_widget_mut().update(

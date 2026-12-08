@@ -32,6 +32,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Dictation: whisper.cpp builds with CMake and bindgen (libclang), and
+      # the microphone needs ALSA.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev libasound2-dev pkg-config
+
       - name: Install packaging tools
         uses: taiki-e/install-action@v2
         with:

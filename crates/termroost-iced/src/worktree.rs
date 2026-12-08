@@ -5,31 +5,34 @@
 //! New worktrees go beside the repository (so on the same drive), named
 //! `<repository>-<branch>`. Removing one is in [`crate::worktree_remove`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use iced::widget::{column, container, operation, row, space, text};
+use iced::widget::{column, container, operation, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
-use termroost_core::git::{self, Branches, Head, Plan, Repo};
-use termroost_core::{Command, Outcome, TabId};
+use termroost_core::git::{self, Branches, Head, Plan, Repo, Worktree};
+use termroost_core::{Command, Outcome, ProjectId, TabId};
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, expand_home};
 use crate::dialogs::DialogParts;
 use crate::sidebar::{branch_label, display_dir, muted_text, short_dir};
-use crate::theme::{self, SEMIBOLD, Tone};
+use crate::theme::{self, SEMIBOLD, TEXT, Tone};
 use crate::ui::{self, field};
-use crate::worktree_remove::RemoveMsg;
+use crate::worktree_remove::{Removal, RemoveMsg};
 
 /// State of the Worktrees dialog.
 #[derive(Clone, Debug)]
 pub struct WorktreeForm {
     pub tab: TabId,
+    /// The session's project, which remembers where new branches start.
+    pub project: ProjectId,
     /// The session's directory when the dialog opened.
     pub from: PathBuf,
     pub repo: Repo,
     pub head: Option<Head>,
     pub branch: String,
-    /// Where a new branch starts; empty: the session's current commit.
-    pub base: String,
+    /// The branch a new branch starts from; `None`: the session's current
+    /// commit. Starts as the project's last one.
+    pub base: Option<String>,
     pub path: String,
     /// The location was typed in, so it no longer follows the branch name.
     pub path_edited: bool,
@@ -60,6 +63,8 @@ pub enum WorktreeMsg {
         tab: TabId,
         branch: String,
         path: PathBuf,
+        plan: Plan,
+        base: Option<String>,
         result: Result<(), String>,
     },
 }
@@ -87,11 +92,30 @@ impl WorktreeForm {
 
     /// The commit a new branch starts from, as shown to the user.
     fn base_label(&self) -> String {
-        match (self.base.trim(), &self.head) {
-            ("", Some(Head::Branch(b))) => b.clone(),
-            ("", Some(Head::Detached(c))) => c.clone(),
-            ("", None) => "HEAD".into(),
-            (base, _) => base.to_owned(),
+        match (&self.base, &self.head) {
+            (Some(base), _) => base.clone(),
+            (None, Some(Head::Branch(b))) => b.clone(),
+            (None, Some(Head::Detached(c))) => c.clone(),
+            (None, None) => "HEAD".into(),
+        }
+    }
+
+    /// The branch shown picked in the Start from menu: the session's own
+    /// until another is picked. `None` when the session is on no branch.
+    fn base_picked(&self) -> Option<String> {
+        self.base.clone().or_else(|| match &self.head {
+            Some(Head::Branch(b)) => Some(b.clone()),
+            _ => None,
+        })
+    }
+
+    /// Forgets a remembered base branch the repository no longer has.
+    fn drop_missing_base(&mut self) {
+        if let (Some(base), Some(Ok(b))) = (&self.base, &self.branches)
+            && !b.local.contains(base)
+            && !b.remote.contains(base)
+        {
+            self.base = None;
         }
     }
 
@@ -108,6 +132,18 @@ fn msg(m: WorktreeMsg) -> Message {
     Message::Worktree(m)
 }
 
+/// Reads the repository's branches and worktrees on a thread, for the
+/// Worktrees dialog of `tab`.
+fn load_worktrees(tab: TabId, repo: Repo) -> Task<Message> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(repo.branches());
+    });
+    Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |r| {
+        msg(WorktreeMsg::Loaded(tab, r))
+    })
+}
+
 /// Width of a worktree's Remove button, kept free on the main one's row.
 const REMOVE_WIDTH: f32 = 66.0;
 
@@ -120,13 +156,49 @@ fn subheading(label: &str) -> text::Text<'_> {
     text(label).size(13).font(SEMIBOLD)
 }
 
+/// Small text about something that went wrong.
+fn problem_text<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(s).size(12).style(|t: &iced::Theme| text::Style { color: Some(t.extended_palette().danger.base.color) })
+}
+
+/// A row of the worktree list: its branch and folder, why removing it
+/// failed (if it did), then `actions`.
+fn worktree_row<'a>(
+    head: Option<&Head>,
+    path: &Path,
+    removal: Option<&Removal>,
+    actions: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut about = column![].spacing(2).width(Length::Fill);
+    if let Some(head) = head {
+        about = about.push(branch_label(head, 13.0, 40));
+    }
+    about = about.push(muted_text(short_dir(path, 52)).size(12).wrapping(text::Wrapping::None));
+    if let Some(r) = removal
+        && let Some(e) = &r.failed
+    {
+        about = about.push(problem_text(if r.leftover {
+            format!("Gone from git, but part of its folder is left: {e}")
+        } else {
+            format!("git did not remove it: {e}")
+        }));
+    }
+    row(std::iter::once(about.into()).chain(actions)).spacing(8).align_y(Alignment::Center).padding([8, 12]).into()
+}
+
 impl App {
     pub(crate) fn update_worktree(&mut self, m: WorktreeMsg) -> Task<Message> {
         match m {
             WorktreeMsg::Open => return self.open_worktree_dialog(),
             WorktreeMsg::Loaded(tab, result) => {
-                if let Some(f) = self.worktree_form().filter(|f| f.tab == tab) {
-                    f.branches = Some(result);
+                let Some(f) = self.worktrees_of_tab(tab) else { return Task::none() };
+                let common_dir = f.repo.common_dir.clone();
+                let listed: Option<Vec<PathBuf>> =
+                    result.as_ref().ok().map(|b| b.worktrees.iter().map(|w| w.path.clone()).collect());
+                f.branches = Some(result);
+                f.drop_missing_base();
+                if let Some(listed) = listed {
+                    self.settle_removals(&common_dir, &listed);
                 }
             }
             WorktreeMsg::Switch(path) => {
@@ -167,7 +239,7 @@ impl App {
             }
             WorktreeMsg::Base(v) => {
                 if let Some(f) = self.worktree_form() {
-                    f.base = v;
+                    f.base = Some(v);
                 }
             }
             WorktreeMsg::Path(v) => {
@@ -178,14 +250,18 @@ impl App {
                 }
             }
             WorktreeMsg::Submit => return self.submit_worktree(),
-            WorktreeMsg::Created { tab, branch, path, result } => {
+            WorktreeMsg::Created { tab, branch, path, plan, base, result } => {
                 let Some(f) = self.worktree_form().filter(|f| f.tab == tab) else { return Task::none() };
                 f.creating = false;
                 match result {
                     Ok(()) => {
                         let dir = f.repo.same_place_in(&f.from, &path);
+                        let (project, move_session) = (f.project, f.move_session);
                         tracing::info!(%tab, path = %path.display(), "worktree created");
-                        return if f.move_session {
+                        if plan == Plan::NewBranch {
+                            self.remember_base(project, base);
+                        }
+                        return if move_session {
                             self.move_session(tab, dir)
                         } else {
                             self.open_session(Some(branch), dir)
@@ -208,6 +284,34 @@ impl App {
         }
     }
 
+    /// The Worktrees dialog, shown or behind the question whether to remove one.
+    fn worktrees_behind(&mut self) -> Option<&mut WorktreeForm> {
+        match &mut self.dialog {
+            Some(Dialog::Worktree(f)) => Some(f),
+            Some(Dialog::RemoveWorktree(f)) => Some(&mut f.back),
+            _ => None,
+        }
+    }
+
+    fn worktrees_of_tab(&mut self, tab: TabId) -> Option<&mut WorktreeForm> {
+        self.worktrees_behind().filter(|f| f.tab == tab)
+    }
+
+    /// The Worktrees dialog (shown or behind) when it lists the worktrees of
+    /// the repository whose shared git directory is `common_dir`.
+    pub(crate) fn worktrees_of(&mut self, common_dir: &Path) -> Option<&mut WorktreeForm> {
+        self.worktrees_behind().filter(|f| git::same_path(&f.repo.common_dir, common_dir))
+    }
+
+    /// Reads the worktrees again for the Worktrees dialog, if it lists the
+    /// repository's; the old list stays until then.
+    pub(crate) fn reload_worktrees(&mut self, common_dir: &Path) -> Task<Message> {
+        match self.worktrees_of(common_dir) {
+            Some(f) => load_worktrees(f.tab, f.repo.clone()),
+            None => Task::none(),
+        }
+    }
+
     fn open_worktree_dialog(&mut self) -> Task<Message> {
         let s = self.core.state();
         let Some(tab) = s.active_tab() else { return Task::none() };
@@ -219,19 +323,16 @@ impl App {
             self.error = Some(format!("{} is not in a git repository.", display_dir(&from)));
             return Task::none();
         };
-        let tab = tab.id;
-        let repo = status.repo.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(repo.branches());
-        });
+        let (tab, project) = (tab.id, tab.project);
+        let loaded = load_worktrees(tab, status.repo.clone());
         self.dialog = Some(Dialog::Worktree(Box::new(WorktreeForm {
             tab,
+            project,
             from,
             repo: status.repo,
             head: status.head,
             branch: String::new(),
-            base: String::new(),
+            base: self.prefs.worktree_base.get(&project).cloned(),
             path: String::new(),
             path_edited: false,
             move_session: false,
@@ -239,9 +340,6 @@ impl App {
             creating: false,
             error: None,
         })));
-        let loaded = Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |r| {
-            msg(WorktreeMsg::Loaded(tab, r))
-        });
         Task::batch([loaded, operation::focus(DIALOG_FIRST_INPUT)])
     }
 
@@ -254,18 +352,32 @@ impl App {
         let branch = f.branch.trim().to_owned();
         let plan = f.plan().expect("checked by can_submit");
         let path = f.target().expect("checked by can_submit");
-        let base = (plan == Plan::NewBranch).then(|| f.base.trim().to_owned()).filter(|b| !b.is_empty());
+        let base = if plan == Plan::NewBranch { f.base.clone() } else { None };
         f.creating = true;
         f.error = None;
         let repo = f.repo.clone();
         let (tx, rx) = async_channel::bounded(1);
-        let (target, name) = (path.clone(), branch.clone());
+        let (target, name, how, from) = (path.clone(), branch.clone(), plan.clone(), base.clone());
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(repo.add_worktree(&target, &name, &plan, base.as_deref()));
+            let _ = tx.send_blocking(repo.add_worktree(&target, &name, &how, from.as_deref()));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |result| {
-            msg(WorktreeMsg::Created { tab, branch: branch.clone(), path: path.clone(), result })
+            let (branch, path, plan, base) = (branch.clone(), path.clone(), plan.clone(), base.clone());
+            msg(WorktreeMsg::Created { tab, branch, path, plan, base, result })
         })
+    }
+
+    /// Makes `base` where the project's next new branch starts (`None`: the
+    /// session's current commit).
+    fn remember_base(&mut self, project: ProjectId, base: Option<String>) {
+        let bases = &mut self.prefs.worktree_base;
+        let changed = match base {
+            Some(b) => bases.insert(project, b.clone()).as_ref() != Some(&b),
+            None => bases.remove(&project).is_some(),
+        };
+        if changed {
+            self.mark_prefs();
+        }
     }
 
     /// Opens a new session of this project in `dir`, closing the dialog.
@@ -300,49 +412,60 @@ impl App {
         Task::batch([self.read_git(), self.focus_active()])
     }
 
-    /// The repository's worktrees, each with what can be done with it.
+    /// The repository's worktrees, each with what can be done with it. One
+    /// being removed says so; one git failed to remove says why.
     fn view_worktree_list<'a>(&'a self, f: &'a WorktreeForm) -> Element<'a, Message> {
-        let (worktrees, main) = match &f.branches {
+        let b = match &f.branches {
             None => return muted_text("Looking up worktrees…").size(12).into(),
             Some(Err(e)) => return ui::note_text(Tone::Danger, e),
-            // git lists the main working tree first.
-            Some(Ok(b)) => (b.worktrees.iter().filter(|w| w.usable()), b.worktrees.first().map(|w| &w.path)),
+            Some(Ok(b)) => b,
         };
-        let rows = worktrees.map(|w| {
-            let here = git::same_path(&w.path, &f.repo.worktree);
-            let idle = !f.creating;
-            let switch: Element<'_, Message> = if here {
-                muted_text("this session").size(12).into()
-            } else {
-                small_button("Switch").on_press_maybe(idle.then(|| msg(WorktreeMsg::Switch(w.path.clone())))).into()
-            };
-            let open =
-                small_button("New session").on_press_maybe(idle.then(|| msg(WorktreeMsg::NewSession(w.path.clone()))));
-            // The main working tree holds the repository; git won't remove it.
-            let remove: Element<'_, Message> = if main == Some(&w.path) {
-                space::horizontal().width(REMOVE_WIDTH).into()
-            } else {
-                ui::small("Remove", theme::button_link(Tone::Danger))
-                    .width(REMOVE_WIDTH)
-                    .on_press_maybe(idle.then(|| Message::RemoveWorktree(RemoveMsg::Ask(w.path.clone()))))
-                    .into()
-            };
-            let head = w.head.as_ref().expect("usable worktrees have a HEAD");
-            row![
-                column![
-                    branch_label(head, 13.0, 40),
-                    muted_text(short_dir(&w.path, 52)).size(12).wrapping(text::Wrapping::None)
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                switch,
-                open,
-                remove,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .padding([8, 12])
+        // git lists the main working tree first.
+        let main = b.worktrees.first().map(|w| &w.path);
+        let listed: Vec<&Worktree> = b.worktrees.iter().filter(|w| w.usable()).collect();
+        // Removals git no longer lists (being deleted, or left over) stay until done.
+        let unlisted = self.removals.iter().filter(|r| {
+            git::same_path(&r.common_dir, &f.repo.common_dir)
+                && !listed.iter().any(|w| git::same_path(&w.path, &r.path))
         });
+        let idle = !f.creating;
+        let remove = |path: &Path| {
+            ui::small("Remove", theme::button_link(Tone::Danger))
+                .width(REMOVE_WIDTH)
+                .on_press_maybe(idle.then(|| Message::RemoveWorktree(RemoveMsg::Ask(path.to_path_buf()))))
+                .into()
+        };
+        let removing = || muted_text("Removing…").size(12).into();
+        let rows = listed
+            .iter()
+            .map(|w| {
+                let removal = self.removal(&w.path);
+                let actions = if removal.is_some_and(|r| r.failed.is_none()) {
+                    vec![removing()]
+                } else {
+                    let switch: Element<'_, Message> = if git::same_path(&w.path, &f.repo.worktree) {
+                        muted_text("this session").size(12).into()
+                    } else {
+                        small_button("Switch")
+                            .on_press_maybe(idle.then(|| msg(WorktreeMsg::Switch(w.path.clone()))))
+                            .into()
+                    };
+                    let open = small_button("New session")
+                        .on_press_maybe(idle.then(|| msg(WorktreeMsg::NewSession(w.path.clone()))));
+                    // The main working tree holds the repository; git won't remove it.
+                    let remove = if main == Some(&w.path) {
+                        space::horizontal().width(REMOVE_WIDTH).into()
+                    } else {
+                        remove(&w.path)
+                    };
+                    vec![switch, open.into(), remove]
+                };
+                worktree_row(w.head.as_ref(), &w.path, removal, actions)
+            })
+            .chain(unlisted.map(|r| {
+                let actions = if r.failed.is_none() { vec![removing()] } else { vec![remove(&r.path)] };
+                worktree_row(r.head.as_ref(), &r.path, Some(r), actions)
+            }));
         // A hairline between each worktree and the next.
         let mut list = column![];
         for (i, r) in rows.enumerate() {
@@ -374,14 +497,8 @@ impl App {
             ),
             (_, Some(Plan::CheckedOut(_))) => (format!("{name} has a worktree already; switch to it above."), true),
         };
-        let hint: Element<'_, Message> = if problem {
-            text(hint)
-                .size(12)
-                .style(|t: &iced::Theme| text::Style { color: Some(t.extended_palette().danger.base.color) })
-                .into()
-        } else {
-            muted_text(hint).size(12).into()
-        };
+        let hint: Element<'_, Message> =
+            if problem { problem_text(hint).into() } else { muted_text(hint).size(12).into() };
 
         let mut col = column![
             text(format!("{session} is on {on} in {}.", display_dir(&f.repo.worktree))).size(13),
@@ -401,14 +518,23 @@ impl App {
         ]
         .spacing(16);
 
-        if plan == Some(Plan::NewBranch) {
-            col = col.push(field(
-                "Start from",
-                ui::input(&f.base_label(), &f.base)
-                    .on_input(|v| msg(WorktreeMsg::Base(v)))
-                    .on_submit(msg(WorktreeMsg::Submit)),
-            ));
-        }
+        // Always there, so the start can be picked before the name is typed;
+        // only a new branch uses it. Local branches, then the remotes'.
+        let names: Vec<String> = match &f.branches {
+            Some(Ok(b)) => b.local.iter().chain(&b.remote).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let detached = f.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "HEAD".into());
+        col = col.push(field(
+            "Start from",
+            pick_list(names, f.base_picked(), |v| msg(WorktreeMsg::Base(v)))
+                .placeholder(detached)
+                .text_size(TEXT)
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::dropdown)
+                .menu_style(theme::dropdown_menu),
+        ));
         if !matches!(plan, Some(Plan::CheckedOut(_))) {
             let beside = f.repo.worktree.parent().map(display_dir).unwrap_or_default();
             col = col.push(

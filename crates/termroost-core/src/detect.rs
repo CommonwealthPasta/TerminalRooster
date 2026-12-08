@@ -13,6 +13,13 @@
 //!   user thread in the process's directory created after it started (several
 //!   Codex instances in one directory are matched latest-started first); and
 //!   finally the rollout files on disk.
+//! * **Antigravity** (`agy`) holds its active conversation files open
+//!   (`~/.gemini/antigravity-cli/presence/<id>.lock` and `conversations/<id>.db`),
+//!   so on Linux the process's open descriptors identify its exact conversation.
+//!   Elsewhere, it is matched from `~/.gemini/antigravity-cli/conversation_summaries.db`
+//!   (the newest non-subagent conversation in the process's folder active since
+//!   the process started) or the id on its command line (`agy --resume <id>`,
+//!   `agy --conversation <id>`, `agy -r <id>`).
 //!
 //! The detector walks each terminal's process tree (the shell and everything
 //! below it) and looks every process up in those records. So agents are found
@@ -36,6 +43,7 @@ pub struct AgentHomes {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub grok: PathBuf,
+    pub antigravity: PathBuf,
 }
 
 impl Default for AgentHomes {
@@ -45,17 +53,23 @@ impl Default for AgentHomes {
 }
 
 impl AgentHomes {
-    /// `~/.claude`, `~/.codex` and `~/.grok`, honouring `CLAUDE_CONFIG_DIR`,
-    /// `CODEX_HOME` and `GROK_HOME`.
+    /// `~/.claude`, `~/.codex`, `~/.grok` and `~/.gemini/antigravity-cli`,
+    /// honouring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`,
+    /// `ANTIGRAVITY_APP_DATA_DIR` and `ANTIGRAVITY_GEMINI_DIR`.
     pub fn from_env() -> AgentHomes {
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default();
         let pick = |var: &str, dir: &str| {
             std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(dir))
         };
+        let antigravity = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| pick("ANTIGRAVITY_GEMINI_DIR", ".gemini").join("antigravity-cli"));
         AgentHomes {
             claude: pick("CLAUDE_CONFIG_DIR", ".claude"),
             codex: pick("CODEX_HOME", ".codex"),
             grok: pick("GROK_HOME", ".grok"),
+            antigravity,
         }
     }
 
@@ -66,8 +80,18 @@ impl AgentHomes {
             AgentKind::Claude => any_subdir(&self.claude.join("projects"), |d| d.join(format!("{id}.jsonl")).is_file()),
             AgentKind::Grok => any_subdir(&self.grok.join("sessions"), |d| d.join(id).is_dir()),
             AgentKind::Codex => codex_rollout_exists(&self.codex.join("sessions"), id),
+            AgentKind::Antigravity => antigravity_session_exists(&self.antigravity, id),
         }
     }
+}
+
+/// Looks for `conversations/<id>.db` or `conversations/<id>.pb`.
+fn antigravity_session_exists(home: &Path, id: &str) -> bool {
+    let dir = home.join("conversations");
+    if !dir.is_dir() {
+        return true;
+    }
+    dir.join(format!("{id}.db")).is_file() || dir.join(format!("{id}.pb")).is_file()
 }
 
 fn any_subdir(dir: &Path, found: impl Fn(&Path) -> bool) -> bool {
@@ -185,18 +209,14 @@ impl Detector {
             // Working directories are read below, only for Codex processes.
             ProcessRefreshKind::nothing().without_tasks().with_cmd(UpdateKind::OnlyIfNotSet),
         );
-        let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
-        for (pid, p) in sys.processes() {
-            if let Some(parent) = p.parent() {
-                children.entry(parent).or_default().push(*pid);
-            }
-        }
+        let mut children = children_of(sys);
         for kids in children.values_mut() {
             kids.sort();
         }
         let grok = read_grok_registry(&homes.grok);
         let mut out = HashMap::new();
         let mut codex = Vec::new();
+        let mut antigravity = Vec::new();
 
         for (pane, shell) in shells {
             // Breadth first: the agent closest to the shell wins (an agent may
@@ -213,6 +233,10 @@ impl Detector {
                         codex.push((*pane, c));
                         break;
                     }
+                    Some(Hit::Antigravity(a)) => {
+                        antigravity.push((*pane, a));
+                        break;
+                    }
                     None => {}
                 }
                 if let Some(kids) = children.get(&pid) {
@@ -221,8 +245,12 @@ impl Detector {
             }
         }
 
-        if !codex.is_empty() {
-            let pids: Vec<Pid> = codex.iter().map(|(_, c)| Pid::from_u32(c.pid)).collect();
+        if !codex.is_empty() || !antigravity.is_empty() {
+            let pids: Vec<Pid> = codex
+                .iter()
+                .map(|(_, c)| Pid::from_u32(c.pid))
+                .chain(antigravity.iter().map(|(_, a)| Pid::from_u32(a.pid)))
+                .collect();
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&pids),
                 false,
@@ -230,6 +258,9 @@ impl Detector {
             );
             for (_, c) in &mut codex {
                 c.cwd = sys.process(Pid::from_u32(c.pid)).and_then(|p| p.cwd()).map(Path::to_path_buf);
+            }
+            for (_, a) in &mut antigravity {
+                a.cwd = sys.process(Pid::from_u32(a.pid)).and_then(|p| p.cwd()).map(Path::to_path_buf);
             }
         }
         // Hook reports name the thread exactly; pin it to the right terminal.
@@ -260,6 +291,16 @@ impl Detector {
                 claimed.insert(id.clone());
             }
             out.insert(pane, ObservedAgent { kind: AgentKind::Codex, session_id: id, pid: c.pid });
+        }
+
+        antigravity.sort_by_key(|(_, a)| std::cmp::Reverse(a.started));
+        let mut agy_claimed: HashSet<String> = HashSet::new();
+        for (pane, a) in antigravity {
+            let id = antigravity_conversation(&homes.antigravity, &a, &agy_claimed);
+            if let Some(id) = &id {
+                agy_claimed.insert(id.clone());
+            }
+            out.insert(pane, ObservedAgent { kind: AgentKind::Antigravity, session_id: id, pid: a.pid });
         }
         out
     }
@@ -534,11 +575,19 @@ pub(crate) fn idle_shells(shells: &[(PaneId, u32)]) -> HashSet<PaneId> {
     trees.iter().filter(|(_, tree)| idle(tree)).map(|(pane, _)| *pane).collect()
 }
 
-/// Each process's children.
+/// The process that started `p`, if it still runs. A process whose parent
+/// is gone keeps that parent's id, which a newer process may have by now: a
+/// process that started after `p` is not its parent.
+fn parent_of(sys: &System, p: &Process) -> Option<Pid> {
+    let parent = p.parent()?;
+    sys.process(parent).is_some_and(|pp| pp.start_time() <= p.start_time()).then_some(parent)
+}
+
+/// Each process's children (see [`parent_of`]).
 fn children_of(sys: &System) -> HashMap<Pid, Vec<Pid>> {
     let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
     for (pid, p) in sys.processes() {
-        if let Some(parent) = p.parent() {
+        if let Some(parent) = parent_of(sys, p) {
             children.entry(parent).or_default().push(*pid);
         }
     }
@@ -568,6 +617,24 @@ pub(crate) fn process_trees(shells: &[u32]) -> Vec<u32> {
     let mut out: Vec<u32> = shells.iter().flat_map(|s| tree(&children, *s)).map(|p| p.as_u32()).collect();
     out.sort_unstable();
     out.dedup();
+    out
+}
+
+/// `pid` and the processes above it, nearest first: its parent, the
+/// parent's parent, and so on, up to one whose parent is gone (see
+/// [`parent_of`]).
+pub(crate) fn ancestors(pid: u32) -> Vec<u32> {
+    let mut out = vec![pid];
+    let Ok(mut sys) = System::new() else { return out };
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let mut at = Pid::from_u32(pid);
+    while let Some(child) = sys.process(at)
+        && let Some(parent) = parent_of(&sys, child)
+        && !out.contains(&parent.as_u32())
+    {
+        out.push(parent.as_u32());
+        at = parent;
+    }
     out
 }
 
@@ -627,7 +694,7 @@ pub fn processes_in(dir: &Path, shells: &[u32]) -> Vec<FolderProcess> {
     let mut found: Vec<FolderProcess> = sys
         .processes()
         .iter()
-        .filter(|(pid, p)| **pid != me && p.parent() != Some(me) && !skip.contains(pid))
+        .filter(|(pid, p)| **pid != me && parent_of(&sys, p) != Some(me) && !skip.contains(pid))
         .filter(|(_, p)| within(p.cwd()) || within(p.exe()))
         .map(|(pid, p)| FolderProcess {
             pid: pid.as_u32(),
@@ -657,23 +724,123 @@ pub fn end_processes(procs: &[FolderProcess]) -> Vec<u32> {
         .collect()
 }
 
-/// Waits up to `grace` for the process `pid` (which `process` is a handle
-/// to) to exit. If it does not, ends it and every process below it, and
-/// returns true.
+/// A job of its own for `process`, a terminal's shell just started: what it
+/// starts from then on is in the job too, so [`end_unless_exited`] can end
+/// them all at once, one being started just then included, and without
+/// listing every process, which takes seconds on a busy computer. What it
+/// started before is moved in (see [`adopt_children`]). Programs that start
+/// theirs away from any job still may. `None` if Windows refuses.
 #[cfg(windows)]
-pub(crate) fn end_unless_exited(pid: u32, process: &std::os::windows::io::OwnedHandle, grace: Duration) -> bool {
+pub(crate) fn own_job(process: &std::os::windows::io::OwnedHandle) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    // SAFETY: no attributes, no name.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return None;
+    }
+    // SAFETY: a new handle, owned from here on.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    // SAFETY: all zeros is a valid value of this plain C struct.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    let size = u32::try_from(std::mem::size_of_val(&limits)).ok()?;
+    // SAFETY: `limits` is the struct this class takes, `size` its size.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size,
+        )
+    };
+    // SAFETY: both handles are open.
+    if set == 0 || unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+        return None;
+    }
+    adopt_children(&job, process);
+    Some(job)
+}
+
+/// Moves into `job` the processes `shell` started before it went in, such as
+/// `more` in `cmd /c "echo x & more"`, which can start within milliseconds.
+#[cfg(windows)]
+fn adopt_children(job: &std::os::windows::io::OwnedHandle, shell: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessId, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: an open process handle.
+    let shell_pid = unsafe { GetProcessId(shell.as_raw_handle()) };
+    let shell_started = created(shell.as_raw_handle());
+    // SAFETY: plain call; an invalid handle is checked for.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: a new handle, owned from here on.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `entry` is sized as the calls require.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    while more {
+        if entry.th32ParentProcessID == shell_pid
+            && let Some(child) =
+                open_process(entry.th32ProcessID, PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+            // An older process is another's whose parent had this id.
+            && created(child.as_raw_handle()) >= shell_started
+        {
+            // SAFETY: both handles are open.
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+    }
+}
+
+/// Waits up to `grace` for the process `pid` (which `process` is a handle
+/// to), a closed terminal's shell, to exit. If it does not, ends it and every
+/// process below it (its `job`'s, see [`own_job`]), and returns true. If it
+/// does, what is stuck on its console goes by then (see [`end_stuck`]).
+#[cfg(windows)]
+pub(crate) fn end_unless_exited(
+    pid: u32,
+    process: &std::os::windows::io::OwnedHandle,
+    job: Option<&std::os::windows::io::OwnedHandle>,
+    grace: Duration,
+) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
+    let deadline = std::time::Instant::now() + grace;
     let handle = process.as_raw_handle();
     let millis = u32::try_from(grace.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: `process` is an open process handle.
     if unsafe { WaitForSingleObject(handle, millis) } != WAIT_TIMEOUT {
+        if let Some(job) = job {
+            end_stuck(job, deadline);
+        }
         return false;
     }
-    // While the handle is open, `pid` is still this process.
-    if let Ok(mut sys) = System::new() {
+    if let Some(job) = job {
+        // SAFETY: an open job handle.
+        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+    } else if let Ok(mut sys) = System::new() {
+        // While the handle is open, `pid` is still this process.
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
         let below = tree(&children_of(&sys), pid);
         for p in below.iter().skip(1).filter_map(|p| sys.process(*p)) {
@@ -683,6 +850,184 @@ pub(crate) fn end_unless_exited(pid: u32, process: &std::os::windows::io::OwnedH
     // SAFETY: as above.
     unsafe { TerminateProcess(handle, 1) };
     true
+}
+
+/// Ends what `job` (a closed terminal's shell's, see [`own_job`]) still runs
+/// on a console of this process's at `deadline`. A program being started as
+/// its terminal closed misses the close and waits on the console for good,
+/// keeping it (and the folder it works in) from going. Nothing else stays on
+/// a closed terminal's console: programs that outlive their terminal on
+/// purpose have no console (windows) or one of their own.
+#[cfg(windows)]
+fn end_stuck(job: &std::os::windows::io::OwnedHandle, deadline: std::time::Instant) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    };
+
+    loop {
+        let mut starting = false;
+        let mut stuck = Vec::new();
+        for pid in job_processes(job) {
+            let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) else {
+                continue;
+            };
+            match console_of(&process) {
+                Console::On(host) if started_here(host) => stuck.push((pid, process)),
+                // It may yet end up stuck on the closed console.
+                Console::Starting => starting = true,
+                Console::On(_) | Console::None => {}
+            }
+        }
+        if stuck.is_empty() && !starting {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            for (pid, process) in &stuck {
+                // SAFETY: an open process handle.
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                tracing::info!(pid, "ended a program stuck on a closed terminal");
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The processes in `job` (up to 64, the rest left out).
+#[cfg(windows)]
+fn job_processes(job: &std::os::windows::io::OwnedHandle) -> Vec<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+    };
+
+    const MAX: usize = 64;
+    /// The list's header with room for `MAX` ids, its own first one included.
+    #[repr(C)]
+    struct List {
+        head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        more: [usize; MAX - 1],
+    }
+    // SAFETY: all zeros is a valid value of this plain C data.
+    let mut list: List = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(std::mem::size_of::<List>()).unwrap_or(u32::MAX);
+    // SAFETY: `list` has the room `size` says. With more processes than fit it
+    // fails, having filled in what fits.
+    unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicProcessIdList,
+            (&raw mut list).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    let n = (list.head.NumberOfProcessIdsInList as usize).min(MAX);
+    let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    // SAFETY: the `n` ids lie one after another from `first` on, within `list`.
+    let ids = unsafe { std::slice::from_raw_parts((&raw const list).cast::<u8>().add(first).cast::<usize>(), n) };
+    ids.iter().filter_map(|id| u32::try_from(*id).ok()).collect()
+}
+
+#[cfg(windows)]
+fn open_process(pid: u32, access: u32) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    // SAFETY: plain call; a null handle is checked for.
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    // SAFETY: a new handle, owned from here on.
+    (!handle.is_null()).then(|| unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Which console a process is on.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum Console {
+    /// The one the process with this id hosts.
+    On(u32),
+    /// The one it is being given, not yet set up.
+    Starting,
+    /// None: a window, say.
+    None,
+}
+
+#[cfg(windows)]
+fn console_of(process: &std::os::windows::io::OwnedHandle) -> Console {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    /// `ProcessConsoleHostProcess`, which the SDK leaves unnamed.
+    const CONSOLE_HOST: i32 = 49;
+    let mut value: usize = 0;
+    let size = u32::try_from(std::mem::size_of::<usize>()).unwrap_or(u32::MAX);
+    // SAFETY: this class returns one pointer-sized number, into `value`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            CONSOLE_HOST,
+            (&raw mut value).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Console::None;
+    }
+    // Its low bits say what the rest is: 1, the console's host; 0, the
+    // process it is getting its console from, while that is under way; 2,
+    // the one it would have, having none.
+    match (value & 3, u32::try_from(value & !3)) {
+        (1, Ok(host)) => Console::On(host),
+        (0, _) => Console::Starting,
+        _ => Console::None,
+    }
+}
+
+/// Whether `pid` is a process this one started, as the hosts of its
+/// terminals' consoles are, and still runs.
+#[cfg(windows)]
+fn started_here(pid: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+    // SAFETY: all zeros is a valid value of this plain C struct.
+    let mut info: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(std::mem::size_of_val(&info)).unwrap_or(u32::MAX);
+    // SAFETY: `info` is the struct this class returns.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: plain call.
+    let me = unsafe { GetCurrentProcessId() };
+    // A parent that is gone keeps its id: one older than this process is
+    // not this process.
+    // SAFETY: the current process's pseudo handle needs no closing.
+    let since_me = created(process.as_raw_handle()) >= created(unsafe { GetCurrentProcess() });
+    status == 0 && info.InheritedFromUniqueProcessId == me as usize && since_me
+}
+
+/// When `process` started, in Windows' 100 ns ticks.
+#[cfg(windows)]
+fn created(process: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: four FILETIMEs to fill in.
+    if unsafe { GetProcessTimes(process, created, exited, kernel, user) } == 0 {
+        return 0;
+    }
+    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
 }
 
 /// Lowercased file stem of a program path (`/usr/bin/Codex.exe` -> `codex`).
@@ -710,9 +1055,19 @@ struct CodexProcess {
     cmd: Vec<String>,
 }
 
+/// An Antigravity (`agy`) terminal whose conversation is resolved after all panes are scanned.
+struct AntigravityProcess {
+    pid: u32,
+    /// Seconds since the epoch.
+    started: u64,
+    cwd: Option<PathBuf>,
+    cmd: Vec<String>,
+}
+
 enum Hit {
     Agent(ObservedAgent),
     Codex(CodexProcess),
+    Antigravity(AntigravityProcess),
 }
 
 fn identify(homes: &AgentHomes, pid: Pid, p: &Process, grok: &HashMap<u32, (String, Option<u64>)>) -> Option<Hit> {
@@ -730,6 +1085,14 @@ fn identify(homes: &AgentHomes, pid: Pid, p: &Process, grok: &HashMap<u32, (Stri
     }
     if runs(p, "codex") {
         return Some(Hit::Codex(CodexProcess {
+            pid: raw,
+            started: p.start_time(),
+            cwd: None,
+            cmd: p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(),
+        }));
+    }
+    if runs(p, "agy") {
+        return Some(Hit::Antigravity(AntigravityProcess {
             pid: raw,
             started: p.start_time(),
             cwd: None,
@@ -938,9 +1301,297 @@ fn newest_main_thread(codex_home: &Path, ids: &[String]) -> Option<String> {
     conn.query_row(&sql, rusqlite::params_from_iter(ids.iter()), |r| r.get(0)).ok()
 }
 
+/// The conversation an Antigravity (`agy`) terminal is working on (see the module docs).
+fn antigravity_conversation(agy_home: &Path, a: &AntigravityProcess, claimed: &HashSet<String>) -> Option<String> {
+    let resumed = resumed_antigravity_conversation(&a.cmd);
+    #[cfg(target_os = "linux")]
+    {
+        let own: Vec<String> =
+            linux_antigravity_conversations(agy_home, a.pid).into_iter().filter(|id| !claimed.contains(id)).collect();
+        if let Some(id) = pick_antigravity_conversation(agy_home, own) {
+            return Some(id);
+        }
+    }
+    let Some(cwd) = a.cwd.as_deref() else {
+        return resumed;
+    };
+    match antigravity_db_conversations(agy_home, cwd, a.started, resumed.as_deref()) {
+        Some(ids) => ids.into_iter().find(|id| !claimed.contains(id)).or(resumed),
+        None => resumed,
+    }
+}
+
+/// The conversation id named on an `agy --resume <id>` / `--conversation <id>` / `-r <id>` command line.
+fn resumed_antigravity_conversation(cmd: &[String]) -> Option<String> {
+    for (i, arg) in cmd.iter().enumerate() {
+        for flag in ["--resume", "--conversation", "-r"] {
+            if let Some(val) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('='))
+                && looks_like_uuid(val)
+            {
+                return Some(val.to_owned());
+            }
+            if arg == flag
+                && let Some(val) = cmd.get(i + 1)
+                && looks_like_uuid(val)
+            {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Conversation ids whose presence lock or database file the process holds open.
+#[cfg(target_os = "linux")]
+fn linux_antigravity_conversations(agy_home: &Path, pid: u32) -> Vec<String> {
+    let home = std::fs::canonicalize(agy_home).unwrap_or_else(|_| agy_home.to_path_buf());
+    let presence = home.join("presence");
+    let conversations = home.join("conversations");
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    let mut ids = Vec::new();
+    for fd in fds.flatten() {
+        let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+        if let Some(id) = antigravity_conversation_of_path(&target, &presence, &conversations)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// The conversation id named by a presence lock (`<id>.lock`) or conversation
+/// file (`<id>.db`, `<id>.db-wal`, `<id>.db-shm`, `<id>.pb`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn antigravity_conversation_of_path(path: &Path, presence: &Path, conversations: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if path.starts_with(presence) {
+        return name.strip_suffix(".lock").filter(|id| looks_like_uuid(id)).map(str::to_owned);
+    }
+    if path.starts_with(conversations) {
+        for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
+            if let Some(id) = name.strip_suffix(suffix) {
+                return looks_like_uuid(id).then(|| id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Chooses the main conversation when a process holds several (e.g. subagents).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pick_antigravity_conversation(agy_home: &Path, ids: Vec<String>) -> Option<String> {
+    if ids.len() <= 1 {
+        return ids.into_iter().next();
+    }
+    if let Some(id) = newest_main_antigravity_conversation(agy_home, &ids) {
+        return Some(id);
+    }
+    ids.into_iter().max_by_key(|id| antigravity_file_time(agy_home, id).unwrap_or(UNIX_EPOCH))
+}
+
+fn open_antigravity_summaries(agy_home: &Path) -> Option<rusqlite::Connection> {
+    let db = agy_home.join("conversation_summaries.db");
+    if !db.is_file() {
+        return None;
+    }
+    rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn newest_main_antigravity_conversation(agy_home: &Path, ids: &[String]) -> Option<String> {
+    let conn = open_antigravity_summaries(agy_home)?;
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT conversation_id FROM conversation_summaries \
+         WHERE conversation_id IN ({placeholders}) AND parent_conversation_id = '' AND killed = 0 \
+         ORDER BY last_modified_time DESC LIMIT 1"
+    );
+    conn.query_row(&sql, rusqlite::params_from_iter(ids.iter()), |r| r.get(0)).ok()
+}
+
+/// Candidate conversations from Antigravity's `conversation_summaries.db`, best
+/// first: non-subagent, non-killed conversations in `cwd` active since `started`
+/// (or the resumed one). `None` when the database cannot be read.
+fn antigravity_db_conversations(
+    agy_home: &Path,
+    cwd: &Path,
+    started: u64,
+    resumed: Option<&str>,
+) -> Option<Vec<String>> {
+    let conn = open_antigravity_summaries(agy_home)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT conversation_id, workspace_uris, last_modified_time \
+             FROM conversation_summaries \
+             WHERE parent_conversation_id = '' AND killed = 0",
+        )
+        .ok()?;
+    let since = UNIX_EPOCH + Duration::from_secs(started.saturating_sub(2));
+    let mut matches: Vec<(SystemTime, String)> = Vec::new();
+    let rows =
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ok()?;
+    for (id, uris_json, modified) in rows.flatten() {
+        if !looks_like_uuid(&id) {
+            continue;
+        }
+        let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+        if !uris.iter().any(|u| crate::session::osc::file_url_to_path(u).is_some_and(|p| agent::same_dir(&p, cwd))) {
+            continue;
+        }
+        let time = parse_antigravity_time(&modified).or_else(|| antigravity_file_time(agy_home, &id));
+        let is_resumed = resumed == Some(id.as_str());
+        if is_resumed || time.is_some_and(|t| t >= since) {
+            matches.push((time.unwrap_or(UNIX_EPOCH), id));
+        }
+    }
+    matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Some(matches.into_iter().map(|(_, id)| id).collect())
+}
+
+/// Parses Go's SQLite datetime string (e.g. `2026-11-27 13:55:40.773+00:00`).
+/// Returns `None` for Go's zero time (`0001-01-01 ...`).
+fn parse_antigravity_time(s: &str) -> Option<SystemTime> {
+    let s = s.trim();
+    let normalized = if s.as_bytes().get(10) == Some(&b' ') { format!("{}T{}", &s[..10], &s[11..]) } else { s.into() };
+    let dt = chrono::DateTime::parse_from_rfc3339(&normalized).ok()?;
+    let secs = u64::try_from(dt.timestamp()).ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(UNIX_EPOCH + Duration::new(secs, dt.timestamp_subsec_nanos()))
+}
+
+fn antigravity_file_time(agy_home: &Path, id: &str) -> Option<SystemTime> {
+    [
+        agy_home.join("presence").join(format!("{id}.lock")),
+        agy_home.join("conversations").join(format!("{id}.db")),
+        agy_home.join("conversations").join(format!("{id}.pb")),
+    ]
+    .into_iter()
+    .filter_map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().or_else(|_| m.created()).ok()))
+    .max()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_finds_its_parents() {
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/c", "pause"]).stdin(std::process::Stdio::piped()).spawn()
+        } else {
+            std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn()
+        }
+        .unwrap();
+        let found = ancestors(child.id());
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found[..2], [child.id(), std::process::id()], "{found:?}");
+        assert!(found.len() > 2, "and on up: {found:?}");
+    }
+
+    /// The hosts of this process's consoles are told apart by having been
+    /// started by it; a child on its console is on the same one.
+    #[cfg(windows)]
+    #[test]
+    fn processes_started_here_and_their_console() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mine = started_here(child.id());
+        let console = |pid: u32| {
+            open_process(pid, windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION)
+                .map(|p| console_of(&p))
+        };
+        // Set up a moment after it started.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut its = console(child.id());
+        while its == Some(Console::Starting) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            its = console(child.id());
+        }
+        let ours = console(std::process::id());
+        let parent = ancestors(std::process::id()).get(1).copied();
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(mine);
+        assert!(!started_here(std::process::id()), "not itself");
+        assert!(parent.is_none_or(|p| !started_here(p)), "nor its parent");
+        assert_eq!(its, ours);
+    }
+
+    /// Ending a shell that outlived its terminal ends everything it started,
+    /// even what it started through a program that is gone, which no walk
+    /// down from the shell finds.
+    #[cfg(windows)]
+    #[test]
+    fn ending_a_shell_ends_all_it_started() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // One `ping` left by a `cmd` that ends at once, one below the shell.
+        let line = "cmd /c start /b ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul";
+        let mut shell = Command::new("cmd")
+            .args(["/c", line])
+            // cmd finds nothing on cargo's PATH (see `terminal_path`).
+            .env("PATH", crate::terminal_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = shell.as_handle().try_clone_to_owned().unwrap();
+        let job = own_job(&process).expect("a job of its own");
+        // Nothing outlives the test, should it fail.
+        struct EndAll<'a>(&'a std::os::windows::io::OwnedHandle);
+        impl Drop for EndAll<'_> {
+            fn drop(&mut self) {
+                // SAFETY: an open job handle.
+                unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+            }
+        }
+        let _end_all = EndAll(&job);
+
+        let mut sys = System::new().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let (below, left) = loop {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().without_tasks(),
+            );
+            let walked = tree(&children_of(&sys), shell.id());
+            let pings: Vec<Pid> = job_processes(&job)
+                .into_iter()
+                .map(Pid::from_u32)
+                .filter(|pid| sys.process(*pid).is_some_and(|p| stem(p.name()) == "ping"))
+                .collect();
+            // Once the `cmd` that started the first is gone.
+            let (below, left): (Vec<Pid>, Vec<Pid>) = pings.iter().partition(|pid| walked.contains(pid));
+            if let ([below], [left]) = (&below[..], &left[..]) {
+                break (*below, *left);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pings didn't start: {pings:?}, below the shell: {walked:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        assert!(end_unless_exited(shell.id(), &process, Some(&job), Duration::ZERO));
+        assert!(
+            wait_for_exit(&[left.as_u32(), below.as_u32()], Duration::from_secs(10)),
+            "both pings end with the shell"
+        );
+        let _ = shell.wait();
+    }
 
     #[test]
     fn nested_shells_with_a_command_are_busy() {
@@ -1030,7 +1681,12 @@ mod tests {
     }
 
     fn homes(dir: &Path) -> AgentHomes {
-        AgentHomes { claude: dir.join("claude"), codex: dir.join("codex"), grok: dir.join("grok") }
+        AgentHomes {
+            claude: dir.join("claude"),
+            codex: dir.join("codex"),
+            grok: dir.join("grok"),
+            antigravity: dir.join("antigravity"),
+        }
     }
 
     #[test]
@@ -1082,6 +1738,99 @@ mod tests {
         std::fs::write(h.codex.join(format!("sessions/2026/11/15/rollout-2026-11-15T16-34-17-{id}.jsonl")), "")
             .unwrap();
         assert!(h.session_exists(AgentKind::Codex, id));
+
+        assert!(h.session_exists(AgentKind::Antigravity, id), "unknown layout");
+        std::fs::create_dir_all(h.antigravity.join("conversations")).unwrap();
+        assert!(!h.session_exists(AgentKind::Antigravity, id));
+        std::fs::write(h.antigravity.join(format!("conversations/{id}.db")), "").unwrap();
+        assert!(h.session_exists(AgentKind::Antigravity, id));
+        let pb_id = "01a1e121-e618-7503-83d2-6767497fb5d8";
+        std::fs::write(h.antigravity.join(format!("conversations/{pb_id}.pb")), "").unwrap();
+        assert!(h.session_exists(AgentKind::Antigravity, pb_id));
+    }
+
+    #[test]
+    fn antigravity_paths_and_resume_argument() {
+        let presence = Path::new("/h/.gemini/antigravity-cli/presence");
+        let convs = Path::new("/h/.gemini/antigravity-cli/conversations");
+        let id = "5b161d7d-f369-4bf2-a5f5-37aced5dee37";
+        assert_eq!(
+            antigravity_conversation_of_path(&presence.join(format!("{id}.lock")), presence, convs),
+            Some(id.into())
+        );
+        assert_eq!(antigravity_conversation_of_path(&convs.join(format!("{id}.db")), presence, convs), Some(id.into()));
+        assert_eq!(
+            antigravity_conversation_of_path(&convs.join(format!("{id}.db-wal")), presence, convs),
+            Some(id.into())
+        );
+        assert_eq!(antigravity_conversation_of_path(&convs.join(format!("{id}.pb")), presence, convs), Some(id.into()));
+        assert_eq!(antigravity_conversation_of_path(&presence.join("junk.lock"), presence, convs), None);
+        assert_eq!(
+            antigravity_conversation_of_path(Path::new("/h/.gemini/antigravity-cli/cli.log"), presence, convs),
+            None
+        );
+
+        let cmd = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(resumed_antigravity_conversation(&cmd(&["agy", "--resume", id])), Some(id.into()));
+        assert_eq!(resumed_antigravity_conversation(&cmd(&["agy", "--conversation", id])), Some(id.into()));
+        assert_eq!(resumed_antigravity_conversation(&cmd(&["agy", "-r", id])), Some(id.into()));
+        assert_eq!(resumed_antigravity_conversation(&cmd(&["agy", &format!("--resume={id}")])), Some(id.into()));
+        assert_eq!(resumed_antigravity_conversation(&cmd(&["agy", "--continue"])), None);
+    }
+
+    #[test]
+    fn antigravity_conversations_from_summary_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("agy");
+        let proj = tmp.path().join("proj");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let uri = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            let s = if s.starts_with('/') { s } else { format!("/{s}") };
+            serde_json::json!([format!("file://{s}")]).to_string()
+        };
+        let (p, o) = (uri(&proj), uri(&other));
+        let id = |n: u8| format!("5b161d7d-f369-4bf2-a5f5-37aced5dee{n:02x}");
+        let (old, new_a, new_b, sub, killed, elsewhere) = (id(1), id(2), id(3), id(4), id(5), id(6));
+        let conn = rusqlite::Connection::open(home.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                last_modified_time datetime NOT NULL,
+                workspace_uris text NOT NULL,
+                parent_conversation_id text NOT NULL DEFAULT '',
+                killed numeric NOT NULL DEFAULT false
+            );",
+        )
+        .unwrap();
+        let rows = [
+            (&old, "2026-11-27 10:00:00+00:00", &p, "", 0),
+            (&new_a, "2026-11-27 12:01:00+00:00", &p, "", 0),
+            (&new_b, "2026-11-27 12:05:00.500000+00:00", &p, "", 0),
+            (&sub, "2026-11-27 12:06:00+00:00", &p, new_b.as_str(), 0),
+            (&killed, "2026-11-27 12:07:00+00:00", &p, "", 1),
+            (&elsewhere, "2026-11-27 12:08:00+00:00", &o, "", 0),
+        ];
+        for (cid, ts, uris, parent, k) in rows {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![cid, ts, uris, parent, k],
+            )
+            .unwrap();
+        }
+        let started = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:00:00Z").unwrap().timestamp() as u64;
+        assert_eq!(antigravity_db_conversations(&home, &proj, started, None), Some(vec![new_b.clone(), new_a.clone()]));
+        assert_eq!(
+            antigravity_db_conversations(&home, &proj, started, Some(&old)),
+            Some(vec![new_b.clone(), new_a.clone(), old.clone()])
+        );
+        let proc = AntigravityProcess { pid: 0, started, cwd: Some(proj.clone()), cmd: vec!["agy".into()] };
+        let claimed: HashSet<String> = [new_b.clone()].into();
+        assert_eq!(antigravity_conversation(&home, &proc, &claimed), Some(new_a.clone()));
+        assert_eq!(newest_main_antigravity_conversation(&home, &[sub.clone(), new_a.clone()]), Some(new_a.clone()));
     }
 
     #[test]

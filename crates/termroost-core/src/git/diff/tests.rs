@@ -43,6 +43,8 @@ fn parses_hunks_and_numbers_their_lines() {
     assert_eq!(h.lines[2], line(LineKind::Removed, "-- a removed line that looks like a header", Some(11), None));
     assert_eq!(f.counts(), (2, 2));
     assert!(f.splittable());
+    assert_eq!(f.blobs, Some(("1111111".into(), "2222222".into())));
+    assert_eq!(f.fingerprint().as_deref(), Some("1111111..2222222"));
 }
 
 #[test]
@@ -114,7 +116,11 @@ fn parses_every_kind_of_file() {
     assert!(files[3].hunks.is_empty() && !files[3].splittable());
     assert!(files[4].binary && !files[4].splittable());
     assert_eq!(files[5].mode, Some(("100644".into(), "100755".into())));
+    // A change of mode alone has no blobs: the modes tell it.
+    assert_eq!(files[5].fingerprint().as_deref(), Some("100644->100755"));
+    assert_eq!(files[0].blobs, Some(("0000000".into(), "814f4a4".into())));
     assert!(files[7].hunks.is_empty());
+    assert_eq!(files[7].blobs, None, "not a conflict's three blobs");
     assert!(!files[0].splittable() && !files[1].splittable(), "new and deleted files go whole");
 }
 
@@ -213,6 +219,43 @@ fn a_side_left_empty_names_the_line_before() {
 }
 
 #[test]
+fn a_removed_line_is_where_the_line_after_it_is_now() {
+    let hunk =
+        |diff: &str| parse_diff(format!("diff --git a/x b/x\n--- a/x\n+++ b/x\n{diff}").as_bytes())[0].hunks[0].clone();
+    // "two" became "TWO"; "four" went.
+    let changed = hunk("@@ -1,4 +1,3 @@\n one\n-two\n+TWO\n three\n-four\n");
+    let lines: Vec<_> = (0..6).map(|i| changed.new_line(i)).collect();
+    assert_eq!(lines, [Some(1), Some(2), Some(2), Some(3), Some(4), None]);
+    // A file emptied: nothing is left after line 0.
+    let emptied = hunk("@@ -1,2 +0,0 @@\n-a\n-b\n");
+    assert_eq!((emptied.new_line(0), emptied.new_line(1)), (Some(1), Some(1)));
+}
+
+#[test]
+fn lines_follow_the_changes_made_since() {
+    let h = |old_start, old_lines, new_start, new_lines| Hunk {
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
+        context: String::new(),
+        lines: Vec::new(),
+    };
+    let at = |hunks: &[Hunk], lines: [u32; 4]| lines.map(|l| follow(hunks, l));
+    assert_eq!(at(&[], [1, 2, 3, 4]), [1, 2, 3, 4]);
+    // Two lines put on top.
+    assert_eq!(at(&[h(0, 0, 1, 2)], [1, 2, 5, 9]), [3, 4, 7, 11]);
+    // Two lines added after line 5.
+    assert_eq!(at(&[h(5, 0, 6, 2)], [1, 5, 6, 9]), [1, 5, 8, 11]);
+    // Lines 3 and 4 removed: they go to the line that follows them now.
+    assert_eq!(at(&[h(3, 2, 2, 0)], [2, 3, 4, 5]), [2, 3, 3, 3]);
+    // Line 5 made into three, then line 8 into nothing.
+    assert_eq!(at(&[h(5, 1, 5, 3), h(8, 1, 9, 0)], [4, 5, 6, 9]), [4, 5, 8, 10]);
+    // Lines 2 to 4 made into one.
+    assert_eq!(at(&[h(2, 3, 2, 1)], [1, 3, 4, 5]), [1, 2, 2, 3]);
+}
+
+#[test]
 fn the_no_newline_mark_goes_with_its_line() {
     let mut hunk = hunk_of(&[('-', "a"), ('+', "b")], 1, 1);
     hunk.lines[0].no_newline = true;
@@ -227,7 +270,7 @@ fn the_no_newline_mark_goes_with_its_line() {
 
 /// A new repository in a temporary folder with its own identity; `None`
 /// without git.
-fn repo() -> Option<(tempfile::TempDir, Repo)> {
+pub(crate) fn repo() -> Option<(tempfile::TempDir, Repo)> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("app");
     std::fs::create_dir(&root).unwrap();
@@ -245,13 +288,13 @@ fn repo() -> Option<(tempfile::TempDir, Repo)> {
     Some((dir, repo))
 }
 
-fn write(repo: &Repo, path: &str, text: &str) {
+pub(crate) fn write(repo: &Repo, path: &str, text: &str) {
     let full = repo.worktree.join(path);
     std::fs::create_dir_all(full.parent().unwrap()).unwrap();
     std::fs::write(full, text).unwrap();
 }
 
-fn run(repo: &Repo, args: &[&str]) -> String {
+pub(crate) fn run(repo: &Repo, args: &[&str]) -> String {
     git(&repo.worktree, args).unwrap()
 }
 
@@ -307,6 +350,30 @@ fn stages_and_unstages_hunks_with_git() {
 }
 
 #[test]
+fn reads_blobs_by_id_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    write(&repo, "a.txt", "one\ntwo\n");
+    write(&repo, "big.txt", &"x".repeat(100));
+    repo.stage_paths(["a.txt", "big.txt"]).unwrap();
+    let id = |spec: &str| run(&repo, &["rev-parse", spec]).trim().to_owned();
+    let (a, big) = (id(":a.txt"), id(":big.txt"));
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let blobs = repo.blobs(&[&a, &big, absent, "HEAD", ""], 50).unwrap();
+    assert_eq!(blobs.get(&a).map(Vec::as_slice), Some(&b"one\ntwo\n"[..]));
+    assert_eq!(blobs.len(), 1, "not one over the limit, one git doesn't have, or what isn't an id");
+    assert!(repo.blobs(&[], 50).unwrap().is_empty());
+
+    // A change not staged: git has its old side (the index), and its new
+    // side only as a hash.
+    write(&repo, "a.txt", "one\nTWO\n");
+    let changes = repo.working_changes().unwrap();
+    let (old, new) = changes.unstaged[0].blobs.clone().unwrap();
+    assert_eq!(old, a);
+    let blobs = repo.blobs(&[&old, &new], 1 << 20).unwrap();
+    assert!(blobs.contains_key(&old) && !blobs.contains_key(&new));
+}
+
+#[test]
 fn stages_and_unstages_chosen_lines_with_git() {
     let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
     write(&repo, "f.txt", &numbered(10));
@@ -336,6 +403,71 @@ fn stages_and_unstages_chosen_lines_with_git() {
     let removal = staged.hunks[0].lines.iter().position(|l| l.kind == LineKind::Removed).unwrap();
     repo.unstage_hunk(staged, 0, Some(&BTreeSet::from([removal]))).unwrap();
     assert_eq!(staged_text(&repo, "f.txt"), numbered(10).replace("5\n", "5\nfive\n5.5\n"));
+}
+
+fn on_disk(repo: &Repo, path: &str) -> String {
+    std::fs::read_to_string(repo.worktree.join(path)).unwrap()
+}
+
+#[test]
+fn reverts_hunks_and_chosen_lines_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    write(&repo, "f.txt", &numbered(20));
+    repo.stage_paths(["f.txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    // Staged: 2 is two. Not staged: 5 is five, and 19 nineteen.
+    write(&repo, "f.txt", &numbered(20).replace("\n2\n", "\ntwo\n"));
+    repo.stage_paths(["f.txt"]).unwrap();
+    let edited = numbered(20).replace("\n2\n", "\ntwo\n").replace("\n5\n", "\nfive\n").replace("19\n", "nineteen\n");
+    write(&repo, "f.txt", &edited);
+
+    let file = &repo.working_changes().unwrap().unstaged[0];
+    assert_eq!(file.hunks.len(), 2);
+    // The second hunk: 19 is back, as staged; the rest stays.
+    let patch = repo.revert_hunk(file, 1, None).unwrap();
+    let reverted = edited.replace("nineteen\n", "19\n");
+    assert_eq!(on_disk(&repo, "f.txt"), reverted);
+    assert_eq!(staged_text(&repo, "f.txt"), numbered(20).replace("\n2\n", "\ntwo\n"), "the index is left alone");
+    // And put back.
+    repo.unrevert(&patch).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), edited);
+
+    // Only the removal of 5: it comes back beside five.
+    let file = &repo.working_changes().unwrap().unstaged[0];
+    let removal = file.hunks[0].lines.iter().position(|l| l.kind == LineKind::Removed).unwrap();
+    let patch = repo.revert_hunk(file, 0, Some(&BTreeSet::from([removal]))).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), edited.replace("\nfive\n", "\n5\nfive\n"));
+
+    // Changed around it since: it can't be put back, and nothing changes.
+    let changed = on_disk(&repo, "f.txt").replace("\n4\n", "\nfour\n");
+    write(&repo, "f.txt", &changed);
+    assert!(repo.unrevert(&patch).is_err());
+    assert_eq!(on_disk(&repo, "f.txt"), changed);
+
+    // A hunk that no longer fits the working tree is refused.
+    let mut stale = repo.working_changes().unwrap().unstaged[0].clone();
+    stale.hunks[0].lines[0].text = "not there".into();
+    assert!(repo.revert_hunk(&stale, 0, None).is_err());
+    assert_eq!(on_disk(&repo, "f.txt"), changed);
+}
+
+#[test]
+fn reverts_lines_of_a_crlf_file_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    // Kept with LF, written out with CRLF, as Windows checkouts usually are.
+    run(&repo, &["config", "core.autocrlf", "true"]);
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    write(&repo, "f.txt", &crlf(&numbered(10)));
+    repo.stage_paths(["f.txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    let edited = crlf(&numbered(10).replace("5\n", "five\n"));
+    write(&repo, "f.txt", &edited);
+
+    let file = &repo.working_changes().unwrap().unstaged[0];
+    let patch = repo.revert_hunk(file, 0, None).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), crlf(&numbered(10)));
+    repo.unrevert(&patch).unwrap();
+    assert_eq!(on_disk(&repo, "f.txt"), edited);
 }
 
 #[test]
@@ -463,6 +595,29 @@ fn commit_details_with_git() {
     assert_eq!(merge.parents.len(), 2);
     assert_eq!(paths(&merge.files), vec!["side.txt"], "against the first parent");
     assert!(repo.commit_details("no-such-thing").is_err());
+}
+
+#[test]
+fn lines_are_followed_to_the_working_tree_with_git() {
+    let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    write(&repo, "a b.txt", &numbered(10));
+    repo.stage_paths(["a b.txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    let head = Version::Commit(run(&repo, &["rev-parse", "HEAD"]).trim().to_owned());
+    // Two lines on top, staged; then line 5 made into two, not staged.
+    write(&repo, "a b.txt", &format!("x\ny\n{}", numbered(10)));
+    repo.stage_paths(["a b.txt"]).unwrap();
+    write(&repo, "a b.txt", &format!("x\ny\n{}", numbered(10).replace("\n5\n", "\nfive\nFIVE\n")));
+    let now = |version: &Version, lines: [u32; 4]| lines.map(|l| repo.line_now(version, "a b.txt", l).unwrap());
+    assert_eq!(now(&head, [1, 4, 5, 6]), [3, 6, 7, 9]);
+    assert_eq!(now(&Version::Index, [1, 6, 7, 8]), [1, 6, 7, 9]);
+    assert_eq!(now(&Version::WorkTree, [1, 6, 7, 8]), [1, 6, 7, 8]);
+    assert!(repo.line_now(&Version::Commit("no-such-thing".into()), "a b.txt", 1).is_err());
+    // Paths are taken as they are, not as patterns.
+    write(&repo, "[ab].txt", &numbered(3));
+    repo.stage_paths(["[ab].txt"]).unwrap();
+    write(&repo, "[ab].txt", &format!("0\n{}", numbered(3)));
+    assert_eq!(repo.line_now(&Version::Index, "[ab].txt", 2).unwrap(), 3);
 }
 
 #[test]

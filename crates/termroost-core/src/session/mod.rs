@@ -1,6 +1,6 @@
 //! Terminal sessions and the background autosave/agent-detection thread.
 
-mod bundle;
+pub(crate) mod bundle;
 pub mod bundled_bash;
 pub mod bundled_nvim;
 pub mod input;
@@ -52,6 +52,20 @@ impl Background {
     /// Saves the scrollback of every terminal that changed since its last save.
     pub fn save_dirty(&self, force: bool) {
         let handles: Vec<TerminalHandle> = self.sessions.lock().unwrap().values().cloned().collect();
+        self.save(handles, force);
+    }
+
+    /// Saves the scrollback of the given terminals now, of those that run.
+    pub fn save_now(&self, panes: &[PaneId]) {
+        let sessions = self.sessions.lock().unwrap();
+        let handles: Vec<TerminalHandle> = panes.iter().filter_map(|p| sessions.get(p).cloned()).collect();
+        drop(sessions);
+        self.save(handles, true);
+    }
+
+    /// Saves the scrollback of `handles` that changed since their last save,
+    /// or (`force`) of all.
+    fn save(&self, handles: Vec<TerminalHandle>, force: bool) {
         let max = self.saved_lines.load(Ordering::Relaxed);
         let mut ops = Vec::new();
         for h in handles {

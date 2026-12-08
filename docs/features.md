@@ -1,63 +1,203 @@
 # Features
 
-Everything is saved in SQLite as it changes: projects, sessions, split layouts, focus, tasks, notes, window geometry, terminal scrollback and the directory each terminal's shell is in. After a crash or a normal close, the app reopens as you left it (see [Restoring](restoring.md)).
+All state persists automatically to SQLite as you work: projects, sessions, split layouts, focus, tasks, notes, window geometry, terminal scrollback, and working directories. After a close or crash, Terminal Rooster reopens right where you left off (see [Restoring](restoring.md)).
 
 ## Projects and sessions
 
-- **Projects** on the left, each with a working directory: on this computer, or on another one you reach with SSH (see [Projects on other computers](remote.md)). Hover over a project for a button that copies its path.
-- **Sessions** per project: vertical, renamable (double-click). Each session holds terminals in horizontal/vertical **splits**.
-- **Search** (Ctrl+Shift+P) above the projects list shows only the projects whose name or folder contains each word you type, ignoring case. **Enter** opens the first one and brings the whole list back; **Escape** empties the search and goes back to the terminal, **✕** just empties it. While you search, the next/previous project shortcuts go through the projects shown, and moving a project (by dragging or with the shortcuts) moves it among them.
-- **Reordering:** drag a project or session up or down its list; a line shows where it will land. Dropping it outside the list cancels. The [move shortcuts](shortcuts.md) do the same from the keyboard.
+- **Projects:** Listed on the left, each bound to a working directory: on this computer, or on another one you reach with SSH (see [Projects on other computers](remote.md)). Hover a project to copy its path.
+- **Sessions:** Vertical per-project list; double-click to rename. Each session holds terminals arranged in horizontal or vertical splits.
+- **Quick search (`Ctrl+Shift+P`):** Filters projects matching every word you type against project name or folder (case-insensitive).
+  - `Enter` opens the top match and restores the full list.
+  - `Esc` clears the search and returns focus to the terminal; **✕** clears the search only.
+  - Next/previous and reorder actions operate within the filtered results while searching.
+- **Starting agents:** Pick Claude Code, Codex, Grok, or Antigravity from a terminal's **Start agent** menu or its settings. If the agent isn't installed, Terminal Rooster shows its maker's install command and, once you confirm, runs it in that terminal and then starts the agent. The installers put agents in your home folder, and terminals find them without a restart. Installing is offered from bash, zsh, sh, PowerShell, and cmd, but not from WSL or MSYS2.
+- **Reordering:** Drag projects or sessions up or down (a drop line previews the target; drop outside to cancel), or use the [move shortcuts](shortcuts.md).
+- **Groups:** Drop a project onto another to group them. Click a group to fold it; its **⋯** menu (or a right-click) renames, archives, or deletes it. Deleting a group deletes the projects it lists, after asking.
+- **Archiving:** Right-click a project and choose **Archive** (also offered when deleting it) to take it out of the list with its sessions, tasks, notes, and scrollback. Its terminals stop; archiving asks first only if that stops running programs or closes unsaved files. The archive button beside the bell (shown, with how many projects are in it, while something is archived) opens what is archived:
+  - **Restore** puts a project back about where it was, in its group, and its terminals start as after a restart (agents resume their conversations). A project whose folder no longer exists can't be restored, only deleted.
+  - A group's archived projects are listed under its name, to restore or delete together.
 
 ## Files
 
-The session's folder is in the right panel's **Files** tab (Ctrl+Shift+F). Click a folder to open or close it, and a file to show it in place of the session's terminals (a strip above them switches between the terminals and the open files). What git ignores (`.gitignore`, `.git/info/exclude`, your global excludes) is dimmed; `.git` itself is not listed. The tree shows changes on disk as they happen; a folder the system can't watch is read again every few seconds instead.
+Open the session's folder in the right panel's **Files** tab (`Ctrl+Shift+F`).
 
-**+** at the top makes a new file in the session's folder: type its name, then Enter creates and opens it (Escape cancels). A name like `docs/notes.md` makes the folders too. Right-click an entry, or the folder name at the top, for **New file** in that folder (next to a file, for a file) and **Show in Explorer** (on Linux, your default file manager: it selects the file if the file manager supports that, else opens its folder).
+- **File tree:** Click folders to expand/collapse and files to open them in the main view alongside a tab strip (**Terminals** plus open files, commits, and diffs). Git-ignored paths (`.gitignore`, `.git/info/exclude`, global excludes) appear dimmed; `.git` is hidden. Updates automatically via filesystem watch, falling back to periodic polling when unsupported.
+- **From an agent:** With the [MCP server](mcp.md) on, an agent can open a file the same way, at a line, for example to show you where an uncommitted change is.
+- **Tab management:** Right-click any tab to **Close**, **Close other tabs**, or **Close tabs to the left / right**. Right-click **Terminals** (which never closes) for **Close all other tabs**. Unsaved files prompt together in one dialog.
+- **Creating and revealing files:** Click **+** to create a file relative to the session folder (nested paths like `docs/notes.md` create intermediate directories; `Enter` creates and opens, `Esc` cancels). Right-click any entry, the folder header, or empty space in the tree for **New file**, **New folder** (named the same way; nested names like `docs/api` work too), or **Show in Explorer** (**Open in Explorer** for folders; on Linux, selects the file in your default file manager if supported, or opens its folder).
+- **Renaming:** Right-click a file or folder and choose **Rename** to type its new name where it is shown (`Enter` renames, `Esc` cancels). A file's name is selected up to its extension, so typing replaces just the name. A name that is taken is refused, and a name can change in case only (`readme.md` to `README.md`). Open folders and files open in the built-in editor or image viewer follow the new name; a file open in Neovim or Vim keeps its old path.
+- **Deleting:** Right-click a file or folder and choose **Delete…** to move it to the Recycle Bin (the Trash on macOS and Linux) after confirming. Files open from it close, except those with unsaved changes (which can still be saved back) and those open in Neovim or Vim. If the bin can't take it—on Windows, a drive without a Recycle Bin (a network share, a WSL folder) or something too big for it—nothing is deleted until you confirm **Delete for good**. The one exception is a single file too big for the bin on a drive whose files can't have a second name to restore them from (FAT, exFAT): Windows deletes it for good, and a notice says so.
+- **Moving files:** Drag a file or folder onto another folder (or onto a file inside it) to move it there; drop it on empty space to move it to the session folder. The folder it would go into lights up. Open folders and files open in the built-in editor or image viewer follow the move; a file open in Neovim or Vim keeps its old path. Nothing is overwritten: if the name is taken, the move is refused with a message.
+- **Files from other apps:** Drop files or folders from your file manager onto a folder in the tree (or empty space, for the session folder) and choose **Move** or **Copy**. On Windows the folder under the pointer lights up while you drag. On macOS and Linux (X11) the drop position isn't known, so files dropped anywhere on the window while **Files** is open go to the session folder; Wayland doesn't deliver dropped files. Moving to another drive copies, then deletes the originals.
 
-### Editing
+### Search and replace
 
-A file opened from the Files tab can be edited where it is shown. **Ctrl+S** saves, **Ctrl+Z** undoes and **Ctrl+Y** (or Ctrl+Shift+Z) redoes; **Tab** and **Shift+Tab** indent and outdent the way the file already does (tabs or its number of spaces). Code is colored by its language, known by the file's extension. Saving keeps the file's line endings (LF or CRLF) and its byte order mark. A ● on the file's tab marks unsaved changes; closing the file, deleting its session or quitting asks first. Files larger than 5 MB, binary files and files that aren't UTF-8 don't open. Open files come back after a restart (their unsaved changes don't).
+Press `Ctrl+Shift+S`, or click the magnifier at the top of the **Files** tab, to search the files of the session's folder for text. The dialog opens over everything else; the shortcut again, `Esc`, or a click outside closes it.
 
-**Files that change on disk** (say, an agent edits one you have open) are noticed within a few seconds, and when you come back to the window. Without unsaved changes, the file just shows the new text (undo brings back the old). With unsaved changes, a bar under the text offers **Reload** or **Keep mine**; a deleted file offers to be saved again. Saving over a file that changed since you opened it asks first.
+- **Searching:** Matches are listed as you type, under their files. **Aa** matches case, **W** only whole words, and **.\*** reads what you typed as a regular expression (the Rust `regex` syntax). A pattern matches inside a line, unless it contains `\n`: then it can match across lines. What is searched is what is saved on disk.
+- **Which files:** What Git ignores is left out (check **Ignored files** to search it too), as are `.git`, binary files, files over 32 MB, and links. **Only in** and **Not in** take patterns separated by commas, written as in `.gitignore`: `*.rs`, `*.{rs,toml}`, `docs` (a file or folder of that name, anywhere), `./build` or `src/gen` (from the session's folder), `!*.md` (but not these). Right-click a folder in the tree and choose **Search in folder…** to search only that folder; for a folder Git ignores, **Ignored files** is checked for you.
+- **Results:** `↑` / `↓` and `PgUp` / `PgDn` select a match, and the lines around it show below the list, as the file is now. `Enter` or a double-click opens the file at that line. Click a file to fold its matches away (or **Collapse all**), **✕** takes a match or a file off the list, and the round arrow searches again. A search lists the first 10,000 matches.
+- **Tabs:** **+** starts another search, with the same switches and file patterns. A search stays on its tab with what it found until you close it (**✕**, or **Close all**) or quit, so the dialog comes back as you left it. Each folder has tabs of its own.
+- **Replacing:** `Ctrl+Shift+H`, or the arrow left of the search field, shows **Replace with**; the list then shows what each match becomes. **Replace** on the selected match or on a file replaces just that, and **Replace all** asks first (and says so when the search stopped at 10,000 matches: the rest stay). For a regular expression, `$1` and `${name}` stand for its groups, `$&` for the whole match, `$$` for a dollar sign, and `\n` and `\t` for a line break and a tab. **AB** keeps each match's case (`old` → `new`, `Old` → `New`, `OLD` → `NEW`).
+- **What gets replaced:** Only the matches listed, in the files on disk; everything else in a file stays byte for byte. A file is left alone, with a note saying so, if it changed since it was searched, has unsaved changes in the built-in editor, or isn't UTF-8. Replacing can't be undone here (Git can). Files open in the built-in editor show the new text.
+
+### Built-in editor
+
+Files opened from **Files** can be edited directly in place:
+
+- **Editing & formatting:** `Ctrl+S` saves, `Ctrl+Z` undoes, `Ctrl+Y` / `Ctrl+Shift+Z` redoes, and `Tab` / `Shift+Tab` matches the file's existing indentation style. Syntax highlighting is automatic by file name, and saving preserves line endings (`LF` / `CRLF`) and UTF-8 BOMs.
+- **Formats under other names:** Files written in a known format under another name are colored as that format: JSON (`.jsonc`, `.jsonl`, `.arb`, `.webmanifest`, `.babelrc`…), XML (`.csproj`, `.props`, `.targets`, `.slnx`, `.resx`, `.config`, `.plist`, `.axaml`…), TOML (`Cargo.lock`, `uv.lock`, `poetry.lock`), YAML (`pubspec.lock`, `.clang-format`, `.prettierrc`), INI (`.npmrc`, systemd units), `.env.*`, `.dockerignore` and other ignore files, `Dockerfile.*`, `CMakeLists.txt`, `requirements*.txt`, `.jsx`, `.mjs` / `.cjs`, `.h`, `.fs`, `.cshtml` / `.razor` (markup only), `go.mod`, `dune` files, and copies such as `settings.json.example`. PowerShell and Visual Basic have no highlighting.
+- **Unsaved changes & limits:** A `●` indicator marks dirty tabs; closing a file, deleting its session, or quitting asks first. Open tabs reopen after restart (unsaved edits do not). Binary, non-UTF-8, and >5 MB files do not open.
+- **External edits:** Changes made on disk (e.g., by an agent) are detected within a few seconds and on window focus. Clean files reload automatically (preserving undo to the previous content); dirty files show a **Reload** / **Keep mine** banner, and deleted files offer to re-save. Saving over an externally modified file asks first.
+- **Line numbers:** Shown in a gutter beside the text, never part of it, so selecting and copying lines takes only their text. Click a number to select its line, or drag down the numbers to select several. `Shift`+click selects from the cursor to the click. Turn them off in **Settings → Editor → Line numbers**.
+- **Changes since the last commit:** A strip beside the line numbers marks lines you added (green) or changed (accent color), and a red dash marks where lines were removed. It compares the text as it is now, saved or not, with the file in `HEAD`, and follows commits and checkouts within a few seconds. Files git doesn't track yet show no marks.
+- **Menu:** Right-click the text (or press `Shift+F10` / the menu key) for Undo, Redo, Cut, Copy, Paste, Select all, and the language features below, each with its shortcut. A right-click on the selection keeps it; elsewhere it moves the cursor there.
+- **Shortcuts:** The editor's shortcuts are its own: they apply while a file has the keyboard, and there win over the app's. Change them under **Settings → Keyboard shortcuts → Editor**, or without leaving the file through **Keyboard shortcuts…** at the bottom of the menu.
+
+#### Language features
+
+With a language's server installed (see [Language support](#language-support-in-neovim); the same servers, offered below the editor when missing), the built-in editor can:
+
+- **Go to definition** (`F12`, or `Ctrl`+click): jumps to where the symbol at the cursor is defined, opening its file if needed. **Go back** (`Alt+Left`) and **Go forward** (`Alt+Right`) return along the way you came. With several definitions, a list lets you pick.
+- **Show type and docs** (`Ctrl+I`): a card with the symbol's signature and documentation.
+- **Rename** (`F2`): type the new name in the box that opens on the symbol. Open files are changed in the editor (one undo step each, saved when you save); other files are rewritten on disk.
+- **Format file** (`Shift+Alt+F`): formats with the language's formatter (rustfmt, for Rust) as one undo step.
+- **Errors and warnings:** underlined in the text as the server finds them. The line under the editor counts them (click the count, or press `Shift+Alt+P`, for the list; click a problem to go to it) and shows the message of the one the cursor is on. `F8` / `Shift+F8` step through them.
+
+The line under the editor names the server and what it is busy with; one still loading a project has no answers yet. A server starts with the first file of a project and is ended a few minutes after its last file closes. ESLint, Tailwind CSS, and the servers for Python, Go, OCaml, and Haskell run in Neovim only, for now.
+
+### Image viewer
+
+PNG, JPEG, GIF (first frame), WebP, BMP, ICO, TIFF, TGA, QOI, PNM, and SVG files up to 64 MB open in the image viewer—even when Neovim is your configured editor.
+
+- **Zoom and pan:** Raster images open fit-to-pane without upscaling (SVGs scale to fit). Scroll to zoom around the cursor (snapping at 100% and fit), drag to pan, and double-click or use **Fit** / **100%** to toggle zoom.
+- **Details:** Displays a checkerboard behind transparency, crisp pixel edges when zoomed in, and live-reloads on disk changes at the current zoom level.
+- **SVG editing:** Click **Edit as text** to open an SVG as source (or in Neovim), and **Show picture** to return to the preview after saving.
 
 ### Neovim
 
-In **Settings → Editor**, *Edit files with: Neovim or Vim* opens files in Neovim (or Vim, if there is no Neovim) running in a terminal in the same place, with your own configuration. Quitting it (`:q`) closes the file. Neovim hears when you look at it and when you look away, so with `autoread` it picks up changes agents make. A different editor command can be set there; the file's path is added at the end. Ctrl+Shift shortcuts and Alt+arrows stay with Terminal Rooster.
+In **Settings → Editor**, choose **Edit files with: Neovim or Vim** to open files inside an embedded terminal running Neovim (falling back to Vim), or set a custom editor command (the file path is appended automatically).
 
-Closing the file quits Neovim or Vim as `:qa` would, without asking: with changes not saved it stays open and says so (in the background, it comes to the front). Another editor is ended. Quitting Terminal Rooster asks first.
+- **Behavior:** `:q` closes the tab. Focus events pass through so `autoread` picks up external edits. `Ctrl+Shift` shortcuts and `Alt+Arrows` remain handled by Terminal Rooster.
+- **Closing:** Closing a file tab sends `:qa` to Neovim/Vim (staying open and focusing the tab if there are unsaved buffers), terminates other custom editors, and prompts before quitting Terminal Rooster.
+- **Installing on Windows:** If `nvim` is not on `PATH`, click **Settings → Editor → Neovim → Install and use** to download a pinned official release, verify its SHA-256, and extract it via Windows' `tar.exe` into `%LOCALAPPDATA%\TerminalRooster\data\nvim` (delete that folder to uninstall). Any `nvim` on `PATH` takes precedence.
+- **Installing on Linux:** Install via your package manager (`apt`, `dnf`, `pacman`). Settings indicates when Neovim isn't found.
 
-- **Getting Neovim on Windows:** without a Neovim on PATH, **Settings → Editor → Neovim → Install and use** downloads a pinned Neovim release (the official zip), checks its SHA-256 and unpacks it with Windows' own `tar.exe` into `%LOCALAPPDATA%\TerminalRooster\data\nvim`, like [the bash download](installing.md#bash-on-windows). Nothing outside that folder changes; delete it to remove it. A Neovim of your own on PATH is used first.
-- **On Linux**, install Neovim with your package manager (`sudo apt install neovim`, `sudo dnf install neovim`, `sudo pacman -S neovim`); Settings says so when it finds none.
+### Language support in Neovim
+
+By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u`) unless you already have an `init.lua` or `init.vim` (toggleable in **Settings → Editor → Terminal Rooster's Neovim setup**; custom editor commands always use your config). This provides inline diagnostics, auto-completion, hover (`K`), go to definition (`gd`), rename (`grn`), code actions (`gra`), and usages (`grr`).
+
+| Languages | Server | Installer |
+| --- | --- | --- |
+| Rust | `rust-analyzer` (with Clippy) | `rustup` |
+| C# | Roslyn (`roslyn-language-server`, auto-discovers solutions/projects) | `dotnet tool` (.NET 10 SDK) |
+| JavaScript, TypeScript, React | TypeScript 7 (`tsc --lsp`) | `npm` |
+| HTML, CSS, JSON, ESLint | `vscode-langservers-extracted` | `npm` (Node.js 18+) |
+| Tailwind CSS | Tailwind CSS IntelliSense | `npm` (Node.js 18+) |
+| Dart, Flutter | Dart analysis server (`dart language-server`) | Comes with the Dart SDK (Flutter's own SDK when Flutter is on `PATH`) |
+| Python | Pyright | `npm` (Node.js 18+) |
+| Go | `gopls` | `go install` |
+| OCaml | `ocaml-lsp-server` (`ocamllsp`) | `opam`, into the switch it has selected |
+| Haskell | Haskell Language Server | A pinned download on Windows; GHCup where it is on `PATH` |
+
+- Servers install into `%LOCALAPPDATA%\TerminalRooster\data\lsp` (or your platform's local data dir) using your existing `npm`, `dotnet`, `rustup`, `go`, or `opam` toolchains.
+- **Missing runtimes on Windows:** If Node.js (18+), the .NET 10 SDK, the Dart SDK, or Go (1.21+) isn't on `PATH`, installing a language that needs it first downloads a pinned release (Node.js LTS, the latest .NET 10 SDK, the latest stable Dart SDK, or the latest stable Go), verifies the hash its publisher lists (SHA-256 for Node.js, Dart, and Go, SHA-512 for .NET), and unpacks it into `lsp\node`, `lsp\dotnet`, `lsp\dart`, or `lsp\go`. Those copies are used only to install and run language servers; nothing on the system changes (the .NET SDK's first run doesn't add to your `PATH` or create a development certificate). The install offer and **Settings → Languages** state the download size. Elsewhere, missing runtimes are flagged rather than installed.
+- Opening a file without a server offers **Install** / **Not now** below the editor; **Settings → Languages → Install all** installs and updates all servers automatically, except that Haskell's and OCaml's (gigabytes of downloads, a long build) wait until a file of theirs is first opened. Each language also has its own **Install** button there. Newly installed servers attach immediately to open Neovim buffers.
+- **Usages:** `grr`, or **Show usages** in Neovim's right-click menu, lists what refers to the name under the cursor (a variable, a function, a class). **Settings → Editor → Show usages in** picks where:
+  - **List below** (the default): Neovim's own list under the file. `Enter` goes to a usage; the list stays open.
+  - **Popup:** a list at the cursor. `Enter` or a click goes to a usage, `Esc` or `q` closes it.
+  - **Right panel:** the **Usages** tab of Terminal Rooster's right panel, which is there while this is chosen. The usages are grouped by file; click one and the Neovim that listed them goes to it.
+
+  A change holds in the Neovims that run already.
+- ESLint and Tailwind activate only in projects configured for them. Visual Basic gets syntax highlighting only (Roslyn's published server does not load VB projects).
+- **Python:** Pyright checks against a project's own environment when it has one in `.venv` or `venv` at its top.
+- **Go:** `gopls` is built from source with `go install` (about a minute); what Go downloads and compiles for that is deleted afterwards. A Go on `PATH` older than 1.21 can't build `gopls` and is passed over. A Go that Terminal Rooster downloaded keeps the modules and build files of your projects in `lsp\go-files`, not in your user folder; Go and `gopls` still keep small caches and usage counters of their own in `%LOCALAPPDATA%\gopls`, `%LOCALAPPDATA%\goimports`, and `%APPDATA%\go`.
+- **Haskell:** A `haskell-language-server-wrapper` on `PATH` (GHCup's) is used as it is, and where `ghcup` is on `PATH`, **Install** has it install the server. Otherwise, on Windows, the versions GHCup recommends are downloaded as pinned files, each checked against the SHA-256 GHCup lists: Haskell Language Server (413 MB), plus GHC (349 MB) and Cabal (15 MB) when they aren't on `PATH`. GHC comes as a `.tar.xz`, which Windows' own `tar` must be able to unpack; where it can't, the install says so before downloading. Unpacked, all three take about 5.4 GB in `lsp\hls`, `lsp\ghc`, and `lsp\cabal`; that Cabal keeps its package list (1.2 GB, fetched as the last step of the install) and what it builds in `lsp\cabal-home`. The download holds a server for each of GHC 9.6.7, 9.8.4, 9.10.3, 9.12.2, 9.12.4, and 9.14.1.
+- **OCaml:** `ocamllsp` reads what one version of OCaml compiled, so it is built beside that OCaml: **Install** has opam build `ocaml-lsp-server` in the switch it has selected, and the server starts from that switch through `opam exec`. A project with a switch of its own (`_opam`) gets the server from there instead, once `ocaml-lsp-server` is installed in it; with an opam that has no switch selected, only such projects have a server, and the Languages row says a switch is needed. Without opam on `PATH`, Windows downloads opam (13 MB, SHA-256 checked) into `lsp\opam`, sets up an opam root of Terminal Rooster's own in `%LOCALAPPDATA%\TerminalRooster\data\opam` (with the Cygwin opam keeps for building), and builds OCaml 5.5.2 and the server there: about 15 minutes and 1.6 GB; your own shell and opam settings aren't touched. That root's path is kept short because opam unpacks sources with paths near Windows' 260-character limit: with a user name past about 24 characters the build fails. Where the path has a space (a user name with one), opam itself keeps the root's files in `C:\opamroot` instead. As in other editors, `ocamllsp` knows a project's modules and libraries once the project is built (`dune build`).
 
 ## Tasks
 
-Tasks per project are in the right panel's **Tasks** tab (Ctrl+Shift+K). You can mark them done and link each one to a session, with its dropdown or by dragging the task onto a session in the list or onto the terminals on screen. Sessions show a badge with their open-task count.
+Manage per-project tasks in the right panel's **Tasks** tab (`Ctrl+Shift+K`). Mark items complete and link tasks to sessions via the dropdown or by dragging a task onto a session in the sidebar or onto a terminal pane. Sessions show a badge with their open task count. Each task has buttons that copy its text, edit it, and delete it.
+
+Editing a task (the pencil, or double-click its text) opens its text in a box that grows to show all of it: `Enter` saves, `Shift+Enter` starts a new line, and `Esc` cancels. While a task of several lines is dragged, its label shows the first.
+
+**All tasks**, under the projects list, opens every project's tasks in one dialog, grouped by project; the button shows how many are open.
+
+- **Adding:** Type a task and press `Enter`. It goes to the project in the dropdown beside the field: the selected project, until you pick another there or click **+** beside a project's name.
+- **Per task:** Check it off, copy its text, edit it (as in the **Tasks** tab), or delete it.
+- **Show done** lists finished tasks too. Projects without tasks to show aren't listed.
+- Linking a task to a session is done in the **Tasks** tab.
 
 ## Notes
 
-The right panel's **Notes** tab (Ctrl+Shift+J) holds text to keep at hand, such as something pasted to use again later. Every project shows the same notes. **+** adds a note, a double-click on its tab renames it, **✕** closes it and **Close all** closes every note, after asking. A note keeps its text, across restarts too, until it is closed; then the text is gone. With no notes, typing or pasting into the empty page starts one. **Ctrl+Z** undoes and **Ctrl+Y** (or Ctrl+Shift+Z) redoes.
+The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for each project: it shows the selected project's notes.
+
+- Click **+** to add a note (or simply type/paste into the empty view to create the first one).
+- Double-click a tab to rename it, click **✕** to close it, or use **Close all** (asks first; closes only this project's notes).
+- Notes persist across restarts until closed, and support undo/redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`).
+- Deleting a project deletes its notes; archiving it keeps them.
+- `Ctrl+Shift+M` shows the same notes in a large popup over everything else; press it again, `Esc` or click outside to close it.
+
+## Dictation
+
+Speak instead of typing, into any terminal, whatever runs in it: a shell, Claude Code, Codex, Grok, Antigravity, or an editor.
+
+- **Start:** Click the microphone in a terminal's title bar, or press `Ctrl+Shift+D` for the focused terminal. A bar at the bottom of the terminal shows it is listening, with a meter that lights up once it hears speech.
+- **Stop:** Listening ends after a pause (2 s by default), when you click **Send**, or when you press `Ctrl+Shift+D` again. **✕** cancels.
+- **The text:** Whisper (whisper.cpp) turns the speech into text on your computer; the sound is never sent anywhere. The text goes to the terminal as a paste, followed by Enter, so the prompt or command is submitted.
+- **Speech model:** The first time, Terminal Rooster asks before downloading Whisper's model (base.en, 148 MB) into `%LOCALAPPDATA%\TerminalRooster\data\whisper` (or your platform's local data dir). The download is pinned and checked against its SHA-256.
+- **Settings → Dictation:** Pick a model (**Fast** tiny.en, 78 MB; **Balanced** base.en, 148 MB; **Accurate** small.en, 191 MB), how long a pause ends listening (1–5 s, or **Never**), and whether Enter follows the text (off: the text waits in the terminal, followed by a space).
+- Dictation hears English, from the system's default microphone. On Windows, desktop apps need microphone access (**Settings → Privacy & security → Microphone**).
 
 ## Git
 
-Each session shows the branch its directory is on.
+Each session displays its current branch in the header.
+
+In the sessions list, two marks follow a session's branch while its work still waits for something, each with a count (hover for the words):
+
+- **Uncommitted changes** (a square with a dot, amber): files changed or new in the session's working tree. Changes you [ignored](#commits-and-changes) are not counted.
+- **Unmerged commits** (a commit on its line, in the accent color): commits of what is checked out that are in no [main branch](#branches). A main branch itself shows none; commits merged by squashing or rebasing still count, as Git sees other commits.
+
+The marks follow the files and the repository on their own: within ~2 seconds for the session on screen, a few seconds more for the others.
 
 ### Worktrees
 
-**Worktrees** (in the bar over a session's terminals, or the branch icon in the sessions header) lists the repository's worktrees; **Switch** moves the session to one, **New session** opens another session in it, and **Remove** deletes one (after asking).
+Open **Worktrees** from the session bar or the branch icon in the sessions header to manage repository worktrees:
 
-Removing closes the sessions working in the worktree, waits for their programs to exit (Windows cannot delete a folder a program is still in), and keeps the branch; uncommitted changes are only deleted when you tick **Delete them too**. Other programs working in the folder are listed, and it is only deleted once you tick **End them**. If something still keeps part of the folder, git drops the worktree anyway, and **Delete the rest** deletes what is left.
+- **Create:** **New worktree** runs `git worktree add` beside the repo on the same drive (`app` → `app-feature-x`) and opens it in a new session named after the branch—or moves the current session if **Move … into it** is checked. When moving a session, idle shells restart in the new worktree with scrollback intact while running programs/agents are left untouched.
+- **Switch / New session:** Move the current session to an existing worktree or open a new session there.
+- **Remove:** Confirms first, closes sessions inside that worktree, and waits for processes to exit (required on Windows before folder deletion):
+  - **Branch cleanup:** Local branches fully merged into [main branches](#branches) are deleted by default (uncheck **Delete the branch … too** to keep). Unmerged branches (or when no main branch is set) are deleted only if explicitly checked. Branches marked **Main** or **Keep** are never deleted, and remote branches are left untouched (delete those in **Branches**).
+  - **Safety checks:** Uncommitted changes require checking **Delete them too**; external processes holding the folder are listed and require checking **End them**. If a lock leaves files behind, Git still drops the worktree and **Delete the rest** cleans up remaining files.
+  - **Background execution:** Removals run in the background (**Removing…**) so you can keep working or queue more. Failures report the reason and offer retry; quitting mid-removal asks first.
+  - **From an agent:** With the [MCP server](mcp.md) on, an agent can remove a worktree the same way, for example after merging its branch.
 
-Its **New worktree** part runs `git worktree add` beside the repository, so on the same drive (`app` → `app-feature-x`), and opens the worktree in a new session named after the branch, or moves this session there when **Move … into it** is checked. When a session moves, idle terminals restart in the worktree with their scrollback kept. Terminals running a program or an agent are left alone.
+### Branches
+
+Open **Branches** from the session bar to inspect local and remote branches (as of the last fetch) with their latest commit, worktree checkout location, and uncommitted change count.
+
+- **Main & Keep markers:** Mark branches as **Main** (e.g., `master`, `testing`) to measure merge status against them (**in master**, or **3 commits not in master or testing**). Each main branch tracks its own upstream rather than every remote, avoiding confusion with forks; before you mark one, the remote's default branch is used. Mark any branch **Keep** to protect it from deletion (main branches are always kept). Markers match by branch name (e.g., `master` covers `origin/master`) and are stored inside `.git` so all worktrees share them.
+- **Bulk deletion:** Select local or remote branches manually, or use **Select merged**, **Select all**, and **Select none** (main, kept, and checked-out branches cannot be selected). Click **Delete** to confirm; unmerged branches require checking **Delete anyway**.
+- **Remote safety:** Remote deletions skip branches that received new pushes since your last fetch; branches already missing from the remote (or belonging to a deleted remote) are cleaned up locally only. Deletions run in the background (**Deleting…**) and prompt if you quit before they finish.
 
 ### Log
 
-For a session in a repository, the right panel has a **Git** tab between **Tasks** and **Files**. It lists the latest 200 commits of the session's branch, or of every branch with **All branches**: subject, id, author, age, and the branches and tags on each. New commits show up on their own within about two seconds. Between commits it only reads the files under `.git` that say where branches and tags point; it runs git only when one of them moved.
+Repositories display a **Git** tab in the right panel (between **Tasks** and **Files**).
 
-Commits that are on no remote yet are marked **not pushed**, and a line says how far the branch is from its upstream ("2 commits to push · 1 to pull (origin/main)", as of the last fetch). **Pull** (with **Rebase**, on by default, which replays your commits on top of what came in instead of merging) and **Push** run git for you; a branch without an upstream is pushed to `origin` and tracks it from then on. git gets 5 minutes for either, so a login prompt it cannot show won't leave it waiting forever.
+- **Commit list:** Shows the latest 200 commits for the current branch—or all branches with **All branches**—with subject, hash, author, age, and branch/tag refs. Refreshes automatically within ~2 seconds by watching ref files under `.git` and invoking `git` only when refs move.
+- **Checking out:** Right-click a commit and choose **Check out this commit** (detaching HEAD), or **Check out ‹branch›** for a local branch pointing at it. Uncommitted changes come along unless Git would have to overwrite them. Under the branch name, the tab shows where HEAD is: **At the head of main**, or, when detached, how far it is from the head of the branch it was checked out from (e.g., `2 commits behind the head of main`) with a **Back to main** button. The checked-out commit is marked **HEAD**, and the 50 newest commits of that branch after it are listed above it, dimmed, followed by how many more there are. A checkout that would leave commits made on the detached HEAD behind (on no branch, so only Git's reflog keeps them) asks first. Branches checked out in another worktree can't be checked out here, and nothing can be checked out during a rebase.
+- **Reverting:** Right-click a commit and choose **Revert…**, then confirm, to make a new commit that undoes it (`git revert`; a merge is undone against its first parent). If that conflicts with later changes, or the commit fails (for example, it can't be signed), nothing is changed. Reverting waits until nothing is staged and no merge, revert, cherry-pick, or rebase is under way.
+- **Stashing:** Right-click **Uncommitted changes** and choose **Stash changes** (or press **Stash changes** on the changes page) to set every change aside, untracked files included. Stashes are listed under **Uncommitted changes**: click one to see what it changed, or right-click it to **Pop**, **Apply** (keeping it), or **Delete…** it. What was staged comes back staged when it still can (a note says when it came back unstaged); a stash that conflicts with the changes here leaves the conflicts to resolve and is kept.
+- **Syncing:** Unpushed commits are labeled **not pushed**, alongside ahead/behind status (e.g., `2 commits to push · 1 to pull (origin/main)`). **Pull** (with **Rebase** enabled by default) and **Push** (setting upstream to `origin` if unset) run with a 5-minute timeout.
+- **Credential prompts:** When `git` or `ssh` requests a passphrase, password, username, or host-key confirmation (during pull, push, fetch, or commit signing), Terminal Rooster opens a small prompt overlay. Passwords stay hidden, retries indicate rejected credentials, and canceling aborts the command. Keys in `ssh-agent` and stored credential-helper passwords work seamlessly without prompting.
 
 ### Commits and changes
 
-Click a commit in the log to see what it changed, in place of the terminals: its message, author, date and id, then each file it changed with its hunks.
-
-**Uncommitted changes** at the top of the log opens what isn't committed yet, as git sees it: merge conflicts, unstaged changes, untracked files and staged changes. Stage or unstage a whole file, a hunk, or chosen lines of a hunk (click or drag over them, Shift for a range, Ctrl to add or take out one). Then write the message above the changes and **Commit** (or Ctrl+Enter). **Amend last commit** puts the last commit's message in the box, and the button then amends.
+- **Inspecting commits:** Click any commit in the log to open its metadata and file diffs in the main view. Select text in the commit message to copy it (`Ctrl+C`). Click a file header to fold/unfold, or use **Collapse all** / **Expand all**. Hunks receive full-file syntax highlighting (accurately coloring multiline comments and docstrings).
+- **Staging & committing:** Click **Uncommitted changes** at the top of the log to view merge conflicts, staged changes (folded by default as a commit checklist), unstaged changes, and untracked files.
+  - Stage or unstage whole files, hunks, or individual lines (click/drag, `Shift`-click for a range, `Ctrl`-click to toggle).
+  - Use **Revert hunk** / **Revert N lines** to discard unstaged edits (with an inline **Undo**).
+  - Enter a commit message and click **Commit** (`Ctrl+Enter`), or check **Amend last commit** to revise the previous commit.
+- **Jump to line:** Right-click any diff line and choose **Open at this line** to open the file at its current line position in the built-in editor, Neovim, or Vim (adjusted for edits since the commit; custom editor commands open the file without line jumping).
+- **Jump to line in another editor:** To have **Open at this line** open the file in an app of its own instead, pick one in **Settings → Editor → Open lines of diffs with**: VS Code, Sublime Text, Notepad++, or Notepad (the last two on Windows), whichever are installed. **Same as files**, the default, follows **Edit files with**. Notepad opens the file at its top, as it can't go to a line.
+- **Ignoring local changes:** Click **Ignore** on an unstaged change (such as a local dev config tweak) to move it to **Ignored changes** at the bottom, excluded from **Stage all**. Only that exact diff is ignored—if the file or baseline changes, it reappears under unstaged changes marked **Was ignored** (with **Ignore again** or **×** to dismiss). **Stop ignoring** restores it immediately. Stored per worktree in `.git`; Git itself still sees the change. Ignored changes are counted apart under **Uncommitted changes** (`2 changes · 1 ignored`).

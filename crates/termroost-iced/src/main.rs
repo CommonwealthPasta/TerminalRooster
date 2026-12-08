@@ -2,16 +2,26 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod agent_icon;
+mod all_tasks;
 mod app;
+mod archive;
+mod askpass;
+mod bell;
+mod branches;
 mod busy;
 mod color_picker;
 mod context_menu;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod dialogs;
+mod dictation;
 mod diff_lines;
+mod drag_pointer;
 mod editor;
+mod file_delete;
+mod file_drag;
 mod file_icons;
+mod file_moves;
 mod files;
 mod folder_watch;
 mod git_panel;
@@ -21,25 +31,34 @@ mod groups;
 mod host_exe;
 mod icons;
 mod keymap;
+mod languages;
 mod layout_conv;
 mod leave_room;
+mod log_menus;
 mod logging;
+mod mcp;
 mod notes;
 mod notify;
 mod on_escape;
 mod panes;
+mod picture_view;
+#[cfg(windows)]
+mod recycle_bin;
 mod remotes;
 mod reorder;
 mod reveal;
+mod search;
 mod settings;
 mod side_panel;
 mod sidebar;
+mod standing;
 mod tasks;
 mod terminal_view;
 mod theme;
 mod themes;
 mod toasts;
 mod ui;
+mod usages;
 mod worktree;
 mod worktree_remove;
 
@@ -55,6 +74,8 @@ pub const APP_ID: &str = "io.github.Davenport_Physics.TerminalRooster";
 /// The app's name as people read it: window title, dialogs, notifications.
 /// Folders, ids and environment variables keep `TerminalRooster`.
 pub const DISPLAY_NAME: &str = "Terminal Rooster";
+/// Run as an agent's MCP server: `terminalrooster mcp`.
+pub const MCP_ARG: &str = "mcp";
 
 /// The desktop id this build runs under. On Linux a build that wasn't
 /// installed from a package uses a separate id (see `desktop_entry`).
@@ -66,6 +87,11 @@ pub fn app_id() -> &'static str {
 }
 
 fn main() -> iced::Result {
+    // Started by git or ssh to ask for a password: ask the running app, which
+    // shows the question (see `askpass`), and say its answer.
+    if let Some(code) = termroost_core::askpass::run_helper() {
+        std::process::exit(code);
+    }
     let data_dir = termroost_core::paths::default_data_dir().ok();
     // A terminal's helper process, or a window of its own (see `host_exe`),
     // not the app.
@@ -99,6 +125,15 @@ fn main() -> iced::Result {
         drop(log_guard);
         std::process::exit(code);
     }
+    // Started by a coding agent as its MCP server: talks with the agent on
+    // standard input and output, and passes its tool calls to the app (see
+    // `termroost_core::mcp`).
+    if args.first().is_some_and(|a| a == MCP_ARG) {
+        let log_guard = logging::init_as(data_dir.as_deref(), "terminalrooster-mcp");
+        let code = termroost_core::mcp::serve_stdio(data_dir);
+        drop(log_guard);
+        std::process::exit(code);
+    }
     // Flushes the log file when main returns.
     let _log_guard = logging::init(data_dir.as_deref());
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "TerminalRooster starting");
@@ -112,13 +147,8 @@ fn main() -> iced::Result {
         std::process::exit(1);
     }
 
-    // Terminals started from here must not believe they run inside another
-    // Claude Code session (e.g. when TerminalRooster itself was launched from one).
     // SAFETY: no other threads exist yet.
-    unsafe {
-        std::env::remove_var("CLAUDECODE");
-        std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
-    }
+    unsafe { termroost_core::agent::clear_agent_env() };
 
     let config = Config { host: host_exe::command(data_dir.as_deref()), ..Config::default() };
     let core = match Core::open(config) {
@@ -160,10 +190,23 @@ fn main() -> iced::Result {
         ..window::Settings::default()
     };
 
+    // git and ssh ask for passwords and passphrases in the app, by starting
+    // this executable (see `askpass`).
+    let prompts = match std::env::current_exe().and_then(termroost_core::askpass::enable) {
+        Ok(prompts) => Some(prompts),
+        Err(e) => {
+            tracing::warn!(error = %e, "git can't ask for passwords in the app");
+            None
+        }
+    };
+
     // `boot` is a `Fn`; hand the already-open core over exactly once.
-    let core = Mutex::new(Some(core));
+    let core = Mutex::new(Some((core, prompts)));
     let mut application = iced::application(
-        move || App::new(core.lock().unwrap().take().expect("boot runs once")),
+        move || {
+            let (core, prompts) = core.lock().unwrap().take().expect("boot runs once");
+            App::new(core, prompts)
+        },
         App::update,
         App::view,
     )

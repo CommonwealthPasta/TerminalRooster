@@ -13,7 +13,8 @@ name = "terminalrooster"
 path = "src/main.rs"
 
 [dependencies]
-termroost-core.workspace = true
+# Dictation: speech to text in terminals.
+termroost-core = { workspace = true, features = ["dictation"] }
 iced.workspace = true
 rfd.workspace = true
 serde.workspace = true
@@ -23,8 +24,16 @@ directories.workspace = true
 ttf-parser = "0.25"
 # The Files tab dims what .gitignore leaves out.
 ignore = "0.4"
+# Searching files for text: the patterns searched for.
+regex = "1"
 # The Files tab hears from the system when the folders it shows change.
-notify = "8.2"
+notify = "9.0"
+# Pictures opened from the Files tab: decoded here, on a thread, so the
+# window doesn't stall and a broken file can say why. Only the decoders of
+# common formats (iced's own `image` feature brings an AVIF encoder too).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "pnm", "qoi"] }
+# Reads an SVG's size, and whether it is one at all; the same version iced draws with.
+usvg = { version = "0.45", default-features = false }
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -33,13 +42,38 @@ tracing-appender = "0.2"
 # Desktop notifications: Windows toasts (with a click handler), and D-Bus elsewhere.
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
-windows-registry = "0.6"
+windows-registry = "0.101"
+# Where the pointer is while another app drags files over the window, and
+# renaming a file without replacing another; the version termroost-core uses.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The Files tab deletes into the Recycle Bin, through the shell: asked
+# through `trash`, it deletes for good what the bin can't take.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+# What `windows` makes of a type the shell calls back refers to this by name.
+windows-core = "0.62"
 
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4.19"
+# The Files tab deletes into the system's bin (the Trash).
+trash = "5.4"
 
 [dev-dependencies]
 tempfile = "3"
+# Mouse and keyboard input for widgets, without a window.
+iced_test = "0.14"
+# The syntaxes iced's highlighter is built with (its own aren't public), to
+# check the names the editor asks it with.
+two-face = { version = "0.4", default-features = false, features = ["syntect-default-fancy"] }
+
+# A test looks into the real Recycle Bin, and empties it of what it put there.
+[target.'cfg(windows)'.dev-dependencies]
+trash = "5.4"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -53,7 +87,7 @@ name = "terminalrooster"
 maintainer = "Emma Davenport <davenport.physics@gmail.com>"
 copyright = "2026, Emma Davenport <davenport.physics@gmail.com>"
 license-file = ["../../LICENSE", "0"]
-extended-description = "Terminal Rooster organizes terminals by project in renamable, splittable sessions, so you can run Claude Code, Codex and Grok side by side with per-project tasks. Layouts, scrollback and each agent's own conversation are restored after a restart or crash."
+extended-description = "Terminal Rooster organizes terminals by project in renamable, splittable sessions, so you can run Claude Code, Codex, Grok and Antigravity side by side with per-project tasks. Layouts, scrollback and each agent's own conversation are restored after a restart or crash."
 section = "devel"
 priority = "optional"
 depends = "$auto, libxkbcommon0"
@@ -101,3 +135,5 @@ assets = [
 
 [package.metadata.generate-rpm.requires]
 libxkbcommon = "*"
+# The microphone, for dictation.
+alsa-lib = "*"

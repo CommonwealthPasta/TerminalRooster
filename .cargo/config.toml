@@ -1,3 +1,15 @@
 [alias]
-# Project automation: `cargo xtask package [deb|rpm|all]`.
+# Project automation: `cargo xtask setup`, `cargo xtask package [deb|rpm|all]`.
 xtask = "run --quiet --package xtask --"
+
+[env]
+# Dictation's whisper.cpp is built with CMake (by whisper-rs-sys, which hands
+# CMAKE_* variables on to it). With Visual Studio the `cmake` crate replaces
+# CMake's Release flags with ones that have no optimization, which makes
+# speech recognition about five times slower; these put it back. MSVC and
+# GCC/Clang all read them.
+CMAKE_C_FLAGS_RELEASE = "-O2 -DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "-O2 -DNDEBUG"
+# Widget tests (iced_test) draw in software: no graphics card is needed, or
+# waited for.
+ICED_TEST_BACKEND = "tiny-skia"

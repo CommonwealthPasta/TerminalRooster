@@ -1,39 +1,52 @@
 //! Application state, messages and update logic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{column, container, operation, pane_grid, row, stack};
+use iced::widget::{column, container, operation, pane_grid, row, stack, text_editor};
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
 use termroost_core::{
-    Activity, AgentKind, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId, RemoteStatus, TabId,
-    TaskId, git,
+    Activity, AgentEvent, AgentKind, Alert, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId,
+    RemoteStatus, TabId, TaskId, dictation, git,
 };
 
+use crate::all_tasks::{AllTasks, AllTasksMsg};
+use crate::archive::ArchiveMsg;
+use crate::askpass::{Asks, Prompts};
+use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
-use crate::editor::{DocId, EditorMsg, FileEditor, SessionFiles};
+use crate::dictation::{Dictating, DictationMsg};
+use crate::editor::{DocId, EditorApp, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
-use crate::git_panel::{GitLog, GitSync, LogRead, SyncOp};
-use crate::git_view::GitViewMsg;
+use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
+use crate::git_view::{GitViewMsg, LineAt};
 use crate::groups;
-use crate::keymap::{Action, Combo, Keymap};
+use crate::keymap::{Action, Combo, Keymap, Scope};
+use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
+use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
+use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
-use crate::notify::{self, Category, Level, Notice, PaneNotices, Toast};
+use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
+use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
+use crate::sidebar::ListMenu;
+use crate::standing::{StandingRead, Standings};
 use crate::terminal_view::{self, KeyboardFocus};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
+use crate::toasts;
 use crate::ui;
+use crate::usages::{Listed, UsagesMsg};
 use crate::worktree::{WorktreeForm, WorktreeMsg};
-use crate::worktree_remove::{RemoveForm, RemoveMsg};
+use crate::worktree_remove::{Removal, RemoveForm, RemoveMsg};
 
 /// How often the branches of the visible sessions, and the git log when it
 /// shows, are checked again.
@@ -58,6 +71,8 @@ pub struct Prefs {
     pub side_tab: SideTab,
     pub show_done: bool,
     pub tasks_this_tab_only: bool,
+    /// The dialog of every project's tasks shows the finished ones too.
+    pub all_tasks_show_done: bool,
     pub window: Option<WindowGeom>,
     /// Extra arguments last used per agent kind.
     pub agent_args: HashMap<String, String>,
@@ -80,6 +95,11 @@ pub struct Prefs {
     pub notify_errors: Level,
     /// How to tell the user that a coding agent finished or needs them.
     pub notify_agents: Level,
+    /// Also tell when an agent ends its turn while its sub-agents still run;
+    /// it goes on by itself when they report back.
+    pub notify_subagent_waits: bool,
+    /// Where in the window pop-ups about alerts show.
+    pub toast_position: toasts::Position,
     /// Ask before quitting while terminals run programs.
     pub confirm_quit: bool,
     /// The git log shows every branch, not just the session's.
@@ -92,8 +112,31 @@ pub struct Prefs {
     /// The terminal editor's command line (the file is added at the end);
     /// empty finds Neovim or Vim.
     pub editor_command: String,
-    /// The note the Notes tab shows.
-    pub note: Option<NoteId>,
+    /// The app a line of a diff opens in ("Open at this line"); `None` opens
+    /// it as files open.
+    pub diff_editor: Option<EditorApp>,
+    /// The built-in editor numbers the lines of a file.
+    pub line_numbers: bool,
+    /// Neovim runs with Terminal Rooster's setup (language servers and
+    /// such); `None` does unless the user has a configuration of their own.
+    pub nvim_setup: Option<bool>,
+    /// Where Neovim, with Terminal Rooster's setup, shows a name's usages.
+    pub usages: termroost_core::lsp::usages::View,
+    /// Whether to ask before installing a language's support.
+    pub install_languages: InstallMode,
+    /// The note the Notes tab shows, for each project.
+    pub shown_notes: BTreeMap<ProjectId, NoteId>,
+    /// The branch each project's new worktrees last started from.
+    pub worktree_base: BTreeMap<ProjectId, String>,
+    /// The speech model dictation uses.
+    pub dictation_model: dictation::Model,
+    /// Dictation stops on its own after this many milliseconds of quiet
+    /// following speech; `None` listens until stopped.
+    pub dictation_stop_after_ms: Option<u32>,
+    /// Dictated text is followed by Enter.
+    pub dictation_enter: bool,
+    /// Coding agents act on the app through its MCP server (see `mcp`).
+    pub mcp_server: bool,
 }
 
 impl Default for Prefs {
@@ -104,6 +147,7 @@ impl Default for Prefs {
             side_tab: SideTab::Tasks,
             show_done: true,
             tasks_this_tab_only: false,
+            all_tasks_show_done: false,
             window: None,
             agent_args: HashMap::new(),
             follow_system: true,
@@ -115,12 +159,24 @@ impl Default for Prefs {
             shortcuts: BTreeMap::new(),
             notify_errors: Level::Subtle,
             notify_agents: Level::Prominent,
+            notify_subagent_waits: false,
+            toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
+            line_numbers: true,
             log_all_branches: false,
             pull_rebase: true,
             file_editor: FileEditor::Builtin,
             editor_command: String::new(),
-            note: None,
+            diff_editor: None,
+            nvim_setup: None,
+            usages: Default::default(),
+            install_languages: InstallMode::Ask,
+            shown_notes: BTreeMap::new(),
+            worktree_base: BTreeMap::new(),
+            dictation_model: dictation::Model::default(),
+            dictation_stop_after_ms: Some(2000),
+            dictation_enter: true,
+            mcp_server: false,
         }
     }
 }
@@ -135,7 +191,31 @@ pub struct WindowGeom {
 
 impl Prefs {
     pub fn load(core: &Core) -> Prefs {
-        core.state().gui_value(PREFS_KEY).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+        core.state().gui_value(PREFS_KEY).map(Prefs::read).unwrap_or_default()
+    }
+
+    /// The preferences saved as `saved`. One this build can't read (a
+    /// choice a later build added, say) is left at its default, and the
+    /// others are read all the same: failing them all would start from the
+    /// defaults, which the next change then saves over what was there.
+    fn read(saved: &str) -> Prefs {
+        if let Ok(prefs) = serde_json::from_str(saved) {
+            return prefs;
+        }
+        let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(saved) else {
+            tracing::warn!("the saved preferences can't be read; starting from the defaults");
+            return Prefs::default();
+        };
+        // One at a time, each kept if the preferences still read with it.
+        let mut readable = serde_json::Map::new();
+        for (name, value) in saved {
+            readable.insert(name.clone(), value);
+            if serde_json::from_value::<Prefs>(serde_json::Value::Object(readable.clone())).is_err() {
+                tracing::warn!(preference = %name, "this build can't read a saved preference; using its default");
+                readable.remove(&name);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(readable)).unwrap_or_default()
     }
 
     pub fn level(&self, category: Category) -> Level {
@@ -143,6 +223,11 @@ impl Prefs {
             Category::Error => self.notify_errors,
             Category::Agent => self.notify_agents,
         }
+    }
+
+    /// How long dictation waits in quiet after speech before it stops.
+    pub fn dictation_stop_after(&self) -> Option<Duration> {
+        self.dictation_stop_after_ms.map(|ms| Duration::from_millis(ms.into()))
     }
 }
 
@@ -186,13 +271,37 @@ pub enum Dialog {
         error: Option<String>,
     },
     ConfirmDeleteProject(ProjectId),
+    /// Deleting a group's listed projects.
+    ConfirmDeleteGroup(GroupId),
     ConfirmDeleteTab(TabId),
+    /// Archiving a listed project, or a group's, stops programs running in
+    /// its terminals, or closes files with unsaved changes.
+    ConfirmArchive {
+        item: groups::Row,
+        running: Vec<RunningTerminal>,
+    },
+    /// The archived projects, to restore or delete.
+    Archive {
+        /// Those whose folders are gone, as they were when it opened.
+        missing: HashSet<ProjectId>,
+    },
+    /// Deleting an archived project, or a group's archived projects; the
+    /// archive comes back after.
+    ConfirmDeleteArchived(groups::Row),
     Pane {
         pane: PaneId,
         resume: String,
         args: String,
         /// Keep the terminal running when Terminal Rooster quits.
         keep: bool,
+    },
+    /// Starting an agent that isn't installed: install it first?
+    InstallAgent {
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+        /// What installs it, shown before it runs.
+        command: String,
     },
     /// Offer to add the Codex hook (shown once at startup).
     CodexHook,
@@ -206,30 +315,73 @@ pub enum Dialog {
     RemoveWorktree(Box<RemoveForm>),
     /// Add remotes to the Git tab's repository, or change their URLs.
     Remotes(Box<RemotesForm>),
-    /// Quitting while terminals still run programs, or files have unsaved changes.
+    /// The session's branches: how far they are merged, marking them, and
+    /// deleting them.
+    Branches(Box<BranchesForm>),
+    /// Quitting while terminals still run programs, files have unsaved
+    /// changes, or git is still removing a worktree (`App::removals`, shown
+    /// as they are now).
     ConfirmQuit {
         running: Vec<RunningTerminal>,
         /// Files with unsaved changes ("src/main.rs (agents)").
         unsaved: Vec<String>,
         dont_ask: bool,
     },
-    /// Closing a file with unsaved changes.
-    CloseFile {
-        doc: DocId,
-        name: String,
+    /// Closing files with unsaved changes (named like "src/main.rs").
+    CloseFiles {
+        docs: Vec<DocId>,
+        names: Vec<String>,
     },
     /// Saving a file that changed on disk since it was read.
     SaveConflict {
         doc: DocId,
         name: String,
     },
-    /// Closing every note.
-    CloseAllNotes,
+    /// Files another app dropped on a folder of the Files tab: move or copy
+    /// them there?
+    DropFiles {
+        files: Vec<PathBuf>,
+        into: PathBuf,
+    },
+    /// Deleting a file or folder of the Files tab.
+    DeleteFile {
+        path: PathBuf,
+        is_dir: bool,
+        /// Why the system's bin didn't take it: the question is whether to
+        /// delete it for good.
+        refused: Option<String>,
+    },
+    /// Closing every note of a project.
+    CloseAllNotes {
+        project: ProjectId,
+        /// Asked from the notes popup, which comes back after.
+        popup: bool,
+    },
+    /// Reverting a commit of the Git tab's log: committing its opposite.
+    ConfirmRevert(Box<RevertQuestion>),
+    /// Deleting a stash of the Git tab's log.
+    ConfirmDropStash(Box<DropStashQuestion>),
+    /// A checkout from the Git tab that leaves commits behind.
+    ConfirmLeave(Box<LeaveQuestion>),
+    /// The selected project's notes, over everything else.
+    Notes,
+    /// Every project's tasks.
+    AllTasks,
+    /// Searching the files of the session's folder (see `search`).
+    Search,
+    /// The built-in editor's shortcuts, to change without leaving a file.
+    EditorShortcuts,
+    /// Dictating needs the speech model: download it, then dictate into
+    /// `pane`?
+    DictationModel {
+        pane: PaneId,
+    },
 }
 
 /// State of the settings page while it is open.
 #[derive(Clone, Debug, Default)]
 pub struct SettingsState {
+    pub section_query: String,
     /// Custom theme being edited.
     pub editing: Option<String>,
     /// Raw text of color fields (kept while not yet a valid color).
@@ -239,17 +391,63 @@ pub struct SettingsState {
     pub name_input: String,
     pub name_error: Option<String>,
     pub shell_input: String,
-    /// Waiting for the keys of a new shortcut for this action.
-    pub recording: Option<Action>,
-    /// What the last shortcut change did, e.g. which action lost its keys.
-    pub shortcut_note: Option<String>,
     /// The terminal editor files open in when no command is set (looked
     /// for when settings open).
     pub editor_found: Option<PathBuf>,
+    /// The editor apps installed, looked for when settings open; `None`
+    /// until that is known.
+    pub editor_apps: Option<Vec<EditorApp>>,
     /// The user's own Neovim, on PATH.
     pub nvim_on_path: Option<PathBuf>,
+    /// Whether Neovim runs with Terminal Rooster's setup (see
+    /// [`App::nvim_setup_on`]).
+    pub nvim_setup: bool,
     /// Why the file manager didn't open on the data or logs folder.
     pub folder_error: Option<String>,
+}
+
+/// A shortcut being changed, in Settings or in the dialog of the editor's
+/// shortcuts.
+#[derive(Clone, Debug, Default)]
+pub struct ShortcutEdit {
+    /// Waiting for the keys of a new shortcut for this action.
+    pub recording: Option<Action>,
+    /// What the last shortcut change did, e.g. which action lost its keys.
+    pub note: Option<String>,
+}
+
+/// One of the two lists that show tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskList {
+    /// The Tasks tab of the right panel: the selected project's.
+    Tab,
+    /// The dialog of every project's tasks (see `all_tasks`).
+    All,
+}
+
+/// A task whose text is being changed.
+pub struct TaskEdit {
+    pub task: TaskId,
+    /// The text, in a box as high as it needs: all of it shows.
+    pub content: text_editor::Content,
+    /// The list it is changed in. Both may show the task at once (the
+    /// dialog is over the tab): only this one shows the box.
+    pub list: TaskList,
+}
+
+impl TaskEdit {
+    /// With the cursor at the end, so what is typed goes after the text.
+    fn new(task: TaskId, title: &str, list: TaskList) -> TaskEdit {
+        let mut content = text_editor::Content::with_text(title);
+        content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        TaskEdit { task, content, list }
+    }
+
+    /// The text as typed. Its lines are joined the same way whatever ended
+    /// them in what was pasted.
+    pub fn text(&self) -> String {
+        self.content.lines().map(|l| l.text).collect::<Vec<_>>().join("\n")
+    }
 }
 
 /// Choice in a task's "linked session" dropdown.
@@ -290,11 +488,20 @@ pub enum Message {
     /// The window gained (`true`) or lost focus.
     WindowFocus(window::Id, bool),
     WindowFound(Option<window::Id>),
+    /// The window's id from the system.
+    WindowRawId(u64),
     CloseRequested,
     /// Bring a terminal into view and focus it (from a notification).
     ShowPane(PaneId),
     DismissToast(PaneId),
+    /// Open or close the list of notifications under the bell.
+    ToggleInbox,
+    CloseInbox,
+    /// Empty that list.
+    ClearInbox,
     NotifyLevel(Category, Level),
+    NotifySubagentWaits(bool),
+    ToastPosition(toasts::Position),
     ShellIntegration(bool),
     ConfirmQuitPref(bool),
     /// "Don't ask again" in the quit dialog.
@@ -322,6 +529,9 @@ pub enum Message {
     /// A double click on a group: rename it. Its first click opened or
     /// closed the group, so that is undone.
     GroupDoubleClicked(GroupId),
+    /// Open (or close) the menu of a row of the projects list.
+    ListMenu(Option<ListMenu>),
+    Archive(ArchiveMsg),
     /// Move a session to this index of its project's list without it.
     MoveTab(TabId, usize),
     /// The text in the projects search box changed.
@@ -338,6 +548,8 @@ pub enum Message {
 
     OpenSettings,
     CloseSettings,
+    SettingsSectionQuery(String),
+    JumpToSettingsSection(&'static str),
     /// Open the file manager on one of Terminal Rooster's own folders (settings).
     OpenFolder(PathBuf),
     FolderOpened(Result<(), String>),
@@ -345,6 +557,14 @@ pub enum Message {
     RemoveCodexHook,
     /// Open the Codex window to trust the hook.
     TrustCodexHook,
+    /// git or ssh asks for a password, a passphrase or a yes (see `askpass`).
+    AskPass(termroost_core::askpass::Prompt),
+    /// What is typed in answer (never logged).
+    AskPassInput(String),
+    /// Answer the question on screen, or (`false`) cancel it.
+    AskPassAnswer(bool),
+    /// Coding agents calling the MCP server, and its switch.
+    Mcp(McpMsg),
     Noop,
     SystemTheme(iced::theme::Mode),
     FollowSystem(bool),
@@ -372,6 +592,8 @@ pub enum Message {
 
     PaneSettings(PaneId),
     AskDeleteProject(ProjectId),
+    /// Ask before deleting a group's listed projects.
+    AskDeleteGroup(GroupId),
     AskDeleteTab(TabId),
     DialogName(String),
     DialogDir(String),
@@ -415,17 +637,30 @@ pub enum Message {
     Files(FilesMsg),
     Editor(EditorMsg),
     Notes(NotesMsg),
+    Dictation(DictationMsg),
     /// Edit files in the built-in editor or in a terminal editor (settings).
     FileEditor(FileEditor),
     /// The terminal editor's command line changed (settings).
     EditorCommand(String),
+    /// Open lines of diffs in this app, or as files open (settings).
+    DiffEditor(Option<EditorApp>),
+    /// The editor apps installed, looked for as settings opened.
+    EditorAppsFound(Vec<EditorApp>),
+    /// Run Neovim with Terminal Rooster's setup, or not (settings).
+    NvimSetup(bool),
+    /// Usages listed by Neovim, in the right panel.
+    Usages(UsagesMsg),
+    Languages(LangMsg),
     NewTaskInput(String),
     AddTask,
     TaskDone(TaskId, bool),
     TaskTab(TaskId, TabChoice),
     DeleteTask(TaskId),
-    EditTask(TaskId),
-    TaskEditInput(String),
+    /// Change a task's text, in the list it was asked from.
+    EditTask(TaskId, TaskList),
+    /// Something done in the box of the task being changed: typing, moving,
+    /// selecting.
+    TaskEditAction(text_editor::Action),
     TaskEditCommit,
     TaskEditCancel,
     ShowDone(bool),
@@ -440,6 +675,10 @@ pub enum Message {
     TaskDrop(DropTarget),
     /// The button was let go (or the window lost focus): the task is put down.
     TaskDragEnd,
+    /// The dialog of every project's tasks.
+    AllTasks(AllTasksMsg),
+    /// The dialog that searches the session's files.
+    Search(SearchMsg),
 
     /// Shells found on this machine (detected in the background).
     ShellsDetected(Vec<ShellOption>),
@@ -459,16 +698,29 @@ pub enum Message {
         /// The directories of all sessions that no longer exist.
         gone: Vec<Place>,
     },
+    /// Where the work in some working trees stands was read: what is not
+    /// committed there, and the commits in no main branch.
+    Standings(Vec<StandingRead>),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
-    LogRead(LogRead),
+    LogRead(Box<LogRead>),
     LogAllBranches(bool),
-    /// Pull, push or change the remote of the Git tab's repository.
-    GitSync(SyncOp),
-    GitSynced(PathBuf, Result<String, String>),
+    /// Do something to the Git tab's repository: pull, push or change its
+    /// remote, check out a commit or branch, revert a commit, or stash the
+    /// changes or bring them back.
+    GitOp(GitOp),
+    /// It was done (what happened, and whether a note says so), or why not.
+    GitOpDone(PathBuf, Result<Done, String>),
+    /// Open the menu of an item of the Git tab's log, or close it (`None`).
+    LogMenu(Option<LogMenu>),
+    /// Ask before reverting a commit of the log (by id).
+    AskRevert(String),
+    /// Ask before deleting a stash (by id).
+    AskDropStash(String),
     PullRebase(bool),
-    DismissSync,
+    DismissGitNote,
     Remotes(RemotesMsg),
+    Branches(BranchesMsg),
     /// Commits shown in place of the terminals.
     GitView(GitViewMsg),
 
@@ -487,13 +739,48 @@ pub struct App {
     pub(crate) rename: Option<Rename>,
     /// The projects list shows only projects matching this.
     pub(crate) project_search: String,
+    /// The menu of a row of the projects list, while it is open.
+    pub(crate) list_menu: Option<ListMenu>,
     pub(crate) dialog: Option<Dialog>,
+    /// Questions from git and ssh, shown above any dialog.
+    pub(crate) asks: Asks,
+    /// Where they arrive; `None` if git can't ask here.
+    askpass: Option<async_channel::Receiver<termroost_core::askpass::Prompt>>,
     pub(crate) new_task: String,
-    pub(crate) task_edit: Option<(TaskId, String)>,
+    pub(crate) task_edit: Option<TaskEdit>,
+    /// What is typed into the dialog of every project's tasks, and where it goes.
+    pub(crate) all_tasks: AllTasks,
     /// The folders read for the Files tab.
     pub(crate) files: FilesState,
+    /// The searches of the files of each folder, and what they found.
+    pub(crate) searches: Searches,
     /// The files each session has open.
     pub(crate) editors: HashMap<TabId, SessionFiles>,
+    /// The tab of the strip of open files whose menu is open.
+    pub(crate) strip_menu: Option<MenuOf>,
+    /// What floats over the text of a file in the built-in editor.
+    pub(crate) editor_popup: Option<crate::editor::Popup>,
+    /// The language servers of the files in the built-in editor.
+    pub(crate) lsp: crate::editor::Lsp,
+    /// The line of a commit's or the changes' hunks whose menu is open.
+    pub(crate) line_menu: Option<LineAt>,
+    /// The item of the Git tab's log whose menu is open.
+    pub(crate) log_menu: Option<LogMenu>,
+    /// The line (from 1) a file not read yet (or its editor not started
+    /// yet) goes to once it is, and one in the built-in editor once it is
+    /// on screen.
+    pub(crate) go_to: HashMap<DocId, u32>,
+    /// What each file took the place of on screen as it was opened to be
+    /// read (`None`: the terminals), to show again if it can't be read.
+    pub(crate) shown_before: HashMap<DocId, Option<DocId>>,
+    /// The usages a Neovim of each session last listed for the right panel.
+    pub(crate) usages: HashMap<TabId, Listed>,
+    /// How many files for usages were given to Neovims (see `usages`).
+    pub(crate) usages_files: u64,
+    /// Whether Neovim runs with Terminal Rooster's setup, as
+    /// [`App::nvim_setup_on`] last found: that looks at the disk, which the
+    /// view can't do each time it is drawn.
+    pub(crate) nvim_setup_now: bool,
     /// The last id given to an open file.
     pub(crate) next_doc: u64,
     /// The last version number given to the text of an open file.
@@ -504,6 +791,11 @@ pub struct App {
     pub(crate) disk_polling: bool,
     /// The text of the notes, being edited.
     pub(crate) notes: Notes,
+    /// Dictation into a terminal, while it listens or writes down, or its
+    /// last note.
+    pub(crate) dictating: Option<Dictating>,
+    /// How many dictations were started (see [`Dictating`]).
+    pub(crate) dictation_runs: u64,
     /// Tabs with output the user has not looked at yet.
     pub(crate) activity: HashSet<TabId>,
     /// What goes on in the terminals that are not idle (see [`Activity`]).
@@ -517,12 +809,30 @@ pub struct App {
     git_polling: bool,
     /// Session folders deleted outside the app (see `gone_folders`).
     pub(crate) gone: HashSet<Place>,
-    /// The log in the side panel's Git tab.
-    pub(crate) git_log: Option<GitLog>,
-    /// The Git tab's last pull, push or change of remote.
-    pub(crate) git_sync: Option<GitSync>,
-    /// The log is being read.
-    pub(crate) log_reading: bool,
+    /// Worktrees git is removing in the background, and ones it failed to.
+    pub(crate) removals: Vec<Removal>,
+    /// Branches git is deleting in the background.
+    pub(crate) branch_deletes: Vec<BranchDelete>,
+    /// How many times the Branches dialog's list was read, ever: each read
+    /// is numbered, so only the one the dialog waits for is taken in.
+    pub(crate) branch_reads: u64,
+    /// The logs of the side panel's Git tab, by working tree: the one on
+    /// screen, and the ones of other sessions, which show at once when the
+    /// session is switched to.
+    pub(crate) git_logs: HashMap<PathBuf, GitLog>,
+    /// Whole versions of the files whose changes are open, for coloring.
+    pub(crate) sources: crate::git_view::Sources,
+    /// What the Git tab did last to a repository, or is doing.
+    pub(crate) git_run: Option<GitRun>,
+    /// Working trees whose log is being read.
+    pub(crate) log_reads: HashSet<PathBuf>,
+    /// Logs of other sessions to read ahead (see `read_ahead`).
+    pub(crate) ahead_queue: VecDeque<git::Repo>,
+    /// The working tree whose log is read ahead now.
+    pub(crate) reading_ahead: Option<PathBuf>,
+    /// Where the work of the listed sessions stands: what is not committed
+    /// in their working trees, and their commits in no main branch.
+    pub(crate) standings: Standings,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,
     pub(crate) settings: Option<SettingsState>,
@@ -533,12 +843,14 @@ pub struct App {
     pub(crate) ssh_hosts: Vec<String>,
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
+    pub(crate) languages: Languages,
     pub(crate) system_mode: iced::theme::Mode,
     ui_theme: iced::Theme,
     /// Cached Codex integration state (reads files, so refreshed on demand).
     pub(crate) codex_hook: termroost_core::CodexHookStatus,
     /// Shortcuts in effect (from `prefs.shortcuts`); shared with the terminals.
     pub(crate) keymap: Arc<Keymap>,
+    pub(crate) shortcut_edit: ShortcutEdit,
     /// Which terminal has the keyboard; shared with the terminals.
     pub(crate) keyboard_focus: KeyboardFocus,
     /// A task held with the mouse, to be dropped on a session.
@@ -547,6 +859,8 @@ pub struct App {
     pub(crate) notices: HashMap<PaneId, PaneNotices>,
     /// Pop-ups about terminals that are out of view, oldest first.
     pub(crate) toasts: Vec<Toast>,
+    /// Every alert, for the list under the bell.
+    pub(crate) inbox: Inbox,
     window_focused: bool,
     window_id: Option<window::Id>,
     /// The terminal the user is looking at: the focused one of the visible
@@ -555,6 +869,16 @@ pub struct App {
     attended: Option<PaneId>,
     /// Clicks on desktop notifications, by pane.
     clicks: (async_channel::Sender<PaneId>, async_channel::Receiver<PaneId>),
+    /// The MCP server, while it is on (see `mcp`).
+    pub(crate) mcp: Option<McpServer>,
+    /// Why the MCP server is off though turned on.
+    pub(crate) mcp_error: Option<String>,
+    /// What agents run as their MCP server (see `mcp::server_exe`).
+    pub(crate) mcp_exe: Option<PathBuf>,
+    /// How many times the MCP server was started.
+    pub(crate) mcp_runs: u64,
+    /// The files agents asked to open that are still being read.
+    pub(crate) mcp_opening: Vec<McpOpening>,
     closing: bool,
 }
 
@@ -593,6 +917,15 @@ impl Hash for Events {
     }
 }
 
+/// Hashable wrapper for what language servers send.
+struct Servers(async_channel::Receiver<termroost_core::lsp::client::Incoming>);
+
+impl Hash for Servers {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        "terminalrooster-language-servers".hash(state);
+    }
+}
+
 /// Hashable wrapper for the clicks on desktop notifications.
 struct Clicks(async_channel::Receiver<PaneId>);
 
@@ -603,7 +936,10 @@ impl Hash for Clicks {
 }
 
 impl App {
-    pub fn new(core: Core) -> (App, Task<Message>) {
+    pub fn new(
+        core: Core,
+        askpass: Option<async_channel::Receiver<termroost_core::askpass::Prompt>>,
+    ) -> (App, Task<Message>) {
         let prefs = Prefs::load(&core);
         let themes = ThemeStore::load(&core);
         let keymap = Arc::new(Keymap::new(&prefs.shortcuts));
@@ -616,16 +952,33 @@ impl App {
             layout_dirty: HashSet::new(),
             rename: None,
             project_search: String::new(),
+            list_menu: None,
             dialog: None,
+            asks: Asks::default(),
+            askpass,
             new_task: String::new(),
             task_edit: None,
+            all_tasks: AllTasks::default(),
             files: FilesState::default(),
+            searches: Searches::default(),
             editors: HashMap::new(),
+            strip_menu: None,
+            editor_popup: None,
+            lsp: crate::editor::Lsp::default(),
+            line_menu: None,
+            log_menu: None,
+            go_to: HashMap::new(),
+            shown_before: HashMap::new(),
+            usages: HashMap::new(),
+            usages_files: 0,
+            nvim_setup_now: false,
             next_doc: 0,
             next_version: 0,
             open_files_dirty: false,
             disk_polling: false,
             notes,
+            dictating: None,
+            dictation_runs: 0,
             activity: HashSet::new(),
             busy: HashMap::new(),
             error: None,
@@ -633,9 +986,16 @@ impl App {
             git: HashMap::new(),
             git_polling: false,
             gone: HashSet::new(),
-            git_log: None,
-            git_sync: None,
-            log_reading: false,
+            removals: Vec::new(),
+            branch_deletes: Vec::new(),
+            branch_reads: 0,
+            git_logs: HashMap::new(),
+            sources: Default::default(),
+            git_run: None,
+            log_reads: HashSet::new(),
+            ahead_queue: VecDeque::new(),
+            reading_ahead: None,
+            standings: Standings::default(),
             themes,
             themes_dirty: false,
             settings: None,
@@ -643,25 +1003,36 @@ impl App {
             ssh_hosts: Vec::new(),
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
+            languages: Languages::default(),
             system_mode: iced::theme::Mode::None,
             ui_theme: ThemeDef::dark().iced_theme(),
             codex_hook: termroost_core::CodexHookStatus::default(),
             keymap,
+            shortcut_edit: ShortcutEdit::default(),
             keyboard_focus: KeyboardFocus::default(),
             task_drag: None,
             notices: HashMap::new(),
             toasts: Vec::new(),
+            inbox: Inbox::default(),
             window_focused: true,
             window_id: None,
             attended: None,
             clicks: async_channel::unbounded(),
+            mcp: None,
+            mcp_error: None,
+            mcp_exe: None,
+            mcp_runs: 0,
+            mcp_opening: Vec::new(),
             closing: false,
         };
         notify::init(app.core.data_dir());
         app.apply_theme();
         app.ensure_active_grid();
+        app.nvim_setup_now = app.nvim_setup_on();
+        App::remove_usages_files();
         app.restore_open_files();
         app.codex_hook = app.core.codex_hook_status();
+        app.start_mcp();
         if app.codex_hook.codex_found && app.codex_hook.installed_in.is_none() && !app.prefs.codex_hook_asked {
             app.dialog = Some(Dialog::CodexHook);
         }
@@ -763,6 +1134,12 @@ impl App {
             }),
             iced::time::every(GIT_POLL).map(|_| Message::GitPoll),
         ];
+        if let Some(prompts) = &self.askpass {
+            subs.push(Subscription::run_with(Prompts(prompts.clone()), |p| p.0.clone()).map(Message::AskPass));
+        }
+        if let Some(mcp) = &self.mcp {
+            subs.push(Subscription::run_with(mcp.calls(), |c| c.0.clone()).map(|c| Message::Mcp(McpMsg::Call(c))));
+        }
         if self.files_shown() {
             subs.push(
                 Subscription::run_with(self.files.watch.changes(), |c| c.0.clone())
@@ -774,8 +1151,20 @@ impl App {
             }
         }
         // Agents change open files: look at them now and then, and when coming back to the window.
-        if self.has_text_docs() && self.window_focused {
+        if self.has_files_to_check() && self.window_focused {
             subs.push(iced::time::every(crate::files::POLL).map(|_| Message::Editor(EditorMsg::DiskPoll)));
+        }
+        if self.lsp.hub.is_running() {
+            subs.push(
+                Subscription::run_with(Servers(self.lsp.hub.incoming()), |s| s.0.clone())
+                    .map(|m| Message::Editor(EditorMsg::Server(m))),
+            );
+            // Servers no file needs any more are ended after a while.
+            subs.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::Editor(EditorMsg::ServersTick)));
+        }
+        // A server hears of what is typed once typing pauses.
+        if self.lsp_stale() {
+            subs.push(iced::time::every(Duration::from_millis(300)).map(|_| Message::Editor(EditorMsg::SyncServers)));
         }
         if self.task_drag.is_some() {
             // Only while a task is held, so moving the mouse doesn't redraw the app otherwise.
@@ -852,10 +1241,20 @@ impl App {
         (s.project(tab.project).and_then(|p| p.host.clone()), s.tab_working_dir(tab))
     }
 
-    /// Reads the git status of the selected project's sessions on a thread
-    /// (directories may be on a slow network drive, or another computer), and
-    /// looks whether the folders of all sessions still exist. A remote
-    /// host is only asked while connected: what it said last stays.
+    /// The sessions whose git is followed: the selected project's, then the
+    /// one each other project shows, which comes on screen with its project.
+    pub(crate) fn followed_tabs(&self) -> impl Iterator<Item = &termroost_core::Tab> {
+        let s = self.core.state();
+        let selected = s.selected_project;
+        let own = s.tabs.iter().filter(move |t| Some(t.project) == selected);
+        let shown = s.projects.iter().filter(move |p| Some(p.id) != selected).filter_map(|p| s.tab(p.active_tab?));
+        own.chain(shown)
+    }
+
+    /// Reads the git status of the sessions followed (see `followed_tabs`) on
+    /// a thread (directories may be on a slow network drive, or another
+    /// computer), and looks whether the folders of all sessions still exist.
+    /// A remote host is only asked while connected: what it said last stays.
     pub(crate) fn read_git(&self) -> Task<Message> {
         let s = self.core.state();
         let sorted = |mut dirs: Vec<Place>| {
@@ -865,10 +1264,7 @@ impl App {
         };
         let connected =
             |place: &Place| place.0.as_deref().is_none_or(|h| self.core.remote_status(h) == RemoteStatus::Connected);
-        let dirs = sorted(match s.selected_project {
-            Some(project) => s.tabs_of(project).map(|t| self.tab_place(t)).filter(connected).collect(),
-            None => Vec::new(),
-        });
+        let dirs = sorted(self.followed_tabs().map(|t| self.tab_place(t)).filter(connected).collect());
         let all = sorted(s.tabs.iter().map(|t| self.tab_place(t)).collect());
         let machines: HashMap<Option<String>, termroost_core::Machine> =
             all.iter().map(|(host, _)| (host.clone(), self.core.machine(host.as_deref()))).collect();
@@ -900,7 +1296,7 @@ impl App {
     /// Moves keyboard focus to the focused terminal of the visible tab, or to
     /// the file shown in place of its terminals.
     pub(crate) fn focus_active(&self) -> Task<Message> {
-        if self.dialog.is_some() || self.rename.is_some() || self.task_edit.is_some() {
+        if self.dialog.is_some() || self.asks.open() || self.rename.is_some() || self.task_edit.is_some() {
             return Task::none();
         }
         if let Some(focus) = self.focus_doc() {
@@ -916,7 +1312,7 @@ impl App {
         self.prefs_dirty = true;
     }
 
-    fn flush_pending(&mut self) {
+    pub(crate) fn flush_pending(&mut self) {
         for tab in std::mem::take(&mut self.layout_dirty) {
             if let Some(layout) = self.grids.get(&tab).and_then(layout_conv::layout_of) {
                 self.dispatch(Command::SetLayout { tab, layout });
@@ -953,8 +1349,22 @@ impl App {
         if let Some(tab) = self.active_tab_id() {
             self.activity.remove(&tab);
         }
+        // A rename whose box left the screen with its project (a new project
+        // was made, or the shown one deleted) would hold on to the keyboard.
+        let s = self.core.state();
+        let shown = |project: Option<ProjectId>| project.is_some() && project == s.selected_project;
+        let rename_shown = self.rename.as_ref().is_none_or(|r| match r.target {
+            RenameTarget::Project(p) => s.project(p).is_some(),
+            RenameTarget::Group(g) => s.group(g).is_some(),
+            RenameTarget::Tab(t) => shown(s.tab(t).map(|t| t.project)),
+            RenameTarget::Note(n) => shown(s.note(n).map(|n| n.project)),
+        });
+        if !rename_shown {
+            self.rename = None;
+        }
         self.ensure_active_grid();
-        Task::batch([self.focus_active(), self.read_git(), self.refresh_files()])
+        // The log kept for the session shows at once; this checks it.
+        Task::batch([self.focus_active(), self.read_git(), self.refresh_log(), self.refresh_files()])
     }
 
     fn grid_pane(&self, pane: pane_grid::Pane) -> Option<(TabId, PaneId)> {
@@ -966,8 +1376,25 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         let revived = self.revive_shown();
+        self.tell_opened();
+        // Whatever closed a terminal or a session, or started removing a
+        // worktree, takes along what was about it.
+        self.drop_orphaned_dictation();
+        self.drop_hidden_task_edit();
+        let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
+        // Whatever took the search dialog's place closed it: it doesn't come
+        // back still asking what it asked.
+        if !matches!(self.dialog, Some(Dialog::Search)) {
+            self.searches.closed();
+        }
+        // A shortcut or git can open these with the bell's list open: settings
+        // hide the bell, and the list would float over a dialog or git's question.
+        if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
+            self.close_inbox();
+            self.list_menu = None;
+        }
         self.sync_attention();
-        let task = Task::batch([task, revived]);
+        let task = Task::batch([task, revived, refocus]);
         // Lets go of the folders when the Files tab is hidden, and watches
         // another session's when it comes on screen.
         self.watch_files();
@@ -975,6 +1402,36 @@ impl App {
             Some(read) => Task::batch([task, read]),
             None => task,
         }
+    }
+
+    /// Closes a dialog about something that is gone: a terminal or session
+    /// closed meanwhile (an agent can close one under it), or the worktree a
+    /// Git tab question is about, once git is removing it. Says whether it
+    /// did.
+    fn drop_orphaned_dialog(&mut self) -> bool {
+        let s = self.core.state();
+        let gone = |tab: TabId| s.tab(tab).is_none();
+        let removing = |repo: &git::Repo| self.removal(&repo.worktree).is_some_and(|r| r.failed.is_none());
+        let orphaned = match &self.dialog {
+            Some(Dialog::ConfirmDeleteTab(tab)) => gone(*tab),
+            Some(Dialog::Pane { pane, .. } | Dialog::InstallAgent { pane, .. } | Dialog::DictationModel { pane }) => {
+                s.pane(*pane).is_none()
+            }
+            Some(Dialog::Worktree(f)) => gone(f.tab),
+            Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
+            Some(Dialog::Branches(f)) => gone(f.tab),
+            Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),
+            Some(Dialog::ConfirmDropStash(q)) => removing(&q.repo),
+            Some(Dialog::ConfirmLeave(q)) => removing(&q.repo),
+            // The folder it searches is no longer the one on screen.
+            Some(Dialog::Search) => self.searches.root() != self.files_root().as_deref(),
+            _ => false,
+        };
+        if orphaned {
+            self.dialog = None;
+            self.searches.closed();
+        }
+        orphaned
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -987,10 +1444,18 @@ impl App {
             Message::Core(_)
             | Message::Tick
             | Message::Key(_)
-            | Message::Files(FilesMsg::Listed { .. } | FilesMsg::Changed(_) | FilesMsg::NewFileName(_)) => true,
+            | Message::AskPassInput(_)
+            | Message::TaskEditAction(_)
+            | Message::Files(
+                FilesMsg::Listed { .. } | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
+            ) => true,
             Message::Editor(msg) => !msg.loggable(),
             Message::Notes(msg) => !msg.loggable(),
+            Message::Dictation(msg) => !msg.loggable(),
             Message::GitView(msg) => !msg.loggable(),
+            Message::AllTasks(msg) => !msg.loggable(),
+            Message::Usages(msg) => !msg.loggable(),
+            Message::Search(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -1031,6 +1496,10 @@ impl App {
                             return self.read_git();
                         }
                     }
+                    Event::UsagesListed(pane) => return self.usages_listed(pane),
+                    // It goes on by itself when its sub-agents report back.
+                    Event::Alert { alert: Alert::Agent { event: AgentEvent::WaitingOnSubagents, .. }, .. }
+                        if !self.prefs.notify_subagent_waits => {}
                     Event::Alert { pane, alert } => return self.on_notice(pane, Notice::from_alert(&alert)),
                     Event::ProcessExited { pane, code: Some(code) } if code != 0 => {
                         return self.on_notice(pane, Notice::shell_exited(code));
@@ -1051,10 +1520,27 @@ impl App {
                     let files = self.refresh_files();
                     return Task::batch([self.update(Message::Editor(EditorMsg::DiskPoll)), changes, files]);
                 }
+                // An open list reads what comes in: not while the user is elsewhere.
+                self.close_inbox();
             }
-            Message::WindowFound(id) => self.window_id = self.window_id.or(id),
+            Message::WindowFound(id) => {
+                self.window_id = self.window_id.or(id);
+                // For where files from other apps are dropped (see `drag_pointer`).
+                if let Some(id) = self.window_id {
+                    return window::raw_id::<Message>(id).map(Message::WindowRawId);
+                }
+            }
+            Message::WindowRawId(raw) => crate::drag_pointer::set_window(raw),
             Message::ShowPane(pane) => return self.show_pane(pane),
-            Message::DismissToast(pane) => self.toasts.retain(|t| t.pane != pane),
+            Message::DismissToast(pane) => {
+                for t in self.toasts.iter().filter(|t| t.pane == pane) {
+                    self.inbox.seen(t.entry);
+                }
+                self.toasts.retain(|t| t.pane != pane);
+            }
+            Message::ToggleInbox => self.inbox.set_open(!self.inbox.is_open()),
+            Message::CloseInbox => self.inbox.set_open(false),
+            Message::ClearInbox => self.inbox.clear(),
             Message::NotifyLevel(category, level) => {
                 match category {
                     Category::Error => self.prefs.notify_errors = level,
@@ -1068,7 +1554,16 @@ impl App {
                         }
                     }
                     self.toasts.retain(|t| t.notice.category != category);
+                    self.inbox.retain(|e| e.notice.category != category);
                 }
+                self.mark_prefs();
+            }
+            Message::NotifySubagentWaits(on) => {
+                self.prefs.notify_subagent_waits = on;
+                self.mark_prefs();
+            }
+            Message::ToastPosition(at) => {
+                self.prefs.toast_position = at;
                 self.mark_prefs();
             }
             Message::ShellIntegration(on) => {
@@ -1108,8 +1603,10 @@ impl App {
                 if matches!(self.dialog, Some(Dialog::ConfirmQuit { .. })) {
                     return Task::none();
                 }
-                // Unsaved files are always asked about; running programs as the user chose.
+                // Unsaved files, and worktrees or branches being removed, are
+                // always asked about; running programs as the user chose.
                 let unsaved = self.unsaved_files();
+                let removing = !self.removing_worktrees().is_empty() || !self.branch_deletes.is_empty();
                 let running = if self.prefs.confirm_quit {
                     // Terminals under helpers go on running.
                     let s = self.core.state();
@@ -1118,11 +1615,11 @@ impl App {
                         (self.core.host_command().is_none() && !remote)
                             || !s.pane(t.pane).is_some_and(|p| p.keep_running)
                     };
-                    self.running_terminals().into_iter().filter(stops).chain(self.running_editors()).collect()
+                    self.running_terminals().into_iter().filter(stops).chain(self.running_editors(|_| true)).collect()
                 } else {
                     Vec::new()
                 };
-                if !running.is_empty() || !unsaved.is_empty() {
+                if !running.is_empty() || !unsaved.is_empty() || removing {
                     self.rename = None;
                     self.dialog = Some(Dialog::ConfirmQuit { running, unsaved, dont_ask: false });
                     return Task::none();
@@ -1130,8 +1627,23 @@ impl App {
                 return self.quit();
             }
             Message::Escape => {
-                if self.task_drag.take().is_some() || self.close_files_menu() {
+                if self.asks.open() {
+                    return self.answer_ask(false);
+                }
+                if self.task_drag.take().is_some()
+                    || self.close_inbox()
+                    || self.list_menu.take().is_some()
+                    || self.close_files_menu()
+                    || self.close_strip_menu()
+                    || self.close_line_menu()
+                    || self.close_log_menu()
+                {
                     return Task::none();
+                }
+                // What floats over a file's text; the box of a new name had
+                // the keyboard, which goes back to the text.
+                if self.close_editor_popup() {
+                    return self.focus_active();
                 }
                 if matches!(self.dialog, Some(Dialog::CodexTrust(_))) {
                     return Task::none();
@@ -1142,15 +1654,29 @@ impl App {
                 {
                     return self.update(Message::Remotes(RemotesMsg::CancelEdit));
                 }
+                // A note being renamed in the notes popup: stop renaming, not the popup.
+                if matches!(self.dialog, Some(Dialog::Notes)) && self.rename.is_some() {
+                    return self.update(Message::RenameCancel);
+                }
+                // The same for a task being changed among every project's.
+                if matches!(self.dialog, Some(Dialog::AllTasks)) && self.task_edit.is_some() {
+                    return self.update(Message::TaskEditCancel);
+                }
+                // The search dialog asking before replacing everything: not that, then.
+                if matches!(self.dialog, Some(Dialog::Search)) && self.searches.stop_asking() {
+                    return Task::none();
+                }
+                // A shortcut being recorded: its keys are no longer waited
+                // for, and what it is recorded in stays open.
+                if self.shortcut_edit.recording.take().is_some() {
+                    return Task::none();
+                }
                 if self.dialog.is_some() {
                     return self.update(Message::DialogCancel);
                 }
                 if let Some(st) = &mut self.settings
-                    && (st.recording.is_some() || st.picker.is_some())
+                    && st.picker.take().is_some()
                 {
-                    if st.recording.take().is_none() {
-                        st.picker = None;
-                    }
                     return Task::none();
                 }
                 if self.settings.is_some() {
@@ -1162,37 +1688,68 @@ impl App {
                 if self.task_edit.is_some() {
                     return self.update(Message::TaskEditCancel);
                 }
-                if self.cancel_new_file() {
+                if self.cancel_naming() {
                     return self.focus_active();
                 }
             }
             Message::Enter => {
+                // A question's field submits itself; Enter must not also
+                // confirm a dialog under it. A yes is clicked, not typed.
+                if self.asks.open() {
+                    return Task::none();
+                }
                 // Dialogs with text fields submit through the fields themselves.
                 if matches!(
                     self.dialog,
                     Some(
                         Dialog::ConfirmDeleteProject(_)
+                            | Dialog::ConfirmDeleteGroup(_)
                             | Dialog::ConfirmDeleteTab(_)
+                            | Dialog::ConfirmArchive { .. }
+                            | Dialog::ConfirmDeleteArchived(_)
                             | Dialog::ConfirmQuit { .. }
-                            | Dialog::CloseFile { .. }
-                            | Dialog::CloseAllNotes
+                            | Dialog::CloseFiles { .. }
+                            // Deleting for good is clicked, not typed: Enter may
+                            // still be down from the question before.
+                            | Dialog::DeleteFile { refused: None, .. }
+                            | Dialog::CloseAllNotes { .. }
+                            | Dialog::ConfirmRevert(_)
+                            | Dialog::ConfirmDropStash(_)
+                            | Dialog::ConfirmLeave(_)
                     )
                 ) {
                     return self.submit_dialog();
                 }
+                // In the search dialog Enter opens the selected match.
+                if matches!(self.dialog, Some(Dialog::Search)) {
+                    return self.update_search(SearchMsg::Enter);
+                }
             }
             Message::TabKey { shift } => {
-                if self.dialog.is_some() && !matches!(self.dialog, Some(Dialog::CodexTrust(_))) {
+                // Moving on would reach the fields of a dialog under the question.
+                if self.asks.open() {
+                    return self.focus_ask();
+                }
+                // In the notes popup Tab is typed into the note.
+                if self.dialog.is_some() && !matches!(self.dialog, Some(Dialog::CodexTrust(_) | Dialog::Notes)) {
                     return if shift { operation::focus_previous() } else { operation::focus_next() };
                 }
             }
             Message::Key(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) => {
-                if let Some(action) = self.settings.as_ref().and_then(|st| st.recording) {
+                if let Some(action) = self.shortcut_edit.recording {
                     // A lone modifier or Escape isn't a shortcut: keep waiting.
                     if let Some(combo) = Combo::from_event(&key, physical_key, modifiers) {
                         self.record_shortcut(action, combo);
                     }
                     return Task::none();
+                }
+                // The arrow keys move through what the search dialog lists,
+                // also from its fields (which leave these keys alone).
+                if matches!(self.dialog, Some(Dialog::Search))
+                    && !self.asks.open()
+                    && let Some(step) = search::step_of(&key, modifiers)
+                {
+                    return self.update_search(SearchMsg::Move(step));
                 }
                 if let Some(action) = self.keymap.action(&key, physical_key, modifiers)
                     && !action.in_terminal()
@@ -1240,6 +1797,12 @@ impl App {
                 }
                 return self.update(Message::StartRename(RenameTarget::Group(group)));
             }
+            Message::ListMenu(menu) => {
+                // The ⋯ button that opened it closes it.
+                let again = menu.is_some_and(|m| !m.at_pointer) && menu == self.list_menu;
+                self.list_menu = if again { None } else { menu };
+            }
+            Message::Archive(msg) => return self.update_archive(msg),
             Message::MoveTab(tab, to_index) => {
                 self.dispatch(Command::MoveTab { tab, to_index });
             }
@@ -1295,11 +1858,19 @@ impl App {
                 let editor_found = shell::find_terminal_editor().map(|e| e.program);
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 let nvim_on_path = shell::find_program("nvim", &path);
-                self.settings =
-                    Some(SettingsState { shell_input, editor_found, nvim_on_path, ..SettingsState::default() });
+                let nvim_setup = self.nvim_setup_on();
+                self.nvim_setup_now = nvim_setup;
+                self.settings = Some(SettingsState {
+                    shell_input,
+                    editor_found,
+                    nvim_on_path,
+                    nvim_setup,
+                    ..SettingsState::default()
+                });
                 self.codex_hook = self.core.codex_hook_status();
-                // Pick up shells installed since the last look.
-                return detect_shells();
+                // Pick up shells, editor apps, Node or .NET installed since the
+                // last look.
+                return Task::batch([detect_shells(), detect_editor_apps(), self.detect_languages()]);
             }
             Message::AddCodexHook => {
                 self.prefs.codex_hook_asked = true;
@@ -1327,6 +1898,11 @@ impl App {
                 return focus;
             }
             Message::ShellsDetected(list) => self.shells = list,
+            Message::EditorAppsFound(apps) => {
+                if let Some(st) = &mut self.settings {
+                    st.editor_apps = Some(apps);
+                }
+            }
             Message::PickDefaultShell(option) => {
                 if let Some(st) = &mut self.settings {
                     st.shell_input = option.command.clone();
@@ -1394,10 +1970,20 @@ impl App {
                 }
                 self.codex_hook = self.core.codex_hook_status();
             }
+            Message::SettingsSectionQuery(query) => {
+                if let Some(st) = &mut self.settings {
+                    st.section_query = query;
+                }
+            }
+            Message::JumpToSettingsSection(title) => {
+                self.shortcut_edit.recording = None;
+                return crate::settings::jump_to_section(title);
+            }
             Message::CloseSettings => {
                 if self.settings.is_some() {
                     self.commit_shell();
                     self.settings = None;
+                    self.shortcut_edit = ShortcutEdit::default();
                 }
                 return self.focus_active();
             }
@@ -1530,32 +2116,20 @@ impl App {
                 }
             }
             Message::ShellCommit => self.commit_shell(),
-            Message::RecordShortcut(action) => {
-                if let Some(st) = &mut self.settings {
-                    st.recording = action;
-                    st.shortcut_note = None;
-                }
-            }
+            Message::RecordShortcut(action) => self.shortcut_edit = ShortcutEdit { recording: action, note: None },
             Message::RemoveShortcut(action, combo) => {
                 let rest = self.keymap.combos(action).iter().copied().filter(|c| *c != combo).collect();
                 self.set_shortcuts(action, rest);
-                if let Some(st) = &mut self.settings {
-                    st.shortcut_note = None;
-                }
+                self.shortcut_edit.note = None;
             }
             Message::ResetShortcuts(None) => {
                 self.prefs.shortcuts.clear();
                 self.shortcuts_changed();
-                if let Some(st) = &mut self.settings {
-                    st.recording = None;
-                    st.shortcut_note = None;
-                }
+                self.shortcut_edit = ShortcutEdit::default();
             }
             Message::ResetShortcuts(Some(action)) => {
                 let notes = self.set_shortcuts(action, action.defaults());
-                if let Some(st) = &mut self.settings {
-                    st.shortcut_note = (!notes.is_empty()).then(|| notes.join(" "));
-                }
+                self.shortcut_edit.note = (!notes.is_empty()).then(|| notes.join(" "));
             }
             Message::PaneSettings(pane) => {
                 if let Some(p) = self.core.state().pane(pane) {
@@ -1566,6 +2140,7 @@ impl App {
                 }
             }
             Message::AskDeleteProject(p) => self.dialog = Some(Dialog::ConfirmDeleteProject(p)),
+            Message::AskDeleteGroup(g) => self.dialog = Some(Dialog::ConfirmDeleteGroup(g)),
             Message::AskDeleteTab(t) => self.dialog = Some(Dialog::ConfirmDeleteTab(t)),
             Message::DialogName(v) => {
                 if let Some(Dialog::Project { name, .. }) = &mut self.dialog {
@@ -1644,12 +2219,22 @@ impl App {
                     fill_name_from_dir(name, dir);
                 }
             }
+            Message::AskPass(prompt) => return self.ask(prompt),
+            Message::AskPassInput(input) => self.ask_input(input),
+            Message::AskPassAnswer(ok) => return self.answer_ask(ok),
+            Message::Mcp(m) => return self.update_mcp(m),
             Message::DialogSubmit => return self.submit_dialog(),
             Message::DialogCancel => {
+                // Asking before deleting branches: back to the list.
+                if let Some(f) = self.branches_form()
+                    && f.confirming
+                {
+                    f.confirming = false;
+                    return Task::none();
+                }
                 match &self.dialog {
                     // git is making the worktree; the result moves the session.
                     Some(Dialog::Worktree(f)) if f.creating => return Task::none(),
-                    Some(Dialog::RemoveWorktree(f)) if f.removing => return Task::none(),
                     Some(Dialog::Remotes(f)) if f.busy.is_some() => return Task::none(),
                     Some(Dialog::RemoveWorktree(_)) => {
                         self.cancel_remove();
@@ -1665,6 +2250,27 @@ impl App {
                         self.core.close_scratch_terminal(pane);
                         self.codex_hook = self.core.codex_hook_status();
                     }
+                    // Not closing the notes after all: back to the popup.
+                    Some(Dialog::CloseAllNotes { popup: true, .. }) => {
+                        self.dialog = Some(Dialog::Notes);
+                        return operation::focus(NOTE_EDITOR);
+                    }
+                    // Not deleting after all: back to the archive.
+                    Some(Dialog::ConfirmDeleteArchived(_)) => {
+                        self.reopen_archive();
+                        return Task::none();
+                    }
+                    // A tab being renamed goes with the popup.
+                    Some(Dialog::Notes)
+                        if self.rename.as_ref().is_some_and(|r| matches!(r.target, RenameTarget::Note(_))) =>
+                    {
+                        self.rename = None;
+                    }
+                    // So does a task being changed.
+                    Some(Dialog::AllTasks) => self.task_edit = None,
+                    // Its searches stay as they are, for when it comes back.
+                    Some(Dialog::Search) => self.searches.closed(),
+                    Some(Dialog::EditorShortcuts) => self.shortcut_edit = ShortcutEdit::default(),
                     _ => {}
                 }
                 self.dialog = None;
@@ -1677,8 +2283,7 @@ impl App {
                     self.dispatch(Command::SetKeepRunning { pane, on: keep });
                     self.prefs.agent_args.insert(kind.as_str().to_owned(), args.trim().to_owned());
                     self.mark_prefs();
-                    self.dispatch(Command::StartAgent { pane, kind, args });
-                    return self.focus_active();
+                    return self.start_agent(pane, kind, args);
                 }
             }
             Message::DialogClearAgent => {
@@ -1689,6 +2294,7 @@ impl App {
             }
 
             Message::StartRename(target) => {
+                self.list_menu = None;
                 let s = self.core.state();
                 let value = match target {
                     RenameTarget::Project(p) => s.project(p).map(|p| p.name.clone()),
@@ -1789,9 +2395,8 @@ impl App {
             Message::BringBack(pane) => self.core.bring_back(pane),
             Message::StartAgent(pane, kind) => {
                 let args = self.prefs.agent_args.get(kind.as_str()).cloned().unwrap_or_default();
-                self.dispatch(Command::StartAgent { pane, kind, args });
                 self.dispatch(Command::FocusPane(pane));
-                return self.focus_active();
+                return self.start_agent(pane, kind, args);
             }
 
             Message::TogglePanel(tab) => {
@@ -1810,6 +2415,7 @@ impl App {
                     // keyboard from the terminal.
                     SideTab::Git => Task::batch([self.refresh_log(), self.focus_active()]),
                     SideTab::Files => Task::batch([self.refresh_files(), self.focus_active()]),
+                    SideTab::Usages => self.focus_active(),
                     // Opened to type or paste into.
                     SideTab::Notes => operation::focus(NOTE_EDITOR),
                 };
@@ -1822,6 +2428,7 @@ impl App {
             Message::Files(msg) => return self.update_files(msg),
             Message::Editor(msg) => return self.update_editor(msg),
             Message::Notes(msg) => return self.update_notes(msg),
+            Message::Dictation(msg) => return self.update_dictation(msg),
             Message::FileEditor(editor) => {
                 self.prefs.file_editor = editor;
                 self.mark_prefs();
@@ -1830,6 +2437,20 @@ impl App {
                 self.prefs.editor_command = command;
                 self.mark_prefs();
             }
+            Message::DiffEditor(app) => {
+                self.prefs.diff_editor = app;
+                self.mark_prefs();
+            }
+            Message::NvimSetup(on) => {
+                self.prefs.nvim_setup = Some(on);
+                self.nvim_setup_now = on;
+                self.mark_prefs();
+                if let Some(st) = &mut self.settings {
+                    st.nvim_setup = on;
+                }
+            }
+            Message::Usages(msg) => return self.update_usages(msg),
+            Message::Languages(msg) => return self.update_languages(msg),
             Message::NewTaskInput(v) => self.new_task = v,
             Message::AddTask => {
                 let title = std::mem::take(&mut self.new_task);
@@ -1847,24 +2468,25 @@ impl App {
                 self.dispatch(Command::AssignTask { task, tab: choice.id });
             }
             Message::DeleteTask(task) => {
-                if self.task_edit.as_ref().is_some_and(|(t, _)| *t == task) {
+                if self.task_edit.as_ref().is_some_and(|e| e.task == task) {
                     self.task_edit = None;
                 }
                 self.dispatch(Command::DeleteTask(task));
             }
-            Message::EditTask(task) => {
+            Message::EditTask(task, list) => {
                 if let Some(t) = self.core.state().task(task) {
-                    self.task_edit = Some((task, t.title.clone()));
+                    self.task_edit = Some(TaskEdit::new(task, &t.title, list));
                     return operation::focus(TASK_EDIT_INPUT);
                 }
             }
-            Message::TaskEditInput(v) => {
-                if let Some((_, value)) = &mut self.task_edit {
-                    *value = v;
+            Message::TaskEditAction(action) => {
+                if let Some(edit) = &mut self.task_edit {
+                    edit.content.perform(action);
                 }
             }
             Message::TaskEditCommit => {
-                if let Some((task, title)) = self.task_edit.take() {
+                if let Some(edit) = self.task_edit.take() {
+                    let (task, title) = (edit.task, edit.text());
                     let notes = self.core.state().task(task).map(|t| t.notes.clone()).unwrap_or_default();
                     self.dispatch(Command::EditTask { task, title, notes });
                 }
@@ -1906,6 +2528,8 @@ impl App {
                 }
             }
             Message::TaskDragEnd => self.task_drag = None,
+            Message::AllTasks(msg) => return self.update_all_tasks(msg),
+            Message::Search(msg) => return self.update_search(msg),
             Message::GitPoll => {
                 // The changes on screen follow what agents do to the files.
                 let changes = if self.window_focused { self.poll_changes() } else { Task::none() };
@@ -1921,24 +2545,32 @@ impl App {
                 // folder by what git said before it went.
                 self.folders_gone(gone);
                 self.git.extend(statuses);
+                self.forget_logs();
                 // The session on screen may be in another repository now.
-                return self.refresh_log();
+                return Task::batch([self.refresh_log(), self.read_ahead(), self.read_standings()]);
             }
+            Message::Standings(reads) => return self.standings_read(reads),
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
-            Message::LogRead(read) => return self.log_read(read),
-            Message::GitSync(op) => return self.start_sync(op),
-            Message::GitSynced(worktree, result) => return self.sync_done(worktree, result),
+            Message::LogRead(read) => return self.log_read(*read),
+            Message::GitOp(op) => return self.git_op(op),
+            Message::LogMenu(menu) => self.log_menu = menu,
+            Message::AskRevert(id) => self.ask_revert(&id),
+            Message::AskDropStash(id) => self.ask_drop_stash(&id),
+            Message::GitOpDone(worktree, result) => return self.op_done(worktree, result),
             Message::PullRebase(on) => {
                 self.prefs.pull_rebase = on;
                 self.mark_prefs();
             }
-            Message::DismissSync => self.git_sync = None,
+            Message::DismissGitNote => self.git_run = None,
             Message::Remotes(msg) => return self.update_remotes(msg),
+            Message::Branches(msg) => return self.update_branches(msg),
             Message::GitView(msg) => return self.update_git_view(msg),
             Message::LogAllBranches(all) => {
                 self.prefs.log_all_branches = all;
                 self.mark_prefs();
+                // Every log kept was read with the other setting.
+                self.git_logs.clear();
                 return self.refresh_log();
             }
             Message::CopyText(text) => return iced::clipboard::write(text),
@@ -2031,15 +2663,25 @@ impl App {
                 );
             }
             Dialog::ConfirmDeleteProject(project) => {
-                let tabs: Vec<TabId> = self.core.state().tabs_of(project).map(|t| t.id).collect();
-                self.dispatch(Command::DeleteProject(project));
-                for t in tabs {
-                    self.grids.remove(&t);
-                    self.activity.remove(&t);
-                    self.drop_session_files(t);
+                let kept = self.kept_for(&[project]);
+                if self.dispatch(Command::DeleteProject(project)).is_some() {
+                    self.let_go(kept);
+                    self.forget_prefs_of(&[project]);
                 }
                 return self.after_select();
             }
+            Dialog::ConfirmDeleteGroup(group) => {
+                let listed = self.listed_of(groups::Row::Group(group));
+                let kept = self.kept_for(&listed);
+                if self.dispatch(Command::DeleteGroup { group, archived: false }).is_some() {
+                    self.let_go(kept);
+                    self.forget_prefs_of(&listed);
+                }
+                return self.after_select();
+            }
+            Dialog::ConfirmArchive { item, .. } => return self.archive_now(item),
+            Dialog::Archive { .. } => {}
+            Dialog::ConfirmDeleteArchived(item) => return self.delete_archived(item),
             Dialog::ConfirmDeleteTab(tab) => {
                 self.dispatch(Command::DeleteTab(tab));
                 self.grids.remove(&tab);
@@ -2050,6 +2692,10 @@ impl App {
             Dialog::Pane { pane, resume, keep, .. } => {
                 self.dispatch(Command::SetResumeCommand { pane, command: Some(resume) });
                 self.dispatch(Command::SetKeepRunning { pane, on: keep });
+            }
+            Dialog::InstallAgent { pane, kind, args, .. } => {
+                self.dispatch(Command::InstallAgent { pane, kind, args });
+                self.dispatch(Command::FocusPane(pane));
             }
             Dialog::CodexHook => return self.update(Message::AddCodexHook),
             Dialog::CodexTrust(h) => {
@@ -2070,9 +2716,56 @@ impl App {
                 self.dialog = Some(Dialog::Remotes(form));
                 return self.update_remotes(RemotesMsg::Add);
             }
-            Dialog::CloseFile { doc, .. } => return self.save_doc(doc, true, false),
+            Dialog::Branches(form) => {
+                let confirming = form.confirming;
+                self.dialog = Some(Dialog::Branches(form));
+                return if confirming { self.update_branches(BranchesMsg::Confirm) } else { Task::none() };
+            }
+            Dialog::CloseFiles { docs, .. } => {
+                return Task::batch(docs.into_iter().map(|doc| self.save_doc(doc, true, false)).collect::<Vec<_>>());
+            }
             Dialog::SaveConflict { doc, .. } => return self.update(Message::Editor(EditorMsg::SaveAnyway(doc))),
-            Dialog::CloseAllNotes => return self.update(Message::Notes(NotesMsg::CloseAll)),
+            // Copying is the main action: it loses nothing.
+            dialog @ Dialog::DropFiles { .. } => {
+                self.dialog = Some(dialog);
+                return self.update(Message::Files(FilesMsg::Take(crate::file_moves::Op::Copy)));
+            }
+            Dialog::DeleteFile { path, is_dir, refused } => return self.delete_entry(path, is_dir, refused.is_some()),
+            Dialog::CloseAllNotes { project, popup } => {
+                if popup {
+                    self.dialog = Some(Dialog::Notes);
+                }
+                return self.update(Message::Notes(NotesMsg::CloseAll(project)));
+            }
+            Dialog::Notes | Dialog::AllTasks | Dialog::EditorShortcuts => {}
+            // Nothing in it submits it; it stays.
+            Dialog::Search => {
+                self.dialog = Some(Dialog::Search);
+                return Task::none();
+            }
+            Dialog::DictationModel { pane } => {
+                return Task::batch([self.update_dictation(DictationMsg::Download(pane)), self.focus_active()]);
+            }
+            // Where it was asked, whichever session is on screen now, if it
+            // is still there.
+            Dialog::ConfirmRevert(q) => {
+                let RevertQuestion { repo, commit, .. } = *q;
+                if self.still_there(&repo, "Not reverted") {
+                    return Task::batch([self.run_op(repo, GitOp::Revert(commit.id)), self.focus_active()]);
+                }
+            }
+            Dialog::ConfirmDropStash(q) => {
+                let DropStashQuestion { repo, stash } = *q;
+                if self.still_there(&repo, "Stash not deleted") {
+                    return Task::batch([self.run_op(repo, GitOp::DropStash(stash.id)), self.focus_active()]);
+                }
+            }
+            Dialog::ConfirmLeave(q) => {
+                let LeaveQuestion { repo, op, .. } = *q;
+                if self.still_there(&repo, "Not checked out") {
+                    return Task::batch([self.run_op(repo, leaving_behind(op)), self.focus_active()]);
+                }
+            }
             Dialog::ConfirmQuit { dont_ask, .. } => {
                 if dont_ask {
                     self.prefs.confirm_quit = false;
@@ -2084,10 +2777,26 @@ impl App {
         self.focus_active()
     }
 
+    /// Starts `kind` in `pane`, or asks first when it has to be installed.
+    fn start_agent(&mut self, pane: PaneId, kind: AgentKind, args: String) -> Task<Message> {
+        if let Some(command) = self.core.agent_install_command(pane, kind) {
+            self.dialog = Some(Dialog::InstallAgent { pane, kind, args, command });
+            return Task::none();
+        }
+        self.dispatch(Command::StartAgent { pane, kind, args });
+        self.focus_active()
+    }
+
     /// Saves everything, stops the terminals and exits.
     fn quit(&mut self) -> Task<Message> {
+        // Agents can't reach it any more.
+        self.mcp = None;
+        // A file half rewritten by the search dialog would be left cut short.
+        search::wait_for_writing();
         self.flush_pending();
+        self.lsp.hub.shutdown();
         self.core.shutdown();
+        App::remove_usages_files();
         self.closing = true;
         iced::exit()
     }
@@ -2151,10 +2860,12 @@ impl App {
             // Repeats an alert from a moment ago; keep its pop-up's text current.
             let detail = notices.iter().find(|n| n.category == category).and_then(|n| n.detail.clone());
             if let Some(t) = self.toasts.iter_mut().find(|t| t.pane == pane && t.notice.category == category) {
-                t.notice.detail = detail;
+                t.notice.detail = detail.clone();
             }
+            self.inbox.repeat(pane, category, detail);
             return Task::none();
         }
+        let entry = self.inbox.push(pane, notice.clone(), chrono::Local::now().timestamp());
         if level != Level::Prominent {
             return Task::none();
         }
@@ -2166,7 +2877,7 @@ impl App {
             }
         } else if !self.pane_visible(pane) {
             self.toasts.retain(|t| t.pane != pane);
-            self.toasts.push(Toast { pane, notice, place, shown: std::time::Instant::now() });
+            self.toasts.push(Toast { pane, entry, notice, place, shown: std::time::Instant::now() });
             if self.toasts.len() > 4 {
                 self.toasts.remove(0);
             }
@@ -2183,6 +2894,7 @@ impl App {
         }
         self.rename = None;
         self.toasts.retain(|t| t.pane != pane);
+        self.inbox.set_open(false);
         self.dispatch(Command::SelectTab(tab));
         self.dispatch(Command::FocusPane(pane));
         self.show_terminals();
@@ -2216,14 +2928,16 @@ impl App {
             }
             self.attended = attended;
         }
-        if let Some(p) = attended
-            && self.notices.remove(&p).is_some()
-        {
-            self.toasts.retain(|t| t.pane != p);
+        if let Some(p) = attended {
+            if self.notices.remove(&p).is_some() {
+                self.toasts.retain(|t| t.pane != p);
+            }
+            self.inbox.seen_pane(p);
         }
         let s = self.core.state();
         self.notices.retain(|p, n| s.pane(*p).is_some() && n.first().is_some());
         self.toasts.retain(|t| s.pane(t.pane).is_some());
+        self.inbox.retain(|e| s.pane(e.pane).is_some());
     }
 
     fn commit_shell(&mut self) {
@@ -2282,28 +2996,34 @@ impl App {
         self.apply_theme();
     }
 
-    /// Adds the keys just pressed as a shortcut for `action` (from Settings).
+    /// Adds the keys just pressed as a shortcut for `action` (from Settings,
+    /// or the dialog of the editor's shortcuts).
     fn record_shortcut(&mut self, action: Action, combo: Combo) {
-        let Some(st) = &mut self.settings else { return };
+        let edit = &mut self.shortcut_edit;
         if !combo.leaves_typing_alone() {
-            st.shortcut_note = Some(format!(
+            edit.note = Some(format!(
                 "{combo} would get in the way of typing. Hold Ctrl, Alt or {} as well (for keys like Enter or the \
                  arrows, Shift is enough), or press Escape to cancel.",
                 crate::keymap::LOGO
             ));
             return;
         }
-        st.recording = None;
-        if self.keymap.owner(&combo) == Some(action) {
-            st.shortcut_note = Some(format!("{combo} already does this."));
+        edit.recording = None;
+        if self.keymap.owner(action.scope(), &combo) == Some(action) {
+            edit.note = Some(format!("{combo} already does this."));
             return;
         }
         let mut combos = self.keymap.combos(action).to_vec();
         combos.push(combo);
-        let notes = self.set_shortcuts(action, combos);
-        if let Some(st) = &mut self.settings {
-            st.shortcut_note = (!notes.is_empty()).then(|| notes.join(" "));
+        let mut notes = self.set_shortcuts(action, combos);
+        // The same keys may do something else where this action doesn't apply.
+        if let Some(other) = self.keymap.elsewhere(action, &combo) {
+            notes.push(match action.scope() {
+                Scope::Editor => format!("Outside the editor, {combo} still does “{}”.", other.label()),
+                Scope::App => format!("In the editor, {combo} does “{}”.", other.label()),
+            });
         }
+        self.shortcut_edit.note = (!notes.is_empty()).then(|| notes.join(" "));
     }
 
     /// Gives `action` exactly these shortcuts, taking them away from any other
@@ -2320,9 +3040,23 @@ impl App {
     }
 
     fn shortcut(&mut self, action: Action) -> Task<Message> {
-        if self.dialog.is_some() || self.settings.is_some() {
+        // The notes popup's shortcut closes it again.
+        if action == Action::NotesPopup && matches!(self.dialog, Some(Dialog::Notes)) && !self.asks.open() {
+            return self.update(Message::DialogCancel);
+        }
+        // So do the search dialog's; the one for replacing first shows its field.
+        if matches!(action, Action::SearchFiles | Action::ReplaceInFiles)
+            && matches!(self.dialog, Some(Dialog::Search))
+            && !self.asks.open()
+        {
+            return self.update_search(SearchMsg::Open { replace: action == Action::ReplaceInFiles });
+        }
+        if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
             return Task::none();
         }
+        // The list keeps keys from the terminals, and a shortcut may move to one.
+        self.close_inbox();
+        self.close_editor_popup();
         // With a file in place of the terminals, terminal shortcuts don't act
         // on terminals out of sight: closing closes the file, and splitting or
         // moving between terminals brings them back first.
@@ -2415,6 +3149,10 @@ impl App {
             Action::ToggleTasks => return self.update(Message::TogglePanel(SideTab::Tasks)),
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
+            Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
+            Action::SearchFiles => return self.update_search(SearchMsg::Open { replace: false }),
+            Action::ReplaceInFiles => return self.update_search(SearchMsg::Open { replace: true }),
+            Action::Dictate => return self.dictation_shortcut(focused),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {
                 self.prefs.font_size = match action {
                     Action::FontBigger => (self.prefs.font_size + 1.0).min(32.0),
@@ -2430,6 +3168,24 @@ impl App {
             | Action::ScrollPageDown
             | Action::ScrollTop
             | Action::ScrollBottom => {}
+            // Handled by the built-in editor, while a file has the keyboard.
+            Action::EditorSave
+            | Action::EditorUndo
+            | Action::EditorRedo
+            | Action::EditorCut
+            | Action::EditorCopy
+            | Action::EditorPaste
+            | Action::EditorSelectAll
+            | Action::EditorMenu
+            | Action::GoToDefinition
+            | Action::GoBack
+            | Action::GoForward
+            | Action::ShowInfo
+            | Action::RenameSymbol
+            | Action::FormatFile
+            | Action::NextProblem
+            | Action::PrevProblem
+            | Action::ToggleProblems => {}
         }
         Task::none()
     }
@@ -2450,16 +3206,27 @@ impl App {
         };
         let base: Element<'_, Message> =
             if self.toasts.is_empty() { base } else { stack![base, self.view_toasts()].into() };
-        match &self.dialog {
+        let base: Element<'_, Message> = match &self.dialog {
             Some(d) => stack![base, self.view_dialog(d)].into(),
+            None => base,
+        };
+        match self.view_ask() {
+            Some(ask) => stack![base, ask].into(),
             None => column![base].into(),
         }
     }
+
+    /// Whether terminals take the keyboard: not while a dialog, one of git's
+    /// questions or the list of notifications is open, so nothing typed
+    /// there reaches a program (Escape, which closes them, would stop an agent).
+    pub(crate) fn terminals_take_keys(&self) -> bool {
+        self.dialog.is_none() && !self.asks.open() && !self.inbox.is_open()
+    }
 }
 
-/// Runs an install of TerminalRooster's own bash or Neovim on a thread,
-/// passing on its progress and then how it ended.
-fn run_install(
+/// Runs an install of TerminalRooster's own bash or Neovim (or a speech
+/// model) on a thread, passing on its progress and then how it ended.
+pub(crate) fn run_install(
     install: impl FnOnce(&dyn Fn(bundled_bash::Progress)) -> termroost_core::Result<PathBuf> + Send + 'static,
 ) -> async_channel::Receiver<InstallEvent> {
     let (tx, rx) = async_channel::unbounded();
@@ -2480,6 +3247,16 @@ fn detect_shells() -> Task<Message> {
         let _ = tx.send_blocking(shell::detect_shells());
     });
     Task::perform(async move { rx.recv().await.unwrap_or_default() }, Message::ShellsDetected)
+}
+
+/// Looks for installed editor apps on a thread (every folder on `PATH` is
+/// looked into, and one may be slow to answer).
+fn detect_editor_apps() -> Task<Message> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(EditorApp::installed());
+    });
+    Task::perform(async move { rx.recv().await.unwrap_or_default() }, Message::EditorAppsFound)
 }
 
 /// The entry of `shells` whose command line is `command`, for showing the
@@ -2557,5 +3334,53 @@ mod tests {
         assert_eq!(cycle(&items, None, false), Some('c'), "not listed: the last");
         assert_eq!(cycle(&[] as &[char], None, true), None);
         assert_eq!(cycle(&[] as &[char], None, false), None);
+    }
+
+    #[test]
+    fn prefs_keep_worktree_bases_per_project() {
+        let mut prefs = Prefs::default();
+        prefs.worktree_base.insert(ProjectId(7), "origin/main".into());
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""worktree_base":{"7":"origin/main"}"#), "{json}");
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.worktree_base, prefs.worktree_base);
+        let old: Prefs = serde_json::from_str(r#"{"font_size":14.0}"#).unwrap();
+        assert!(old.worktree_base.is_empty(), "prefs saved before it existed");
+    }
+
+    #[test]
+    fn prefs_keep_the_shown_note_per_project() {
+        let mut prefs = Prefs::default();
+        prefs.shown_notes.insert(ProjectId(7), NoteId(40));
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""shown_notes":{"7":40}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Prefs>(&json).unwrap().shown_notes, prefs.shown_notes);
+        // Saved while notes were global: the rest still reads.
+        let old: Prefs = serde_json::from_str(r#"{"font_size":15.0,"note":40}"#).unwrap();
+        assert_eq!(old.font_size, 15.0);
+        assert!(old.shown_notes.is_empty());
+    }
+
+    #[test]
+    fn a_preference_this_build_cant_read_leaves_the_others() {
+        // Choices of a later build, and a value of another kind, among
+        // ones that read.
+        let saved = r#"{"font_size":20.0,"toast_position":"middle","shortcuts":{"next_session":["F2"]},
+            "diff_editor":"some-later-app","notify_errors":7,"confirm_quit":false}"#;
+        assert!(serde_json::from_str::<Prefs>(saved).is_err());
+        let prefs = Prefs::read(saved);
+        assert_eq!(prefs.font_size, 20.0);
+        assert_eq!(prefs.shortcuts.get("next_session"), Some(&vec!["F2".to_owned()]));
+        assert!(!prefs.confirm_quit);
+        let defaults = Prefs::default();
+        assert_eq!(prefs.toast_position, defaults.toast_position);
+        assert_eq!(prefs.notify_errors, defaults.notify_errors);
+        assert_eq!(prefs.diff_editor, None);
+
+        // Read whole when all of it reads, and nothing of what isn't preferences.
+        let whole = serde_json::to_string(&Prefs { font_size: 11.0, confirm_quit: false, ..Prefs::default() }).unwrap();
+        assert_eq!(Prefs::read(&whole).font_size, 11.0);
+        assert!(!Prefs::read(&whole).confirm_quit);
+        assert!(Prefs::read("not json").confirm_quit && Prefs::read("[1, 2]").confirm_quit);
     }
 }

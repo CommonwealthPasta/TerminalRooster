@@ -2,53 +2,74 @@
 
 ## Linux
 
+Run from source:
+
 ```sh
+cargo xtask setup                        # first time only
 cargo run --release -p termroost-iced
 ```
 
+`cargo xtask setup` gets what [dictation](features.md#dictation) needs to build (whisper.cpp and the microphone): CMake, a C++ compiler, libclang, pkg-config, and the ALSA headers. It installs only what's missing, with apt, dnf, or pacman, and asks for your password through sudo. `cargo xtask setup --check` only reports.
+
 To build `.deb` and `.rpm` packages, see [Packaging (Linux)](development.md#packaging-linux).
 
-Running a build straight from `target/` (not from a package) writes a hidden desktop entry and the icons into `~/.local/share`. KDE and GNOME need that entry to show Terminal Rooster's icon for its window on Wayland. Such a build runs under its own id, `io.github.Davenport_Physics.TerminalRooster.Devel`, so its entry never hides an installed package's menu entry, and the two show up separately in the taskbar. Set `TERMINALROOSTER_NO_DESKTOP_ENTRY=1` to skip writing it.
+When launched directly from `target/`, Terminal Rooster installs a hidden desktop entry and icons under `~/.local/share` so KDE and GNOME display the window icon on Wayland. It uses a separate app ID (`io.github.Davenport_Physics.TerminalRooster.Devel`) so dev builds never shadow an installed package. Set `TERMINALROOSTER_NO_DESKTOP_ENTRY=1` to skip this.
 
 ## Windows
 
+Requires Windows 10 1809 or newer (for ConPTY).
+
 ### Installer
 
-Run `TerminalRooster-<version>-x64-setup.exe` (see [Packaging (Windows)](development.md#packaging-windows) to build it). It installs for the current user only, so it needs no administrator rights. It installs to `%LOCALAPPDATA%\Programs\TerminalRooster` and adds a Start menu shortcut, plus an optional desktop shortcut. Uninstall it from *Settings → Apps*. Uninstalling keeps your data.
+Run `TerminalRooster-<version>-x64-setup.exe` (see [Packaging (Windows)](development.md#packaging-windows) to build it):
 
-### Building it yourself
+- Installs per-user to `%LOCALAPPDATA%\Programs\TerminalRooster` (no admin rights needed).
+- Adds a Start menu shortcut and an optional desktop shortcut.
+- Uninstall via **Settings → Apps**. Your saved data is preserved.
 
-1. Install Rust with [rustup](https://rustup.rs) (default MSVC toolchain).
-2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload. SQLite is compiled from source.
-3. In the repository folder, run:
+### Building from source
+
+1. Install Rust via [rustup](https://rustup.rs) (default MSVC toolchain).
+2. Install Visual Studio Build Tools with the **Desktop development with C++** workload (required to compile SQLite and whisper.cpp).
+3. Build and run from the repository root:
 
    ```powershell
+   cargo xtask setup    # first time only
    cargo build --release
    .\target\release\terminalrooster.exe
    ```
 
-Windows 10 1809 or newer is required, for ConPTY. Terminals use `pwsh` if it is installed, otherwise Windows PowerShell, otherwise `cmd`. Release builds do not open a console window.
+`cargo xtask setup` gets the CMake and LLVM that build whisper.cpp for [dictation](features.md#dictation). It uses copies you already have (including the CMake that comes with Visual Studio) and installs only what's missing with winget, which may ask for permission. If the build wouldn't find the right CMake by itself, setup sets `CMAKE` in `~/.cargo/config.toml`, which works without opening a new terminal. `cargo xtask setup --check` only reports.
+
+Terminals default to `pwsh` if installed, falling back to Windows PowerShell, then `cmd`. Release builds do not open an extra console window.
 
 ### Bash on Windows
 
-Settings → Terminal lists the shells it finds (Git Bash, MSYS2, each WSL distribution, PowerShell, cmd), for the default shell and for each project. Without any bash installed, **Terminal Rooster bash → Install and use** downloads a pinned Git for Windows release (bash with coreutils, vim, less, ssh and git), checks its SHA-256, and unpacks it with Windows' own `curl.exe` and `tar.exe` into `%LOCALAPPDATA%\TerminalRooster\data\bash`. Nothing outside that folder changes. Delete the folder to remove it.
+**Settings → Terminal** lists all detected shells (Git Bash, MSYS2, WSL distributions, PowerShell, and `cmd`) for both the global default and per-project overrides.
 
-## Where data lives
+If no Bash is installed, click **Terminal Rooster bash → Install and use** to download a pinned Git for Windows bundle (Bash, coreutils, vim, less, ssh, and git):
 
-| Platform | Location |
-|---|---|
+- Verified by SHA-256 and extracted using Windows' built-in `curl.exe` and `tar.exe` into `%LOCALAPPDATA%\TerminalRooster\data\bash`.
+- Leaves the rest of the system untouched—delete that folder to uninstall it.
+
+## Data directory
+
+| Platform | Database path |
+| --- | --- |
 | Linux | `~/.local/share/terminalrooster/terminalrooster.db` |
 | Windows | `%APPDATA%\TerminalRooster\data\terminalrooster.db` |
 
-Set `TERMINALROOSTER_DATA_DIR` to use another directory. Only one instance can run per data directory.
+Override the directory with `TERMINALROOSTER_DATA_DIR`. Only one instance can run per data directory at a time.
 
 ## Logs
 
-Terminal Rooster logs with `tracing`, to stderr and to a daily file that keeps the last 7 days:
+Logs are written to `stderr` and to daily rotating files (kept for 7 days) using `tracing`:
 
-| Platform | Log location |
-|---|---|
+| Platform | Log directory |
+| --- | --- |
 | Linux | `~/.local/share/terminalrooster/logs/` |
 | Windows | `%APPDATA%\TerminalRooster\data\logs\` |
 
-Panics are written to the log with a backtrace. The level comes from `TERMINALROOSTER_LOG`, then `RUST_LOG`; the default is `info`. For example, `TERMINALROOSTER_LOG=debug` logs every command, and `TERMINALROOSTER_LOG=terminalrooster=trace` logs every UI message. Keystrokes are never logged.
+- Panics include a full backtrace.
+- Set verbosity via `TERMINALROOSTER_LOG` (falling back to `RUST_LOG`; default is `info`). For example, `TERMINALROOSTER_LOG=debug` logs every command and `TERMINALROOSTER_LOG=terminalrooster=trace` logs every UI message.
+- Keystrokes are never logged.

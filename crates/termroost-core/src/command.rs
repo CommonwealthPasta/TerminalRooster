@@ -34,8 +34,18 @@ pub enum Command {
         project: ProjectId,
         shell: Option<String>,
     },
-    /// Deletes a project, and its group if it was the group's last.
+    /// Deletes a project, listed or archived, and its group if it was the
+    /// group's last.
     DeleteProject(ProjectId),
+    /// Takes a project out of the list, keeping its sessions, tasks and
+    /// notes until [`Command::RestoreProject`]. Its terminals stop: their
+    /// scrollback is saved, and they start again as after a restart once it
+    /// is restored (agents resume their conversations).
+    ArchiveProject(ProjectId),
+    /// Puts an archived project back in the list, about where it was (in its
+    /// group, which comes back with it if it had gone), and selects it.
+    /// Refused if its directory no longer exists.
+    RestoreProject(ProjectId),
     /// Moves a project to `to_index` of the list without it, into `group`
     /// (`None`: outside any group). A group's projects stay together, so the
     /// place has to be next to or among `group`'s projects and not among
@@ -68,6 +78,17 @@ pub enum Command {
     SetGroupCollapsed {
         group: GroupId,
         collapsed: bool,
+    },
+    /// Archives every project of a group that the list shows.
+    ArchiveGroup(GroupId),
+    /// Restores a group's archived projects whose directories still exist,
+    /// together, and selects the first. Refused if none does.
+    RestoreGroup(GroupId),
+    /// Deletes a group's projects that the list shows, or (`archived`) its
+    /// archived ones, as [`Command::DeleteProject`] does each.
+    DeleteGroup {
+        group: GroupId,
+        archived: bool,
     },
 
     /// Creates a tab (with one terminal) and selects it. Its terminals start
@@ -125,6 +146,14 @@ pub enum Command {
         kind: AgentKind,
         args: String,
     },
+    /// Starts a coding agent as [`Command::StartAgent`] does, installing it
+    /// first unless the pane's shell finds it (see
+    /// [`Core::agent_install_command`](crate::Core::agent_install_command)).
+    InstallAgent {
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+    },
     /// Stops tracking the pane's agent (it will not be resumed).
     ClearAgent(PaneId),
     /// Starts a new shell in an exited (or running) pane, keeping its scrollback.
@@ -161,9 +190,10 @@ pub enum Command {
     },
     DeleteTask(TaskId),
 
-    /// Adds a note after the others. Without a title, it is "Note N" with
-    /// the lowest N no other note is named.
+    /// Adds a note after the project's others. Without a title, it is
+    /// "Note N" with the lowest N no other note of the project is named.
     CreateNote {
+        project: ProjectId,
         title: Option<String>,
     },
     RenameNote {
@@ -177,8 +207,8 @@ pub enum Command {
     },
     /// Closes a note; its text is gone.
     CloseNote(NoteId),
-    /// Closes every note.
-    CloseAllNotes,
+    /// Closes every note of a project.
+    CloseAllNotes(ProjectId),
 
     SetDefaultShell(Option<String>),
     /// Turns the bash and PowerShell integration that reports failed commands
@@ -256,6 +286,9 @@ pub enum Event {
     /// shown elsewhere (a console window of its own); its program runs on.
     /// [`crate::Core::bring_back`] shows it here again.
     ShownElsewhere(PaneId),
+    /// The Neovim in a terminal listed a name's usages for the right panel,
+    /// in the file it was started with (see [`crate::lsp::usages`]).
+    UsagesListed(PaneId),
     /// The connection to a remote host changed (see [`crate::RemoteHost::status`]).
     Remote {
         host: String,

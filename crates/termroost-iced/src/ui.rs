@@ -111,6 +111,18 @@ pub fn divider<'a>() -> Element<'a, Message> {
     container(space()).width(Length::Fill).height(1).style(theme::divider).into()
 }
 
+/// A list in a frame, a hairline between each item and the next.
+pub fn framed<'a>(items: impl Iterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
+    let mut list = column![];
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            list = list.push(divider());
+        }
+        list = list.push(item);
+    }
+    container(list).width(Length::Fill).style(theme::list_box).into()
+}
+
 /// A hairline down the height it is given.
 pub fn vertical_divider<'a>() -> Element<'a, Message> {
     container(space()).width(1).height(Length::Fill).style(theme::divider).into()
@@ -124,6 +136,12 @@ pub fn note<'a>(tone: Tone, content: impl Into<Element<'a, Message>>) -> Element
 /// A tinted box with a line of text.
 pub fn note_text<'a>(tone: Tone, message: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     note(tone, text(message).size(TEXT))
+}
+
+/// A count beside a header button's icon, such as the bell's.
+pub fn count_label<'a>(n: usize) -> text::Text<'a> {
+    let n = if n > 99 { "99+".to_owned() } else { n.to_string() };
+    text(n).size(11).font(theme::BOLD)
 }
 
 /// A small rounded label.

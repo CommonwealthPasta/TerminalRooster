@@ -1,6 +1,6 @@
-//! The right panel's Notes tab: text kept for a while, like a scratch file.
-//! A note stays, across restarts, until it is closed. Notes belong to no
-//! project, so every project shows the same ones.
+//! The right panel's Notes tab, and the notes popup: text kept for a while,
+//! like a scratch file. A note stays, across restarts, until it is closed.
+//! Each project has notes of its own; both show the selected project's.
 
 use std::collections::HashMap;
 
@@ -9,9 +9,10 @@ use iced::keyboard::key::Named;
 use iced::widget::text_editor::{Action, Binding, KeyPress, Status};
 use iced::widget::{column, container, mouse_area, operation, row, space, text, text_editor, tooltip};
 use iced::{Alignment, Element, Length, Task, mouse};
-use termroost_core::{Command, Note, NoteId, Outcome};
+use termroost_core::{Command, Note, NoteId, Outcome, ProjectId};
 
 use crate::app::{App, Dialog, Message, RENAME_INPUT, RenameTarget};
+use crate::dialogs::{DialogParts, modal};
 use crate::editor::history::{self, History, Snapshot};
 use crate::icons::Icon;
 use crate::keymap::{self, Keymap};
@@ -76,6 +77,21 @@ impl Notes {
             .collect()
     }
 
+    /// Takes in the text of notes it doesn't have yet, such as those of a
+    /// project back from the archive.
+    pub fn adopt(&mut self, notes: &[Note]) {
+        for n in notes {
+            self.docs.entry(n.id).or_insert_with(|| NoteDoc::new(&n.text));
+        }
+    }
+
+    /// Drops the text of notes the core no longer has.
+    pub fn forget(&mut self, notes: &[NoteId]) {
+        for id in notes {
+            self.docs.remove(id);
+        }
+    }
+
     /// The text being edited for `note` (`None`: the empty page).
     fn doc_mut(&mut self, note: Option<NoteId>) -> Option<&mut NoteDoc> {
         match note {
@@ -91,9 +107,11 @@ pub enum NotesMsg {
     New,
     /// Close a note; its text is gone.
     Close(NoteId),
-    /// Close every note, after asking.
+    /// Close every note of the selected project, after asking.
     AskCloseAll,
-    CloseAll,
+    CloseAll(ProjectId),
+    /// Show the selected project's notes in a popup.
+    OpenPopup,
     /// Something done in the editor of a note (`None`: the empty page):
     /// typing, moving, selecting, scrolling.
     Action(Option<NoteId>, Action),
@@ -109,15 +127,22 @@ impl NotesMsg {
 }
 
 impl App {
-    /// The note in the editor: the one picked last, else the first.
+    /// The note in the editor: the one picked last in the selected project,
+    /// else its first.
     pub(crate) fn shown_note(&self) -> Option<NoteId> {
-        let notes = &self.core.state().notes;
-        self.prefs.note.filter(|id| notes.iter().any(|n| n.id == *id)).or_else(|| notes.first().map(|n| n.id))
+        let s = self.core.state();
+        let project = s.selected_project?;
+        let picked = self.prefs.shown_notes.get(&project).copied();
+        let picked = picked.filter(|id| s.note(*id).is_some_and(|n| n.project == project));
+        picked.or_else(|| s.notes_of(project).next().map(|n| n.id))
     }
 
-    fn show_note(&mut self, note: Option<NoteId>) {
-        if self.prefs.note != note {
-            self.prefs.note = note;
+    fn show_note(&mut self, project: ProjectId, note: Option<NoteId>) {
+        let changed = match note {
+            Some(id) => self.prefs.shown_notes.insert(project, id) != Some(id),
+            None => self.prefs.shown_notes.remove(&project).is_some(),
+        };
+        if changed {
             self.mark_prefs();
         }
     }
@@ -133,16 +158,20 @@ impl App {
                 if self.shown_note() == Some(id) {
                     return Task::none();
                 }
-                self.show_note(Some(id));
+                let Some(project) = self.core.state().note(id).map(|n| n.project) else { return Task::none() };
+                self.show_note(project, Some(id));
             }
             NotesMsg::New => {
-                if let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { title: None }) {
+                let Some(project) = self.core.state().selected_project else { return Task::none() };
+                if let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { project, title: None }) {
                     self.notes.docs.insert(id, NoteDoc::default());
-                    self.show_note(Some(id));
+                    self.show_note(project, Some(id));
                 }
             }
             NotesMsg::Close(id) => {
-                let notes = &self.core.state().notes;
+                let s = self.core.state();
+                let Some(project) = s.note(id).map(|n| n.project) else { return Task::none() };
+                let notes: Vec<&Note> = s.notes_of(project).collect();
                 let next = match notes.iter().position(|n| n.id == id) {
                     // The note after it, else the one before.
                     Some(i) if self.shown_note() == Some(id) => {
@@ -155,18 +184,28 @@ impl App {
                 if self.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Note(id)) {
                     self.rename = None;
                 }
-                self.show_note(next);
+                self.show_note(project, next);
             }
             NotesMsg::AskCloseAll => {
+                let Some(project) = self.core.state().selected_project else { return Task::none() };
                 self.rename = None;
-                self.dialog = Some(Dialog::CloseAllNotes);
+                let popup = matches!(self.dialog, Some(Dialog::Notes));
+                self.dialog = Some(Dialog::CloseAllNotes { project, popup });
                 return Task::none();
             }
-            NotesMsg::CloseAll => {
-                self.dialog = None;
-                self.dispatch(Command::CloseAllNotes);
-                self.notes.docs.clear();
-                self.show_note(None);
+            NotesMsg::CloseAll(project) => {
+                let closed: Vec<NoteId> = self.core.state().notes_of(project).map(|n| n.id).collect();
+                self.dispatch(Command::CloseAllNotes(project));
+                self.notes.forget(&closed);
+                self.show_note(project, None);
+            }
+            NotesMsg::OpenPopup => {
+                if self.core.state().selected_project.is_none() {
+                    return Task::none();
+                }
+                // A name being changed elsewhere would keep the keyboard from the note.
+                self.rename = None;
+                self.dialog = Some(Dialog::Notes);
             }
             NotesMsg::Action(note, action) => return self.note_action(note, action),
             NotesMsg::Undo(note) | NotesMsg::Redo(note) => {
@@ -190,10 +229,13 @@ impl App {
         let mut task = Task::none();
         let note = match (note, &action) {
             (None, Action::Edit(_)) => {
-                let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { title: None }) else { return task };
+                let Some(project) = self.core.state().selected_project else { return task };
+                let Some(Outcome::Note(id)) = self.dispatch(Command::CreateNote { project, title: None }) else {
+                    return task;
+                };
                 let draft = std::mem::take(&mut self.notes.draft);
                 self.notes.docs.insert(id, draft);
-                self.show_note(Some(id));
+                self.show_note(project, Some(id));
                 // Its tab appears above the editor, which then loses the
                 // keyboard (iced 0.14; see `editor::view`).
                 task = operation::focus(NOTE_EDITOR);
@@ -220,14 +262,43 @@ impl App {
 
     /// The Notes tab of the right panel.
     pub(crate) fn view_notes(&self) -> Element<'_, Message> {
-        let notes = &self.core.state().notes;
+        let Some(project) = self.core.state().selected_project else { return space::horizontal().width(0).into() };
+        // One at a time: the popup's editor and name box have the same ids.
+        if matches!(self.dialog, Some(Dialog::Notes)) {
+            return muted_text("Open in the notes popup.").into();
+        }
+        // Keys go to a dialog, not to the editor behind it.
+        self.notes_page(project, Length::Fill, self.dialog.is_none())
+    }
+
+    /// The notes popup: the selected project's notes over everything else,
+    /// as big as the window allows.
+    pub(crate) fn view_notes_popup(&self) -> Element<'_, Message> {
+        let s = self.core.state();
+        let (width, height) = self.prefs.window.map_or((1400.0, 860.0), |w| (w.width, w.height));
+        let parts = match s.selected_project.and_then(|p| s.project(p)) {
+            Some(project) => {
+                // The card's title, padding and margins take about 260 px.
+                let page = self.notes_page(project.id, Length::Fixed((height - 260.0).clamp(160.0, 640.0)), true);
+                DialogParts::new(format!("Notes · {}", project.name), page)
+            }
+            None => DialogParts::new("Notes", muted_text("No project is selected.")),
+        };
+        modal(parts, (width - 96.0).clamp(360.0, 860.0), true)
+    }
+
+    /// The notes of `project`: a header, a tab per note, and the shown
+    /// note's text, `height` high. With `takes_keys`, typing goes into it.
+    fn notes_page(&self, project: ProjectId, height: Length, takes_keys: bool) -> Element<'_, Message> {
+        let s = self.core.state();
         let shown = self.shown_note();
-        let count = match notes.len() {
+        let n = s.notes_of(project).count();
+        let count = match n {
             0 => "No notes".to_owned(),
             1 => "1 note".to_owned(),
             n => format!("{n} notes"),
         };
-        let close_all: Element<'_, Message> = if notes.is_empty() {
+        let close_all: Element<'_, Message> = if n == 0 {
             space::horizontal().width(0).into()
         } else {
             ui::small("Close all", theme::button_secondary).on_press(Message::Notes(NotesMsg::AskCloseAll)).into()
@@ -240,7 +311,7 @@ impl App {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        let tabs = row(notes.iter().map(|n| self.note_tab(n, shown == Some(n.id)))).spacing(4).wrap();
+        let tabs = row(s.notes_of(project).map(|n| self.note_tab(n, shown == Some(n.id)))).spacing(4).wrap();
 
         let doc = shown.and_then(|id| self.notes.docs.get(&id)).unwrap_or(&self.notes.draft);
         let keymap = self.keymap.clone();
@@ -251,11 +322,10 @@ impl App {
             .size(self.prefs.font_size)
             .padding(8)
             .wrapping(text::Wrapping::WordOrGlyph)
-            .height(Length::Fill)
+            .height(height)
             .key_binding(move |press| binding(&keymap, shown, press))
             .style(theme::note_editor);
-        // Keys go to a dialog, not to the editor behind it.
-        if self.dialog.is_none() {
+        if takes_keys {
             editor = editor.on_action(move |a| Message::Notes(NotesMsg::Action(shown, a)));
         }
         column![header, tabs, editor].spacing(8).into()
@@ -385,5 +455,63 @@ mod tests {
         let mut p = press(Key::Character("z".into()), Code::KeyZ, Modifiers::CTRL, None);
         p.status = Status::Active;
         assert!(binding(&keymap, None, p).is_none());
+    }
+
+    /// An app on a database of its own, with one project selected whose
+    /// terminal runs a program that only waits.
+    fn app_with_a_project(dir: &std::path::Path) -> (App, ProjectId) {
+        let agents = dir.join("agent-homes");
+        let config = termroost_core::Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = termroost_core::Core::open(config).unwrap();
+        let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let created = Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None, host: None };
+        let Ok(Outcome::Project(project)) = core.dispatch(created) else { panic!("no project") };
+        (App::new(core, None).0, project)
+    }
+
+    #[test]
+    fn the_notes_popup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, project) = app_with_a_project(dir.path());
+        let popup = |app: &App| matches!(app.dialog, Some(Dialog::Notes));
+        let notes = |app: &App| app.core.state().notes_of(project).count();
+
+        let _ = app.update(Message::Shortcut(keymap::Action::NotesPopup));
+        assert!(popup(&app), "the shortcut opens it");
+        let typed = Action::Edit(text_editor::Edit::Insert('x'));
+        let _ = app.update(Message::Notes(NotesMsg::Action(None, typed)));
+        assert_eq!(notes(&app), 1, "typing makes a note of the project");
+
+        let _ = app.update(Message::Notes(NotesMsg::AskCloseAll));
+        assert!(matches!(app.dialog, Some(Dialog::CloseAllNotes { popup: true, .. })));
+        let _ = app.update(Message::DialogCancel);
+        assert!(popup(&app) && notes(&app) == 1, "not closing them: back to the popup");
+        let _ = app.update(Message::Notes(NotesMsg::AskCloseAll));
+        let _ = app.update(Message::Enter);
+        assert!(popup(&app) && notes(&app) == 0, "closing them: back to the popup");
+
+        let _ = app.update(Message::Notes(NotesMsg::New));
+        let note = app.core.state().notes_of(project).next().unwrap().id;
+        let _ = app.update(Message::StartRename(RenameTarget::Note(note)));
+        let _ = app.update(Message::Escape);
+        assert!(app.rename.is_none() && popup(&app), "Escape stops renaming, not the popup");
+        let _ = app.update(Message::StartRename(RenameTarget::Note(note)));
+        let _ = app.update(Message::Shortcut(keymap::Action::NotesPopup));
+        assert!(app.dialog.is_none(), "the shortcut closes it again");
+        assert!(app.rename.is_none(), "with the name being changed in it");
+
+        let _ = app.update(Message::Shortcut(keymap::Action::NotesPopup));
+        let _ = app.update(Message::Escape);
+        assert!(app.dialog.is_none(), "Escape closes it");
     }
 }

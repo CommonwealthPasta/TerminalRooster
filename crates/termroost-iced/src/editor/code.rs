@@ -1,0 +1,1143 @@
+//! The file editor's own text widget.
+//!
+//! It is iced's `text_editor`, adapted, for what that one keeps to itself:
+//! where each line of the text is drawn. Knowing that, this one draws line
+//! numbers beside the text (never part of it, so a selection can't hold
+//! them), a strip marking the lines changed since the last commit, and
+//! marks under text; it says which character the pointer is on; and it
+//! floats a menu or a box at a place in the text.
+//!
+//! Adapted from `text_editor.rs` of `iced_widget` 0.14 (MIT; its notice is
+//! in `LICENSE-iced.txt` beside this file).
+
+use std::cell::RefCell;
+use std::ops::{DerefMut, Range};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::advanced::graphics::text::{Editor as RawEditor, cosmic_text};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::text::{self, Editor as _, Highlighter as _, LineHeight, Paragraph as _, Renderer as _, Wrapping};
+use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::{self, Tree, Widget, tree};
+use iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, clipboard, input_method, mouse, overlay, renderer};
+use iced::keyboard;
+use iced::theme::Base as _;
+use iced::widget::text_editor::{
+    Action, Binding, Cursor, Edit, KeyPress, Line, Motion, Position, Selection, Status, Style,
+};
+use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, Theme, Vector, alignment};
+
+use termroost_core::git::LineChange;
+
+use super::highlight::{self, DocHighlighter};
+use crate::context_menu::MenuOverlay;
+use crate::theme;
+
+/// Space between the line numbers and the strip of changes.
+const NUMBER_GAP: f32 = 6.0;
+/// Width of the strip marking changed lines.
+const STRIP: f32 = 3.0;
+/// Space between the strip and the text.
+const TEXT_GAP: f32 = 9.0;
+/// How far the mark of removed lines reaches from the strip's left edge, and
+/// how thick it is: a dash across where the lines were.
+const REMOVED: Size = Size::new(9.0, 2.0);
+/// Line numbers are as wide as this many digits at least, so the text
+/// doesn't shift as a short file grows.
+const MIN_DIGITS: usize = 3;
+/// How thick a mark under text is.
+const MARK: f32 = 1.5;
+
+/// The text of a file being edited.
+pub struct Content(RefCell<RawEditor>);
+
+impl Content {
+    pub fn with_text(text: &str) -> Content {
+        Content(RefCell::new(RawEditor::with_text(text)))
+    }
+
+    pub fn perform(&mut self, action: Action) {
+        self.0.get_mut().perform(action);
+    }
+
+    /// Moves the cursor, and selects from it to `cursor.selection` if set.
+    pub fn move_to(&mut self, cursor: Cursor) {
+        self.0.get_mut().move_to(cursor);
+    }
+
+    /// Moves the cursor to `position`, with nothing selected.
+    pub fn set_cursor(&mut self, position: Position) {
+        // `move_to` leaves a selection's other end where it is. So that end
+        // goes to the cursor as well, and then the selection, of nothing, is
+        // let go of: all a move does when there is one.
+        self.move_to(Cursor { position, selection: Some(position) });
+        self.perform(Action::Move(Motion::Left));
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        self.0.borrow().cursor()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.0.borrow().line_count()
+    }
+
+    pub fn line(&self, index: usize) -> Option<Line<'_>> {
+        let editor = self.0.borrow();
+        let line = editor.line(index)?;
+        Some(Line { text: line.text.into_owned().into(), ending: line.ending })
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
+        (0..).map(|i| self.line(i)).take_while(Option::is_some).flatten()
+    }
+
+    /// The selected text.
+    pub fn selection(&self) -> Option<String> {
+        self.0.borrow().copy()
+    }
+
+    /// Whether any text is selected: by dragging, or a word or a line as
+    /// a whole.
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some_and(|text| !text.is_empty())
+    }
+
+    /// Whether `point`, counted from where the text starts, is on selected
+    /// text.
+    fn selected_at(&self, point: Point) -> bool {
+        match self.0.borrow().selection() {
+            Selection::Range(parts) => parts.iter().any(|part| part.contains(point)),
+            Selection::Caret(_) => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Content {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the text: logs must not show what is in people's files.
+        f.debug_struct("Content").field("lines", &self.line_count()).finish()
+    }
+}
+
+/// What a mark under text says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarkKind {
+    Error,
+    Warning,
+    /// Advice: drawn dotted.
+    Note,
+}
+
+/// A mark under part of a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub line: usize,
+    /// In bytes; empty marks the character there.
+    pub columns: Range<usize>,
+    pub kind: MarkKind,
+}
+
+/// Where the editor was right-clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pointed {
+    /// The character under the pointer.
+    pub position: Position,
+    /// It is part of the selection.
+    pub in_selection: bool,
+}
+
+/// Where what floats over the editor goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PopupAt {
+    /// Where the editor was last right-clicked.
+    Pointer,
+    /// Under a place in the text.
+    Text(Position),
+}
+
+/// What a key press does in the editor.
+type KeyBinding<'a, Message> = Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>;
+
+pub struct CodeEditor<'a, Message> {
+    id: Option<widget::Id>,
+    content: &'a Content,
+    font: Font,
+    size: Pixels,
+    line_height: LineHeight,
+    padding: Padding,
+    wrapping: Wrapping,
+    style: fn(&Theme, Status) -> Style,
+    key_binding: Option<KeyBinding<'a, Message>>,
+    on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
+    on_right_press: Option<Box<dyn Fn(Pointed) -> Message + 'a>>,
+    on_command_click: Option<Box<dyn Fn(Position) -> Message + 'a>>,
+    highlighter_settings: highlight::Settings,
+    line_numbers: bool,
+    changes: &'a [(usize, LineChange)],
+    marks: &'a [Mark],
+    popup: Option<(Element<'a, Message>, PopupAt, Message)>,
+    last_status: Option<Status>,
+}
+
+impl<'a, Message> CodeEditor<'a, Message> {
+    /// An editor of `content`, its code colored as `highlighter_settings` say.
+    pub fn new(content: &'a Content, highlighter_settings: highlight::Settings) -> Self {
+        CodeEditor {
+            id: None,
+            content,
+            font: theme::MONO,
+            size: Pixels(theme::DEFAULT_FONT_SIZE),
+            line_height: LineHeight::default(),
+            padding: Padding::new(8.0),
+            wrapping: Wrapping::WordOrGlyph,
+            style: theme::file_editor,
+            key_binding: None,
+            on_edit: None,
+            on_right_press: None,
+            on_command_click: None,
+            highlighter_settings,
+            line_numbers: true,
+            changes: &[],
+            marks: &[],
+            popup: None,
+            last_status: None,
+        }
+    }
+
+    pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn size(mut self, size: impl Into<Pixels>) -> Self {
+        self.size = size.into();
+        self
+    }
+
+    /// What is done in the editor: typing, moving, selecting, scrolling.
+    /// Without it the editor shows its text and takes no input.
+    pub fn on_action(mut self, on_edit: impl Fn(Action) -> Message + 'a) -> Self {
+        self.on_edit = Some(Box::new(on_edit));
+        self
+    }
+
+    pub fn key_binding(mut self, key_binding: impl Fn(KeyPress) -> Option<Binding<Message>> + 'a) -> Self {
+        self.key_binding = Some(Box::new(key_binding));
+        self
+    }
+
+    /// The text was right-clicked.
+    pub fn on_right_press(mut self, on_right_press: impl Fn(Pointed) -> Message + 'a) -> Self {
+        self.on_right_press = Some(Box::new(on_right_press));
+        self
+    }
+
+    /// A character was clicked with Ctrl held (Cmd on a Mac), after the
+    /// cursor moved to it.
+    pub fn on_command_click(mut self, on_command_click: impl Fn(Position) -> Message + 'a) -> Self {
+        self.on_command_click = Some(Box::new(on_command_click));
+        self
+    }
+
+    pub fn line_numbers(mut self, line_numbers: bool) -> Self {
+        self.line_numbers = line_numbers;
+        self
+    }
+
+    /// The lines that differ from the last commit, in order.
+    pub fn changes(mut self, changes: &'a [(usize, LineChange)]) -> Self {
+        self.changes = changes;
+        self
+    }
+
+    /// Marks under text, in the order of their lines.
+    pub fn marks(mut self, marks: &'a [Mark]) -> Self {
+        self.marks = marks;
+        self
+    }
+
+    /// Floats `popup` over the editor at `at`; `on_close` is sent when it
+    /// should close.
+    pub fn popup(mut self, popup: impl Into<Element<'a, Message>>, at: PopupAt, on_close: Message) -> Self {
+        self.popup = Some((popup.into(), at, on_close));
+        self
+    }
+
+    /// How wide the line numbers are: as many digits as the last line's.
+    fn numbers_width(&self, digit: f32) -> f32 {
+        if !self.line_numbers {
+            return 0.0;
+        }
+        let digits = self.content.line_count().max(1).ilog10() as usize + 1;
+        digits.max(MIN_DIGITS) as f32 * digit + NUMBER_GAP
+    }
+
+    /// Where the text is, in an editor at `bounds` whose numbers are
+    /// `numbers` wide.
+    fn text_bounds(&self, bounds: Rectangle, numbers: f32) -> Rectangle {
+        let inner = bounds.shrink(self.padding);
+        let left = (numbers + STRIP + TEXT_GAP).min(inner.width);
+        Rectangle { x: inner.x + left, width: inner.width - left, ..inner }
+    }
+
+    fn line_height_px(&self) -> f32 {
+        self.line_height.to_absolute(self.size).0
+    }
+}
+
+/// The state of a [`CodeEditor`].
+struct State {
+    focus: Option<Focus>,
+    preedit: Option<input_method::Preedit>,
+    last_click: Option<mouse::Click>,
+    drag_click: Option<mouse::click::Kind>,
+    partial_scroll: f32,
+    modifiers: keyboard::Modifiers,
+    last_theme: RefCell<Option<String>>,
+    highlighter: RefCell<DocHighlighter>,
+    highlighter_settings: highlight::Settings,
+    /// How wide the line numbers are, as last laid out.
+    numbers: f32,
+    /// How wide a digit is.
+    digit: f32,
+    /// Where the editor was last right-clicked, from its top left corner.
+    pointed: Option<Vector>,
+}
+
+#[derive(Debug, Clone)]
+struct Focus {
+    updated_at: Instant,
+    now: Instant,
+    is_window_focused: bool,
+}
+
+impl Focus {
+    const CURSOR_BLINK_INTERVAL_MILLIS: u128 = 500;
+
+    fn now() -> Self {
+        let now = Instant::now();
+        Focus { updated_at: now, now, is_window_focused: true }
+    }
+
+    fn is_cursor_visible(&self) -> bool {
+        self.is_window_focused
+            && ((self.now - self.updated_at).as_millis() / Self::CURSOR_BLINK_INTERVAL_MILLIS).is_multiple_of(2)
+    }
+}
+
+impl Focusable for State {
+    fn is_focused(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    fn focus(&mut self) {
+        self.focus = Some(Focus::now());
+    }
+
+    fn unfocus(&mut self) {
+        self.focus = None;
+    }
+}
+
+/// The place in the text of a cursor of the text's own.
+fn position(cursor: cosmic_text::Cursor) -> Position {
+    Position { line: cursor.line, column: cursor.index }
+}
+
+/// How far right in its row of `run` the character at byte `column` starts.
+fn column_x(run: &cosmic_text::LayoutRun<'_>, column: usize) -> f32 {
+    run.glyphs.iter().take_while(|glyph| column > glyph.start).map(|glyph| glyph.w).sum()
+}
+
+/// Whether `run` is the row of its line that holds byte `column`: the last
+/// row holds what is past the end.
+fn holds(run: &cosmic_text::LayoutRun<'_>, column: usize, last_row: bool) -> bool {
+    let start = run.glyphs.first().map_or(0, |glyph| glyph.start);
+    let end = run.glyphs.last().map_or(0, |glyph| glyph.end);
+    column >= start && (column < end || last_row)
+}
+
+impl<Message: Clone> CodeEditor<'_, Message> {
+    /// The character at `point` of the window, if it is over the text.
+    fn hit(&self, text_bounds: Rectangle, point: Point) -> Option<Position> {
+        let at = point - text_bounds.position();
+        self.content.0.borrow().buffer().hit(at.x, at.y).map(position)
+    }
+
+    /// Where in the window the place `at` of the text is drawn: a box as
+    /// tall as its line and no wider than nothing. `None` while its line
+    /// is out of view.
+    fn place_of(&self, text_bounds: Rectangle, at: Position) -> Option<Rectangle> {
+        let editor = self.content.0.borrow();
+        let mut runs = editor.buffer().layout_runs().filter(|run| run.line_i == at.line).peekable();
+        while let Some(run) = runs.next() {
+            if holds(&run, at.column, runs.peek().is_none()) {
+                let origin = text_bounds.position() + Vector::new(column_x(&run, at.column), run.line_top);
+                return Some(Rectangle::new(origin, Size::new(0.0, run.line_height)));
+            }
+        }
+        None
+    }
+
+    fn input_method<'b>(&self, state: &'b State, text_bounds: Rectangle) -> InputMethod<&'b str> {
+        let Some(Focus { is_window_focused: true, .. }) = &state.focus else {
+            return InputMethod::Disabled;
+        };
+        let cursor = match self.content.0.borrow().selection() {
+            Selection::Caret(position) => position,
+            Selection::Range(ranges) => ranges.first().cloned().unwrap_or_default().position(),
+        };
+        let position = cursor + (text_bounds.position() - Point::ORIGIN);
+        InputMethod::Enabled {
+            cursor: Rectangle::new(position, Size::new(1.0, self.line_height_px())),
+            purpose: input_method::Purpose::Normal,
+            preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
+        }
+    }
+
+    /// The line numbers and the strip of changes, beside the rows of text
+    /// in view.
+    fn draw_gutter(
+        &self,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &Style,
+        bounds: Rectangle,
+        numbers: f32,
+    ) {
+        let editor = self.content.0.borrow();
+        let text_bounds = self.text_bounds(bounds, numbers);
+        let inner = bounds.shrink(self.padding);
+        let clip = Rectangle { x: inner.x, width: text_bounds.x - inner.x, ..text_bounds };
+        let cursor_line = editor.cursor().position.line;
+        let last_line = editor.line_count().saturating_sub(1);
+        let strip_x = inner.x + numbers;
+        let mark = |renderer: &mut iced::Renderer, y: f32, size: Size, tone: theme::Tone| {
+            let mark = Rectangle::new(Point::new(strip_x, y), size);
+            if let Some(bounds) = clip.intersection(&mark) {
+                let color = theme::tone_color(theme, tone);
+                renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, color);
+            }
+        };
+        let mut runs = editor.buffer().layout_runs().peekable();
+        while let Some(run) = runs.next() {
+            let top = text_bounds.y + run.line_top;
+            let last_row = runs.peek().is_none_or(|next| next.line_i != run.line_i);
+            // A long line takes several rows: its number goes beside the first.
+            let first_row = run.glyphs.first().is_none_or(|glyph| glyph.start == 0);
+            if self.line_numbers && first_row {
+                let color = if run.line_i == cursor_line { style.value.scale_alpha(0.9) } else { style.placeholder };
+                let number = text::Text {
+                    content: (run.line_i + 1).to_string(),
+                    bounds: Size::new(numbers - NUMBER_GAP, run.line_height),
+                    size: self.size,
+                    line_height: self.line_height,
+                    font: self.font,
+                    align_x: text::Alignment::Right,
+                    align_y: alignment::Vertical::Top,
+                    shaping: text::Shaping::Basic,
+                    wrapping: Wrapping::None,
+                };
+                renderer.fill_text(number, Point::new(strip_x - NUMBER_GAP, top), color, clip);
+            }
+            let at = self.changes.partition_point(|(line, _)| *line < run.line_i);
+            for (_, change) in self.changes[at..].iter().take_while(|(line, _)| *line == run.line_i) {
+                let beside = Size::new(STRIP, run.line_height);
+                match change {
+                    LineChange::Added => mark(renderer, top, beside, theme::Tone::Success),
+                    LineChange::Changed => mark(renderer, top, beside, theme::Tone::Accent),
+                    // Between two lines: a dash across where they meet.
+                    LineChange::RemovedAbove if first_row => {
+                        mark(renderer, top - REMOVED.height / 2.0, REMOVED, theme::Tone::Danger);
+                    }
+                    LineChange::RemovedBelow if last_row && run.line_i == last_line => {
+                        mark(renderer, top + run.line_height - REMOVED.height, REMOVED, theme::Tone::Danger);
+                    }
+                    LineChange::RemovedAbove | LineChange::RemovedBelow => {}
+                }
+            }
+        }
+    }
+
+    /// The marks under the text in view.
+    fn draw_marks(&self, renderer: &mut iced::Renderer, theme: &Theme, text_bounds: Rectangle, digit: f32) {
+        if self.marks.is_empty() {
+            return;
+        }
+        let editor = self.content.0.borrow();
+        let mut runs = editor.buffer().layout_runs().peekable();
+        while let Some(run) = runs.next() {
+            let last_row = runs.peek().is_none_or(|next| next.line_i != run.line_i);
+            let at = self.marks.partition_point(|mark| mark.line < run.line_i);
+            for mark in self.marks[at..].iter().take_while(|mark| mark.line == run.line_i) {
+                let (from, to) = (mark.columns.start, mark.columns.end.max(mark.columns.start));
+                let (x, width) = if to > from {
+                    let start = cosmic_text::Cursor::new(run.line_i, from);
+                    // The part of it in this row, if any part is.
+                    match run.highlight(start, cosmic_text::Cursor::new(run.line_i, to)) {
+                        Some((x, width)) if width > 0.0 => (x, width),
+                        _ => continue,
+                    }
+                } else if holds(&run, from, last_row) {
+                    (column_x(&run, from), 0.0)
+                } else {
+                    continue;
+                };
+                // A mark of nothing (a missing `;`) is a character wide.
+                let width = width.max(digit);
+                let color = match mark.kind {
+                    MarkKind::Error => theme::tone_color(theme, theme::Tone::Danger),
+                    MarkKind::Warning => theme::tone_color(theme, theme::Tone::Warning),
+                    MarkKind::Note => theme::muted(theme),
+                };
+                let y = text_bounds.y + run.line_top + run.line_height - MARK - 1.0;
+                let line = Rectangle { x: text_bounds.x + x, y, width, height: MARK };
+                let mut fill = |part: Rectangle| {
+                    if let Some(bounds) = text_bounds.intersection(&part) {
+                        renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, color);
+                    }
+                };
+                if mark.kind == MarkKind::Note {
+                    let mut x = line.x;
+                    while x < line.x + line.width {
+                        fill(Rectangle { x, width: 2.0_f32.min(line.x + line.width - x), ..line });
+                        x += 4.0;
+                    }
+                } else {
+                    fill(line);
+                }
+            }
+        }
+    }
+}
+
+impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State {
+            focus: None,
+            preedit: None,
+            last_click: None,
+            drag_click: None,
+            partial_scroll: 0.0,
+            modifiers: keyboard::Modifiers::default(),
+            last_theme: RefCell::default(),
+            highlighter: RefCell::new(DocHighlighter::new(&self.highlighter_settings)),
+            highlighter_settings: self.highlighter_settings.clone(),
+            numbers: 0.0,
+            digit: 0.0,
+            pointed: None,
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.popup.iter().map(|(popup, ..)| Tree::new(popup)).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        match &self.popup {
+            Some((popup, ..)) => tree.diff_children(std::slice::from_ref(popup)),
+            None => tree.children.clear(),
+        }
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size { width: Length::Fill, height: Length::Fill }
+    }
+
+    fn layout(&mut self, tree: &mut Tree, _renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let state = tree.state.downcast_mut::<State>();
+        if state.highlighter_settings != self.highlighter_settings {
+            state.highlighter.borrow_mut().update(&self.highlighter_settings);
+            state.highlighter_settings = self.highlighter_settings.clone();
+        }
+        let digit = <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+            content: "0",
+            bounds: Size::INFINITE,
+            size: self.size,
+            line_height: self.line_height,
+            font: self.font,
+            align_x: text::Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: text::Shaping::Basic,
+            wrapping: Wrapping::None,
+        })
+        .min_width();
+        state.digit = digit;
+        state.numbers = self.numbers_width(digit);
+        let limits = limits.width(Length::Fill).height(Length::Fill);
+        let bounds = Rectangle::with_size(limits.max());
+        self.content.0.borrow_mut().update(
+            self.text_bounds(bounds, state.numbers).size(),
+            self.font,
+            self.size,
+            self.line_height,
+            self.wrapping,
+            state.highlighter.borrow_mut().deref_mut(),
+        );
+        layout::Node::new(limits.max())
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let Some(on_edit) = self.on_edit.as_ref() else {
+            return;
+        };
+        let state = tree.state.downcast_mut::<State>();
+        let bounds = layout.bounds();
+        let text_bounds = self.text_bounds(bounds, state.numbers);
+        let is_redraw = matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)));
+
+        match event {
+            Event::Window(iced::window::Event::Unfocused) => {
+                if let Some(focus) = &mut state.focus {
+                    focus.is_window_focused = false;
+                }
+            }
+            Event::Window(iced::window::Event::Focused) => {
+                if let Some(focus) = &mut state.focus {
+                    focus.is_window_focused = true;
+                    focus.updated_at = Instant::now();
+                    shell.request_redraw();
+                }
+            }
+            Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                if let Some(focus) = &mut state.focus
+                    && focus.is_window_focused
+                {
+                    focus.now = *now;
+                    let millis_until_redraw = Focus::CURSOR_BLINK_INTERVAL_MILLIS
+                        - (focus.now - focus.updated_at).as_millis() % Focus::CURSOR_BLINK_INTERVAL_MILLIS;
+                    shell.request_redraw_at(focus.now + Duration::from_millis(millis_until_redraw as u64));
+                }
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => state.modifiers = *modifiers,
+            _ => {}
+        }
+
+        // The pointer, from where the text starts.
+        let in_text =
+            |cursor: mouse::Cursor| Some(cursor.position_in(bounds)? - (text_bounds.position() - bounds.position()));
+        let over_numbers = cursor.position_in(bounds).is_some_and(|at| bounds.x + at.x < text_bounds.x);
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(at) = in_text(cursor) {
+                    state.focus = Some(Focus::now());
+                    if over_numbers {
+                        // A line's number selects the line; dragging on
+                        // takes the lines passed.
+                        state.last_click = None;
+                        state.drag_click = Some(mouse::click::Kind::Single);
+                        shell.publish(on_edit(Action::Click(Point::new(0.0, at.y))));
+                        shell.publish(on_edit(Action::SelectLine));
+                    } else {
+                        let click = mouse::Click::new(at, mouse::Button::Left, state.last_click);
+                        let action = match click.kind() {
+                            // With Shift, from where the cursor was to here.
+                            mouse::click::Kind::Single if state.modifiers.shift() => Action::Drag(at),
+                            mouse::click::Kind::Single => Action::Click(at),
+                            mouse::click::Kind::Double => Action::SelectWord,
+                            mouse::click::Kind::Triple => Action::SelectLine,
+                        };
+                        let single = click.kind() == mouse::click::Kind::Single;
+                        state.last_click = Some(click);
+                        state.drag_click = Some(click.kind());
+                        shell.publish(on_edit(action));
+                        if single
+                            && state.modifiers.command()
+                            && !state.modifiers.shift()
+                            && let Some(on_command_click) = &self.on_command_click
+                            && let Some(position) = cursor.position().and_then(|p| self.hit(text_bounds, p))
+                        {
+                            state.drag_click = None;
+                            shell.publish(on_command_click(position));
+                        }
+                    }
+                    shell.capture_event();
+                } else if state.focus.is_some() {
+                    state.focus = None;
+                    state.drag_click = None;
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => state.drag_click = None,
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if state.drag_click == Some(mouse::click::Kind::Single)
+                    && let Some(at) = in_text(cursor)
+                {
+                    shell.publish(on_edit(Action::Drag(at)));
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if let Some(on_right_press) = &self.on_right_press
+                    && let Some(point) = cursor.position_over(bounds)
+                    && !over_numbers
+                    && let Some(position) = self.hit(text_bounds, point)
+                {
+                    let in_selection = self.content.selected_at(point - (text_bounds.position() - Point::ORIGIN));
+                    state.focus = Some(Focus::now());
+                    state.pointed = Some(point - bounds.position());
+                    shell.publish(on_right_press(Pointed { position, in_selection }));
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => {
+                        if y.abs() > 0.0 {
+                            y.signum() * -(y.abs() * 4.0).max(1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
+                };
+                let lines = lines + state.partial_scroll;
+                state.partial_scroll = lines.fract();
+                shell.publish(on_edit(Action::Scroll { lines: lines as i32 }));
+                shell.capture_event();
+            }
+            Event::InputMethod(event) => match event {
+                input_method::Event::Opened | input_method::Event::Closed => {
+                    state.preedit = matches!(event, input_method::Event::Opened).then(input_method::Preedit::new);
+                    shell.request_redraw();
+                }
+                input_method::Event::Preedit(content, selection) if state.focus.is_some() => {
+                    state.preedit = Some(input_method::Preedit {
+                        content: content.clone(),
+                        selection: selection.clone(),
+                        text_size: Some(self.size),
+                    });
+                    shell.request_redraw();
+                }
+                input_method::Event::Commit(text) if state.focus.is_some() => {
+                    shell.publish(on_edit(Action::Edit(Edit::Paste(Arc::new(text.clone())))));
+                }
+                _ => {}
+            },
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key, modified_key, physical_key, modifiers, text, ..
+            }) => {
+                let status = if state.focus.is_some() {
+                    Status::Focused { is_hovered: cursor.is_over(bounds) }
+                } else {
+                    Status::Active
+                };
+                let press = KeyPress {
+                    key: key.clone(),
+                    modified_key: modified_key.clone(),
+                    physical_key: *physical_key,
+                    modifiers: *modifiers,
+                    text: text.clone(),
+                    status,
+                };
+                let binding = match &self.key_binding {
+                    Some(key_binding) => key_binding(press),
+                    None => Binding::from_key_press(press),
+                };
+                if let Some(binding) = binding {
+                    if !matches!(binding, Binding::Unfocus) {
+                        shell.capture_event();
+                    }
+                    apply_binding(binding, self.content, state, on_edit.as_ref(), clipboard, shell);
+                    if let Some(focus) = &mut state.focus {
+                        focus.updated_at = Instant::now();
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let status = if state.focus.is_some() {
+            Status::Focused { is_hovered: cursor.is_over(bounds) }
+        } else if cursor.is_over(bounds) {
+            Status::Hovered
+        } else {
+            Status::Active
+        };
+        if is_redraw {
+            self.last_status = Some(status);
+            shell.request_input_method(&self.input_method(state, text_bounds));
+        } else if self.last_status.is_some_and(|last| status != last) {
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        _defaults: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
+        let text_bounds = self.text_bounds(bounds, state.numbers);
+        let status = if self.on_edit.is_none() { Status::Disabled } else { self.last_status.unwrap_or(Status::Active) };
+        let style = (self.style)(theme, status);
+        {
+            let mut editor = self.content.0.borrow_mut();
+            // Another theme has other colors for code.
+            let theme_name = theme.name();
+            if state.last_theme.borrow().as_deref() != Some(theme_name) {
+                state.highlighter.borrow_mut().change_line(0);
+                let _ = state.last_theme.borrow_mut().replace(theme_name.to_owned());
+            }
+            editor.highlight(self.font, state.highlighter.borrow_mut().deref_mut(), |highlight| {
+                highlight::format(highlight, theme)
+            });
+            renderer.fill_quad(
+                renderer::Quad { bounds, border: style.border, ..renderer::Quad::default() },
+                style.background,
+            );
+            renderer.fill_editor(&editor, text_bounds.position(), style.value, text_bounds);
+        }
+        self.draw_gutter(renderer, theme, &style, bounds, state.numbers);
+        self.draw_marks(renderer, theme, text_bounds, state.digit);
+
+        let translation = text_bounds.position() - Point::ORIGIN;
+        if let Some(focus) = state.focus.as_ref() {
+            match self.content.0.borrow().selection() {
+                Selection::Caret(position) if focus.is_cursor_visible() => {
+                    let caret = Rectangle::new(position + translation, Size::new(1.0, self.line_height_px()));
+                    if let Some(bounds) = text_bounds.intersection(&caret) {
+                        renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, style.value);
+                    }
+                }
+                Selection::Range(ranges) => {
+                    for bounds in
+                        ranges.into_iter().filter_map(|range| text_bounds.intersection(&(range + translation)))
+                    {
+                        renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, style.selection);
+                    }
+                }
+                Selection::Caret(_) => {}
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
+        match cursor.position_over(bounds) {
+            None => mouse::Interaction::default(),
+            Some(_) if self.on_edit.is_none() => mouse::Interaction::default(),
+            Some(at) if at.x < self.text_bounds(bounds, state.numbers).x => mouse::Interaction::default(),
+            Some(_) => mouse::Interaction::Text,
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        operation.focusable(self.id.as_ref(), layout.bounds(), state);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        _renderer: &iced::Renderer,
+        _viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
+        let text_bounds = self.text_bounds(bounds, state.numbers);
+        let at = self.popup.as_ref()?.1;
+        let anchor = match at {
+            PopupAt::Pointer => state.pointed.map(|at| Rectangle::new(bounds.position() + at, Size::ZERO)),
+            // A place out of view: at the edge of the text it is past.
+            PopupAt::Text(at) => self.place_of(text_bounds, at).map(|place| {
+                let y = place.y.clamp(text_bounds.y - place.height, text_bounds.y + text_bounds.height);
+                Rectangle { y, ..place }
+            }),
+        };
+        let anchor = anchor.unwrap_or_else(|| Rectangle::new(text_bounds.position(), Size::ZERO));
+        let (popup, _, on_close) = self.popup.as_mut()?;
+        let tree = tree.children.first_mut()?;
+        Some(overlay::Element::new(Box::new(MenuOverlay::new(popup, tree, anchor + translation, on_close.clone()))))
+    }
+}
+
+/// Does what a key press is bound to.
+fn apply_binding<Message>(
+    binding: Binding<Message>,
+    content: &Content,
+    state: &mut State,
+    on_edit: &dyn Fn(Action) -> Message,
+    clipboard: &mut dyn Clipboard,
+    shell: &mut Shell<'_, Message>,
+) {
+    let mut publish = |action| shell.publish(on_edit(action));
+    match binding {
+        Binding::Unfocus => {
+            state.focus = None;
+            state.drag_click = None;
+        }
+        Binding::Copy => {
+            if let Some(selection) = content.selection() {
+                clipboard.write(clipboard::Kind::Standard, selection);
+            }
+        }
+        Binding::Cut => {
+            if let Some(selection) = content.selection() {
+                clipboard.write(clipboard::Kind::Standard, selection);
+                publish(Action::Edit(Edit::Delete));
+            }
+        }
+        Binding::Paste => {
+            if let Some(contents) = clipboard.read(clipboard::Kind::Standard) {
+                publish(Action::Edit(Edit::Paste(Arc::new(contents))));
+            }
+        }
+        Binding::Move(motion) => publish(Action::Move(motion)),
+        Binding::Select(motion) => publish(Action::Select(motion)),
+        Binding::SelectWord => publish(Action::SelectWord),
+        Binding::SelectLine => publish(Action::SelectLine),
+        Binding::SelectAll => publish(Action::SelectAll),
+        Binding::Insert(c) => publish(Action::Edit(Edit::Insert(c))),
+        Binding::Enter => publish(Action::Edit(Edit::Enter)),
+        Binding::Backspace => publish(Action::Edit(Edit::Backspace)),
+        Binding::Delete => publish(Action::Edit(Edit::Delete)),
+        Binding::Sequence(sequence) => {
+            for binding in sequence {
+                apply_binding(binding, content, state, on_edit, clipboard, shell);
+            }
+        }
+        Binding::Custom(message) => shell.publish(message),
+    }
+}
+
+impl<'a, Message: Clone + 'a> From<CodeEditor<'a, Message>> for Element<'a, Message> {
+    fn from(editor: CodeEditor<'a, Message>) -> Self {
+        Element::new(editor)
+    }
+}
+
+/// Moves the cursor of `content` to the start of its text.
+pub fn to_start(content: &mut Content) {
+    content.perform(Action::Move(Motion::DocumentStart));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placing_the_cursor_lets_go_of_a_selection() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        assert!(!content.has_selection());
+        let at = |line, column| Position { line, column };
+        content.move_to(Cursor { position: at(2, 1), selection: Some(at(0, 2)) });
+        assert_eq!(content.selection().as_deref(), Some("e\ntwo\nt"));
+        assert!(content.has_selection());
+        content.move_to(Cursor { position: at(1, 1), selection: Some(at(1, 1)) });
+        assert!(!content.has_selection(), "nothing between the two ends");
+        // A word or a line selected as a whole counts too.
+        content.perform(Action::SelectWord);
+        assert_eq!(content.selection().as_deref(), Some("two"));
+        assert!(content.has_selection());
+
+        // Placing the cursor lets go of a selection, wherever its other end was.
+        content.move_to(Cursor { position: at(2, 1), selection: Some(at(0, 2)) });
+        content.set_cursor(at(1, 2));
+        assert_eq!(content.cursor().position, at(1, 2));
+        assert_eq!(content.selection(), None);
+        content.perform(Action::Edit(Edit::Insert('X')));
+        let lines: Vec<String> = content.lines().map(|l| l.text.into_owned()).collect();
+        assert_eq!(lines, ["one", "twXo", "three"], "typing goes in there, and replaces nothing");
+    }
+
+    /// What an editor under test says was done to it.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Said {
+        Did(Action),
+        RightPressed(Pointed),
+        CommandClicked(Position),
+    }
+
+    /// Where the rows of text start, and how tall each is, at the size
+    /// tests use.
+    const TOP: f32 = 8.0;
+    const ROW: f32 = 14.0 * 1.3;
+    /// Left of any text, among the line numbers.
+    const IN_NUMBERS: f32 = 12.0;
+    /// Right of any text of these tests.
+    const PAST_TEXT: f32 = 900.0;
+    /// On the second character or so of a line: the text starts after the
+    /// padding, three digits, and the strip of changes.
+    const IN_TEXT: f32 = 8.0 + 3.0 * 8.4 + NUMBER_GAP + STRIP + TEXT_GAP + 10.0;
+
+    fn row(n: usize) -> f32 {
+        TOP + ROW * (n as f32 + 0.5)
+    }
+
+    /// Sends `events` to an editor of `content` with the pointer at `at`,
+    /// does to the content what the editor says was done, and returns all
+    /// it said.
+    fn send(content: &mut Content, with_input: bool, at: Point, events: Vec<Event>) -> Vec<Said> {
+        let said: Vec<Said> = {
+            let settings = highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), true);
+            let mut editor = CodeEditor::new(content, settings)
+                .on_right_press(Said::RightPressed)
+                .on_command_click(Said::CommandClicked);
+            if with_input {
+                editor = editor.on_action(Said::Did);
+            }
+            let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+            let settings = iced::Settings { fonts, ..iced::Settings::default() };
+            let mut ui = iced_test::Simulator::with_settings(settings, editor);
+            ui.point_at(at);
+            let _ = ui.simulate(events);
+            ui.into_messages().collect()
+        };
+        for said in &said {
+            if let Said::Did(action) = said {
+                content.perform(action.clone());
+            }
+        }
+        said
+    }
+
+    fn press(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(button))
+    }
+
+    fn held(modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers))
+    }
+
+    fn at(line: usize, column: usize) -> Position {
+        Position { line, column }
+    }
+
+    #[test]
+    fn a_right_click_says_which_character_it_is_on() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        let said = send(&mut content, true, Point::new(PAST_TEXT, row(1)), vec![press(mouse::Button::Right)]);
+        assert_eq!(said, [Said::RightPressed(Pointed { position: at(1, 3), in_selection: false })]);
+        assert_eq!(content.cursor().position, at(0, 0), "the cursor stays where it was");
+
+        // On what is selected, it says so: here the line, selected as a whole.
+        send(&mut content, true, Point::new(IN_NUMBERS, row(1)), vec![press(mouse::Button::Left)]);
+        let said = send(&mut content, true, Point::new(IN_TEXT, row(1)), vec![press(mouse::Button::Right)]);
+        assert!(matches!(said[..], [Said::RightPressed(Pointed { in_selection: true, .. })]), "{said:?}");
+        let said = send(&mut content, true, Point::new(IN_TEXT, row(2)), vec![press(mouse::Button::Right)]);
+        assert!(matches!(said[..], [Said::RightPressed(Pointed { in_selection: false, .. })]), "{said:?}");
+
+        // The line numbers have no menu.
+        let said = send(&mut content, true, Point::new(IN_NUMBERS, row(1)), vec![press(mouse::Button::Right)]);
+        assert_eq!(said, []);
+    }
+
+    #[test]
+    fn a_click_on_a_line_number_selects_the_line() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        send(&mut content, true, Point::new(IN_NUMBERS, row(1)), vec![press(mouse::Button::Left)]);
+        assert_eq!(content.selection().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn dragging_along_the_line_numbers_selects_whole_lines() {
+        let mut content = Content::with_text("one\ntwo\nthree\nfour");
+        let said: Vec<Said> = {
+            let settings = highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), true);
+            let editor = CodeEditor::new(&content, settings).on_action(Said::Did);
+            let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+            let mut ui =
+                iced_test::Simulator::with_settings(iced::Settings { fonts, ..iced::Settings::default() }, editor);
+            // Pressed on the second line's number, and moved down to the third's.
+            ui.point_at(Point::new(IN_NUMBERS, row(1)));
+            let _ = ui.simulate([press(mouse::Button::Left)]);
+            let to = Point::new(IN_NUMBERS, row(2));
+            ui.point_at(to);
+            let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position: to })]);
+            ui.into_messages().collect()
+        };
+        for said in &said {
+            if let Said::Did(action) = said {
+                content.perform(action.clone());
+            }
+        }
+        assert_eq!(content.selection().as_deref(), Some("two\nthree"), "{said:?}");
+    }
+
+    #[test]
+    fn a_click_with_shift_selects_from_the_cursor() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        to_start(&mut content);
+        let shift_click = vec![held(keyboard::Modifiers::SHIFT), press(mouse::Button::Left)];
+        send(&mut content, true, Point::new(PAST_TEXT, row(1)), shift_click);
+        assert_eq!(content.selection().as_deref(), Some("one\ntwo"));
+        assert_eq!(content.cursor().position, at(1, 3));
+
+        // Without Shift a click only moves the cursor.
+        send(
+            &mut content,
+            true,
+            Point::new(PAST_TEXT, row(2)),
+            vec![held(keyboard::Modifiers::empty()), press(mouse::Button::Left)],
+        );
+        assert!(!content.has_selection());
+        assert_eq!(content.cursor().position, at(2, 5));
+    }
+
+    #[test]
+    fn a_click_with_ctrl_also_says_what_was_clicked() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        let command = if cfg!(target_os = "macos") { keyboard::Modifiers::LOGO } else { keyboard::Modifiers::CTRL };
+        let said =
+            send(&mut content, true, Point::new(PAST_TEXT, row(0)), vec![held(command), press(mouse::Button::Left)]);
+        assert!(matches!(
+            said[..],
+            [Said::Did(Action::Click(_)), Said::CommandClicked(Position { line: 0, column: 3 })]
+        ));
+        assert_eq!(content.cursor().position, at(0, 3), "the cursor went there first");
+    }
+
+    #[test]
+    fn an_editor_behind_a_dialog_takes_no_input() {
+        let mut content = Content::with_text("one\ntwo\nthree");
+        for button in [mouse::Button::Left, mouse::Button::Right] {
+            assert_eq!(send(&mut content, false, Point::new(PAST_TEXT, row(0)), vec![press(button)]), []);
+        }
+    }
+
+    #[test]
+    fn lines_are_read_without_their_endings() {
+        let content = Content::with_text("a\r\nb\n");
+        let lines: Vec<String> = content.lines().map(|l| l.text.into_owned()).collect();
+        assert_eq!(lines, ["a", "b", ""]);
+        assert_eq!(content.line_count(), 3);
+    }
+}

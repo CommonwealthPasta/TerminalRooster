@@ -1,11 +1,13 @@
 //! The terminal area: header plus the split pane grid of the visible tab.
 
-use iced::widget::{center, column, container, pane_grid, pick_list, row, space, text, tooltip};
+use iced::widget::{center, column, container, pane_grid, pick_list, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{AgentKind, Axis, PaneId, Tab};
 
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, Message};
+use crate::branches::BranchesMsg;
+use crate::dictation::DictationMsg;
 use crate::icons::Icon;
 use crate::keymap::Action;
 use crate::leave_room::leave_room;
@@ -75,6 +77,9 @@ impl App {
             }
             choices.push(("Files".into(), false, Message::ShowPanel(SideTab::Files)));
             choices.push(("Notes".into(), false, Message::ShowPanel(SideTab::Notes)));
+            if self.usages_in_panel() {
+                choices.push(("Usages".into(), false, Message::ShowPanel(SideTab::Usages)));
+            }
             ui::segmented(choices)
         };
         let mut header = row![text(&tab.title).size(14).font(SEMIBOLD)];
@@ -96,6 +101,11 @@ impl App {
         header = header.push(space::horizontal());
         if git.is_some() {
             header = header.push(tip(
+                ui::small("Branches", theme::button_tonal).on_press(Message::Branches(BranchesMsg::Open)),
+                "See which branches are merged, and delete them",
+                tooltip::Position::Bottom,
+            ));
+            header = header.push(tip(
                 ui::small("Worktrees", theme::button_tonal).on_press(Message::Worktree(WorktreeMsg::Open)),
                 "Switch this session to another git worktree, or make a new one",
                 tooltip::Position::Bottom,
@@ -106,7 +116,27 @@ impl App {
             .height(HEADER_HEIGHT)
             .center_y(HEADER_HEIGHT);
 
-        let mut banners = column![].spacing(6).padding(Padding { top: 8.0, right: 8.0, bottom: 0.0, left: 8.0 });
+        // The terminals reach the edges of their area; an open file keeps a margin.
+        let (body, margin): (Element<'_, Message>, f32) = match (self.shown_doc(), self.grids.get(&tab.id)) {
+            (Some(doc), _) => (self.view_doc(doc), 6.0),
+            (None, Some(grid)) => (
+                pane_grid(grid, move |_, pane, _| self.pane_content(*pane, tab))
+                    .spacing(4)
+                    .on_click(Message::PaneClicked)
+                    .on_drag(Message::PaneDragged)
+                    .on_resize(8, Message::PaneResized)
+                    .style(theme::pane_grid_style)
+                    .into(),
+                0.0,
+            ),
+            (None, None) => (center(text("…")).into(), 0.0),
+        };
+        // An empty column still takes up its padding, which would leave a gap
+        // over the terminals, so it only has padding around a banner: 8 px,
+        // under it too, counting the body's margin.
+        let pad = if self.error.is_some() || self.notice.is_some() { 8.0 } else { 0.0 };
+        let bottom = (pad - margin).max(0.0);
+        let mut banners = column![].spacing(6).padding(Padding { top: pad, right: pad, bottom, left: pad });
         let messages =
             [(&self.error, Message::DismissError, Tone::Danger), (&self.notice, Message::DismissNotice, Tone::Accent)];
         for (message, dismiss, tone) in messages {
@@ -120,22 +150,17 @@ impl App {
                 banners = banners.push(ui::note(tone, line));
             }
         }
-        let body: Element<'_, Message> = match (self.shown_doc(), self.grids.get(&tab.id)) {
-            (Some(doc), _) => self.view_doc(doc),
-            (None, Some(grid)) => pane_grid(grid, move |_, pane, _| self.pane_content(*pane, tab))
-                .spacing(4)
-                .on_click(Message::PaneClicked)
-                .on_drag(Message::PaneDragged)
-                .on_resize(8, Message::PaneResized)
-                .style(theme::pane_grid_style)
-                .into(),
-            (None, None) => center(text("…")).into(),
-        };
         // Each part keeps its place in the column whether it shows anything or
         // not: widgets are matched to their state by position, so a banner
         // coming and going would otherwise reset the editor and the terminals.
-        column![header, ui::divider(), self.view_file_strip(), banners, container(body).padding(6).height(Length::Fill)]
-            .into()
+        column![
+            header,
+            ui::divider(),
+            self.view_file_strip(),
+            banners,
+            container(body).padding(margin).height(Length::Fill)
+        ]
+        .into()
     }
 
     fn pane_content<'a>(&'a self, pane: PaneId, tab: &'a Tab) -> pane_grid::Content<'a, Message> {
@@ -159,7 +184,7 @@ impl App {
                 h,
                 self.keymap.clone(),
                 self.keyboard_focus.clone(),
-                active && self.dialog.is_none(),
+                active && self.terminals_take_keys(),
                 self.prefs.font_size,
                 Message::FocusPane(pane),
                 Message::RestartPane(pane),
@@ -221,6 +246,7 @@ impl App {
                 .menu_style(theme::dropdown_menu),
         ]
         .push(pop_out)
+        .push(icon_button(Icon::Mic, Message::Dictation(DictationMsg::Toggle(pane)), k.tip("Dictate", Action::Dictate)))
         .push(icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings & resume command"))
         .extend([
             icon_button(
@@ -252,7 +278,8 @@ impl App {
             .style(theme::title_bar(active));
 
         // The frame's fill shows behind the title bar; the terminal sits inside its edges.
-        let body = container(body)
+        // The dictation layer is always there, so the terminal keeps its place in the tree.
+        let body = container(stack![body, self.view_dictation(pane)])
             .padding(Padding { top: 0.0, right: 1.0, bottom: 1.0, left: 1.0 })
             .width(Length::Fill)
             .height(Length::Fill);

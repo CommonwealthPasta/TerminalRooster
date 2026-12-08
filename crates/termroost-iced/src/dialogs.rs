@@ -1,19 +1,25 @@
 //! Modal dialogs: a title with a ✕, the content, and the buttons along the bottom.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use iced::widget::{Column, button, center, column, container, mouse_area, opaque, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
-use termroost_core::AgentKind;
 use termroost_core::session::shell;
+use termroost_core::{AgentKind, ProjectId};
 
-use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message};
+use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, RunningTerminal};
+use crate::archive::ArchiveMsg;
 use crate::editor::EditorMsg;
+use crate::file_delete::BIN;
+use crate::file_moves::Op;
+use crate::files::FilesMsg;
+use crate::groups::Row;
 use crate::icons::{Icon, icon};
 use crate::keymap::Keymap;
 use crate::sidebar::muted_text;
 use crate::terminal_view::{KeyboardFocus, TerminalView};
-use crate::theme::{self, SEMIBOLD, TEXT, TEXT_TITLE, Tone};
+use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_TITLE, Tone};
 use crate::ui::{self, field};
 
 /// What a dialog shows.
@@ -24,11 +30,25 @@ pub(crate) struct DialogParts<'a> {
     pub buttons: Vec<Element<'a, Message>>,
     /// Whether the ✕ can be pressed; not while git is busy, for example.
     pub closable: bool,
+    /// What the ✕ (and a click outside, where allowed) does.
+    pub cancel: Message,
 }
 
 impl<'a> DialogParts<'a> {
     pub fn new(title: impl Into<String>, body: impl Into<Element<'a, Message>>) -> Self {
-        DialogParts { title: title.into(), body: body.into(), buttons: Vec::new(), closable: true }
+        DialogParts {
+            title: title.into(),
+            body: body.into(),
+            buttons: Vec::new(),
+            closable: true,
+            cancel: Message::DialogCancel,
+        }
+    }
+
+    /// Makes the ✕ send `cancel` instead of closing `App::dialog`.
+    pub fn on_cancel(mut self, cancel: Message) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub fn button(mut self, button: impl Into<Element<'a, Message>>) -> Self {
@@ -37,7 +57,7 @@ impl<'a> DialogParts<'a> {
     }
 
     /// Cancel, then `confirm` (in the danger color if it deletes or ends something).
-    fn confirm(self, confirm: &'a str, danger: bool) -> Self {
+    pub fn confirm(self, confirm: &'a str, danger: bool) -> Self {
         let confirm = if danger { ui::danger(confirm) } else { ui::primary(confirm) };
         self.button(ui::secondary("Cancel").on_press(Message::DialogCancel))
             .button(confirm.on_press(Message::DialogSubmit))
@@ -45,7 +65,7 @@ impl<'a> DialogParts<'a> {
 }
 
 /// Said when deleting a session or project closes files with unsaved changes.
-fn unsaved_note(n: usize) -> String {
+pub(crate) fn unsaved_note(n: usize) -> String {
     match n {
         0 => String::new(),
         1 => " A file with unsaved changes is closed without saving.".into(),
@@ -69,8 +89,13 @@ fn keep_running<'a>(keep: bool, was: bool) -> Element<'a, Message> {
     column![switch, ui::note(Tone::Warning, para("Saving restarts this terminal."))].spacing(8).into()
 }
 
-fn para<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
+pub(crate) fn para<'a>(s: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(s).size(TEXT)
+}
+
+/// The last part of `path`, or all of it for a drive.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// A list with a dot before each item.
@@ -83,13 +108,21 @@ fn bullets<'a>(items: impl Iterator<Item = Element<'a, Message>>) -> Element<'a,
     Column::with_children(items.map(|item| row![dot(), item].spacing(8).into())).spacing(6).into()
 }
 
+/// Terminals running programs, each with where it is, scrolling past a few.
+pub(crate) fn running_list(running: &[RunningTerminal]) -> Element<'_, Message> {
+    let list = bullets(
+        running.iter().map(|r| column![para(&r.programs), muted_text(&r.place)].spacing(1).width(Length::Fill).into()),
+    );
+    container(ui::scroll(list)).max_height(320).into()
+}
+
 /// A dialog's card: the title and ✕, the content, then the buttons on a
 /// tinted strip. `dismiss_outside` lets a click outside it cancel it.
-fn modal<'a>(parts: DialogParts<'a>, width: f32, dismiss_outside: bool) -> Element<'a, Message> {
+pub(crate) fn modal<'a>(parts: DialogParts<'a>, width: f32, dismiss_outside: bool) -> Element<'a, Message> {
     let close = button(icon(Icon::Close, 14.0, theme::muted))
         .padding(5)
         .style(theme::button_ghost)
-        .on_press_maybe(parts.closable.then_some(Message::DialogCancel));
+        .on_press_maybe(parts.closable.then(|| parts.cancel.clone()));
     let header = row![text(parts.title).size(TEXT_TITLE).font(SEMIBOLD).width(Length::Fill), close]
         .spacing(12)
         .align_y(Alignment::Center)
@@ -105,7 +138,7 @@ fn modal<'a>(parts: DialogParts<'a>, width: f32, dismiss_outside: bool) -> Eleme
     }
     let card = opaque(container(card).width(width).style(theme::modal_card));
     let backdrop = center(card).padding(24).style(theme::modal_backdrop);
-    if dismiss_outside { opaque(mouse_area(backdrop).on_press(Message::DialogCancel)) } else { opaque(backdrop) }
+    if dismiss_outside { opaque(mouse_area(backdrop).on_press(parts.cancel)) } else { opaque(backdrop) }
 }
 
 /// The small Codex window for trusting the hook. Clicking outside does not
@@ -115,9 +148,17 @@ fn codex_window<'a>(
     keymap: &Arc<Keymap>,
     focus: &KeyboardFocus,
     font_size: f32,
+    active: bool,
 ) -> Element<'a, Message> {
-    let term =
-        TerminalView::new(handle.clone(), keymap.clone(), focus.clone(), true, font_size, Message::Noop, Message::Noop);
+    let term = TerminalView::new(
+        handle.clone(),
+        keymap.clone(),
+        focus.clone(),
+        active,
+        font_size,
+        Message::Noop,
+        Message::Noop,
+    );
     let body = column![
         para("Type /hooks and trust the Terminal Rooster hook."),
         container(term).padding(1).height(420).style(theme::terminal_frame),
@@ -129,6 +170,25 @@ fn codex_window<'a>(
 }
 
 impl App {
+    /// What deleting listed `projects` loses, said before it is done.
+    fn deleting(&self, projects: &[ProjectId]) -> String {
+        let s = self.core.state();
+        let tabs = || projects.iter().flat_map(|p| s.tabs_of(*p));
+        let terms: usize = tabs().map(|t| t.layout.panes().len()).sum();
+        let tasks: usize = projects.iter().map(|p| s.tasks_of(*p).count()).sum();
+        let notes = match projects.iter().map(|p| s.notes_of(*p).count()).sum() {
+            0 => String::new(),
+            n => format!(", {n} note(s)"),
+        };
+        let dirs = if projects.len() == 1 { "The directory on disk is" } else { "The directories on disk are" };
+        format!(
+            "This closes {terms} terminal(s) in {} session(s) and deletes {tasks} task(s){notes} and all saved \
+             scrollback. {dirs} not touched. This cannot be undone.{}",
+            tabs().count(),
+            unsaved_note(self.unsaved_of(projects))
+        )
+    }
+
     pub(crate) fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let s = self.core.state();
         let platform_shell = {
@@ -224,17 +284,35 @@ impl App {
             }
             Dialog::ConfirmDeleteProject(p) => {
                 let name = s.project(*p).map(|p| p.name.as_str()).unwrap_or("project");
-                let tabs = s.tabs_of(*p).count();
-                let terms: usize = s.tabs_of(*p).map(|t| t.layout.panes().len()).sum();
-                let tasks = s.tasks_of(*p).count();
-                let unsaved: usize = s.tabs_of(*p).map(|t| self.unsaved_in(t.id)).sum();
-                let body = para(format!(
-                    "This closes {terms} terminal(s) in {tabs} session(s) and deletes {tasks} task(s) and all saved \
-                     scrollback. The directory on disk is not touched. This cannot be undone.{}",
-                    unsaved_note(unsaved)
-                ));
-                DialogParts::new(format!("Delete project “{name}”?"), body).confirm("Delete project", true)
+                // Archiving keeps it all, for later.
+                let archive = Message::Archive(ArchiveMsg::Archive(Row::Project(*p)));
+                DialogParts::new(format!("Delete project “{name}”?"), para(self.deleting(&[*p])))
+                    .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
+                    .button(ui::secondary("Archive").on_press(archive))
+                    .button(ui::danger("Delete project").on_press(Message::DialogSubmit))
             }
+            Dialog::ConfirmDeleteGroup(g) => {
+                let name = s.group(*g).map(|g| g.name.as_str()).unwrap_or("group");
+                let projects = self.listed_of(Row::Group(*g));
+                let mut body = column![para(self.deleting(&projects))].spacing(10);
+                match s.archived_in(*g).count() {
+                    0 => {}
+                    1 => body = body.push(para("Its archived project stays in the archive.")),
+                    n => body = body.push(para(format!("Its {n} archived projects stay in the archive."))),
+                }
+                let title = match projects.len() {
+                    1 => format!("Delete group “{name}” and its project?"),
+                    n => format!("Delete group “{name}” and its {n} projects?"),
+                };
+                let archive = Message::Archive(ArchiveMsg::Archive(Row::Group(*g)));
+                DialogParts::new(title, body)
+                    .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
+                    .button(ui::secondary("Archive").on_press(archive))
+                    .button(ui::danger("Delete group").on_press(Message::DialogSubmit))
+            }
+            Dialog::ConfirmArchive { item, running } => self.view_confirm_archive(*item, running),
+            Dialog::Archive { missing } => self.view_archive(missing),
+            Dialog::ConfirmDeleteArchived(item) => self.view_delete_archived(*item),
             Dialog::ConfirmDeleteTab(t) => {
                 let tab = s.tab(*t);
                 let name = tab.map(|t| t.title.as_str()).unwrap_or("session");
@@ -249,6 +327,12 @@ impl App {
             }
             Dialog::ConfirmQuit { running, unsaved, dont_ask } => {
                 let mut col = column![].spacing(14);
+                let removing = self.removing_worktrees();
+                let deleting = self.deleting_branches();
+                if running.is_empty() && unsaved.is_empty() && removing.is_empty() && deleting.is_empty() {
+                    // It was asked only for worktrees or branches, and git is done with them.
+                    col = col.push(para("Nothing is being removed any more."));
+                }
                 if !unsaved.is_empty() {
                     let n = unsaved.len();
                     let list = bullets(unsaved.iter().map(|f| para(f).into()));
@@ -260,18 +344,41 @@ impl App {
                         }))
                         .push(container(ui::scroll(list)).max_height(200));
                 }
+                if !removing.is_empty() {
+                    let n = removing.len();
+                    let list = bullets(removing.into_iter().map(|d| para(d).into()));
+                    col = col
+                        .push(para(if n == 1 {
+                            "A worktree is still being removed. Quitting now can leave it, or part of its folder."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "{n} worktrees are still being removed. Quitting now can leave them, or parts of \
+                                 their folders."
+                            )
+                        }))
+                        .push(container(ui::scroll(list)).max_height(120));
+                }
+                if !deleting.is_empty() {
+                    let n = deleting.len();
+                    let list = bullets(deleting.into_iter().map(|b| para(b).into()));
+                    col = col
+                        .push(para(if n == 1 {
+                            "A branch is still being deleted. Quitting now can leave it.".to_owned()
+                        } else {
+                            format!("{n} branches are still being deleted. Quitting now can leave some of them.")
+                        }))
+                        .push(container(ui::scroll(list)).max_height(120));
+                }
                 if !running.is_empty() {
                     let n = running.len();
-                    let list = bullets(running.iter().map(|r| {
-                        column![para(&r.programs), muted_text(&r.place)].spacing(1).width(Length::Fill).into()
-                    }));
                     col = col
                         .push(para(if n == 1 {
                             "A terminal is still running a program. Quitting stops it.".to_owned()
                         } else {
                             format!("{n} terminals are still running programs. Quitting stops them.")
                         }))
-                        .push(container(ui::scroll(list)).max_height(320));
+                        .push(running_list(running));
                     if running.iter().any(|r| r.agent) {
                         col = col.push(ui::note_text(
                             Tone::Neutral,
@@ -300,23 +407,84 @@ impl App {
             .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
             .button(ui::secondary("Reload").on_press(Message::Editor(EditorMsg::Reload(*doc))))
             .button(ui::danger("Overwrite").on_press(Message::DialogSubmit)),
-            Dialog::CloseFile { doc, name } => {
-                DialogParts::new(format!("Save the changes to {name}?"), para("If you don't save them, they are lost."))
+            Dialog::CloseFiles { docs, names } => {
+                let (title, body, save): (_, Element<'_, Message>, _) = match names.as_slice() {
+                    [name] => (
+                        format!("Save the changes to {name}?"),
+                        para("If you don't save them, they are lost.").into(),
+                        "Save",
+                    ),
+                    _ => (
+                        format!("Save the changes to {} files?", names.len()),
+                        column![
+                            container(ui::scroll(bullets(names.iter().map(|n| para(n).into())))).max_height(200),
+                            para("If you don't save them, they are lost."),
+                        ]
+                        .spacing(12)
+                        .into(),
+                        "Save all",
+                    ),
+                };
+                DialogParts::new(title, body)
                     .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
-                    .button(ui::danger("Don't save").on_press(Message::Editor(EditorMsg::Discard(*doc))))
-                    .button(ui::primary("Save").on_press(Message::DialogSubmit))
+                    .button(ui::danger("Don't save").on_press(Message::Editor(EditorMsg::Discard(docs.clone()))))
+                    .button(ui::primary(save).on_press(Message::DialogSubmit))
             }
-            Dialog::CloseAllNotes => {
-                let n = s.notes.len();
+            Dialog::DropFiles { files, into } => {
+                // The session's folder by its name, a folder in it by its path there.
+                let place = match self.files_root() {
+                    Some(root) if *into == root => file_name(into),
+                    _ => self.doc_label(into),
+                };
+                let body: Element<'_, Message> = match files.as_slice() {
+                    [file] => para(file_name(file)).into(),
+                    _ => container(ui::scroll(bullets(files.iter().map(|f| para(file_name(f)).into()))))
+                        .max_height(200)
+                        .into(),
+                };
+                DialogParts::new(format!("Move or copy into {place}?"), body)
+                    .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
+                    .button(ui::secondary("Move").on_press(Message::Files(FilesMsg::Take(Op::Move))))
+                    .button(ui::primary("Copy").on_press(Message::Files(FilesMsg::Take(Op::Copy))))
+            }
+            Dialog::DeleteFile { path, is_dir, refused: None } => {
+                let body = if *is_dir {
+                    format!("The folder and everything in it go to the {BIN}.")
+                } else {
+                    format!("It goes to the {BIN}.")
+                };
+                DialogParts::new(format!("Delete “{}”?", file_name(path)), para(body)).confirm("Delete", true)
+            }
+            Dialog::DeleteFile { path, refused: Some(why), .. } => DialogParts::new(
+                format!("Delete “{}” for good?", file_name(path)),
+                para(format!("The {BIN} didn't take it: {why}.")),
+            )
+            .confirm("Delete for good", true),
+            Dialog::CloseAllNotes { project, .. } => {
+                let n = s.notes_of(*project).count();
                 let title = if n == 1 { "Close the note?".to_owned() } else { format!("Close all {n} notes?") };
                 DialogParts::new(title, para("Their text is gone.")).confirm("Close all", true)
             }
+            Dialog::Notes => return self.view_notes_popup(),
+            Dialog::AllTasks => self.view_all_tasks(),
+            Dialog::Search => return self.view_search(),
+            Dialog::EditorShortcuts => self.view_editor_shortcuts(),
+            Dialog::ConfirmRevert(q) => self.view_confirm_revert(q),
+            Dialog::ConfirmDropStash(q) => self.view_confirm_drop_stash(q),
+            Dialog::ConfirmLeave(q) => self.view_confirm_leave(q),
             Dialog::CodexTrust(handle) => {
-                return codex_window(handle, &self.keymap, &self.keyboard_focus, self.prefs.font_size);
+                return codex_window(
+                    handle,
+                    &self.keymap,
+                    &self.keyboard_focus,
+                    self.prefs.font_size,
+                    !self.asks.open(),
+                );
             }
             Dialog::Worktree(form) => self.view_worktree(form),
             Dialog::RemoveWorktree(form) => self.view_remove(form),
             Dialog::Remotes(form) => self.view_remotes(form),
+            Dialog::Branches(form) => self.view_branches(form),
             Dialog::CodexHook => DialogParts::new(
                 "Track Codex sessions?",
                 column![
@@ -384,7 +552,9 @@ impl App {
                         .on_press(Message::DialogStartAgent(*k))
                         .into()
                 }))
-                .spacing(6);
+                .spacing(6)
+                .wrap()
+                .vertical_spacing(6);
                 let body = column![
                     status,
                     field(
@@ -393,9 +563,9 @@ impl App {
                     ),
                     start,
                     muted_text(
-                        "Claude Code, Codex and Grok are detected automatically, also when you start them yourself, \
-                         and Terminal Rooster follows the session they are in (including /clear). After a restart each \
-                         terminal resumes its own conversation, not just the most recent one.",
+                        "Claude Code, Codex, Grok and Antigravity are detected automatically, also when you start \
+                         them yourself, and Terminal Rooster follows the session they are in (including /clear). \
+                         After a restart each terminal resumes its own conversation, not just the most recent one.",
                     )
                     .size(12),
                     field(
@@ -409,9 +579,34 @@ impl App {
                 .spacing(14);
                 DialogParts::new("Terminal settings", body).confirm("Save", false)
             }
+            Dialog::InstallAgent { kind, command, .. } => {
+                let label = kind.label();
+                let body = column![
+                    para(format!("{label} isn't installed. Its installer runs in this terminal, then {label} starts.")),
+                    ui::note(Tone::Neutral, text(command).font(MONO).size(12)),
+                ]
+                .spacing(12);
+                DialogParts::new(format!("Install {label}?"), body).confirm("Install", false)
+            }
+            Dialog::DictationModel { .. } => {
+                let model = self.prefs.dictation_model;
+                let mb = model.download_size().div_ceil(1_000_000);
+                let body = para(format!(
+                    "Dictation turns speech into text on this computer, with Whisper. It needs Whisper's {} model: \
+                     a {mb} MB download into Terminal Rooster's own folder, done once.",
+                    crate::dictation::model_name(model)
+                ));
+                DialogParts::new("Download the speech model?", body).confirm("Download and dictate", false)
+            }
         };
-        // The worktree and remote lists need room for a path or URL and its buttons.
-        let width = if matches!(dialog, Dialog::Worktree(_) | Dialog::Remotes(_)) { 620.0 } else { 500.0 };
+        // The worktree, remote and branch lists need room for a path, URL or
+        // branch and its buttons.
+        let width = match dialog {
+            Dialog::Worktree(_) | Dialog::Remotes(_) | Dialog::EditorShortcuts => 620.0,
+            Dialog::Archive { .. } | Dialog::AllTasks => 560.0,
+            Dialog::Branches(_) => 680.0,
+            _ => 500.0,
+        };
         modal(parts, width, true)
     }
 }

@@ -3,20 +3,24 @@
 
 use std::path::Path;
 
-use iced::widget::{MouseArea, button, column, container, hover, mouse_area, row, space, stack, text, tooltip};
+use iced::widget::{Column, MouseArea, button, column, container, hover, mouse_area, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::git::Head;
 use termroost_core::{AgentKind, Machine, PaneId, Project, ProjectGroup, RemoteStatus, Tab, TabId};
 
 use crate::agent_icon::{agent_icon, terminal_icon};
 use crate::app::{App, DropTarget, Message, PROJECT_SEARCH, RENAME_INPUT, RenameTarget};
+use crate::archive::ArchiveMsg;
+use crate::branches::unmerged_label;
 use crate::busy::busy_mark;
+use crate::context_menu::context_menu;
 use crate::groups::{self, Row};
 use crate::icons::{Icon, icon};
 use crate::keymap::Action;
 use crate::notify::{Category, Notice};
 use crate::on_escape::on_escape;
 use crate::reorder::reorder;
+use crate::standing::{count_text, uncommitted_label};
 use crate::theme::{self, BOLD, SEMIBOLD, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 use crate::worktree::WorktreeMsg;
@@ -28,7 +32,7 @@ const LIST_SPACING: f32 = 2.0;
 /// How far right a group's projects are.
 const GROUP_INDENT: f32 = 12.0;
 /// Space between a column's edges and its list.
-const COLUMN_PADDING: f32 = 8.0;
+pub const COLUMN_PADDING: f32 = 8.0;
 /// The padding of a column's header, which lines its text up with the list's.
 const HEADER_PADDING: Padding = Padding { top: 10.0, right: COLUMN_PADDING, bottom: 6.0, left: 16.0 };
 
@@ -132,6 +136,38 @@ pub fn matches_search(name: &str, group: Option<&str>, dir: &Path, query: &str) 
     words.all(|w| name.contains(&w) || group.contains(&w) || folder.contains(&w))
 }
 
+/// The menu of a row of the projects list, while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListMenu {
+    pub row: Row,
+    /// Opened by a right-click, where it was; else under the row's ⋯ button.
+    pub at_pointer: bool,
+}
+
+/// Width of the menu of a row of the projects list.
+const MENU_WIDTH: f32 = 170.0;
+
+/// A menu of actions, each a label and what it sends.
+fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
+    let items = items.into_iter().map(|(label, msg)| {
+        button(text(label).size(13)).width(Length::Fill).padding([5, 10]).style(theme::row_button).on_press(msg).into()
+    });
+    container(Column::with_children(items)).padding(4).width(MENU_WIDTH).style(theme::menu).into()
+}
+
+/// The button over the projects that opens the archive, with how many
+/// projects are in it: counted like the bell's, but quiet, as nothing there
+/// waits for the user.
+fn archive_button<'a>(count: usize) -> Element<'a, Message> {
+    let ink = |t: &iced::Theme| theme::ink(t).scale_alpha(0.78);
+    let content = row![icon(Icon::Archive, 14.0, ink), ui::count_label(count)].spacing(4).align_y(Alignment::Center);
+    let button = button(content)
+        .padding(Padding::new(4.0).right(6.0))
+        .style(theme::button_ghost)
+        .on_press(Message::Archive(ArchiveMsg::Open));
+    tip(button, "Archived projects", tooltip::Position::Bottom)
+}
+
 /// Text size of a list item's name.
 const NAME_SIZE: f32 = 14.0;
 /// Space around the text of a list item.
@@ -225,6 +261,20 @@ fn marker<'a>(notice: Option<&Notice>, activity: bool) -> Element<'a, Message> {
     )
 }
 
+/// A mark at the end of a session's branch line: an icon and how many of
+/// what it stands for, in the color of `tone`; `label` says it in words.
+fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> Element<'a, Message> {
+    let color = move |t: &iced::Theme| theme::tone_text(t, tone);
+    let count =
+        text(count_text(n)).size(MUTED_SIZE).font(SEMIBOLD).style(move |t| text::Style { color: Some(color(t)) });
+    let mark = row![icon(glyph, 12.0, color), count].spacing(2).align_y(Alignment::Center);
+    tip(mark, label, tooltip::Position::Bottom)
+}
+
+/// How many characters of a branch's name show beside one of those marks,
+/// and beside two.
+const BRANCH_BESIDE_MARKS: [usize; 2] = [19, 14];
+
 impl App {
     /// For a remote project whose host isn't connected: a line saying so,
     /// with why in its tooltip when connecting failed.
@@ -237,7 +287,7 @@ impl App {
             RemoteStatus::Failed(e) => ("can't connect", Tone::Danger, Some(e)),
             RemoteStatus::Idle | RemoteStatus::Connected => return None,
         };
-        let note = text(line).size(MUTED_SIZE).wrapping(text::Wrapping::None).style(theme::toned(tone));
+        let note = text(line).size(MUTED_SIZE).wrapping(text::Wrapping::None).style(theme::tone_text_style(tone));
         Some(match why {
             Some(why) => tip(note, why, tooltip::Position::Bottom),
             None => note.into(),
@@ -267,15 +317,24 @@ impl App {
 
     pub(crate) fn view_projects(&self) -> Element<'_, Message> {
         let s = self.core.state();
-        let header = row![
-            ui::heading("Projects"),
-            space::horizontal(),
-            icon_button(Icon::Settings, Message::OpenSettings, "Settings"),
-            icon_button(Icon::Plus, Message::NewProject, self.keymap.tip("New project", Action::NewProject)),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .padding(HEADER_PADDING);
+        // The heading takes what the buttons leave, and is cut if that's too
+        // little: a row squeezes its last children when it runs out of room.
+        let heading = container(ui::heading("Projects").wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
+        let mut header = row![heading];
+        // The archive, while something is in it. Its button leaves the others
+        // no room to spare, so they lose the space between them: their own
+        // padding parts them.
+        let archived = !s.archived.is_empty();
+        if archived {
+            header = header.push(archive_button(s.archived.len()));
+        }
+        let header = header
+            .push(self.view_bell())
+            .push(icon_button(Icon::Settings, Message::OpenSettings, "Settings"))
+            .push(icon_button(Icon::Plus, Message::NewProject, self.keymap.tip("New project", Action::NewProject)))
+            .spacing(if archived { 0 } else { 2 })
+            .align_y(Alignment::Center)
+            .padding(HEADER_PADDING);
 
         let shown: Vec<&Project> = self.listed_projects().collect();
         // While searching, groups show the projects found in them.
@@ -303,7 +362,8 @@ impl App {
             items = items.push(container(muted_text("No projects match")).padding([6, 10]));
         }
         let items = items.push(add_item(Message::NewProject, "New project"));
-        container(column![header, self.project_search_box(), ui::scroll(items).height(Length::Fill)])
+        let list = ui::scroll(items).height(Length::Fill);
+        container(column![header, self.project_search_box(), list, self.all_tasks_button()])
             .width(190)
             .height(Length::Fill)
             .style(theme::side_column)
@@ -368,14 +428,32 @@ impl App {
             label = label.push(marker(notice, tabs().any(|t| self.activity.contains(&t.id))));
         }
         let label = label.push(ui::badge(projects.len().to_string(), Tone::Neutral));
+        let item = Row::Group(group.id);
         let mut body = mouse_area(container(label).padding(ITEM_PADDING).width(Length::Fill))
-            .on_double_click(Message::GroupDoubleClicked(group.id));
+            .on_double_click(Message::GroupDoubleClicked(group.id))
+            .on_right_press(Message::ListMenu(Some(ListMenu { row: item, at_pointer: true })));
         if !searching {
             // On release, so pressing it to drag it doesn't open or close it.
             body = body.on_release(Message::ToggleGroup(group.id));
         }
-        let rename = icon_button(Icon::Edit, Message::StartRename(RenameTarget::Group(group.id)), "Rename group");
-        list_item(body, rename, selected, false)
+        // The same menu under the ⋯ button, or where the row was right-clicked.
+        let menu_at = |at_pointer| {
+            (self.list_menu == Some(ListMenu { row: item, at_pointer })).then(|| {
+                menu([
+                    ("Rename", Message::StartRename(RenameTarget::Group(group.id))),
+                    ("Archive group", Message::Archive(ArchiveMsg::Archive(item))),
+                    ("Delete group…", Message::AskDeleteGroup(group.id)),
+                ])
+            })
+        };
+        let more = icon_button(Icon::More, Message::ListMenu(Some(ListMenu { row: item, at_pointer: false })), "More");
+        // Its right edge under the button's.
+        let more = context_menu(more, menu_at(false), Message::ListMenu(None))
+            .indent(ICON_BUTTON_WIDTH - MENU_WIDTH)
+            .content_toggles();
+        context_menu(list_item(body, more.into(), selected, false), menu_at(true), Message::ListMenu(None))
+            .at_pointer()
+            .into()
     }
 
     /// A project's row; `nested` in a group, it is drawn further right.
@@ -414,15 +492,24 @@ impl App {
         // The folder can be copied without opening the project, from a button
         // that shows while the pointer is over it.
         let label = container(label).padding(ITEM_PADDING).width(Length::Fill);
+        let item = Row::Project(p.id);
         let body = mouse_area(hover(label, copy_dir_button(place_path(&machine, &p.working_dir), selected)))
             .on_press(Message::SelectProject(p.id))
-            .on_double_click(Message::StartRename(RenameTarget::Project(p.id)));
+            .on_double_click(Message::StartRename(RenameTarget::Project(p.id)))
+            .on_right_press(Message::ListMenu(Some(ListMenu { row: item, at_pointer: true })));
         let actions = item_actions(
             selected,
             (Message::EditProject(p.id), "Edit project"),
             (Message::AskDeleteProject(p.id), "Delete project"),
         );
-        list_item(body, actions, selected, false)
+        let menu = (self.list_menu.map(|m| m.row) == Some(item)).then(|| {
+            menu([
+                ("Edit…", Message::EditProject(p.id)),
+                ("Archive", Message::Archive(ArchiveMsg::Archive(item))),
+                ("Delete…", Message::AskDeleteProject(p.id)),
+            ])
+        });
+        context_menu(list_item(body, actions, selected, false), menu, Message::ListMenu(None)).at_pointer().into()
     }
 
     pub(crate) fn view_tabs(&self) -> Element<'_, Message> {
@@ -462,6 +549,28 @@ impl App {
             .height(Length::Fill)
             .style(theme::side_column)
             .into()
+    }
+
+    /// A session's branch, and at the end of its line what its work still
+    /// waits for: changes to be committed, then commits to be merged into
+    /// a main branch. There the marks of the sessions line up.
+    fn branch_line<'a>(&self, tab: &Tab, head: &Head) -> Element<'a, Message> {
+        let standing = self.standing_of(tab);
+        let uncommitted = standing.and_then(|s| s.uncommitted).map(|n| n.waiting()).filter(|n| *n > 0);
+        let unmerged = standing.and_then(|s| s.unmerged.as_ref()).filter(|u| u.commits > 0);
+        let marks: Vec<Element<'a, Message>> = [
+            uncommitted.map(|n| standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n))),
+            unmerged.map(|u| standing_mark(Icon::Commit, u.commits, Tone::Accent, unmerged_label(u.commits, &u.mains))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let Some(max) = marks.len().checked_sub(1).map(|i| BRANCH_BESIDE_MARKS[i]) else {
+            return branch_label(head, 11.0, 24);
+        };
+        // The branch gives up the room, and is cut at the marks if still too long.
+        let branch = container(branch_label(head, 11.0, max)).width(Length::Fill).clip(true);
+        row![branch, row(marks).spacing(6)].spacing(6).align_y(Alignment::Center).into()
     }
 
     fn tab_item<'a>(&'a self, project: &'a Project, tab: &'a Tab) -> Element<'a, Message> {
@@ -507,7 +616,7 @@ impl App {
         if let Some(badge) = self.gone_badge(tab) {
             label = label.push(badge);
         } else if let Some(head) = self.git_of(tab).and_then(|g| g.head.as_ref()) {
-            label = label.push(branch_label(head, 11.0, 24));
+            label = label.push(self.branch_line(tab, head));
         }
         let label = label.push(muted_text(subtitle));
         let target = DropTarget::Session(tab.id);

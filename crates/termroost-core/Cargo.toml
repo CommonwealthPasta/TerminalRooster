@@ -26,18 +26,37 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 ignore = "0.4"
 # File contents in the remote protocol's JSON.
 base64 = "0.22"
+# Checks downloads against the hash their release publishes.
+sha2 = "0.11"
+# Dictation: the microphone, and Whisper (whisper.cpp, which needs CMake and
+# libclang to build; `cargo xtask setup` gets them).
+cpal = { version = "0.18", optional = true }
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
+
+[build-dependencies]
+# build.rs: stops a dictation build that can't find CMake, libclang or ALSA,
+# looking for them the way the build will.
+cc = { version = "1", optional = true }
+clang-sys = { version = "1", optional = true, features = ["runtime"] }
+pkg-config = { version = "0.3", optional = true }
+
+[features]
+# Speech to text (`dictation`), for front ends that offer it.
+dictation = ["dep:cpal", "dep:whisper-rs", "dep:cc", "dep:clang-sys", "dep:pkg-config"]
 
 [dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-sha2 = "0.10"
-# Same version alacritty_terminal uses.
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_Threading",
 ] }

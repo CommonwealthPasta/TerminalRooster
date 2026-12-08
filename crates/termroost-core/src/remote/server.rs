@@ -254,6 +254,7 @@ impl Server {
             }
             Request::WriteFile { path, bytes } => to_value(crate::files::write_file(&path, &bytes.0)),
             Request::CreateFile(path) => to_value(crate::files::create_file(&path)),
+            Request::CreateFolder(path) => to_value(crate::files::create_folder(&path)),
             Request::ResolveDir(path) => to_value(crate::files::resolve_dir(&path)),
             Request::CompleteDir { partial, limit } => to_value(crate::files::complete_dir(&partial, limit)),
             Request::AreDirs(paths) => to_value(crate::files::are_dirs(&paths)),
@@ -416,7 +417,7 @@ fn git(repo: &Repo, op: GitOp) -> serde_json::Result<serde_json::Value> {
         GitOp::RemoveWorktree { path, force } => to_value(repo.remove_worktree(&path, force)),
         GitOp::HasWorktree(path) => to_value(repo.has_worktree(&path)),
         GitOp::RemoveLeftover(path) => to_value(repo.remove_leftover(&path)),
-        GitOp::Tracking { all, limit } => to_value(repo.tracking(all, limit)),
+        GitOp::Tracking { all, limit, left } => to_value(repo.tracking(all, limit, left.as_deref())),
         GitOp::Remotes => to_value(repo.remotes()),
         GitOp::Push => to_value(repo.push()),
         GitOp::Pull { rebase } => to_value(repo.pull(rebase)),
@@ -456,6 +457,7 @@ mod tests {
             claude: dir.path().join("claude"),
             codex: dir.path().join("codex"),
             grok: dir.path().join("grok"),
+            antigravity: dir.path().join("antigravity"),
         };
         std::fs::create_dir_all(dir.path().join("claude/projects/p")).unwrap();
         std::fs::write(dir.path().join("claude/projects/p/abc.jsonl"), "").unwrap();

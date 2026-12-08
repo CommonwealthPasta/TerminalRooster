@@ -195,7 +195,7 @@ pub enum Tone {
     Danger,
 }
 
-fn tone_color(t: &Theme, tone: Tone) -> Color {
+pub fn tone_color(t: &Theme, tone: Tone) -> Color {
     let p = t.extended_palette();
     match tone {
         Tone::Neutral => ink(t),
@@ -207,13 +207,13 @@ fn tone_color(t: &Theme, tone: Tone) -> Color {
 }
 
 /// Text in a tone's color, nudged toward the text color so it reads on a tint of itself.
-fn tone_text(t: &Theme, tone: Tone) -> Color {
+pub fn tone_text(t: &Theme, tone: Tone) -> Color {
     let c = tone_color(t, tone);
     if tone == Tone::Neutral { c } else { mix(c, ink(t), by_tone(t, 0.25, 0.15)) }
 }
 
-/// Text in a tone's color (see [`tone_text`]).
-pub fn toned(tone: Tone) -> impl Fn(&Theme) -> iced::widget::text::Style {
+/// Text in a tone's color, readable on the window's background.
+pub fn tone_text_style(tone: Tone) -> impl Fn(&Theme) -> iced::widget::text::Style {
     move |t| iced::widget::text::Style { color: Some(tone_text(t, tone)) }
 }
 
@@ -335,7 +335,9 @@ pub fn segment_tray(t: &Theme) -> container::Style {
 /// A line of a list or menu that takes clicks, such as a file in the Files tab.
 pub fn row_button(t: &Theme, status: button::Status) -> button::Style {
     match status {
-        button::Status::Active | button::Status::Disabled => button_style(None, ink(t), RADIUS_SM),
+        button::Status::Active => button_style(None, ink(t), RADIUS_SM),
+        // Such as a menu item that can't be chosen now.
+        button::Status::Disabled => button_style(None, faint(t), RADIUS_SM),
         button::Status::Hovered => button_style(Some(hover_fill(t)), ink(t), RADIUS_SM),
         button::Status::Pressed => button_style(Some(press_fill(t)), ink(t), RADIUS_SM),
     }
@@ -533,6 +535,18 @@ pub fn text_box(t: &Theme, status: text_editor::Status) -> text_editor::Style {
     text_editor::Style {
         background: field(t).into(),
         border: Border { width: 1.0, color: edge_color, radius: RADIUS.into() },
+        placeholder: faint(t),
+        value: ink(t),
+        selection: accent(t).scale_alpha(0.3),
+    }
+}
+
+/// Text to select and copy from, such as a commit's message: unframed, like
+/// any other text.
+pub fn selectable_text(t: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
         placeholder: faint(t),
         value: ink(t),
         selection: accent(t).scale_alpha(0.3),
@@ -739,6 +753,21 @@ pub fn selection_bar(selected: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Behind text that a search found.
+pub fn found(t: &Theme) -> Color {
+    tone_color(t, Tone::Warning).scale_alpha(by_tone(t, 0.38, 0.34))
+}
+
+/// A line of a list picked with the keyboard as well as the pointer, such
+/// as a match in the search dialog: the picked one is tinted.
+pub fn picked_line(picked: bool) -> impl Fn(&Theme) -> container::Style {
+    move |t| container::Style {
+        background: picked.then(|| accent(t).scale_alpha(by_tone(t, 0.12, 0.2)).into()),
+        border: border::rounded(RADIUS_SM),
+        ..container::Style::default()
+    }
+}
+
 /// A tinted box with a message, such as an error.
 pub fn note(tone: Tone) -> impl Fn(&Theme) -> container::Style {
     move |t| {
@@ -787,6 +816,12 @@ pub fn title_bar(active: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// The two squares of the checkerboard under the see-through parts of a picture.
+pub fn checkerboard(t: &Theme) -> (Color, Color) {
+    let (bg, ink) = (background(t), ink(t));
+    (mix(bg, ink, by_tone(t, 0.04, 0.05)), mix(bg, ink, by_tone(t, 0.10, 0.12)))
+}
+
 /// A terminal shown on its own, such as Neovim editing a file: framed like a pane.
 pub fn terminal_frame(t: &Theme) -> container::Style {
     container::Style {
@@ -819,6 +854,9 @@ pub struct DiffColors {
     pub chosen: Color,
     /// The bar at the edge of chosen lines.
     pub chosen_bar: Color,
+    /// Over the line whose menu is open, and its outline.
+    pub marked: Color,
+    pub marked_edge: Color,
     pub number: Color,
     pub text: Color,
 }
@@ -831,6 +869,8 @@ pub fn diff_colors(t: &Theme) -> DiffColors {
         removed_sign: tone_text(t, Tone::Danger),
         chosen: accent(t).scale_alpha(by_tone(t, 0.16, 0.22)),
         chosen_bar: accent(t),
+        marked: ink(t).scale_alpha(by_tone(t, 0.06, 0.08)),
+        marked_edge: accent(t),
         number: faint(t),
         text: ink(t),
     }
@@ -949,5 +989,41 @@ pub fn toast_mark(category: crate::notify::Category) -> impl Fn(&Theme) -> conta
         text_color: Some(notice_color(t, category)),
         border: border::rounded(PILL),
         ..container::Style::default()
+    }
+}
+
+/// The mark of a notification in the bell's list: a toast's, or a quiet
+/// one once the user has `seen` it.
+pub fn inbox_mark(category: crate::notify::Category, seen: bool) -> impl Fn(&Theme) -> container::Style {
+    move |t| match seen {
+        false => toast_mark(category)(t),
+        true => container::Style {
+            background: Some(hover_fill(t).into()),
+            text_color: Some(faint(t)),
+            border: border::rounded(PILL),
+            ..container::Style::default()
+        },
+    }
+}
+
+/// The bell's icon, in the color of the [`bell`]'s text.
+pub fn bell_ink(new: bool) -> impl Fn(&Theme) -> Color {
+    move |t| if new { tone_text(t, Tone::Accent) } else { ink(t).scale_alpha(0.78) }
+}
+
+/// The bell over the projects: an icon button, or an accent pill with the
+/// count while there are new notifications.
+pub fn bell(new: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, status| {
+        if !new {
+            return button_ghost(t, status);
+        }
+        let c = accent(t);
+        let fill = match status {
+            button::Status::Hovered => by_tone(t, 0.18, 0.26),
+            button::Status::Pressed => by_tone(t, 0.24, 0.32),
+            _ => by_tone(t, 0.12, 0.18),
+        };
+        button_style(Some(c.scale_alpha(fill)), tone_text(t, Tone::Accent), PILL)
     }
 }

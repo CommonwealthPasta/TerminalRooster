@@ -82,9 +82,37 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     "#,
-    // 6: projects on remote hosts
+    // 6: notes belong to a project. NULL for the notes kept so far, and for
+    // those older versions add, which know of no project: see `adopt_notes`.
+    r#"
+    ALTER TABLE notes ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE;
+    CREATE INDEX notes_project ON notes(project_id);
+    "#,
+    // 7: archived projects. NULL for the others; older versions, which don't
+    // know of it, list archived projects like the others.
+    "ALTER TABLE projects ADD COLUMN archived_at INTEGER;",
+    // 8: projects on remote hosts. NULL for those on this computer.
     "ALTER TABLE projects ADD COLUMN host TEXT;",
 ];
+
+/// Gives notes of no project to the selected project, else the first. They
+/// were kept while notes were global, or added since by an older version.
+/// With no project they wait for one.
+pub fn adopt_notes(conn: &Connection) -> rusqlite::Result<()> {
+    let adopted = conn.execute(
+        "UPDATE notes SET project_id = (
+           SELECT id FROM projects
+           ORDER BY id = (SELECT CAST(value AS INTEGER) FROM kv WHERE key = 'selected_project') DESC, sort_order, id
+           LIMIT 1
+         )
+         WHERE project_id IS NULL AND EXISTS (SELECT 1 FROM projects)",
+        [],
+    )?;
+    if adopted > 0 {
+        tracing::info!(adopted, "notes of no project given to one");
+    }
+    Ok(())
+}
 
 /// Applies connection pragmas used by every connection.
 pub fn configure(conn: &Connection) -> rusqlite::Result<()> {
@@ -132,5 +160,63 @@ mod tests {
         assert_eq!(cwd, None);
         let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v as usize, version());
+    }
+
+    /// How a version 5 database saves a note, which an older version still
+    /// does after the migration.
+    const OLD_UPSERT_NOTE: &str = "INSERT INTO notes (id, title, body, sort_order, created_at)
+        VALUES (?1, 'Note', ?2, 0, 0)
+        ON CONFLICT(id) DO UPDATE SET title = excluded.title, body = excluded.body, sort_order = excluded.sort_order";
+
+    /// A version 5 database with three notes kept for no project, after
+    /// `setup`, brought up to date.
+    fn migrated_with_notes(setup: &str) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        for sql in &MIGRATIONS[..5] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute_batch(setup).unwrap();
+        for (id, body) in [(20, "kept"), (21, ""), (22, "x")] {
+            conn.execute(OLD_UPSERT_NOTE, rusqlite::params![id, body]).unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        conn
+    }
+
+    /// The project of each note, once those of no project are adopted.
+    fn adopted(conn: &Connection) -> Vec<(i64, Option<i64>)> {
+        adopt_notes(conn).unwrap();
+        let mut stmt = conn.prepare("SELECT id, project_id FROM notes ORDER BY id").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    const PROJECTS: &str = "INSERT INTO projects (id, name, working_dir, sort_order, created_at) VALUES
+                              (1, 'b', '/b', 1, 0), (2, 'a', '/a', 0, 0), (3, 'c', '/c', 2, 0);";
+
+    #[test]
+    fn notes_of_no_project_go_to_the_selected_one() {
+        let selected = format!("{PROJECTS} INSERT INTO kv (key, value) VALUES ('selected_project', '3');");
+        assert_eq!(adopted(&migrated_with_notes(&selected)), [(20, Some(3)), (21, Some(3)), (22, Some(3))]);
+        let first = [(20, Some(2)), (21, Some(2)), (22, Some(2))];
+        assert_eq!(adopted(&migrated_with_notes(PROJECTS)), first, "none selected: the first");
+        let gone = format!("{PROJECTS} INSERT INTO kv (key, value) VALUES ('selected_project', '9');");
+        assert_eq!(adopted(&migrated_with_notes(&gone)), first, "selected one is gone: the first");
+        let none = migrated_with_notes("");
+        assert_eq!(adopted(&none), [(20, None), (21, None), (22, None)], "kept until there is a project");
+        none.execute_batch(PROJECTS).unwrap();
+        assert_eq!(adopted(&none), first);
+    }
+
+    #[test]
+    fn an_older_version_still_saves_notes() {
+        let conn = migrated_with_notes(PROJECTS);
+        adopted(&conn);
+        conn.execute(OLD_UPSERT_NOTE, rusqlite::params![20, "edited"]).unwrap();
+        conn.execute(OLD_UPSERT_NOTE, rusqlite::params![23, "new"]).unwrap();
+        let body: String = conn.query_row("SELECT body FROM notes WHERE id = 20", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "edited");
+        assert_eq!(adopted(&conn), [(20, Some(2)), (21, Some(2)), (22, Some(2)), (23, Some(2))]);
     }
 }
