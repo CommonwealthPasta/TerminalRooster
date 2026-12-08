@@ -1,16 +1,16 @@
 //! Usages in the built-in editor: what refers to the name at the cursor, as
 //! the file's language server finds it. The server names places; the line
 //! of each is read (from the files open here as they are here, from disk
-//! otherwise), and they show in a list under the file, or in a popup at
-//! the cursor when the settings say so (`crate::usages` holds and draws
-//! them).
+//! otherwise), and they show where the settings say, as Neovim's do: in a
+//! list under the file, in a popup at the cursor, or in the right panel
+//! (`crate::usages` holds and draws them).
 
 use std::collections::{HashMap, HashSet};
 
 use iced::Task;
 use iced::widget::text_editor::Position;
 use termroost_core::lsp::client::{Location, path_key};
-use termroost_core::lsp::usages::{self, Usages};
+use termroost_core::lsp::usages::{self, Usages, View};
 
 use super::code::PopupAt;
 use super::language::{text_of, word_at};
@@ -44,6 +44,10 @@ impl App {
         let word = word_at(&doc.content, at).map(|(_, word)| word).unwrap_or_default();
         if places.is_empty() {
             self.lsp.note = Some((id, self.nothing_found(id, "No usages found.")));
+            // The panel would go on showing the name asked about before.
+            if self.prefs.usages == View::Panel {
+                return self.usages_read(id, at, asked, Usages { symbol: word, usages: Vec::new() }, places);
+            }
             return Task::none();
         }
         // The files open here as they are here, saved or not: the server
@@ -114,11 +118,11 @@ mod tests {
     use std::path::Path;
 
     use termroost_core::lsp::client::{Encoding, Pos, Range};
-    use termroost_core::lsp::usages::View;
 
     use super::super::tests::{app_with_a_project, arrive, open};
     use super::*;
     use crate::keymap::Action;
+    use crate::side_panel::SideTab;
     use crate::usages::{By, UsagesMsg};
 
     /// A place a server names: on `line`, the characters `from..to`.
@@ -241,6 +245,41 @@ mod tests {
     }
 
     #[test]
+    fn usages_list_in_the_right_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, id, [_, b], places) = project(dir.path());
+        let _ = app.update(Message::ClosePanel);
+        let _ = app.update(Message::Usages(UsagesMsg::Show(View::Panel)));
+        assert!(app.usages_in_panel(), "the built-in editor lists them there");
+        let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
+        answer(&mut app, id, places.clone());
+        assert!(listed(&app).is_some_and(|list| !list.below && list.usages.usages.len() == 3));
+        // The panel turns to them once the widgets have said where the
+        // keyboard is (a task asks them, and tests run none): not while it
+        // is in something else, a note say.
+        assert!(!app.prefs.panel_open);
+        let _ = app.update(Message::Usages(UsagesMsg::Turn { elsewhere: true }));
+        assert!(!app.prefs.panel_open);
+        let _ = app.update(Message::Usages(UsagesMsg::Turn { elsewhere: false }));
+        assert!(app.prefs.panel_open);
+        assert_eq!(app.shown_side_tab(), SideTab::Usages);
+        assert!(app.usages_below().is_none() && app.editor_popup.is_none());
+
+        let _ = app.update(Message::Usages(UsagesMsg::GoTo(2)));
+        assert_eq!(arrive(&mut app, 2), (b, Position { line: 2, column: 12 }));
+
+        // None: said under the text, and the panel no longer names the
+        // usages of what was asked about before; it isn't opened for that.
+        let _ = app.update(Message::ClosePanel);
+        let _ = app.update(Message::Editor(EditorMsg::Show(Some(id))));
+        let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
+        answer(&mut app, id, Vec::new());
+        assert_eq!(app.lsp.note, Some((id, "No usages found.".to_owned())));
+        assert!(listed(&app).is_some_and(|list| list.usages.usages.is_empty() && list.usages.symbol == "total"));
+        assert!(!app.prefs.panel_open);
+    }
+
+    #[test]
     fn an_answer_for_a_text_that_changed_is_let_go() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, id, _, places) = project(dir.path());
@@ -322,8 +361,14 @@ mod tests {
         let _ = app.update(Message::Editor(EditorMsg::Show(None)));
         read(&mut app, 2);
         assert!(listed(&app).is_none());
+        // For the panel they are kept, to be looked at there; it doesn't open.
+        let _ = app.update(Message::ClosePanel);
+        let _ = app.update(Message::Usages(UsagesMsg::Show(View::Panel)));
+        read(&mut app, 2);
+        assert!(listed(&app).is_some() && !app.prefs.panel_open);
 
-        // None found: only said.
+        // None found, where they list under the file: only said.
+        let _ = app.update(Message::Usages(UsagesMsg::Show(View::List)));
         let _ = app.update(Message::Editor(EditorMsg::Show(Some(id))));
         let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
         answer(&mut app, id, Vec::new());

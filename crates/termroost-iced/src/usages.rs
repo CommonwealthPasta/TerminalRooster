@@ -1,24 +1,26 @@
 //! What refers to a name, as an editor of an open file found it (see
-//! `termroost_core::lsp::usages`). Neovim's show in the Usages tab of the
-//! right panel, which is there when the settings have Neovim show usages
-//! in the panel. The built-in editor's show in a list under the file, or
-//! in a popup at the cursor when the settings say so (see
-//! `editor::usages`). Pressing one has the editor that listed them go to
-//! it.
+//! `termroost_core::lsp::usages`), shown where the settings say: in a list
+//! under the file, in a popup at the cursor, or in the Usages tab of the
+//! right panel, which is there while the settings name it. Neovim shows
+//! the first two itself and hands over its usages for the panel; the
+//! built-in editor's are all drawn here (see `editor::usages`). Pressing
+//! one has the editor that listed them go to it.
 
 use std::path::{Path, PathBuf};
 
+use iced::advanced::widget::operation::{Focusable, Outcome};
+use iced::advanced::widget::{self, Operation};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{Column, button, column, container, operation, rich_text, row, span, text};
-use iced::{Alignment, Element, Font, Length, Task, font};
+use iced::{Alignment, Element, Font, Length, Rectangle, Task, font};
 use termroost_core::lsp::client::Location;
 use termroost_core::lsp::nvim::Settings;
 use termroost_core::lsp::usages::{self, Usage, Usages, View};
 use termroost_core::{PaneId, TabId};
 
 use crate::app::{App, Message};
-use crate::editor::{DocId, DocKind, Popup, PopupKind};
+use crate::editor::{DocId, DocKind, FILE_EDITOR, FileEditor, Popup, PopupKind};
 use crate::icons::{self, Icon};
 use crate::side_panel::SideTab;
 use crate::sidebar::{display_dir, muted_text};
@@ -97,6 +99,9 @@ pub enum UsagesMsg {
     GoToPicked,
     /// Close the list under the file.
     Close,
+    /// The built-in editor listed usages for the panel, which turns to
+    /// them: unless the keyboard is `elsewhere` by now (in a note, a field).
+    Turn { elsewhere: bool },
 }
 
 impl UsagesMsg {
@@ -112,10 +117,16 @@ impl App {
         Settings { usages: self.prefs.usages }
     }
 
-    /// Whether the right panel has its Usages tab: while Neovim, with
-    /// Terminal Rooster's setup, shows usages there.
+    /// Whether the right panel has its Usages tab: while usages show
+    /// there, and an editor that lists them is in use (the built-in one, or
+    /// Neovim with Terminal Rooster's setup) or has listed some.
     pub(crate) fn usages_in_panel(&self) -> bool {
-        self.prefs.usages == View::Panel && self.nvim_setup_now
+        let lists = || {
+            self.nvim_setup_now
+                || self.prefs.file_editor == FileEditor::Builtin
+                || self.active_tab_id().is_some_and(|tab| self.usages.contains_key(&tab))
+        };
+        self.prefs.usages == View::Panel && lists()
     }
 
     /// The usages the built-in editor last listed in the session on screen.
@@ -131,11 +142,10 @@ impl App {
     }
 
     /// The built-in editor listed usages in session `tab`, asked from the
-    /// one at `here`: they show in a list under its files, or, where the
-    /// settings say so, in a popup `over` the text of the file asked from
-    /// (`None`: its cursor has left). Nothing changes on screen unless
-    /// `showing`, the file still being the one there: the answer can come
-    /// long after the question.
+    /// one at `here`: they show where the settings say, `over` the text of
+    /// the file asked from if in a popup (`None`: its cursor has left).
+    /// Nothing changes on screen unless `showing`, the file still being
+    /// the one there: the answer can come long after the question.
     pub(crate) fn list_usages(
         &mut self,
         tab: TabId,
@@ -145,17 +155,29 @@ impl App {
         over: Option<Popup>,
         showing: bool,
     ) -> Task<Message> {
-        let popup = self.prefs.usages == View::Popup;
+        let view = self.prefs.usages;
         // A list or a popup nobody is shown isn't kept to be found later.
-        if !showing || (popup && over.is_none()) {
+        if view != View::Panel && !(showing && (view == View::List || over.is_some())) {
             return Task::none();
         }
-        self.usages.insert(tab, Listed { by: By::Builtin(places), usages, at: here, below: !popup });
-        if popup {
-            self.editor_popup = over;
-            return operation::scroll_to(USAGES_POPUP, offset_of(here, POPUP_ROWS));
+        let listed = Listed { by: By::Builtin(places), usages, at: here, below: view == View::List };
+        let any = !listed.usages.usages.is_empty();
+        self.usages.insert(tab, listed);
+        if !showing || !any {
+            return Task::none();
         }
-        operation::scroll_to(USAGES_BELOW, offset_of(here, BELOW_ROWS))
+        match view {
+            View::List => operation::scroll_to(USAGES_BELOW, offset_of(here, BELOW_ROWS)),
+            View::Popup => {
+                self.editor_popup = over;
+                operation::scroll_to(USAGES_POPUP, offset_of(here, POPUP_ROWS))
+            }
+            // The panel turns to them only if nothing else is being typed
+            // in by now, which the widgets know.
+            View::Panel => {
+                widget::operate(typing_elsewhere()).map(|elsewhere| Message::Usages(UsagesMsg::Turn { elsewhere }))
+            }
+        }
     }
 
     /// A file for a Neovim about to start to write its usages to.
@@ -211,7 +233,7 @@ impl App {
                     self.editor_popup = None;
                 }
                 for listed in self.usages.values_mut() {
-                    listed.below &= view != View::Popup;
+                    listed.below &= view == View::List;
                 }
                 // The Neovims that run take it from their next `grr` on. A
                 // test's app would write the settings of the user's own.
@@ -311,6 +333,15 @@ impl App {
                 }
                 return self.focus_active();
             }
+            UsagesMsg::Turn { elsewhere } => {
+                // Elsewhere, they wait in their tab.
+                if !elsewhere && self.usages_in_panel() {
+                    self.prefs.panel_open = true;
+                    self.prefs.side_tab = SideTab::Usages;
+                    self.mark_prefs();
+                    return operation::snap_to(USAGES_LIST, RelativeOffset::START);
+                }
+            }
         }
         Task::none()
     }
@@ -402,7 +433,7 @@ impl App {
     /// The Usages tab of the right panel.
     pub(crate) fn view_usages(&self) -> Element<'_, Message> {
         let Some((tab, listed)) = self.active_tab_id().and_then(|t| Some((t, self.usages.get(&t)?))) else {
-            return muted_text("Nothing listed. In Neovim: grr, or right-click → Show usages.").into();
+            return muted_text("Nothing listed. Right-click a name → Show usages, or grr in Neovim.").into();
         };
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t));
@@ -449,6 +480,31 @@ impl App {
         }
         column![header, ui::scroll(list).id(USAGES_LIST).height(Length::Fill)].spacing(8).into()
     }
+}
+
+/// Whether the keyboard is in something other than the text of a file in
+/// the built-in editor: a note, a field of the panel, a name being typed.
+fn typing_elsewhere() -> impl Operation<bool> {
+    struct Elsewhere {
+        editor: widget::Id,
+        found: bool,
+    }
+
+    impl Operation<bool> for Elsewhere {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<bool>)) {
+            visit(self);
+        }
+
+        fn focusable(&mut self, id: Option<&widget::Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+            self.found |= state.is_focused() && id != Some(&self.editor);
+        }
+
+        fn finish(&self) -> Outcome<bool> {
+            Outcome::Some(self.found)
+        }
+    }
+
+    Elsewhere { editor: FILE_EDITOR.into(), found: false }
 }
 
 /// How far down a list of rows is scrolled to show the usage it is at with
