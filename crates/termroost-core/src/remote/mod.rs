@@ -21,7 +21,7 @@ pub(crate) mod wire;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use bootstrap::{BINARY_ENV, REMOTE_ARG, SSH_ENV, check_host};
+pub use bootstrap::{BINARY_ENV, REMOTE_ARG, SSH_ENV, check_host, powershell_command, powershell_string};
 
 /// This program, for starting it again (as a terminal's helper): on Linux
 /// through `/proc/self/exe`, which still works after a newer build of the

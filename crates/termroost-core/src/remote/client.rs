@@ -335,7 +335,12 @@ impl RemoteHost {
         let name = &self.0.name;
         let shared = &self.0.shared;
         let launched = match &shared.transport {
-            Transport::Ssh => bootstrap::launch(name, ask, || self.set_copying())?,
+            Transport::Ssh => {
+                // What it said it runs the last time, if it was connected.
+                let said = self.0.said.lock().unwrap().as_ref().map(|said| said.os.clone());
+                let windows = said.filter(|os| !os.is_empty()).map(|os| os == "windows");
+                bootstrap::launch(name, ask, windows, || self.set_copying())?
+            }
             Transport::Command(cmd) => bootstrap::launch_command(cmd, name)?,
         };
         let Launch { child, stdout, mut stdin, stderr, watchdog } = launched;
