@@ -156,6 +156,7 @@ fn package_windows() -> Result<()> {
     };
 
     run(cargo().args(["build", "--release", "--locked", "-p", "termroost-iced"]))?;
+    let helper = build_windows_remote()?;
 
     let dist = root.join("dist");
     std::fs::create_dir_all(&dist).map_err(|e| e.to_string())?;
@@ -165,10 +166,31 @@ fn package_windows() -> Result<()> {
         .arg(format!("/DVERSION={version}"))
         .arg(format!("/DVERSION_QUAD={quad}"))
         .arg(format!("/DROOT={}", root.display()))
+        .arg(format!("/DREMOTE_EXE={}", helper.display()))
         .arg(format!("/DOUTFILE={}", out.display()))
         .arg(root.join("packaging/windows/terminalrooster.nsi")))?;
     eprintln!("\ninstaller: {}", out.display());
     Ok(())
+}
+
+/// Builds the helper the app copies to other Windows computers, and returns
+/// where it is. Such a computer has nothing installed for it, so the C
+/// runtime is linked into it (as the Linux one is built static): otherwise
+/// it would need the Visual C++ runtime there. It is built by itself, in a
+/// target folder of its own: built with the app, it would get the app's
+/// features (dictation, with its speech and sound libraries), and its
+/// flags are not the app's.
+fn build_windows_remote() -> Result<PathBuf> {
+    let target = root().join("target").join("remote-static");
+    let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+    flags.push_str(" -C target-feature=+crt-static");
+    run(cargo()
+        .args(["build", "--release", "--locked", "-p", "termroost-remote", "--target-dir"])
+        .arg(&target)
+        .env("RUSTFLAGS", flags.trim()))?;
+    let built = target.join("release").join("terminalrooster-remote.exe");
+    eprintln!("helper for Windows hosts: {}", built.display());
+    Ok(built)
 }
 
 /// `makensis` from `MAKENSIS`, `PATH` or the default NSIS install folders.

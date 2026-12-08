@@ -30,6 +30,10 @@ ManifestDPIAware true
 !ifndef EXE
   !define EXE "${ROOT}\target\release\terminalrooster.exe"
 !endif
+; The helper the app copies to other Windows computers (projects on them).
+!ifndef REMOTE_EXE
+  !define REMOTE_EXE "${ROOT}\target\release\terminalrooster-remote.exe"
+!endif
 !ifndef OUTFILE
   !define OUTFILE "${ROOT}\dist\TerminalRooster-${VERSION}-x64-setup.exe"
 !endif
@@ -39,6 +43,8 @@ ManifestDPIAware true
 ; earlier installs are still found and updated in place.
 !define DISPLAY_NAME "Terminal Rooster"
 !define EXE_NAME "terminalrooster.exe"
+; Next to the app, where it looks for it.
+!define REMOTE_EXE_NAME "terminalrooster-remote.exe"
 !define PUBLISHER "Emma Davenport"
 !define HOMEPAGE "https://github.com/Davenport-Physics/TermRoost"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -95,6 +101,7 @@ Section "${DISPLAY_NAME}" SecApp
   SetOutPath "$INSTDIR"
   ; Overwriting a running exe fails; NSIS then offers Retry once the app is closed.
   File "/oname=${EXE_NAME}" "${EXE}"
+  File "/oname=${REMOTE_EXE_NAME}" "${REMOTE_EXE}"
   File "/oname=LICENSE.txt" "${ROOT}\LICENSE"
   SetOutPath "$INSTDIR\licenses"
   File "${ROOT}\crates\termroost-iced\fonts\OFL-JetBrainsMono.txt"
@@ -134,6 +141,7 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$INSTDIR\${EXE_NAME}"
+  Delete "$INSTDIR\${REMOTE_EXE_NAME}"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\licenses\OFL-JetBrainsMono.txt"
   Delete "$INSTDIR\licenses\OFL-NotoSansSymbols2.txt"
