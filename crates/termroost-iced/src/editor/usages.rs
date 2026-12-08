@@ -1,8 +1,9 @@
 //! Usages in the built-in editor: what refers to the name at the cursor, as
 //! the file's language server finds it. The server names places; the line
 //! of each is read (from the files open here as they are here, from disk
-//! otherwise), and they show in a list under the file (`crate::usages`
-//! holds and draws them).
+//! otherwise), and they show in a list under the file, or in a popup at
+//! the cursor when the settings say so (`crate::usages` holds and draws
+//! them).
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +12,9 @@ use iced::widget::text_editor::Position;
 use termroost_core::lsp::client::{Location, path_key};
 use termroost_core::lsp::usages::{self, Usages};
 
+use super::code::PopupAt;
 use super::language::{text_of, word_at};
+use super::menu::{Popup, PopupKind};
 use super::{DocId, DocKind, EditorMsg};
 use crate::app::{App, Message};
 
@@ -86,6 +89,8 @@ impl App {
         let file = path_key(&doc.path);
         let Some(text) = self.text_mut(id) else { return Task::none() };
         let line = text.content.line(at.line).map(|line| line.text.into_owned()).unwrap_or_default();
+        // A popup at a place the cursor has left since isn't shown there.
+        let still_there = text.content.cursor().position == at;
         // The one they were asked from, where the others are seen from: the
         // one the cursor was in, of those on its line.
         let on_line = |place: &Location| place.range.start.line as usize == at.line && path_key(&place.path) == file;
@@ -96,7 +101,11 @@ impl App {
         let here = places.iter().position(|place| on_line(place) && holds(place));
         let here = here.or_else(|| places.iter().position(on_line));
         let showing = self.on_screen(id);
-        self.list_usages(tab, usages, places, here, showing)
+        // Nor over something else that floats there by now: a name being
+        // typed, the menu.
+        let free = self.editor_popup.as_ref().is_none_or(|popup| matches!(popup.kind, PopupKind::Usages));
+        let over = (still_there && free).then_some(Popup { doc: id, at: PopupAt::Text(at), kind: PopupKind::Usages });
+        self.list_usages(tab, usages, places, here, over, showing)
     }
 }
 
@@ -187,6 +196,51 @@ mod tests {
     }
 
     #[test]
+    fn usages_pop_up_at_the_cursor_to_pick_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, id, [a, _], places) = project(dir.path());
+        let _ = app.update(Message::Usages(UsagesMsg::Show(View::Popup)));
+        let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
+        answer(&mut app, id, places.clone());
+        let at = Position { line: 1, column: 6 };
+        assert!(matches!(
+            &app.editor_popup,
+            Some(Popup { doc, at: PopupAt::Text(over), kind: PopupKind::Usages }) if *doc == id && *over == at
+        ));
+        assert!(app.picking_usage(id) && app.usages_popup().is_some());
+        assert!(app.usages_below().is_none(), "not under the file as well");
+
+        // Up and down the list, around its ends.
+        let step = |app: &mut App, back| {
+            let _ = app.update(Message::Usages(UsagesMsg::Step { back }));
+            listed(app).unwrap().at
+        };
+        assert_eq!(step(&mut app, false), Some(2));
+        assert_eq!(step(&mut app, false), Some(0));
+        assert_eq!(step(&mut app, true), Some(2));
+        assert_eq!(step(&mut app, true), Some(1));
+        assert_eq!(step(&mut app, true), Some(0));
+        // To the one picked: the popup closes.
+        let _ = app.update(Message::Usages(UsagesMsg::GoToPicked));
+        assert!(app.editor_popup.is_none());
+        assert_eq!(arrive(&mut app, 0), (a, Position { line: 0, column: 4 }));
+        assert_eq!(step(&mut app, false), Some(0), "no popup, nothing to step through");
+
+        // Escape closes it; and it isn't shown at a place the cursor left.
+        let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
+        answer(&mut app, id, places.clone());
+        assert!(app.picking_usage(id));
+        let _ = app.update(Message::Escape);
+        assert!(app.editor_popup.is_none());
+        let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
+        let (asked, was) = (app.lsp.usages_asked, app.text_mut(id).unwrap().content.cursor().position);
+        app.text_mut(id).unwrap().content.set_cursor(Position { line: 1, column: 0 });
+        let usages = usages::of_places("total", &places, &HashMap::new());
+        let _ = app.update(Message::Editor(EditorMsg::UsagesRead { doc: id, at: was, asked, usages, places }));
+        assert!(app.editor_popup.is_none());
+    }
+
+    #[test]
     fn an_answer_for_a_text_that_changed_is_let_go() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, id, _, places) = project(dir.path());
@@ -204,6 +258,25 @@ mod tests {
         app.text_mut(id).unwrap().content.set_cursor(at);
         answer(&mut app, id, places);
         assert!(app.usages_below().is_some());
+    }
+
+    #[test]
+    fn a_popup_leaves_what_floats_there_already() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, id, _, places) = project(dir.path());
+        let _ = app.update(Message::Usages(UsagesMsg::Show(View::Popup)));
+        let _ = app.update(Message::Editor(EditorMsg::Run(id, Action::ShowUsages)));
+        // A new name is being typed by the time the answer comes.
+        let at = app.text_mut(id).unwrap().content.cursor().position;
+        let kind = PopupKind::Rename { at, name: "tot".into(), was: "total".into() };
+        app.editor_popup = Some(Popup { doc: id, at: PopupAt::Text(at), kind });
+        answer(&mut app, id, places);
+        assert!(
+            matches!(&app.editor_popup, Some(Popup { kind: PopupKind::Rename { name, .. }, .. }) if name == "tot"),
+            "{:?}",
+            app.editor_popup
+        );
+        assert!(!app.picking_usage(id));
     }
 
     #[test]

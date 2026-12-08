@@ -1,7 +1,8 @@
 //! What refers to a name, as an editor of an open file found it (see
 //! `termroost_core::lsp::usages`). Neovim's show in the Usages tab of the
 //! right panel, which is there when the settings have Neovim show usages
-//! in the panel. The built-in editor's show in a list under the file (see
+//! in the panel. The built-in editor's show in a list under the file, or
+//! in a popup at the cursor when the settings say so (see
 //! `editor::usages`). Pressing one has the editor that listed them go to
 //! it.
 
@@ -17,7 +18,7 @@ use termroost_core::lsp::usages::{self, Usage, Usages, View};
 use termroost_core::{PaneId, TabId};
 
 use crate::app::{App, Message};
-use crate::editor::{DocId, DocKind};
+use crate::editor::{DocId, DocKind, Popup, PopupKind};
 use crate::icons::{self, Icon};
 use crate::side_panel::SideTab;
 use crate::sidebar::{display_dir, muted_text};
@@ -26,8 +27,10 @@ use crate::ui;
 
 /// Widget id of the panel's list, for showing a new one from its top.
 const USAGES_LIST: &str = "usages-list";
-/// Widget id of the list under a file, for showing the usage it is at.
+/// Widget ids of the list under a file, and of the one in the popup, for
+/// showing the usage they are at.
 const USAGES_BELOW: &str = "usages-below";
+const USAGES_POPUP: &str = "usages-popup";
 
 /// The list shows this many usages; a name used more often says how many
 /// more there are.
@@ -37,11 +40,17 @@ const MOST_SHOWN: usize = 500;
 /// included: a line whose name would come later starts later.
 const ROW_CHARS: usize = 35;
 
-/// Size of a row's text, and how tall a row of the list under a file is: a
-/// line of that text, and its padding.
+/// Size of a row's text, and how tall a row of the lists under a file and
+/// in the popup is: a line of that text, and its padding.
 const ROW_TEXT: f32 = 12.0;
 const ROW_PADDING: f32 = 3.0;
 const ROW_HEIGHT: f32 = ROW_TEXT * 1.3 + 2.0 * ROW_PADDING;
+
+/// How wide the popup is, about how many characters of a row show in it,
+/// and how many rows before it scrolls.
+const POPUP_WIDTH: f32 = 640.0;
+const POPUP_CHARS: usize = 84;
+const POPUP_ROWS: usize = 12;
 
 /// About how many characters of a row show under a file, and how many rows
 /// before the list scrolls.
@@ -75,12 +84,17 @@ pub struct Listed {
 
 #[derive(Clone, Debug)]
 pub enum UsagesMsg {
-    /// Neovim shows usages in its list, in a popup, or in the panel (settings).
+    /// Usages show in a list under the file, in a popup, or in the panel
+    /// (settings).
     Show(View),
     /// The usages a file's Neovim listed were read (or why not).
     Read(DocId, Result<Usages, String>),
     /// Go to a usage of the visible session's list.
     GoTo(usize),
+    /// In the popup: the usage after the one it is at, or the one before.
+    Step { back: bool },
+    /// In the popup: go to the usage it is at.
+    GoToPicked,
     /// Close the list under the file.
     Close,
 }
@@ -110,23 +124,37 @@ impl App {
         self.usages.get(&tab).filter(|listed| matches!(listed.by, By::Builtin(_))).map(|listed| (tab, listed))
     }
 
+    /// Whether the popup of usages floats over the text of file `doc`: the
+    /// arrows and Enter are then its own.
+    pub(crate) fn picking_usage(&self, doc: DocId) -> bool {
+        matches!(&self.editor_popup, Some(Popup { doc: over, kind: PopupKind::Usages, .. }) if *over == doc)
+    }
+
     /// The built-in editor listed usages in session `tab`, asked from the
-    /// one at `here`: they show in a list under its files. Nothing changes
-    /// on screen unless `showing`, the file still being the one there: the
-    /// answer can come long after the question.
+    /// one at `here`: they show in a list under its files, or, where the
+    /// settings say so, in a popup `over` the text of the file asked from
+    /// (`None`: its cursor has left). Nothing changes on screen unless
+    /// `showing`, the file still being the one there: the answer can come
+    /// long after the question.
     pub(crate) fn list_usages(
         &mut self,
         tab: TabId,
         usages: Usages,
         places: Vec<Location>,
         here: Option<usize>,
+        over: Option<Popup>,
         showing: bool,
     ) -> Task<Message> {
-        // A list nobody is shown isn't kept to be found later.
-        if !showing {
+        let popup = self.prefs.usages == View::Popup;
+        // A list or a popup nobody is shown isn't kept to be found later.
+        if !showing || (popup && over.is_none()) {
             return Task::none();
         }
-        self.usages.insert(tab, Listed { by: By::Builtin(places), usages, at: here, below: true });
+        self.usages.insert(tab, Listed { by: By::Builtin(places), usages, at: here, below: !popup });
+        if popup {
+            self.editor_popup = over;
+            return operation::scroll_to(USAGES_POPUP, offset_of(here, POPUP_ROWS));
+        }
         operation::scroll_to(USAGES_BELOW, offset_of(here, BELOW_ROWS))
     }
 
@@ -178,6 +206,13 @@ impl App {
             UsagesMsg::Show(view) => {
                 self.prefs.usages = view;
                 self.mark_prefs();
+                // What the built-in editor listed the other way is put away.
+                if matches!(&self.editor_popup, Some(Popup { kind: PopupKind::Usages, .. })) {
+                    self.editor_popup = None;
+                }
+                for listed in self.usages.values_mut() {
+                    listed.below &= view != View::Popup;
+                }
                 // The Neovims that run take it from their next `grr` on. A
                 // test's app would write the settings of the user's own.
                 #[cfg(not(test))]
@@ -242,6 +277,34 @@ impl App {
                 }
                 return self.focus_active();
             }
+            UsagesMsg::Step { back } => {
+                if !self.shown_doc().is_some_and(|doc| self.picking_usage(doc.id)) {
+                    return Task::none();
+                }
+                let Some(listed) = self.active_tab_id().and_then(|tab| self.usages.get_mut(&tab)) else {
+                    return Task::none();
+                };
+                let shown = listed.usages.usages.len().min(MOST_SHOWN);
+                if shown == 0 {
+                    return Task::none();
+                }
+                // Around the ends of the list.
+                let next = match (listed.at.filter(|at| *at < shown), back) {
+                    (None, false) => 0,
+                    (None, true) => shown - 1,
+                    (Some(at), false) => (at + 1) % shown,
+                    (Some(at), true) => (at + shown - 1) % shown,
+                };
+                listed.at = Some(next);
+                return operation::scroll_to(USAGES_POPUP, offset_of(Some(next), POPUP_ROWS));
+            }
+            UsagesMsg::GoToPicked => {
+                let picked = self.own_usages().and_then(|(_, listed)| listed.at);
+                return match picked {
+                    Some(index) => self.update_usages(UsagesMsg::GoTo(index)),
+                    None => Task::none(),
+                };
+            }
             UsagesMsg::Close => {
                 if let Some(listed) = self.active_tab_id().and_then(|tab| self.usages.get_mut(&tab)) {
                     listed.below = false;
@@ -271,9 +334,9 @@ impl App {
         header.push(muted_text(count).wrapping(Wrapping::None))
     }
 
-    /// The usages of a list a row each, as the list under a file shows
-    /// them: where each is, then its line, of which about `room` characters
-    /// show.
+    /// The usages of a list a row each, as the lists under a file and in
+    /// the popup show them: where each is, then its line, of which about
+    /// `room` characters show.
     fn usage_rows<'a>(&self, tab: TabId, listed: &'a Listed, room: usize) -> Column<'a, Message> {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t));
@@ -323,6 +386,17 @@ impl App {
         let rows = self.usage_rows(tab, listed, BELOW_CHARS);
         let body = container(ui::scroll(rows).id(USAGES_BELOW)).max_height(ROW_HEIGHT * BELOW_ROWS as f32);
         Some(column![ui::divider(), header, body].into())
+    }
+
+    /// Over the text of a file in the built-in editor, at its cursor: the
+    /// usages it listed, to pick one of.
+    pub(crate) fn usages_popup(&self) -> Option<Element<'_, Message>> {
+        let (tab, listed) = self.own_usages()?;
+        let header = container(self.usages_heading(listed)).padding([4, 6]);
+        let hint = container(text("↑↓ pick   ↵ go   Esc close").size(theme::TEXT_SM).style(ui::muted)).padding([4, 6]);
+        let rows = self.usage_rows(tab, listed, POPUP_CHARS);
+        let body = container(ui::scroll(rows).id(USAGES_POPUP)).max_height(ROW_HEIGHT * POPUP_ROWS as f32);
+        Some(container(column![header, body, hint]).padding(4).width(POPUP_WIDTH).style(theme::menu).into())
     }
 
     /// The Usages tab of the right panel.

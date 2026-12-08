@@ -120,7 +120,8 @@ pub struct Prefs {
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
-    /// Where Neovim, with Terminal Rooster's setup, shows a name's usages.
+    /// Where a name's usages show: the built-in editor's, and those of
+    /// Neovim with Terminal Rooster's setup.
     pub usages: termroost_core::lsp::usages::View,
     /// Whether to ask before installing a language's support.
     pub install_languages: InstallMode,

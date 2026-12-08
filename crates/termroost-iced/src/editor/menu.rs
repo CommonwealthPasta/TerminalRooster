@@ -36,6 +36,9 @@ pub enum PopupKind {
     Menu,
     /// The places something is defined at, to pick one.
     Places(Vec<Location>),
+    /// What refers to what is at the cursor, to pick one: the usages the
+    /// session last listed (see `crate::usages`).
+    Usages,
     /// What a language server says of what is at the cursor: its type and
     /// its documentation, as Markdown.
     Info(String),
@@ -135,6 +138,7 @@ impl App {
         let content = match &popup.kind {
             PopupKind::Menu => self.editor_menu(id, t),
             PopupKind::Places(places) => self.places_menu(id, places),
+            PopupKind::Usages => self.usages_popup()?,
             PopupKind::Info(said) => super::info::card(said),
             PopupKind::Rename { name, .. } => self.rename_box(name),
         };

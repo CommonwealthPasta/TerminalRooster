@@ -40,7 +40,7 @@ pub use apps::EditorApp;
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 use history::{History, Snapshot};
 pub use language::Lsp;
-pub use menu::Popup;
+pub use menu::{Popup, PopupKind};
 use picture::{FilePicture, PictureDoc, Zoom};
 pub use text::{Format, Indent};
 
