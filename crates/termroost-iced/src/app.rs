@@ -734,7 +734,7 @@ pub enum Message {
     Standings(Vec<StandingRead>),
     /// The meter in the bar over the terminals: how busy the computer is.
     Meter(MeterMsg),
-    /// The projects used last (see `recent`).
+    /// The projects list's Recent section.
     Recent(RecentMsg),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),

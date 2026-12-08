@@ -1,5 +1,6 @@
 //! Project and tab columns. Both lists can be reordered by dragging, and a
-//! search box filters the projects.
+//! search box filters the projects. Over the projects are the recent ones
+//! (see `recent`).
 
 use std::path::Path;
 
@@ -26,9 +27,9 @@ use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 use crate::worktree::WorktreeMsg;
 
 /// Width of the edit/delete buttons in the selected list item.
-const ACTIONS_WIDTH: f32 = 26.0;
+pub(crate) const ACTIONS_WIDTH: f32 = 26.0;
 /// Space between the items of the project and session lists.
-const LIST_SPACING: f32 = 2.0;
+pub(crate) const LIST_SPACING: f32 = 2.0;
 /// How far right a group's projects are.
 const GROUP_INDENT: f32 = 12.0;
 /// Space between a column's edges and its list.
@@ -169,9 +170,9 @@ fn archive_button<'a>(count: usize) -> Element<'a, Message> {
 }
 
 /// Text size of a list item's name.
-const NAME_SIZE: f32 = 14.0;
+pub(crate) const NAME_SIZE: f32 = 14.0;
 /// Space around the text of a list item.
-const ITEM_PADDING: Padding = Padding { top: 7.0, right: 6.0, bottom: 7.0, left: 6.0 };
+pub(crate) const ITEM_PADDING: Padding = Padding { top: 7.0, right: 6.0, bottom: 7.0, left: 6.0 };
 
 /// `content` centered on the first line of a list item's name, where it
 /// stays when the name wraps.
@@ -185,7 +186,7 @@ fn on_first_line<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Me
 /// not, so the mouse area keeps its click state and a double click on an
 /// unselected item still registers. `drop_target` outlines it while a task is
 /// held over it.
-fn list_item<'a>(
+pub(crate) fn list_item<'a>(
     body: MouseArea<'a, Message>,
     actions: Element<'a, Message>,
     selected: bool,
@@ -381,6 +382,11 @@ impl App {
         }
         let items = items.push(add_item(Message::NewProject, "New project"));
         let list = ui::scroll(items).height(Length::Fill);
+        // Over it the recent projects, while there are some.
+        let list: Element<'_, Message> = match self.view_recent() {
+            None => list.into(),
+            Some(recent) => column![recent, list].into(),
+        };
         container(column![header, self.project_search_box(), list, self.all_tasks_button()])
             .width(190)
             .height(Length::Fill)

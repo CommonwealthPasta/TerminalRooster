@@ -1,10 +1,34 @@
-//! The projects the user typed into last, or that had something to say (an
-//! alert), the latest first: the ones being worked on, as against those only
-//! looked at now and then.
+//! The Recent section over the projects list: the projects the user typed
+//! into last, or that had something to say (an alert), so the ones being
+//! worked on are together at the top however long the list is. They keep the
+//! order they have in the list: what is recent decides which projects are
+//! there, not where, so rows only come and go. Under it is the whole list.
 
-use termroost_core::{PaneId, ProjectId};
+use iced::widget::{Column, Row, column, container, mouse_area, row, space, text};
+use iced::{Alignment, Element, Length, Padding};
+use termroost_core::{PaneId, Project, ProjectId};
 
-use crate::app::App;
+use crate::app::{App, Message};
+use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item};
+use crate::theme::{self, Tone};
+use crate::ui;
+
+/// How many projects the section shows.
+const COUNT: usize = 5;
+
+/// Space around a heading's text, and around a recent project's name: less
+/// above and below than in the list, as they are one line.
+const LINE_PADDING: Padding = Padding { top: 5.0, bottom: 5.0, ..ITEM_PADDING };
+/// Space between the section and the heading of the list under it.
+const SECTION_GAP: f32 = 6.0;
+/// About how much of the window's height the projects column needs for
+/// what is around the section's rows: its header, the search box, the two
+/// headings and the button under the list.
+const AROUND: f32 = 190.0;
+/// How much of it the list under the section keeps.
+const LIST_ROOM: f32 = 130.0;
+/// The rows get this much however small the window.
+const LEAST_ROOM: f32 = 64.0;
 
 #[derive(Clone, Debug)]
 pub enum RecentMsg {
@@ -22,7 +46,41 @@ fn touch(recent: &mut Vec<ProjectId>, project: ProjectId) -> bool {
     true
 }
 
+/// The `count` latest of the `recent` projects that are `listed`, in the
+/// list's order.
+fn shown(recent: &[ProjectId], listed: &[ProjectId], count: usize) -> Vec<ProjectId> {
+    let latest: Vec<ProjectId> = recent.iter().copied().filter(|p| listed.contains(p)).take(count).collect();
+    listed.iter().copied().filter(|p| latest.contains(p)).collect()
+}
+
+/// What a heading says: its name.
+fn heading_label<'a>(name: &'a str) -> Row<'a, Message> {
+    row![ui::heading(name).width(Length::Fill)].align_y(Alignment::Center)
+}
+
+/// The room where a list item has its buttons, for an item of one line of
+/// text of `size` that has none. It is as tall as the line, and the item's
+/// selection bar with it: the bar is as tall as this place, not as the text
+/// beside it.
+fn beside_line<'a>(size: f32) -> Element<'a, Message> {
+    let height = text::LineHeight::default().to_absolute(size.into()).0 + LINE_PADDING.top + LINE_PADDING.bottom;
+    space().width(ACTIONS_WIDTH).height(height).into()
+}
+
 impl App {
+    /// The projects of the Recent section, in the list's order. None while
+    /// the section doesn't show: nothing is recent yet, there is one project
+    /// only, or the list shows what a search found.
+    pub(crate) fn recent_projects(&self) -> Vec<&Project> {
+        let s = self.core.state();
+        if self.searching_projects() || s.projects.len() < 2 {
+            return Vec::new();
+        }
+        let listed: Vec<ProjectId> = s.projects.iter().map(|p| p.id).collect();
+        let shown = shown(&self.prefs.recent_projects, &listed, COUNT);
+        shown.into_iter().filter_map(|p| s.project(p)).collect()
+    }
+
     /// The project of `pane` becomes the latest of the recent ones; whether
     /// it wasn't.
     fn put_first(&mut self, pane: PaneId) -> bool {
@@ -56,6 +114,58 @@ impl App {
             }
         }
     }
+
+    /// How tall the section's rows get before they scroll: what the window
+    /// leaves them, so that the heading under them, and some of its list,
+    /// stay on screen in a small window.
+    fn recent_room(&self) -> f32 {
+        let Some(window) = self.prefs.window else { return f32::INFINITY };
+        (window.height - AROUND - LIST_ROOM).max(LEAST_ROOM)
+    }
+
+    /// A project of the section: its name and marks on one line. Its folder
+    /// is in the list under.
+    fn recent_item<'a>(&'a self, p: &'a Project) -> Element<'a, Message> {
+        let selected = self.core.state().selected_project == Some(p.id);
+        let name =
+            container(text(&p.name).size(NAME_SIZE).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
+        let label = row![name].extend(self.marks_of(&[p])).spacing(4).align_y(Alignment::Center);
+        let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill))
+            .on_press(Message::SelectProject(p.id));
+        // The marks line up with the list's, which leaves room for buttons.
+        list_item(body, beside_line(NAME_SIZE), selected, false)
+    }
+
+    /// The Recent section and the heading of the list under it, for over
+    /// the projects list; `None` while nothing recent shows.
+    pub(crate) fn view_recent(&self) -> Option<Element<'_, Message>> {
+        let recent = self.recent_projects();
+        if recent.is_empty() {
+            return None;
+        }
+        let s = self.core.state();
+
+        let label = heading_label("Recent");
+        let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill));
+        let rows = Column::with_children(recent.iter().map(|p| self.recent_item(p))).spacing(LIST_SPACING);
+        let section = column![
+            list_item(body, beside_line(theme::TEXT_SM), false, false),
+            container(ui::scroll(rows)).max_height(self.recent_room())
+        ]
+        .spacing(LIST_SPACING);
+
+        let label = heading_label("All projects");
+        let label = label.push(ui::badge(s.projects.len().to_string(), Tone::Neutral));
+        let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill));
+        let all = list_item(body, beside_line(theme::TEXT_SM), false, false);
+
+        let sections = column![section, space().height(SECTION_GAP), all];
+        Some(
+            container(sections)
+                .padding(Padding { bottom: LIST_SPACING, ..Padding::from([0.0, COLUMN_PADDING]) })
+                .into(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -63,10 +173,9 @@ mod tests {
     use termroost_core::{AgentEvent, Alert, Command, Config, Core, Event, Outcome};
 
     use super::*;
-    use crate::app::Message;
+    use crate::app::Prefs;
     use crate::archive::ArchiveMsg;
     use crate::groups;
-    use crate::theme;
 
     fn ids(n: &[i64]) -> Vec<ProjectId> {
         n.iter().map(|n| ProjectId(*n)).collect()
@@ -82,6 +191,16 @@ mod tests {
         assert_eq!(recent, ids(&[3, 2, 1]));
         assert!(touch(&mut recent, ProjectId(1)), "once in the list, and at its front");
         assert_eq!(recent, ids(&[1, 3, 2]));
+    }
+
+    #[test]
+    fn the_latest_show_in_the_order_of_the_list() {
+        let listed = ids(&[1, 2, 3, 4, 5]);
+        let recent = ids(&[4, 9, 1, 5, 2]);
+        assert_eq!(shown(&recent, &listed, 3), ids(&[1, 4, 5]), "9 is not listed, and takes no place");
+        assert_eq!(shown(&recent, &listed, 10), ids(&[1, 2, 4, 5]));
+        assert_eq!(shown(&recent, &listed, 1), ids(&[4]));
+        assert_eq!(shown(&[], &listed, 3), []);
     }
 
     /// An app with projects named `names`, in `dir`, whose shells wait at
@@ -123,17 +242,23 @@ mod tests {
         let _ = app.update(Message::Recent(RecentMsg::Typed(pane)));
     }
 
+    fn recent(app: &App) -> Vec<ProjectId> {
+        app.recent_projects().iter().map(|p| p.id).collect()
+    }
+
     #[test]
     fn projects_typed_into_and_heard_from_are_recent() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, projects) = app_with(dir.path(), &["a", "b", "c", "d"]);
         let [a, b, c, d] = projects[..] else { unreachable!() };
         let _ = app.update(Message::SelectProject(a));
-        assert!(app.prefs.recent_projects.is_empty(), "looking at a project is not using it");
+        assert!(recent(&app).is_empty() && app.view_recent().is_none(), "looking at a project is not using it");
 
         typed(&mut app, c);
         typed(&mut app, a);
         assert_eq!(app.prefs.recent_projects, [a, c], "the latest first");
+        assert_eq!(recent(&app), [a, c], "shown in the list's order");
+        assert!(app.view_recent().is_some());
 
         // An agent of another project is done: the project is heard from.
         let done = Alert::Agent { agent: None, event: AgentEvent::Done, message: None };
@@ -187,12 +312,26 @@ mod tests {
         typed(&mut app, b);
         let _ = app.update(Message::Archive(ArchiveMsg::Archive(groups::Row::Project(a))));
         assert!(app.core.state().archived(a).is_some());
+        assert_eq!(recent(&app), [b], "out of the list, out of the section");
         typed(&mut app, c);
         assert_eq!(app.prefs.recent_projects, [c, b, a], "its place is kept");
         let _ = app.update(Message::Archive(ArchiveMsg::Restore(groups::Row::Project(a))));
+        assert_eq!(recent(&app), [a, b, c]);
 
         app.dispatch(Command::DeleteProject(b));
+        assert_eq!(recent(&app), [a, c]);
         typed(&mut app, a);
         assert_eq!(app.prefs.recent_projects, [a, c], "forgotten when the next project is used");
+    }
+
+    #[test]
+    fn the_section_is_kept_with_the_preferences() {
+        let prefs = Prefs { recent_projects: ids(&[3, 1]), ..Prefs::default() };
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let read: Prefs = serde_json::from_str(&saved).unwrap();
+        assert_eq!(read.recent_projects, ids(&[3, 1]));
+        // Preferences saved before there was a section.
+        let old: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(old.recent_projects.is_empty());
     }
 }
