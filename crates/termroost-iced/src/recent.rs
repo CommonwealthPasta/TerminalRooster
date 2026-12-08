@@ -11,7 +11,7 @@ use termroost_core::{PaneId, Project, ProjectId};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::icons::Icon;
-use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item};
+use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item, menu};
 use crate::theme::{self, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button};
 
@@ -42,6 +42,8 @@ pub enum RecentMsg {
     Typed(PaneId),
     /// Show this many projects.
     Count(usize),
+    /// Take a project out, until it is typed into or heard from again.
+    Remove(ProjectId),
     /// Open a menu, or close it (`None`).
     Menu(Option<RecentMenu>),
 }
@@ -51,6 +53,8 @@ pub enum RecentMsg {
 pub enum RecentMenu {
     /// How many projects to show, under the heading's ⋯ button.
     Count,
+    /// A project's, where it was right-clicked.
+    Project(ProjectId),
 }
 
 /// Puts `project` first among the `recent` ones; whether it wasn't.
@@ -154,6 +158,14 @@ impl App {
                 self.prefs.recent_count = count;
                 self.mark_prefs();
             }
+            RecentMsg::Remove(project) => {
+                self.recent_menu = None;
+                self.prefs.recent_projects.retain(|p| *p != project);
+                // It comes back when typed into, also by the terminal typed
+                // into last.
+                self.last_typed.forget();
+                self.mark_prefs();
+            }
             RecentMsg::Menu(menu) => {
                 // The ⋯ button that opened the menu closes it.
                 let again = menu == Some(RecentMenu::Count) && menu == self.recent_menu;
@@ -181,9 +193,13 @@ impl App {
             container(text(&p.name).size(NAME_SIZE).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
         let label = row![name].extend(self.marks_of(&[p])).spacing(4).align_y(Alignment::Center);
         let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill))
-            .on_press(Message::SelectProject(p.id));
+            .on_press(Message::SelectProject(p.id))
+            .on_right_press(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Project(p.id)))));
         // The marks line up with the list's, which leaves room for buttons.
-        list_item(body, beside_line(NAME_SIZE, None), selected, false)
+        let item = list_item(body, beside_line(NAME_SIZE, None), selected, false);
+        let menu = (self.recent_menu == Some(RecentMenu::Project(p.id)))
+            .then(|| menu([("Remove from Recent", Message::Recent(RecentMsg::Remove(p.id)))]));
+        context_menu(item, menu, Message::Recent(RecentMsg::Menu(None))).at_pointer().into()
     }
 
     /// The Recent section and the heading of the list under it, for over
@@ -331,6 +347,10 @@ mod tests {
 
         let _ = app.update(Message::Recent(RecentMsg::Count(2)));
         assert_eq!(recent(&app), [a, d], "the two latest");
+        let _ = app.update(Message::Recent(RecentMsg::Remove(d)));
+        assert_eq!(recent(&app), [a, c], "the one before takes its place");
+        typed(&mut app, d);
+        assert_eq!(recent(&app), [a, d], "typed into again, it is back");
     }
 
     #[test]
@@ -373,11 +393,11 @@ mod tests {
         let _ = app.update(count.clone());
         assert_eq!(app.recent_menu, None, "the button that opened it closes it");
 
-        let _ = app.update(count.clone());
+        let _ = app.update(count);
         let row = crate::sidebar::ListMenu { row: groups::Row::Project(projects[1]), at_pointer: true };
         let _ = app.update(Message::ListMenu(Some(row)));
         assert!(app.recent_menu.is_none() && app.list_menu.is_some());
-        let _ = app.update(count);
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Project(projects[0])))));
         assert!(app.recent_menu.is_some() && app.list_menu.is_none());
         let _ = app.update(Message::Escape);
         assert!(app.recent_menu.is_none());

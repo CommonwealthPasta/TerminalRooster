@@ -149,7 +149,7 @@ pub struct ListMenu {
 const MENU_WIDTH: f32 = 170.0;
 
 /// A menu of actions, each a label and what it sends.
-fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
+pub(crate) fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
     let items = items.into_iter().map(|(label, msg)| {
         button(text(label).size(13)).width(Length::Fill).padding([5, 10]).style(theme::row_button).on_press(msg).into()
     });
