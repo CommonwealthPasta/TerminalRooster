@@ -4664,6 +4664,8 @@ dependencies = [
 name = "termroost-remote"
 version = "0.2.0"
 dependencies = [
+ "serde_json",
+ "tempfile",
  "termroost-core",
  "tracing",
  "tracing-subscriber",
