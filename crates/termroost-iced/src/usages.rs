@@ -223,7 +223,7 @@ impl App {
             let (before, name, after) = shown(usage, ROW_CHARS.saturating_sub(digits + 2));
             let mut code: Vec<Span<'_, (), Font>> = vec![span(format!("{:>digits$}  ", usage.line)).color(muted)];
             code.push(span(before));
-            code.push(span(name.to_owned()).color(accent).font(Font { weight: font::Weight::Bold, ..MONO }));
+            code.push(span(name.to_owned()).color(accent));
             code.push(span(after.to_owned()));
             list = list.push(
                 button(rich_text(code).size(12).font(MONO).wrapping(Wrapping::None))
