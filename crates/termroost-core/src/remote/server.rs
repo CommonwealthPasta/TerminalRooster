@@ -89,7 +89,7 @@ struct Server {
 /// `helper` starts a terminal's helper (this program, as `host`). Returns
 /// the process exit code.
 pub fn serve(helper: HostCommand) -> i32 {
-    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(|| "/".into());
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(std::env::temp_dir);
     {
         let mut out = io::stdout();
         // On a line of its own, after whatever a login script printed.
@@ -583,9 +583,15 @@ impl Server {
     }
 }
 
-/// The user's shell as a login shell, as `ssh` itself starts it: so the
-/// profile runs (and puts `~/.local/bin`, where agents install, on `PATH`).
+/// The shell of a terminal whose project names none. The user's shell as a
+/// login shell, as `ssh` itself starts it: so the profile runs (and puts
+/// `~/.local/bin`, where agents install, on `PATH`). On Windows, the shell a
+/// terminal of that computer gets (see [`shell::default_shell`]): PowerShell,
+/// which runs its profile by itself.
 fn login_shell() -> shell::ShellCommand {
+    if cfg!(windows) {
+        return shell::default_shell();
+    }
     let program = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
     shell::ShellCommand { program, args: vec!["-l".into()] }
 }
