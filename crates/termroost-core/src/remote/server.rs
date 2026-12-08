@@ -439,9 +439,7 @@ impl Server {
                 let programs = detector.programs_seen(&shells);
                 to_value(wire::Scan { changes, programs })
             }
-            Request::ListDirs(dirs) => to_value(
-                dirs.into_iter().map(|d| (crate::files::list_dir(&d), d)).map(|(l, d)| (d, l)).collect::<Vec<_>>(),
-            ),
+            Request::ListDirs(dirs) => to_value(dirs.into_iter().map(crate::files::FolderRead::of).collect::<Vec<_>>()),
             Request::Metadata(path) => to_value(crate::files::metadata(&path)),
             Request::ReadFile { path, max } => {
                 to_value(crate::files::read_file(&path, max).map(|(m, b)| (m, Bytes(b))))
@@ -650,7 +648,7 @@ fn git(repo: &Repo, op: GitOp) -> serde_json::Result<serde_json::Value> {
         GitOp::UnstageHunk { file, hunk, lines } => to_value(repo.unstage_hunk(&file, hunk, lines.as_ref())),
         GitOp::Commit { message, amend } => to_value(repo.commit(&message, amend)),
         GitOp::LastMessage => to_value(repo.last_message()),
-        GitOp::Uncommitted => to_value(repo.uncommitted()),
+        GitOp::Changed => to_value(repo.changed()),
         GitOp::BranchList(mains) => to_value(repo.branch_list(mains.as_deref())),
         GitOp::BranchStanding(name) => to_value(repo.branch_standing(&name)),
         GitOp::Unmerged => to_value(repo.unmerged()),

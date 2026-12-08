@@ -286,20 +286,25 @@ pub(super) fn file_header<'a>(
         .into()
 }
 
-/// A letter for how a file changed, in a badge.
-fn status_badge<'a>(status: FileStatus) -> Element<'a, Message> {
-    let tone = match status {
+/// The tone for how a file changed: of its badge here, and of its mark in
+/// the Files tab.
+pub(crate) fn status_tone(status: FileStatus) -> Tone {
+    match status {
         FileStatus::Added | FileStatus::Untracked => Tone::Success,
         FileStatus::Deleted => Tone::Danger,
         FileStatus::Conflicted => Tone::Warning,
         FileStatus::Modified | FileStatus::Renamed | FileStatus::Copied => Tone::Accent,
-    };
+    }
+}
+
+/// A letter for how a file changed, in a badge.
+fn status_badge<'a>(status: FileStatus) -> Element<'a, Message> {
     let label = match status {
         FileStatus::Untracked => "New".to_owned(),
         FileStatus::Conflicted => "Conflict".to_owned(),
         other => other.letter().to_string(),
     };
-    ui::badge(label, tone)
+    ui::badge(label, status_tone(status))
 }
 
 /// What a file's frame says instead of (or besides) lines, if anything.

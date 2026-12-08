@@ -19,6 +19,7 @@ use termroost_core::git::{CommitDetails, FileDiff, Repo, Version, WorkingChanges
 
 pub use changes::{ChangesDoc, Pick, Section};
 pub use sources::Sources;
+pub(crate) use view::status_tone;
 
 use crate::app::{App, Message};
 use crate::diff_lines::Source;

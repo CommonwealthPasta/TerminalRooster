@@ -73,7 +73,7 @@ fn main() {
     println!("{}", screen(&core).trim_end());
 
     let machine = core.project_machine(project);
-    match &machine.list_dirs(vec![dir.clone()])[0].1 {
+    match &machine.list_dirs(vec![dir.clone()])[0].entries {
         Ok(entries) => say(&format!("{} entries in the folder", entries.len())),
         Err(e) => say(&format!("listing failed: {e}")),
     }

@@ -1,7 +1,8 @@
-//! Where the work in each listed session stands: how many changes are not
+//! Where the work in each listed session stands: which files are not
 //! committed in its working tree, and how many of its commits are in no
-//! main branch. For the marks beside a session's branch, and the Git tab's
-//! count of changes. They are read in the background at every git poll, a
+//! main branch. For the marks beside a session's branch, the Git tab's
+//! count of changes, and the marks on the Files tab's changed files and
+//! their folders. They are read in the background at every git poll, a
 //! few working trees at a time: the one on screen, those never read, and of
 //! the others the one read longest ago. So a project of many working trees
 //! starts no more git than one of two, and what shows for a session out of
@@ -14,18 +15,25 @@ use std::time::Instant;
 
 use iced::Task;
 use termroost_core::Tab;
-use termroost_core::git::{Repo, Uncommitted, Unmerged};
+use termroost_core::git::{Changed, Repo, Uncommitted, Unmerged};
 
 use crate::app::{App, Message};
 
 /// Where the work in a working tree stands, as last read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
-    /// What is not committed; `None` when git could not tell.
-    pub uncommitted: Option<Uncommitted>,
+    /// What is not committed, file by file; `None` when git could not tell.
+    pub changed: Option<Changed>,
     /// The commits checked out that are in no main branch; `None` without
     /// a main branch to measure them against, or when git could not tell.
     pub unmerged: Option<Unmerged>,
+}
+
+impl Standing {
+    /// How much is not committed; `None` when git could not tell.
+    pub fn uncommitted(&self) -> Option<Uncommitted> {
+        self.changed.as_ref().map(Changed::count)
+    }
 }
 
 /// A working tree's [`Standing`], and what says when to read it again.
@@ -45,7 +53,7 @@ struct Kept {
 pub struct StandingRead {
     worktree: PathBuf,
     host: Option<String>,
-    uncommitted: Option<Uncommitted>,
+    changed: Option<Changed>,
     /// As [`Kept::stamp`].
     stamp: Option<u64>,
     /// `None` when not measured: the stamp was the one kept.
@@ -80,7 +88,7 @@ impl Standings {
 
     /// Takes in what a round read.
     fn take(&mut self, read: StandingRead, now: Instant) {
-        let StandingRead { worktree, host, uncommitted, stamp, unmerged } = read;
+        let StandingRead { worktree, host, changed, stamp, unmerged } = read;
         // Forgotten while it was read (or it is that folder of another
         // computer that is kept): what was not measured is not known.
         let known = self.known.get(&worktree).is_some_and(|k| k.host == host);
@@ -89,7 +97,7 @@ impl Standings {
         }
         let new = || Kept { host, standing: Standing::default(), stamp: None, read: now };
         let kept = self.known.entry(worktree).or_insert_with(new);
-        kept.standing.uncommitted = uncommitted;
+        kept.standing.changed = changed;
         kept.stamp = stamp.filter(|_| known || unmerged.is_some());
         if let Some(unmerged) = unmerged {
             kept.standing.unmerged = unmerged;
@@ -105,10 +113,10 @@ fn read(repo: &Repo, known: Option<u64>) -> StandingRead {
     // The stamp first: a commit landing in between is caught next time.
     let stamp = repo.unmerged_stamp();
     // At once: starting git is most of what each costs.
-    let (uncommitted, unmerged) = std::thread::scope(|s| {
+    let (changed, unmerged) = std::thread::scope(|s| {
         let unmerged = (known != Some(stamp)).then(|| s.spawn(|| repo.unmerged()));
-        let uncommitted = repo.uncommitted();
-        (uncommitted, unmerged.map(|t| t.join().unwrap_or_else(|_| Err("measuring the commits failed".to_owned()))))
+        let changed = repo.changed();
+        (changed, unmerged.map(|t| t.join().unwrap_or_else(|_| Err("measuring the commits failed".to_owned()))))
     });
     let (stamp, unmerged) = match unmerged {
         None => (Some(stamp), None),
@@ -119,8 +127,8 @@ fn read(repo: &Repo, known: Option<u64>) -> StandingRead {
         }
     };
     let host = repo.machine.host().map(str::to_owned);
-    let uncommitted = uncommitted.map_err(failed).ok();
-    StandingRead { worktree: repo.worktree.clone(), host, uncommitted, stamp, unmerged }
+    let changed = changed.map_err(failed).ok();
+    StandingRead { worktree: repo.worktree.clone(), host, changed, stamp, unmerged }
 }
 
 /// The count shown for `n` changes or commits: three figures at most.
@@ -137,6 +145,12 @@ impl App {
     /// Where the work of a session stands, as last read.
     pub(crate) fn standing_of(&self, tab: &Tab) -> Option<&Standing> {
         self.standings.of(&self.git_of(tab)?.repo)
+    }
+
+    /// What is not committed in the working tree on screen, file by file,
+    /// as last read.
+    pub(crate) fn changed_on_screen(&self) -> Option<&Changed> {
+        self.standings.of(self.active_repo()?)?.changed.as_ref()
     }
 
     /// The working trees the next round reads (see the module), of those
@@ -213,6 +227,8 @@ impl App {
 mod tests {
     use std::path::Path;
 
+    use termroost_core::git::{Change, FileStatus};
+
     use super::*;
 
     /// The repository whose working tree is `worktree`, on this computer.
@@ -227,8 +243,10 @@ mod tests {
 
     fn read_of(worktree: &str, changes: usize, stamp: Option<u64>, unmerged: Option<Option<usize>>) -> StandingRead {
         let unmerged = unmerged.map(|n| n.map(|commits| Unmerged { commits, mains: vec!["main".into()] }));
-        let uncommitted = Some(Uncommitted { changes, ignored: 0 });
-        StandingRead { worktree: worktree.into(), host: None, uncommitted, stamp, unmerged }
+        let files: Vec<String> = (0..changes).map(|i| format!("f{i}.rs")).collect();
+        let modified = Change { status: FileStatus::Modified, ignored: false };
+        let changed = Some(Changed::of(Path::new(worktree), files.iter().map(|f| (f.as_str(), modified))));
+        StandingRead { worktree: worktree.into(), host: None, changed, stamp, unmerged }
     }
 
     #[test]
@@ -237,7 +255,7 @@ mod tests {
         let now = Instant::now();
         let shown = |all: &Standings| {
             let s = all.of(&at("/w")).unwrap();
-            (s.uncommitted.map(|n| n.changes), s.unmerged.as_ref().map(|u| u.commits))
+            (s.uncommitted().map(|n| n.changes), s.unmerged.as_ref().map(|u| u.commits))
         };
         all.take(read_of("/w", 2, Some(7), Some(Some(3))), now);
         assert_eq!(shown(&all), (Some(2), Some(3)));

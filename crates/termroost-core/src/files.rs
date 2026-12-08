@@ -70,10 +70,44 @@ impl From<std::io::Error> for FsError {
     }
 }
 
+/// A folder as it was read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderRead {
+    pub dir: PathBuf,
+    /// What is in it (see [`list_dir`]), or why it couldn't be read.
+    pub entries: Result<Vec<Entry>, String>,
+    /// It has a `.git` of its own: it is the top of a repository or working
+    /// tree, whose files are that one's to commit.
+    pub own_git: bool,
+}
+
+impl FolderRead {
+    /// Reads the folder at `dir`.
+    pub fn of(dir: PathBuf) -> FolderRead {
+        let (entries, own_git) = match list(&dir) {
+            Ok((entries, own_git)) => (Ok(entries), own_git),
+            Err(e) => (Err(e), false),
+        };
+        FolderRead { dir, entries, own_git }
+    }
+
+    /// The folder at `dir`, which couldn't be read: `why`.
+    pub fn failed(dir: PathBuf, why: String) -> FolderRead {
+        FolderRead { dir, entries: Err(why), own_git: false }
+    }
+}
+
 /// The files and folders in `dir`: folders first, then by name ignoring case.
 /// `.git` (a folder, or a file in a linked worktree) is left out.
 pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
-    let read = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    list(dir).map(|(entries, _)| entries)
+}
+
+/// [`list_dir`], and whether `dir` has a `.git`.
+fn list(dir: &Path) -> Result<(Vec<Entry>, bool), String> {
+    let read: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let own_git = read.iter().any(|e| e.file_name() == ".git");
     // What a walk that follows git's rules (as git does: only inside a
     // repository) still lists; the rest is ignored. Hidden files count too.
     let kept: HashSet<PathBuf> = ignore::WalkBuilder::new(dir)
@@ -87,7 +121,7 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         .map(ignore::DirEntry::into_path)
         .collect();
     let mut entries: Vec<Entry> = read
-        .filter_map(Result::ok)
+        .into_iter()
         .filter(|e| e.file_name() != ".git")
         .map(|e| {
             let path = e.path();
@@ -102,7 +136,7 @@ pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
         })
         .collect();
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
-    Ok(entries)
+    Ok((entries, own_git))
 }
 
 /// Where a file named `name` goes in `dir`. The name may go through folders

@@ -40,7 +40,7 @@ use std::io::BufRead;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::files::{Entry, FileMeta, FsError};
+use crate::files::{FileMeta, FolderRead, FsError};
 use crate::git::Status;
 use crate::host::client::Duplex;
 use crate::search::engine::{self, Context, Event, Filters, Hit, Matcher, Query};
@@ -121,13 +121,13 @@ impl Machine {
         }
     }
 
-    /// The contents of each folder (see [`crate::files::list_dir`]).
-    pub fn list_dirs(&self, dirs: Vec<PathBuf>) -> Vec<(PathBuf, Result<Vec<Entry>, String>)> {
+    /// Each folder as read (see [`FolderRead`]).
+    pub fn list_dirs(&self, dirs: Vec<PathBuf>) -> Vec<FolderRead> {
         match self {
-            Machine::Local => dirs.into_iter().map(|d| (crate::files::list_dir(&d), d)).map(|(l, d)| (d, l)).collect(),
+            Machine::Local => dirs.into_iter().map(FolderRead::of).collect(),
             Machine::Remote(h) => match h.call(Request::ListDirs(dirs.clone()), FILES_TIMEOUT) {
                 Ok(listed) => listed,
-                Err(e) => dirs.into_iter().map(|d| (d, Err(e.clone()))).collect(),
+                Err(e) => dirs.into_iter().map(|d| FolderRead::failed(d, e.clone())).collect(),
             },
         }
     }

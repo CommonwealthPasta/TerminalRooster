@@ -261,9 +261,10 @@ fn marker<'a>(notice: Option<&Notice>, activity: bool) -> Element<'a, Message> {
     )
 }
 
-/// A mark at the end of a session's branch line: an icon and how many of
-/// what it stands for, in the color of `tone`; `label` says it in words.
-fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> Element<'a, Message> {
+/// A mark at the end of a session's branch line, or of a folder's in the
+/// Files tab: an icon and how many of what it stands for, in the color of
+/// `tone`; `label` says it in words.
+pub fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> Element<'a, Message> {
     let color = move |t: &iced::Theme| theme::tone_text(t, tone);
     let count =
         text(count_text(n)).size(MUTED_SIZE).font(SEMIBOLD).style(move |t| text::Style { color: Some(color(t)) });
@@ -562,7 +563,7 @@ impl App {
     /// a main branch. There the marks of the sessions line up.
     fn branch_line<'a>(&self, tab: &Tab, head: &Head) -> Element<'a, Message> {
         let standing = self.standing_of(tab);
-        let uncommitted = standing.and_then(|s| s.uncommitted).map(|n| n.waiting()).filter(|n| *n > 0);
+        let uncommitted = standing.and_then(|s| s.uncommitted()).map(|n| n.waiting()).filter(|n| *n > 0);
         let unmerged = standing.and_then(|s| s.unmerged.as_ref()).filter(|u| u.commits > 0);
         let marks: Vec<Element<'a, Message>> = [
             uncommitted.map(|n| standing_mark(Icon::Modified, n, Tone::Warning, uncommitted_label(n))),

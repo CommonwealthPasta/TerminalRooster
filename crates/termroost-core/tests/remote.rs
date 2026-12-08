@@ -207,7 +207,7 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     let machine = core.project_machine(project);
     assert_eq!(machine.host(), Some(HOST));
     let listed = machine.list_dirs(vec![work.clone()]);
-    let names: Vec<String> = listed[0].1.as_ref().unwrap().iter().map(|e| e.name.clone()).collect();
+    let names: Vec<String> = listed[0].entries.as_ref().unwrap().iter().map(|e| e.name.clone()).collect();
     assert_eq!(names, ["notes.txt"]);
     let (meta, bytes) = machine.read_file(&work.join("notes.txt"), 1000).unwrap();
     assert_eq!((meta.len, bytes.as_slice()), (13, &b"from the host"[..]));
@@ -371,7 +371,7 @@ fn files_are_moved_and_git_is_run_on_the_host() {
     let repo = machine.repo_of(&work).expect("a repository there");
     assert_eq!(repo.machine, machine);
     assert_eq!(repo.head_id(), Some(git(&["rev-parse", "HEAD"])));
-    assert_eq!(repo.uncommitted().unwrap().changes, 0);
+    assert_eq!(repo.changed().unwrap().count().changes, 0);
 
     // The editor's marks: the file as committed, and where a line is now.
     let committed = repo.committed(&work.join("b.txt")).expect("the file as committed");
@@ -385,10 +385,21 @@ fn files_are_moved_and_git_is_run_on_the_host() {
     std::fs::write(work.join("b.txt"), "one\n2\nTHREE\n").unwrap();
     let changes = repo.working_changes().unwrap();
     assert_eq!(changes.unstaged.len(), 1);
+    // File by file, for the Files tab's marks; the folder is a repository's top.
+    std::fs::create_dir(work.join("fresh")).unwrap();
+    std::fs::write(work.join("fresh/new.txt"), "new").unwrap();
+    let changed = repo.changed().unwrap();
+    assert_eq!(changed.count().changes, 2);
+    assert_eq!(changed.at(&work.join("b.txt")).map(|c| c.status), Some(git::FileStatus::Modified));
+    assert_eq!(changed.at(&work.join("fresh")).map(|c| c.status), Some(git::FileStatus::Untracked));
+    assert_eq!(changed.at(&work.join("gone.txt")), None);
+    let read = machine.list_dirs(vec![work.clone(), work.join("fresh")]);
+    assert_eq!((read[0].own_git, read[1].own_git), (true, false));
+    std::fs::remove_dir_all(work.join("fresh")).unwrap();
     repo.ignore_change(&changes.unstaged[0]).unwrap();
-    assert_eq!(repo.uncommitted().unwrap(), git::Uncommitted { changes: 1, ignored: 1 });
+    assert_eq!(repo.changed().unwrap().count(), git::Uncommitted { changes: 1, ignored: 1 });
     repo.stop_ignoring(["b.txt"]).unwrap();
-    assert_eq!(repo.uncommitted().unwrap().ignored, 0);
+    assert_eq!(repo.changed().unwrap().count().ignored, 0);
     let patch = repo.revert_hunk(&changes.unstaged[0], 0, None).unwrap();
     assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "one\n2\nthree\n");
     repo.unrevert(&patch).unwrap();
@@ -396,7 +407,7 @@ fn files_are_moved_and_git_is_run_on_the_host() {
     repo.stash().unwrap();
     let stashes = repo.stashes().unwrap();
     assert_eq!(stashes.len(), 1);
-    assert_eq!(repo.uncommitted().unwrap().changes, 0);
+    assert_eq!(repo.changed().unwrap().count().changes, 0);
     repo.unstash(&stashes[0].id, false).unwrap();
     assert!(repo.stashes().unwrap().is_empty());
     git(&["checkout", "-q", "--", "b.txt"]);

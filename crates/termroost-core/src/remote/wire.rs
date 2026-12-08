@@ -27,7 +27,7 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 /// Changes whenever a message changes. Both ends are the same build (the
 /// remote helper is copied from this one), so this only guards against an
 /// old helper found on the host.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// The line the remote helper prints before its first frame. What a login
 /// script prints before it is skipped.
@@ -136,7 +136,7 @@ pub(crate) enum Request {
     EndTerminals(Vec<PaneId>),
     /// Looks at what runs in these terminals (`(pane, shell pid)`). Answers [`Scan`].
     Scan(Vec<(PaneId, u32)>),
-    /// Answers `Vec<(PathBuf, Result<Vec<Entry>, String>)>`.
+    /// Answers `Vec<FolderRead>` (see [`crate::files::FolderRead`]).
     ListDirs(Vec<PathBuf>),
     /// Answers `Result<FileMeta, FsError>`.
     Metadata(PathBuf),
@@ -251,7 +251,7 @@ pub(crate) enum GitOp {
         amend: bool,
     },
     LastMessage,
-    Uncommitted,
+    Changed,
     BranchList(Option<Vec<String>>),
     BranchStanding(String),
     Unmerged,
