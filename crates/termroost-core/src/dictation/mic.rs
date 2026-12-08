@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, I24, SampleFormat, SizedSample, U24};
 
 use super::listen::{Listener, State};
 use super::{CANCEL, STOP};
@@ -58,10 +58,14 @@ pub(super) fn listen(
             SampleFormat::F64 => build::<f64>(&device, config, channels, tx, on_error),
             SampleFormat::I8 => build::<i8>(&device, config, channels, tx, on_error),
             SampleFormat::I16 => build::<i16>(&device, config, channels, tx, on_error),
+            SampleFormat::I24 => build::<I24>(&device, config, channels, tx, on_error),
             SampleFormat::I32 => build::<i32>(&device, config, channels, tx, on_error),
+            SampleFormat::I64 => build::<i64>(&device, config, channels, tx, on_error),
             SampleFormat::U8 => build::<u8>(&device, config, channels, tx, on_error),
             SampleFormat::U16 => build::<u16>(&device, config, channels, tx, on_error),
+            SampleFormat::U24 => build::<U24>(&device, config, channels, tx, on_error),
             SampleFormat::U32 => build::<u32>(&device, config, channels, tx, on_error),
+            SampleFormat::U64 => build::<u64>(&device, config, channels, tx, on_error),
             other => return Err(format!("The microphone's sound format ({other}) isn't supported")),
         }
         .map_err(|e| cant_use(&e))?
