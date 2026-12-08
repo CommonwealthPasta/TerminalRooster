@@ -50,6 +50,10 @@ const REMOVED: Size = Size::new(9.0, 2.0);
 const MIN_DIGITS: usize = 3;
 /// How thick a mark under text is.
 const MARK: f32 = 1.5;
+/// How often at most the view is moved on to get to a line: each move takes
+/// it as many rows as there are lines to go, and a long line is several
+/// rows, so it can come up short.
+const SCROLL_TRIES: usize = 24;
 
 /// The text of a file being edited.
 pub struct Content(RefCell<RawEditor>);
@@ -104,6 +108,12 @@ impl Content {
     /// a whole.
     pub fn has_selection(&self) -> bool {
         self.selection().is_some_and(|text| !text.is_empty())
+    }
+
+    /// The first line in view.
+    #[cfg(test)]
+    pub fn top_line(&self) -> usize {
+        self.0.borrow().buffer().scroll().line
     }
 
     /// Whether `point`, counted from where the text starts, is on selected
@@ -252,7 +262,8 @@ impl<'a, Message> CodeEditor<'a, Message> {
         self
     }
 
-    /// Shows the file in miniature at the right edge (see [`minimap`]).
+    /// Shows the file in miniature at the right edge, to see where its
+    /// parts are and go to them (see [`minimap`]).
     pub fn minimap(mut self, minimap: bool) -> Self {
         self.minimap = minimap;
         self
@@ -343,6 +354,8 @@ struct State {
     digit: f32,
     /// Where the editor was last right-clicked, from its top left corner.
     pointed: Option<Vector>,
+    /// The miniature of the file is held with the mouse button down.
+    mini_drag: Option<minimap::Drag>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +403,20 @@ fn column_x(run: &cosmic_text::LayoutRun<'_>, column: usize) -> f32 {
     run.glyphs.iter().take_while(|glyph| column > glyph.start).map(|glyph| glyph.w).sum()
 }
 
+/// How many rows a line in view takes, on average: more than one where long
+/// lines are wrapped.
+fn rows_per_line(buffer: &cosmic_text::Buffer) -> usize {
+    let (mut rows, mut lines, mut last) = (0, 0, None);
+    for run in buffer.layout_runs() {
+        rows += 1;
+        if last != Some(run.line_i) {
+            lines += 1;
+            last = Some(run.line_i);
+        }
+    }
+    if lines == 0 { 1 } else { ((rows as f32 / lines as f32).round() as usize).max(1) }
+}
+
 /// Whether `run` is the row of its line that holds byte `column`: the last
 /// row holds what is past the end.
 fn holds(run: &cosmic_text::LayoutRun<'_>, column: usize, last_row: bool) -> bool {
@@ -418,6 +445,91 @@ impl<Message: Clone> CodeEditor<'_, Message> {
             }
         }
         None
+    }
+
+    /// Scrolls the text, laid out `size` large, until the view starts at
+    /// line `top`, or as near it as the text goes. The cursor stays where
+    /// it is.
+    fn scroll_to(&self, state: &State, size: Size, top: usize) {
+        let mut editor = self.content.0.borrow_mut();
+        let row = self.line_height_px().max(1.0);
+        for _ in 0..SCROLL_TRIES {
+            let buffer = editor.buffer();
+            let was = buffer.scroll();
+            // How many rows into its first line the view starts.
+            let into = (was.vertical / row + 0.01).floor() as i64;
+            let rows = if top == was.line {
+                // At the line: back to its first row. The first line of
+                // all can be part of a row in as well (the view was at the
+                // end of the text, which needn't end on a whole row): out
+                // of that too, the view starts no higher.
+                if top == 0 { -((was.vertical / row).ceil() as i64) } else { -into }
+            } else {
+                // A line takes the rows it was laid out in; one that
+                // wasn't yet, as many as those in view do. That can be
+                // wrong: the next try is from where this one got to.
+                let guess = rows_per_line(buffer);
+                let rows_of = |line: usize| {
+                    let laid_out = buffer.lines.get(line).and_then(|line| line.layout_opt());
+                    laid_out.map_or(guess, |rows| rows.len().max(1)) as i64
+                };
+                if top > was.line {
+                    (was.line..top).map(rows_of).sum::<i64>() - into
+                } else {
+                    -(top..was.line).map(rows_of).sum::<i64>() - into
+                }
+            };
+            if rows == 0 {
+                break;
+            }
+            editor.perform(Action::Scroll { lines: rows.clamp(-1_000_000, 1_000_000) as i32 });
+            // Laid out again, which is when the view settles on a line.
+            editor.update(
+                size,
+                self.font,
+                self.size,
+                self.line_height,
+                self.wrapping,
+                state.highlighter.borrow_mut().deref_mut(),
+            );
+            // No further: the text ends there.
+            if editor.buffer().scroll() == was {
+                break;
+            }
+        }
+    }
+
+    /// A press of the mouse button at `cursor`, if that is on the miniature
+    /// of the file: the view goes to the part pressed, and on with the
+    /// pointer while the button is held.
+    fn press_miniature(&self, state: &mut State, bounds: Rectangle, cursor: mouse::Cursor) -> bool {
+        let Some(at) = cursor.position() else { return false };
+        let Some(mini) = self.miniature(bounds, state.numbers).filter(|mini| mini.holds(at)) else { return false };
+        // As a press on the text does, it gives the editor the keyboard.
+        if state.focus.is_none() {
+            state.focus = Some(Focus::now());
+        }
+        if let Some(top) = mini.pressed(at) {
+            self.scroll_to(state, self.text_bounds(bounds, state.numbers).size(), top);
+        }
+        // Dragged on from where the view is now.
+        let mini = self.miniature(bounds, state.numbers).unwrap_or(mini);
+        state.mini_drag = Some(mini.grab(at));
+        true
+    }
+
+    /// The pointer moved to `cursor` with the miniature of the file held:
+    /// the view goes with it. Says whether the view moved.
+    fn drag_miniature(&self, state: &State, drag: minimap::Drag, bounds: Rectangle, cursor: mouse::Cursor) -> bool {
+        let Some(at) = cursor.position() else { return false };
+        let Some(mini) = self.miniature(bounds, state.numbers) else { return false };
+        match mini.dragged(drag, at.y) {
+            Some(top) if top != mini.first() => {
+                self.scroll_to(state, self.text_bounds(bounds, state.numbers).size(), top);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn input_method<'b>(&self, state: &'b State, text_bounds: Rectangle) -> InputMethod<&'b str> {
@@ -571,6 +683,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             numbers: 0.0,
             digit: 0.0,
             pointed: None,
+            mini_drag: None,
         })
     }
 
@@ -672,10 +785,20 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         let in_text =
             |cursor: mouse::Cursor| Some(cursor.position_in(bounds)? - (text_bounds.position() - bounds.position()));
         let over_numbers = cursor.position_in(bounds).is_some_and(|at| bounds.x + at.x < text_bounds.x);
+        let over_strip = cursor.position().is_some_and(|at| self.strip(bounds).is_some_and(|strip| strip.contains(at)));
+        // The view was moved by the miniature of the file: the app hears of
+        // it as of any scrolling, and what floats over the text closes.
+        let scrolled = |shell: &mut Shell<'_, Message>| {
+            shell.publish(on_edit(Action::Scroll { lines: 0 }));
+            shell.request_redraw();
+        };
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(at) = in_text(cursor) {
+                if self.press_miniature(state, bounds, cursor) {
+                    scrolled(shell);
+                    shell.capture_event();
+                } else if let Some(at) = in_text(cursor) {
                     state.focus = Some(Focus::now());
                     if over_numbers {
                         // A line's number selects the line; dragging on
@@ -713,9 +836,18 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
                     state.drag_click = None;
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => state.drag_click = None,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.drag_click = None;
+                if state.mini_drag.take().is_some() {
+                    shell.request_redraw();
+                }
+            }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if state.drag_click == Some(mouse::click::Kind::Single)
+                if let Some(drag) = state.mini_drag {
+                    if self.drag_miniature(state, drag, bounds, cursor) {
+                        scrolled(shell);
+                    }
+                } else if state.drag_click == Some(mouse::click::Kind::Single)
                     && let Some(at) = in_text(cursor)
                 {
                     shell.publish(on_edit(Action::Drag(at)));
@@ -725,6 +857,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
                 if let Some(on_right_press) = &self.on_right_press
                     && let Some(point) = cursor.position_over(bounds)
                     && !over_numbers
+                    && !over_strip
                     && let Some(position) = self.hit(text_bounds, point)
                 {
                     let in_selection = self.content.selected_at(point - (text_bounds.position() - Point::ORIGIN));
@@ -856,7 +989,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         self.draw_marks(renderer, theme, text_bounds, state.digit);
         if let Some(mini) = self.miniature(bounds, state.numbers) {
             let editor = self.content.0.borrow();
-            mini.draw(renderer, style.value, editor.buffer());
+            mini.draw(renderer, style.value, editor.buffer(), state.mini_drag.is_some());
         }
 
         let translation = text_bounds.position() - Point::ORIGIN;
@@ -892,8 +1025,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         let state = tree.state.downcast_ref::<State>();
         match cursor.position_over(bounds) {
             None => mouse::Interaction::default(),
-            Some(_) if self.on_edit.is_none() => mouse::Interaction::default(),
+            Some(_) if self.on_edit.is_none() || state.mini_drag.is_some() => mouse::Interaction::default(),
             Some(at) if at.x < self.text_bounds(bounds, state.numbers).x => mouse::Interaction::default(),
+            Some(at) if self.strip(bounds).is_some_and(|strip| strip.contains(at)) => mouse::Interaction::default(),
             Some(_) => mouse::Interaction::Text,
         }
     }
@@ -1181,6 +1315,91 @@ mod tests {
         for button in [mouse::Button::Left, mouse::Button::Right] {
             assert_eq!(send(&mut content, false, Point::new(PAST_TEXT, row(0)), vec![press(button)]), []);
         }
+    }
+
+    /// An editor `width` wide and 600 tall of `content`, with the miniature
+    /// of the file: the pointer goes to each place of `steps` in turn, and
+    /// the event with it is sent. Returns all the editor said.
+    fn with_miniature(content: &Content, width: f32, steps: Vec<(Point, Event)>) -> Vec<Said> {
+        let settings =
+            highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), CodeTheme::Ocean);
+        let editor =
+            CodeEditor::new(content, settings).minimap(true).on_action(Said::Did).on_right_press(Said::RightPressed);
+        let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+        let settings = iced::Settings { fonts, ..iced::Settings::default() };
+        let mut ui = iced_test::Simulator::with_size(settings, Size::new(width, 600.0), editor);
+        for (at, event) in steps {
+            ui.point_at(at);
+            let _ = ui.simulate([event]);
+        }
+        ui.into_messages().collect()
+    }
+
+    /// In an editor 1000 wide: a point on the miniature's row `row` (each
+    /// stands for a line).
+    fn on_miniature(row: usize) -> Point {
+        Point::new(1000.0 - minimap::WIDTH + 30.0, 1.0 + (row as f32 + 0.5) * 3.0)
+    }
+
+    fn moved(position: Point) -> (Point, Event) {
+        (position, Event::Mouse(mouse::Event::CursorMoved { position }))
+    }
+
+    /// 501 lines, of which 32 fit in a view 600 tall.
+    fn long_text() -> Content {
+        Content::with_text(&(1..=500).map(|n| format!("line {n}\n")).collect::<String>())
+    }
+
+    #[test]
+    fn a_press_on_the_miniature_goes_to_that_part_of_the_file() {
+        let content = long_text();
+        let said = with_miniature(&content, 1000.0, vec![(on_miniature(100), press(mouse::Button::Left))]);
+        assert_eq!(content.top_line(), 100 - 16, "the line pressed is in the middle of the view");
+        assert_eq!(content.cursor().position, at(0, 0), "the cursor stays where it was");
+        assert_eq!(said, [Said::Did(Action::Scroll { lines: 0 })], "the app hears that the view moved");
+
+        // A right-click there opens no menu.
+        let said = with_miniature(&content, 1000.0, vec![(on_miniature(100), press(mouse::Button::Right))]);
+        assert_eq!(said, []);
+    }
+
+    #[test]
+    fn the_miniature_is_dragged_to_scroll() {
+        let content = long_text();
+        // Held by the part in view, which doesn't move it; then down 150,
+        // of the 501 that take the view from the start to the end.
+        let held = on_miniature(5);
+        let steps = vec![
+            (held, press(mouse::Button::Left)),
+            moved(held + Vector::new(0.0, 150.0)),
+            (held, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))),
+            // Let go of: the pointer no longer takes the view along.
+            moved(held + Vector::new(0.0, 400.0)),
+        ];
+        let said = with_miniature(&content, 1000.0, steps);
+        assert_eq!(content.top_line(), 140, "150 / 501 of the 469 lines it can go");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(!content.has_selection());
+    }
+
+    #[test]
+    fn a_press_on_the_miniature_gets_to_its_line_past_long_lines() {
+        // Each line is several rows, so going as many rows as there are
+        // lines to go comes up short at first.
+        let line = "word ".repeat(80);
+        let content = Content::with_text(&(0..200).map(|_| format!("{line}\n")).collect::<String>());
+        with_miniature(&content, 1000.0, vec![(on_miniature(120), press(mouse::Button::Left))]);
+        assert_eq!(content.top_line(), 120 - 16);
+        with_miniature(&content, 1000.0, vec![(on_miniature(10), press(mouse::Button::Left))]);
+        assert_eq!(content.top_line(), 0);
+    }
+
+    #[test]
+    fn a_narrow_editor_has_no_miniature() {
+        let content = long_text();
+        let said = with_miniature(&content, 400.0, vec![(Point::new(396.0, 300.0), press(mouse::Button::Left))]);
+        assert!(matches!(said[..], [Said::Did(Action::Click(_))]), "{said:?}");
+        assert_eq!(content.top_line(), 0);
     }
 
     #[test]

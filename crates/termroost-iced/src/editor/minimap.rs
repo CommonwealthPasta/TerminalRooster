@@ -2,11 +2,12 @@
 //!
 //! Each line is a row of dashes where it has text, and the part in view is
 //! shaded. A file with more lines than fit moves through the strip as it
-//! is scrolled.
+//! is scrolled. Pressing the strip goes to that part of the file, and
+//! dragging on scrolls.
 
 use iced::advanced::graphics::text::cosmic_text;
 use iced::advanced::{Renderer as _, renderer};
-use iced::{Color, Rectangle};
+use iced::{Color, Point, Rectangle};
 
 /// How wide the strip is.
 pub(super) const WIDTH: f32 = EDGE + GAP + COLUMNS as f32 * COLUMN + GAP;
@@ -39,6 +40,16 @@ pub(super) struct Minimap {
     page: usize,
 }
 
+/// The strip held with the mouse button down: where it was pressed, how far
+/// down the file the view was then, and how far the pointer goes to take
+/// the view from the file's start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Drag {
+    y: f32,
+    fraction: f32,
+    track: f32,
+}
+
 impl Minimap {
     /// The strip at `strip`, of the text in `buffer` as it is laid out in a
     /// view `text_height` tall.
@@ -48,6 +59,16 @@ impl Minimap {
         let last = buffer.layout_runs().map(|run| run.line_i).max().unwrap_or(first).max(first);
         let row = buffer.metrics().line_height.max(1.0);
         Minimap { strip, lines, first, visible: last - first + 1, page: ((text_height / row) as usize).max(1) }
+    }
+
+    /// The first line in view.
+    pub(super) fn first(&self) -> usize {
+        self.first
+    }
+
+    /// Whether `at` is on the strip.
+    pub(super) fn holds(&self, at: Point) -> bool {
+        self.strip.contains(at)
     }
 
     /// Where the lines of the file are drawn.
@@ -88,9 +109,38 @@ impl Minimap {
         Rectangle { y: body.y + top, height, ..body }
     }
 
+    /// The line the view starts at once the strip is pressed at `at`, to
+    /// have what was pressed in its middle. `None` for a press on the part
+    /// in view, which is held where it is.
+    pub(super) fn pressed(&self, at: Point) -> Option<usize> {
+        if self.slider().contains(at) {
+            return None;
+        }
+        let line = self.start() + ((at.y - self.strip.y).max(0.0) / ROW) as usize;
+        Some(line.min(self.lines - 1).saturating_sub(self.page / 2).min(self.max_top()))
+    }
+
+    /// Takes hold of the strip at `at`, to drag on from there.
+    pub(super) fn grab(&self, at: Point) -> Drag {
+        // The shade goes down the strip as the view goes down the file, as
+        // far as the lines shown go.
+        let track = self.lines.min(self.rows()).saturating_sub(self.page) as f32 * ROW;
+        Drag { y: at.y, fraction: self.fraction(), track }
+    }
+
+    /// The line the view starts at with the pointer `drag` holds the strip
+    /// by moved to `y`. `None` when all of the file is in view.
+    pub(super) fn dragged(&self, drag: Drag, y: f32) -> Option<usize> {
+        if drag.track <= 0.0 || self.max_top() == 0 {
+            return None;
+        }
+        let fraction = (drag.fraction + (y - drag.y) / drag.track).clamp(0.0, 1.0);
+        Some((fraction * self.max_top() as f32).round() as usize)
+    }
+
     /// Draws the strip: the text of `buffer` in the color `ink`, and where
-    /// the view is.
-    pub(super) fn draw(&self, renderer: &mut iced::Renderer, ink: Color, buffer: &cosmic_text::Buffer) {
+    /// the view is, stronger while the strip is `held`.
+    pub(super) fn draw(&self, renderer: &mut iced::Renderer, ink: Color, buffer: &cosmic_text::Buffer, held: bool) {
         let (strip, body) = (self.strip, self.body());
         let mut fill = |part: Rectangle, within: Rectangle, color: Color| {
             if let Some(bounds) = within.intersection(&part) {
@@ -112,7 +162,7 @@ impl Minimap {
                 fill(dash, body, dashes);
             });
         }
-        fill(self.slider(), body, ink.scale_alpha(0.12));
+        fill(self.slider(), body, ink.scale_alpha(if held { 0.2 } else { 0.12 }));
     }
 }
 
@@ -177,12 +227,24 @@ mod tests {
         Minimap { strip, lines, first, visible: 20.min(lines - first), page: 20 }
     }
 
+    /// A point on the lines of the strip, `y` down it.
+    fn on_lines(y: f32) -> Point {
+        Point::new(520.0, 10.0 + y)
+    }
+
     #[test]
     fn a_short_file_is_all_in_the_strip() {
         let mini = strip(60, 10);
         assert_eq!(mini.start(), 0);
         let slider = mini.slider();
         assert_eq!((slider.y, slider.height), (10.0 + 10.0 * ROW, 20.0 * ROW));
+        // A press below the part in view: that line comes to the middle.
+        assert_eq!(mini.pressed(on_lines(50.0 * ROW + 1.0)), Some(40));
+        // Past the last line: the end of the file.
+        assert_eq!(mini.pressed(on_lines(290.0)), Some(40));
+        assert_eq!(mini.pressed(on_lines(1.0)), Some(0));
+        // On the part in view: held, not moved.
+        assert_eq!(mini.pressed(on_lines(15.0 * ROW)), None);
     }
 
     #[test]
@@ -193,5 +255,22 @@ mod tests {
         let mini = strip(1000, 490);
         assert_eq!(mini.start(), 450);
         assert_eq!(mini.slider().y, 10.0 + 40.0 * ROW);
+        // The line pressed is one of those shown.
+        assert_eq!(mini.pressed(on_lines(10.0 * ROW + 1.0)), Some(450));
+    }
+
+    #[test]
+    fn dragging_scrolls_as_far_as_the_pointer_goes() {
+        // The shade of 20 lines has 80 lines of the strip to go down.
+        let mini = strip(1000, 0);
+        let drag = mini.grab(on_lines(5.0));
+        assert_eq!(mini.dragged(drag, 15.0), Some(0), "where it was pressed");
+        assert_eq!(mini.dragged(drag, 15.0 + 40.0 * ROW), Some(490), "half way down");
+        assert_eq!(mini.dragged(drag, 2000.0), Some(980), "no further than the end");
+        assert_eq!(mini.dragged(drag, -50.0), Some(0));
+        // A file that is all in view doesn't scroll.
+        let small = strip(12, 0);
+        assert_eq!(small.dragged(small.grab(on_lines(5.0)), 200.0), None);
+        assert_eq!(small.pressed(on_lines(100.0)), Some(0));
     }
 }
