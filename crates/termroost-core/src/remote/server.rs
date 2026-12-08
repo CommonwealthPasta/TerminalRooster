@@ -80,6 +80,9 @@ struct Server {
     /// What git and ssh ask here, passed on to the client and waiting for
     /// its answer (see [`wire::ASK`]).
     asked: Mutex<HashMap<u64, Prompt>>,
+    /// Tool calls of agents here, passed on to the client and waiting for
+    /// its answer (see [`wire::MCP_CALL`]).
+    calls: Mutex<HashMap<u64, crate::mcp::Call>>,
 }
 
 /// Serves one connection on standard input and output until it closes.
@@ -135,9 +138,12 @@ pub fn serve(helper: HostCommand) -> i32 {
         helper,
         home: home.clone(),
         asked: Mutex::new(HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
     });
     server.send_json(wire::WELCOME, &ServerHello { version: wire::VERSION, home });
     server.pass_on_questions();
+    // While this lives, agents here reach Terminal Rooster's tools.
+    let _mcp = server.pass_on_tool_calls();
     tracing::info!(client = %hello.client, terminals = hello.keep.len(), "serving");
 
     loop {
@@ -188,6 +194,12 @@ pub fn serve(helper: HostCommand) -> i32 {
                     }
                 }
             }
+            wire::MCP_RESULT => {
+                let Ok(done) = proto::parse::<wire::McpResult>(&frame.payload) else { continue };
+                if let Some(call) = server.calls.lock().unwrap().remove(&done.id) {
+                    call.answer(done.result);
+                }
+            }
             wire::CLOSE => {
                 let Some((channel, _)) = wire::split_channel(&frame.payload) else { continue };
                 match server.channels.lock().unwrap().remove(&channel) {
@@ -206,6 +218,8 @@ pub fn serve(helper: HostCommand) -> i32 {
     while server.busy.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The calls still waiting are dropped unanswered: nothing was done.
+    server.calls.lock().unwrap().clear();
     // Nobody answers what git still asks.
     for (_, prompt) in server.asked.lock().unwrap().drain() {
         prompt.cancel();
@@ -216,6 +230,32 @@ pub fn serve(helper: HostCommand) -> i32 {
     }
     tracing::info!("connection closed");
     0
+}
+
+/// The name of the script that starts the MCP server on a host, in
+/// Terminal Rooster's folder there.
+pub const MCP_SCRIPT: &str = "terminalrooster-mcp";
+
+/// Writes the script agents on this host start as their MCP server:
+/// `~/.terminalrooster/terminalrooster-mcp`, which runs the helper that
+/// serves now (helpers are replaced as Terminal Rooster is updated; the
+/// script's path stays).
+fn write_mcp_script() -> io::Result<()> {
+    let helper = std::env::current_exe()?;
+    let script = bootstrap::remote_root().join(MCP_SCRIPT);
+    let quoted = helper.display().to_string().replace('\'', r"'\''");
+    let text = format!("#!/bin/sh\n# Written by Terminal Rooster at each connection.\nexec '{quoted}' mcp \"$@\"\n");
+    if std::fs::read_to_string(&script).is_ok_and(|now| now == text) {
+        return Ok(());
+    }
+    let tmp = script.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &script)
 }
 
 /// A host's name made safe for a folder name: what isn't a letter or a
@@ -303,6 +343,35 @@ impl Server {
                 });
             }
         });
+    }
+
+    /// Takes the tool calls of agents on this host (see [`crate::mcp`]), as
+    /// the app takes those of agents on its computer, and passes each over
+    /// the connection. The MCP server agents start here finds this through
+    /// [`crate::mcp::DIR_ENV`], set in this client's terminals, and is
+    /// started by a script of a fixed name, to add to agents once.
+    fn pass_on_tool_calls(self: &Arc<Self>) -> Option<crate::mcp::Listener> {
+        let (listener, calls) = match crate::mcp::Listener::start(&self.dir) {
+            Ok(started) => started,
+            Err(e) => {
+                tracing::warn!(error = %e, "agents here can't reach Terminal Rooster's tools");
+                return None;
+            }
+        };
+        if let Err(e) = write_mcp_script() {
+            tracing::warn!(error = %e, "could not write the script that starts the MCP server");
+        }
+        let server = self.clone();
+        let next = AtomicUsize::new(1);
+        let _ = std::thread::Builder::new().name("mcp-relay".into()).spawn(move || {
+            while let Ok(call) = calls.recv_blocking() {
+                let id = next.fetch_add(1, Ordering::Relaxed) as u64;
+                let passed = wire::McpCall { id, tool: call.tool.clone(), ancestors: call.ancestors.clone() };
+                server.calls.lock().unwrap().insert(id, call);
+                server.send_json(wire::MCP_CALL, &passed);
+            }
+        });
+        Some(listener)
     }
 
     fn close_channel(&self, channel: u32) {
@@ -466,6 +535,8 @@ impl Server {
         let start = &open.start;
         let mut command = start.shell.as_deref().and_then(shell::split_command_line).unwrap_or_else(login_shell);
         let mut env = start.env.clone();
+        // Where an agent's MCP server finds the way to Terminal Rooster.
+        env.insert(crate::mcp::DIR_ENV.to_owned(), self.dir.display().to_string());
         if start.shell_integration
             && let Some(dir) = &self.integration
         {

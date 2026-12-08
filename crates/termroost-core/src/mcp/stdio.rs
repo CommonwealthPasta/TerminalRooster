@@ -33,6 +33,9 @@ const INSTRUCTIONS: &str = "Terminal Rooster is the app whose terminals you may 
 /// is done, or gone), passing tool calls to the app of `data_dir`. Returns
 /// the exit code.
 pub fn serve_stdio(data_dir: Option<PathBuf>) -> i32 {
+    // On a remote host, in one of Terminal Rooster's terminals: the helper
+    // that serves the connection takes the calls, for the app.
+    let data_dir = std::env::var_os(super::DIR_ENV).filter(|dir| !dir.is_empty()).map(PathBuf::from).or(data_dir);
     // Out of the folder it was started in, which may be a worktree it is
     // asked to remove: Windows cannot delete a folder a process works in.
     if let Err(e) = std::env::set_current_dir(std::env::temp_dir()) {

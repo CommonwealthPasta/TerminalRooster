@@ -33,6 +33,12 @@ fn main() -> ExitCode {
             exit(termroost_core::remote::serve(helper))
         }
         Some(HOST_ARG) => exit(termroost_core::host::serve()),
+        // The MCP server an agent on this host starts: it reaches Terminal
+        // Rooster through the helper that serves the connection.
+        Some("mcp") => {
+            init_logging();
+            exit(termroost_core::mcp::serve_stdio(None))
+        }
         Some("-V" | "--version") => {
             println!("terminalrooster-remote {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

@@ -48,6 +48,9 @@ pub(crate) const CLOSE: u8 = 4;
 
 /// The answer to a question (see [`ASK`]): an [`Answer`].
 pub(crate) const ANSWER: u8 = 5;
+/// What a tool call of an agent on the host came to (see [`MCP_CALL`]): an
+/// [`McpResult`].
+pub(crate) const MCP_RESULT: u8 = 6;
 
 // From the remote helper.
 /// [`ServerHello`]: the answer to the hello.
@@ -64,6 +67,9 @@ pub(crate) const ASK: u8 = 0x85;
 /// What asked is gone: the question (its number, u64 little endian) is to
 /// be taken down.
 pub(crate) const ASK_GONE: u8 = 0x86;
+/// An agent on the host calls one of Terminal Rooster's tools (see
+/// [`crate::mcp`]): an [`McpCall`], answered with [`MCP_RESULT`].
+pub(crate) const MCP_CALL: u8 = 0x87;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ClientHello {
@@ -102,6 +108,22 @@ pub(crate) struct Ask {
 pub(crate) struct Answer {
     pub id: u64,
     pub answer: Option<String>,
+}
+
+/// A tool call of an agent on the host.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct McpCall {
+    pub id: u64,
+    pub tool: crate::mcp::Tool,
+    /// The agent's MCP server and the processes above it there.
+    pub ancestors: Vec<u32>,
+}
+
+/// What an [`McpCall`] came to.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct McpResult {
+    pub id: u64,
+    pub result: crate::mcp::ToolResult,
 }
 
 /// What Terminal Rooster asks of the remote helper.

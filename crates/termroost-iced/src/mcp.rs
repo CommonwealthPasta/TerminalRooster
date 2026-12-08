@@ -10,9 +10,10 @@ use std::path::{Component, Path, PathBuf};
 use iced::Task;
 use serde_json::{Value, json};
 use termroost_core::detect;
+use termroost_core::files::FsError;
 use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
 use termroost_core::mcp::{BranchChoice, Call, Listener, Tool, ToolResult};
-use termroost_core::{AppState, Command, Tab, TabId};
+use termroost_core::{AppState, Command, Machine, Tab, TabId};
 
 use crate::app::{App, Message};
 use crate::branches::unmerged_label;
@@ -118,7 +119,7 @@ impl App {
                 self.start_mcp();
             }
             McpMsg::Call(call) => match call.tool.clone() {
-                Tool::ListSessions => call.answer(self.list_sessions(&call.ancestors)),
+                Tool::ListSessions => call.answer(self.list_sessions(&call.ancestors, call.host.as_deref())),
                 Tool::CloseSession { session } => return self.agent_closes(&call, session),
                 Tool::RemoveWorktree { path, discard_changes, branch } => {
                     return self.check_worktree(call, path, discard_changes, branch);
@@ -132,16 +133,25 @@ impl App {
     }
 
     /// The session whose terminal the agent runs in, if it is one of ours.
-    fn caller(&self, ancestors: &[u32]) -> Option<TabId> {
+    /// `host`: the remote host the agent runs on, whose processes
+    /// `ancestors` are (`None`: this computer).
+    fn caller(&self, ancestors: &[u32], host: Option<&str>) -> Option<TabId> {
         let s = self.core.state();
-        let shells: Vec<(u32, TabId)> =
-            s.panes.values().filter_map(|p| Some((self.core.terminal(p.id)?.shell_pid()?, p.tab))).collect();
+        let shell = |pane| {
+            let terminal = self.core.terminal(pane)?;
+            match host {
+                None => terminal.shell_pid(),
+                // The shells of that host's terminals, as numbered there.
+                Some(host) => terminal.remote().filter(|h| h.name() == host).and(terminal.remote_shell_pid()),
+            }
+        };
+        let shells: Vec<(u32, TabId)> = s.panes.values().filter_map(|p| Some((shell(p.id)?, p.tab))).collect();
         ancestors.iter().find_map(|pid| shells.iter().find(|(shell, _)| shell == pid).map(|(_, tab)| *tab))
     }
 
-    fn list_sessions(&self, ancestors: &[u32]) -> ToolResult {
+    fn list_sessions(&self, ancestors: &[u32], host: Option<&str>) -> ToolResult {
         let s = self.core.state();
-        let yours = self.caller(ancestors);
+        let yours = self.caller(ancestors, host);
         let sessions: Vec<Value> = s
             .tabs
             .iter()
@@ -156,6 +166,10 @@ impl App {
                     "project": s.project(t.project).map(|p| p.name.as_str()),
                     "folder": folder,
                 });
+                // The computer its folder is on, when that is another one.
+                if let Some(host) = s.project(t.project).and_then(|p| p.host.as_deref()) {
+                    session["host"] = json!(host);
+                }
                 if !agents.is_empty() {
                     session["agents"] = json!(agents);
                 }
@@ -200,10 +214,12 @@ impl App {
             return Task::none();
         }
         let shells = self.core.shell_pids();
+        // The folder is on the computer the agent runs on.
+        let machine = self.core.machine(call.host.as_deref());
         let (tx, rx) = async_channel::bounded(1);
         let dir = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(check(&dir, discard, branch, &shells));
+            let _ = tx.send_blocking(check(&machine, &dir, discard, branch, &shells));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |checked| {
             Message::Mcp(McpMsg::Checked(call.clone(), path.clone(), checked))
@@ -229,9 +245,11 @@ impl App {
             self.cancel_remove();
         }
         let s = self.core.state();
+        let host = checked.repo.machine.host();
         let closed: Vec<String> = s
             .tabs
             .iter()
+            .filter(|t| s.project(t.project).is_some_and(|p| p.host.as_deref() == host))
             .filter(|t| git::is_within(&s.tab_working_dir(t), &path))
             .map(|t| session_name(s, t))
             .collect();
@@ -263,15 +281,27 @@ impl App {
     /// be slow. It is to open in the agent's own session, where the user
     /// asked for it; an agent started elsewhere gets the visible session.
     fn find_file(&mut self, call: Call, path: PathBuf, line: Option<u32>) -> Task<Message> {
-        let Some((tab, root)) = self.opens_in(&call.ancestors) else {
+        let Some((tab, root)) = self.opens_in(&call.ancestors, call.host.as_deref()) else {
             call.answer(ToolResult::error(
                 "Terminal Rooster has no session to open it in: files open in place of a session's terminals.",
             ));
             return Task::none();
         };
+        // A session shows the files of the computer it is on.
+        let machine = self.core.tab_machine(tab);
+        if machine.host() != call.host.as_deref() {
+            let there = |host: Option<&str>| host.map_or_else(|| "this computer".to_owned(), str::to_owned);
+            call.answer(ToolResult::error(format!(
+                "The session on screen is on {}, and the file on {}: it opens in a session of its own computer. \
+                 Start the agent in one of that computer's sessions in Terminal Rooster.",
+                there(machine.host()),
+                there(call.host.as_deref()),
+            )));
+            return Task::none();
+        }
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(find(&path, &root));
+            let _ = tx.send_blocking(find(&machine, &path, &root));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |found| {
             Message::Mcp(McpMsg::Found(call.clone(), tab, line, found.clone()))
@@ -280,9 +310,9 @@ impl App {
 
     /// The session a file opens in for the agent with `ancestors`, and the
     /// folder it works in.
-    fn opens_in(&self, ancestors: &[u32]) -> Option<(TabId, PathBuf)> {
+    fn opens_in(&self, ancestors: &[u32], host: Option<&str>) -> Option<(TabId, PathBuf)> {
         let s = self.core.state();
-        let session = s.tab(self.caller(ancestors).or_else(|| self.active_tab_id())?)?;
+        let session = s.tab(self.caller(ancestors, host).or_else(|| self.active_tab_id())?)?;
         Some((session.id, s.tab_working_dir(session)))
     }
 
@@ -466,13 +496,15 @@ fn refresh_copy(exe: &Path, dir: &Path) -> std::io::Result<PathBuf> {
 /// the session names its files (see [`as_listed`]), or why there is none to
 /// open. An editor given a path with nothing at it would start a new file
 /// there. Blocks on the disk.
-fn find(path: &Path, root: &Path) -> Result<PathBuf, String> {
+fn find(machine: &Machine, path: &Path, root: &Path) -> Result<PathBuf, String> {
     let shown = path.display();
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(as_listed(path, root)),
-        Ok(meta) if meta.is_dir() => Err(format!("{shown} is a folder, not a file.")),
+    match machine.metadata(path) {
+        Ok(meta) if meta.is_file => Ok(as_listed(machine, path, root)),
+        Ok(_) if machine.are_dirs(&[path.to_path_buf()]) == Some(vec![true]) => {
+            Err(format!("{shown} is a folder, not a file."))
+        }
         Ok(_) => Err(format!("{shown} is not a file.")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("There is no file {shown}.")),
+        Err(FsError::NotFound) => Err(format!("There is no file {shown}.")),
         Err(e) => Err(format!("Can't read {shown}: {e}")),
     }
 }
@@ -482,9 +514,10 @@ fn find(path: &Path, root: &Path) -> Result<PathBuf, String> {
 /// came to it (through a link to the folder, with `..` in the path, in
 /// other letter case on Windows). The same file opened from either then is
 /// one open file. A file outside `root` keeps its path. Blocks on the disk.
-fn as_listed(path: &Path, root: &Path) -> PathBuf {
+fn as_listed(machine: &Machine, path: &Path, root: &Path) -> PathBuf {
     let plain = !path.components().any(|part| part == Component::ParentDir);
-    if plain && path.starts_with(root) {
+    // (A host's links aren't followed from here: the path stays as given.)
+    if plain && path.starts_with(root) || machine.is_remote() {
         return path.to_path_buf();
     }
     let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize()) else { return path.to_path_buf() };
@@ -505,12 +538,20 @@ fn session_name(s: &AppState, t: &Tab) -> String {
 /// Whether the worktree at `path` may go, as the Remove dialog would let it,
 /// and what goes with it. `shells`: the terminals' shells, whose programs
 /// stop with their sessions. Blocks on git.
-fn check(path: &Path, discard: bool, choice: BranchChoice, shells: &[u32]) -> Result<Box<Checked>, String> {
+fn check(
+    machine: &Machine,
+    path: &Path,
+    discard: bool,
+    choice: BranchChoice,
+    shells: &[u32],
+) -> Result<Box<Checked>, String> {
     let shown = path.display();
-    if !path.is_dir() {
-        return Err(format!("There is no folder {shown}."));
+    match machine.are_dirs(&[path.to_path_buf()]).as_deref() {
+        Some([true]) => {}
+        Some(_) => return Err(format!("There is no folder {shown}.")),
+        None => return Err(format!("Terminal Rooster isn't connected to the computer {shown} is on.")),
     }
-    let repo = Repo::discover(path).ok_or_else(|| format!("{shown} is not in a git repository."))?;
+    let repo = machine.repo_of(path).ok_or_else(|| format!("{shown} is not in a git repository."))?;
     if !git::same_path(&repo.worktree, path) {
         return Err(format!("{shown} is inside the worktree {}. Give its top folder.", repo.worktree.display()));
     }
@@ -528,7 +569,8 @@ fn check(path: &Path, discard: bool, choice: BranchChoice, shells: &[u32]) -> Re
         // When git can't count them, it checks again as it removes.
         _ => {}
     }
-    let others = detect::processes_in(path, shells);
+    // (A host's other programs aren't looked for: git says if they keep it.)
+    let others = if machine.is_remote() { Vec::new() } else { detect::processes_in(path, shells) };
     if !others.is_empty() {
         return Err(format!(
             "Programs outside Terminal Rooster's terminals work in it, and it can't be deleted while they run: {}. \
@@ -629,8 +671,8 @@ mod tests {
         ancestors: &[u32],
     ) -> async_channel::Receiver<ToolResult> {
         let (call, answered) = Call::new(Tool::OpenFile { path: path.into(), line }, ancestors.to_vec());
-        let msg = match app.opens_in(ancestors) {
-            Some((tab, root)) => McpMsg::Found(call, tab, line, find(path, &root)),
+        let msg = match app.opens_in(ancestors, None) {
+            Some((tab, root)) => McpMsg::Found(call, tab, line, find(&Machine::Local, path, &root)),
             // Answered at once.
             None => McpMsg::Call(call),
         };
@@ -871,7 +913,7 @@ mod tests {
         let file = root.join("src").join("main.rs");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "x\n").unwrap();
-        let listed = |path: &Path| find(path, &root).unwrap();
+        let listed = |path: &Path| find(&Machine::Local, path, &root).unwrap();
         assert_eq!(listed(&file).as_os_str(), file.as_os_str());
         let dotted = root.join("src").join("..").join("src").join("main.rs");
         assert_eq!(listed(&dotted).as_os_str(), file.as_os_str());
@@ -891,8 +933,8 @@ mod tests {
             let through = link.join("src").join("main.rs");
             assert_eq!(listed(&through).as_os_str(), file.as_os_str());
             // And the other way: the session works in the link.
-            assert_eq!(find(&file, &link).unwrap().as_os_str(), through.as_os_str());
-            assert_eq!(find(&through, &link).unwrap().as_os_str(), through.as_os_str());
+            assert_eq!(find(&Machine::Local, &file, &link).unwrap().as_os_str(), through.as_os_str());
+            assert_eq!(find(&Machine::Local, &through, &link).unwrap().as_os_str(), through.as_os_str());
         }
         #[cfg(windows)]
         {
@@ -960,7 +1002,7 @@ mod tests {
     fn only_linked_worktrees_go() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nothing-here");
-        let refused = |p: &Path| check(p, false, BranchChoice::Keep, &[]).unwrap_err();
+        let refused = |p: &Path| check(&Machine::Local, p, false, BranchChoice::Keep, &[]).unwrap_err();
         assert!(refused(&missing).starts_with("There is no folder"));
         assert!(refused(dir.path()).ends_with("is not in a git repository."), "{}", refused(dir.path()));
     }

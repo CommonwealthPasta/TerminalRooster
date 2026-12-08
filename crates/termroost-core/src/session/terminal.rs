@@ -712,7 +712,7 @@ impl TerminalHandle {
     }
 
     /// Process id of the running shell of a remote terminal, on its host.
-    pub(crate) fn remote_shell_pid(&self) -> Option<u32> {
+    pub fn remote_shell_pid(&self) -> Option<u32> {
         self.remote()?;
         Some(self.0.shared.shell_pid.load(Ordering::Acquire)).filter(|p| *p != 0)
     }

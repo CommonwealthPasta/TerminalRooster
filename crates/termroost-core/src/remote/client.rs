@@ -588,6 +588,15 @@ impl Conn {
                         self.ask(ask);
                     }
                 }
+                wire::MCP_CALL => {
+                    let Ok(call) = proto::parse::<wire::McpCall>(&frame.payload) else { continue };
+                    let conn = self.clone();
+                    // On a thread: removing a worktree takes a while.
+                    std::thread::spawn(move || {
+                        let result = crate::mcp::deliver(call.tool, call.ancestors, &conn.host);
+                        let _ = conn.send_json(wire::MCP_RESULT, &wire::McpResult { id: call.id, result });
+                    });
+                }
                 wire::ASK_GONE => {
                     let id = frame.payload.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
                     if let Some(gone) = id.and_then(|id| self.asked.lock().unwrap().remove(&id)) {

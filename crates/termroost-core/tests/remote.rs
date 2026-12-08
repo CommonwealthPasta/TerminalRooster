@@ -10,6 +10,7 @@ use termroost_core::*;
 
 const REMOTE_ENV: &str = "TERMROOST_TEST_REMOTE";
 const HOST_ENV: &str = "TERMROOST_TEST_REMOTE_HOST";
+const MCP_ENV: &str = "TERMROOST_TEST_REMOTE_MCP";
 const HOST: &str = "testhost";
 
 #[test]
@@ -28,6 +29,14 @@ fn remote_entry() {
 fn host_entry() {
     if std::env::var_os(HOST_ENV).is_some() {
         std::process::exit(host::serve());
+    }
+}
+
+/// The MCP server an agent on the host starts.
+#[test]
+fn mcp_entry() {
+    if std::env::var_os(MCP_ENV).is_some() {
+        std::process::exit(mcp::serve_stdio(None));
     }
 }
 
@@ -469,4 +478,65 @@ fn a_folder_on_the_host_is_searched_there() {
         })
         .unwrap();
     assert_eq!(news, 1);
+}
+
+/// An agent on the host reaches Terminal Rooster's tools: the MCP server
+/// it starts there finds the helper serving the connection through its
+/// terminal's environment, and the call arrives here with its host.
+#[test]
+fn an_agent_on_the_host_calls_terminalroosters_tools() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command as Process, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let _helpers = Helpers(dir.path().to_path_buf());
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    // The app's MCP server is on.
+    let (_listener, calls) = mcp::Listener::start(&dir.path().join("app")).unwrap();
+    let mut core = open(dir.path());
+    let (_, pane) = remote_project(&mut core, &work);
+    type_line(&core, pane, &format!("echo \"dir=${}\"", mcp::DIR_ENV));
+    wait_for_text(&mut core, pane, "dir=/");
+    let shell = core.terminal(pane).unwrap().remote_shell_pid();
+
+    // Where the helper there listens, as the terminal's environment says.
+    let said = screen_text(&core, pane);
+    let there = said.lines().find_map(|l| l.trim().strip_prefix("dir=")).unwrap().to_owned();
+    assert!(Path::new(&there).join("mcp.json").is_file(), "{there}");
+    let script = remote_root(dir.path()).join("terminalrooster-mcp");
+    assert!(std::fs::read_to_string(&script).unwrap().contains("mcp \"$@\""));
+
+    let answering = std::thread::spawn(move || {
+        let call = calls.recv_blocking().unwrap();
+        let (tool, host, ancestors) = (call.tool.clone(), call.host.clone(), call.ancestors.clone());
+        call.answer(mcp::ToolResult::ok("two sessions, said the app"));
+        (tool, host, ancestors)
+    });
+    let mut agent = Process::new(std::env::current_exe().unwrap())
+        .args(["mcp_entry", "--exact", "--nocapture", "--test-threads=1"])
+        .env(MCP_ENV, "1")
+        .env(mcp::DIR_ENV, &there)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = agent.stdin.take().unwrap();
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#;
+    writeln!(stdin, "{init}\n{call}").unwrap();
+    stdin.flush().unwrap();
+    let answer = BufReader::new(agent.stdout.take().unwrap())
+        .lines()
+        .map_while(|line| line.ok())
+        .find(|line| line.contains("\"id\":2"))
+        .expect("the call is answered");
+    assert!(answer.contains("two sessions, said the app"), "{answer}");
+    drop(stdin);
+    let _ = agent.wait();
+    let (tool, host, ancestors) = answering.join().unwrap();
+    assert_eq!((tool, host.as_deref()), (mcp::Tool::ListSessions, Some(HOST)));
+    assert!(!ancestors.is_empty(), "the processes above the MCP server, on the host");
+    assert!(shell.is_some(), "the shell's process id there is known, to tell whose agent calls");
 }
