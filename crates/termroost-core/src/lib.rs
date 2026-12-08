@@ -480,7 +480,8 @@ impl Core {
             // on the GUI thread) and only of a connected host: when that
             // can't be told, the agent is started as it is.
             let installed: bool = host.call_if_up(Request::AgentInstalled(kind), Duration::from_secs(5))?;
-            return (!installed).then(|| agent::install::install_command(kind, false));
+            let shell = self.remote_install_shell(pane, &host)?;
+            return (!installed).then(|| agent::install::install_command(kind, shell.windows));
         }
         let shell = agent::install::InstallShell::of(&self.pane_shell(pane)?)?;
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -1644,9 +1645,8 @@ impl Core {
         let session = AgentSession::new(kind, args);
         tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
         let mut line = session.launch_command();
-        // A remote host's shell is taken for a POSIX one, as its terminals are.
         let shell = match self.remote_of(pane) {
-            Some(_) => Some(agent::install::InstallShell::POSIX),
+            Some(host) => self.remote_install_shell(pane, &host),
             None => self.pane_shell(pane).as_ref().and_then(agent::install::InstallShell::of),
         };
         if install && let Some(shell) = shell {
@@ -1663,6 +1663,20 @@ impl Core {
         ops.push(StoreOp::UpsertPane(p.clone()));
         self.sync_resume(pane);
         Ok(Outcome::None)
+    }
+
+    /// The shell agents are installed from in `pane`'s terminal on `host`,
+    /// if they can be. A host's shell is taken for a POSIX one, as its
+    /// terminals are, unless the host runs Windows: there it is the
+    /// project's shell, or else the one the host starts by itself.
+    fn remote_install_shell(&self, pane: PaneId, host: &RemoteHost) -> Option<agent::install::InstallShell> {
+        if !host.is_windows() {
+            return Some(agent::install::InstallShell::POSIX);
+        }
+        let tab = self.state.tab(self.state.pane(pane)?.tab)?;
+        let named = self.state.project(tab.project)?.shell.as_deref().and_then(session::shell::split_command_line);
+        let program = named.map(|shell| shell.program).or_else(|| host.default_shell())?;
+        agent::install::InstallShell::of_windows_host(&program)
     }
 
     /// The shell `pane`'s terminal starts.

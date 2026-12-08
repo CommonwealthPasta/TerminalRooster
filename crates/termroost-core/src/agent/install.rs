@@ -45,6 +45,13 @@ impl InstallShell {
         let system_root = std::env::var_os("SystemRoot").map(PathBuf::from);
         of_shell(&shell.program, cfg!(windows), system_root.as_deref())
     }
+
+    /// [`InstallShell::of`] for the shell `program` starts on another
+    /// computer, which runs Windows: a remote host. Windows is taken to be
+    /// in `C:\Windows` there.
+    pub fn of_windows_host(program: &str) -> Option<InstallShell> {
+        of_shell(program, true, Some(Path::new(r"C:\Windows")))
+    }
 }
 
 fn of_shell(program: &str, windows: bool, system_root: Option<&Path>) -> Option<InstallShell> {

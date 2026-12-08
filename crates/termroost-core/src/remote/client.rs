@@ -185,6 +185,12 @@ impl RemoteHost {
         self.0.said.lock().unwrap().as_ref().is_some_and(|said| said.os == "windows")
     }
 
+    /// The program of the shell the host's terminals start when their
+    /// project names none, once it was connected.
+    pub(crate) fn default_shell(&self) -> Option<String> {
+        self.0.said.lock().unwrap().as_ref().map(|said| said.shell.clone()).filter(|shell| !shell.is_empty())
+    }
+
     fn announce(&self, status: RemoteStatus) {
         tracing::info!(host = %self.0.name, ?status, "remote host");
         let _ = self.0.shared.events.try_send(Event::Remote { host: self.0.name.clone(), status });
