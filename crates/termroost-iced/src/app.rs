@@ -22,6 +22,7 @@ use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::dictation::{Dictating, DictationMsg};
+use crate::editor::code_theme::CodeTheme;
 use crate::editor::{DocId, EditorApp, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
@@ -117,6 +118,9 @@ pub struct Prefs {
     pub diff_editor: Option<EditorApp>,
     /// The built-in editor numbers the lines of a file.
     pub line_numbers: bool,
+    /// The theme code is colored in; `None` takes the one for the
+    /// interface's tone, on the interface's background.
+    pub code_theme: Option<CodeTheme>,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
@@ -163,6 +167,7 @@ impl Default for Prefs {
             toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
             line_numbers: true,
+            code_theme: None,
             log_all_branches: false,
             pull_rebase: true,
             file_editor: FileEditor::Builtin,
@@ -3374,7 +3379,7 @@ mod tests {
         // Choices of a later build, and a value of another kind, among
         // ones that read.
         let saved = r#"{"font_size":20.0,"toast_position":"middle","shortcuts":{"next_session":["F2"]},
-            "diff_editor":"some-later-app","notify_errors":7,"confirm_quit":false}"#;
+            "diff_editor":"some-later-app","code_theme":"some-later-theme","notify_errors":7,"confirm_quit":false}"#;
         assert!(serde_json::from_str::<Prefs>(saved).is_err());
         let prefs = Prefs::read(saved);
         assert_eq!(prefs.font_size, 20.0);
@@ -3384,6 +3389,7 @@ mod tests {
         assert_eq!(prefs.toast_position, defaults.toast_position);
         assert_eq!(prefs.notify_errors, defaults.notify_errors);
         assert_eq!(prefs.diff_editor, None);
+        assert_eq!(prefs.code_theme, None);
 
         // Read whole when all of it reads, and nothing of what isn't preferences.
         let whole = serde_json::to_string(&Prefs { font_size: 11.0, confirm_quit: false, ..Prefs::default() }).unwrap();

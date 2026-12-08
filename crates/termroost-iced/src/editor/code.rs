@@ -30,6 +30,7 @@ use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size
 
 use termroost_core::git::LineChange;
 
+use super::code_theme::Page;
 use super::highlight::{self, DocHighlighter};
 use crate::context_menu::MenuOverlay;
 use crate::theme;
@@ -174,6 +175,7 @@ pub struct CodeEditor<'a, Message> {
     on_right_press: Option<Box<dyn Fn(Pointed) -> Message + 'a>>,
     on_command_click: Option<Box<dyn Fn(Position) -> Message + 'a>>,
     highlighter_settings: highlight::Settings,
+    page: Option<Page>,
     line_numbers: bool,
     changes: &'a [(usize, LineChange)],
     marks: &'a [Mark],
@@ -198,6 +200,7 @@ impl<'a, Message> CodeEditor<'a, Message> {
             on_right_press: None,
             on_command_click: None,
             highlighter_settings,
+            page: None,
             line_numbers: true,
             changes: &[],
             marks: &[],
@@ -243,6 +246,13 @@ impl<'a, Message> CodeEditor<'a, Message> {
 
     pub fn line_numbers(mut self, line_numbers: bool) -> Self {
         self.line_numbers = line_numbers;
+        self
+    }
+
+    /// The page the text is on, when it is a code theme's: the interface's
+    /// otherwise.
+    pub fn page(mut self, page: Option<Page>) -> Self {
+        self.page = page;
         self
     }
 
@@ -791,7 +801,13 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         let state = tree.state.downcast_ref::<State>();
         let text_bounds = self.text_bounds(bounds, state.numbers);
         let status = if self.on_edit.is_none() { Status::Disabled } else { self.last_status.unwrap_or(Status::Active) };
-        let style = (self.style)(theme, status);
+        let mut style = (self.style)(theme, status);
+        if let Some(page) = self.page {
+            style.background = page.background.into();
+            style.value = page.text;
+            style.placeholder = page.numbers;
+            style.selection = page.selection;
+        }
         {
             let mut editor = self.content.0.borrow_mut();
             // Another theme has other colors for code.

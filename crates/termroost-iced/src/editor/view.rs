@@ -4,7 +4,7 @@ use iced::widget::{Button, Row, button, center, column, container, mouse_area, r
 use iced::{Alignment, Element, Length, Padding, Theme};
 
 use super::code::CodeEditor;
-use super::code_theme::CodeTheme;
+use super::code_theme::{CodeTheme, Page};
 use super::picture::{self, PictureDoc, Zoom};
 use super::text::char_column;
 use super::{Conflict, DocId, DocKind, EditorMsg, FILE_EDITOR, MenuOf, OpenFile, Side, TextDoc, highlight, keys};
@@ -133,6 +133,7 @@ impl App {
                     CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, self.code_theme()))
                         .id(FILE_EDITOR)
                         .size(self.prefs.font_size)
+                        .page(self.code_page())
                         .line_numbers(self.prefs.line_numbers)
                         .changes(&t.compared.lines)
                         .marks(&t.problems.marks)
@@ -165,16 +166,25 @@ impl App {
 }
 
 impl App {
-    /// The theme code gets in the file editor: the one for the interface's
-    /// tone.
+    /// The theme code gets in the file editor: the one chosen, else the one
+    /// for the interface's tone.
     pub(crate) fn code_theme(&self) -> CodeTheme {
-        CodeTheme::default_for(self.theme().extended_palette().is_dark)
+        let dark = self.theme().extended_palette().is_dark;
+        self.prefs.code_theme.unwrap_or_else(|| CodeTheme::default_for(dark))
+    }
+
+    /// The page the file editor puts code on: a chosen theme's own. With
+    /// none chosen, code is on the interface's background.
+    pub(crate) fn code_page(&self) -> Option<Page> {
+        self.prefs.code_theme.map(CodeTheme::page)
     }
 
     /// The theme code gets in diffs, which are on the interface's
-    /// background.
+    /// background: the one chosen when it is made for that tone, else the
+    /// one for it.
     pub(crate) fn diff_theme(&self) -> CodeTheme {
-        CodeTheme::default_for(self.theme().extended_palette().is_dark)
+        let dark = self.theme().extended_palette().is_dark;
+        self.prefs.code_theme.filter(|theme| theme.is_dark() == dark).unwrap_or_else(|| CodeTheme::default_for(dark))
     }
 }
 

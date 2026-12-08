@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use iced::advanced::widget::{self, Operation, operation::Outcome};
 use iced::widget::operation::{AbsoluteOffset, scroll_to};
-use iced::widget::{Column, button, column, container, pick_list, row, slider, space, text, text_input, tooltip};
+use iced::widget::{
+    Column, button, column, container, pick_list, row, slider, space, text, text_editor, text_input, tooltip,
+};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Rectangle, Task};
 use termroost_core::lsp::usages::View;
 use termroost_core::session::shell::{self, ShellOption};
@@ -17,6 +19,8 @@ use termroost_core::session::{bundled_bash, bundled_nvim};
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
 use crate::dialogs::DialogParts;
+use crate::editor::code_theme::{CodeTheme, Page};
+use crate::editor::highlight::Highlighter;
 use crate::editor::{EditorApp, EditorMsg, FileEditor};
 use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
@@ -204,7 +208,7 @@ impl App {
             ("Dictation", "speech voice whisper model stop listening pause press enter", self.dictation_section()),
             (
                 "Editor",
-                "edit files line numbers diffs terminal command neovim vim show usages",
+                "edit files theme colors syntax line numbers diffs terminal command neovim vim show usages",
                 self.editor_section(st),
             ),
             ("Languages", "language servers lsp install support", settings_card(self.languages_rows())),
@@ -609,8 +613,9 @@ impl App {
                 ui::input(&placeholder, &self.prefs.editor_command).on_input(Message::EditorCommand),
             ),
         ];
+        rows.insert(1, self.code_theme_row());
         rows.insert(
-            1,
+            2,
             setting(
                 "Line numbers",
                 Some("In the built-in editor.".to_owned()),
@@ -643,6 +648,27 @@ impl App {
             ));
         }
         settings_card(rows)
+    }
+
+    /// The theme code is colored in: a dropdown of them, over a few lines
+    /// of code as the one chosen colors them.
+    fn code_theme_row<'a>(&self) -> Element<'a, Message> {
+        let chosen = self.prefs.code_theme;
+        let choices: Vec<CodeThemeChoice> =
+            std::iter::once(None).chain(CodeTheme::ALL.map(Some)).map(CodeThemeChoice).collect();
+        let picker = pick_list(choices, Some(CodeThemeChoice(chosen)), |c: CodeThemeChoice| {
+            Message::Editor(EditorMsg::Theme(c.0))
+        })
+        .text_size(TEXT)
+        .padding([6, 10])
+        .width(200)
+        .style(theme::dropdown)
+        .menu_style(theme::dropdown_menu);
+        let help = "Colors of code in the built-in editor and in diffs.".to_owned();
+        let top = row![container(about("Theme", Some(help))).width(Length::Fill), picker]
+            .spacing(24)
+            .align_y(Alignment::Center);
+        column![top, code_sample(self.code_theme(), self.code_page())].spacing(12).padding(ROW_PADDING).into()
     }
 
     /// Dropdown of what lines of diffs open in: as files do, or an editor
@@ -953,6 +979,54 @@ impl std::fmt::Display for DiffEditorChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.label)
     }
+}
+
+/// A choice of the theme code is colored in: one, or (`None`) the one for
+/// the interface's tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeThemeChoice(Option<CodeTheme>);
+
+impl std::fmt::Display for CodeThemeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.map_or("Match the interface", CodeTheme::name))
+    }
+}
+
+/// A few lines of code in the colors of `theme`, on `page` (none: on the
+/// file editor's own, the interface's).
+fn code_sample<'a>(theme: CodeTheme, page: Option<Page>) -> Element<'a, Message> {
+    const SAMPLE: &str = "// Says hello to each name.
+fn greet(names: &[&str]) -> usize {
+    for name in names {
+        println!(\"Hello, {name}!\");
+    }
+    names.len() + 1
+}";
+    let mut highlighter = Highlighter::new(theme, "rs");
+    let mut lines = column![];
+    for line in SAMPLE.lines() {
+        let mut pieces = row![];
+        for (range, look) in highlighter.highlight_line(line) {
+            let piece = text(&line[range]).font(look.font().unwrap_or(MONO)).size(12);
+            pieces = pieces.push(match look.color.or(page.map(|p| p.text)) {
+                Some(color) => piece.color(color),
+                None => piece,
+            });
+        }
+        lines = lines.push(pieces);
+    }
+    container(lines)
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |t: &iced::Theme| {
+            let editor = theme::file_editor(t, text_editor::Status::Active);
+            container::Style {
+                background: Some(page.map_or(editor.background, |p| p.background.into())),
+                border: Border { width: 1.0, color: theme::line(t), radius: theme::RADIUS_SM.into() },
+                ..container::Style::default()
+            }
+        })
+        .into()
 }
 
 /// A row for something Terminal Rooster can download for itself: where it

@@ -321,6 +321,9 @@ pub enum EditorMsg {
     AsPicture(DocId),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
+    /// Color code in this theme (from Settings); none: in the one for the
+    /// interface's tone.
+    Theme(Option<code_theme::CodeTheme>),
     /// What a language server sent.
     Server(termroost_core::lsp::client::Incoming),
     /// Time to tell the language servers of what was typed.
@@ -1480,6 +1483,11 @@ impl App {
                 self.mark_prefs();
                 Task::none()
             }
+            EditorMsg::Theme(theme) => {
+                self.prefs.code_theme = theme;
+                self.mark_prefs();
+                Task::none()
+            }
             EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
             EditorMsg::SyncServers => {
                 self.lsp_sync();
@@ -1609,6 +1617,31 @@ mod tests {
         let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None, host: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         App::new(core, None).0
+    }
+
+    #[test]
+    fn a_chosen_theme_colors_the_editor_and_the_diffs_of_its_tone() {
+        use super::code_theme::CodeTheme;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_project(dir.path(), dir.path());
+        let dark = app.theme().extended_palette().is_dark;
+        let usual = CodeTheme::default_for(dark);
+        assert_eq!((app.code_theme(), app.code_page(), app.diff_theme()), (usual, None, usual));
+
+        let (same, other) = (CodeTheme::Dracula, CodeTheme::SolarizedLight);
+        let (same, other) = if dark { (same, other) } else { (other, same) };
+        let _ = app.update(Message::Editor(EditorMsg::Theme(Some(same))));
+        assert_eq!((app.code_theme(), app.code_page(), app.diff_theme()), (same, Some(same.page()), same));
+        let _ = app.update(Message::Editor(EditorMsg::Theme(Some(other))));
+        assert_eq!((app.code_theme(), app.code_page()), (other, Some(other.page())));
+        assert_eq!(app.diff_theme(), usual, "diffs are on the interface's background");
+
+        let saved = serde_json::to_string(&app.prefs).unwrap();
+        assert!(saved.contains(&format!(r#""code_theme":"{}""#, other.id())), "{saved}");
+        assert_eq!(serde_json::from_str::<crate::app::Prefs>(&saved).unwrap().code_theme, Some(other));
+        let _ = app.update(Message::Editor(EditorMsg::Theme(None)));
+        assert_eq!((app.code_theme(), app.code_page()), (usual, None));
     }
 
     /// Opens file `path` in the visible session, read as from the Files tab.
