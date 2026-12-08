@@ -528,6 +528,9 @@ fn rust_analyzer_answers() {
         usages.iter().map(|u| (u.range.start.line, u.range.start.character, u.range.end.character)).collect();
     assert_eq!(at, [(0, 3, 9), (5, 15, 21)], "{usages:?}");
     assert!(usages.iter().all(|u| path_key(&u.path) == path_key(&p.file)), "{usages:?}");
+    let listed = crate::lsp::usages::of_places("double", &usages, &std::collections::HashMap::new());
+    assert_eq!(listed.symbol, "double");
+    assert_eq!(listed.usages[1].around_name(), ("let four = ", "double", "(2);"));
 
     // Renamed: where it is defined and where it is called.
     let can = Request::PrepareRename((5, 17));
