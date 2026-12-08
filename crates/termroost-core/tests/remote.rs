@@ -12,6 +12,8 @@ const REMOTE_ENV: &str = "TERMROOST_TEST_REMOTE";
 const HOST_ENV: &str = "TERMROOST_TEST_REMOTE_HOST";
 const MCP_ENV: &str = "TERMROOST_TEST_REMOTE_MCP";
 const HOST: &str = "testhost";
+/// A folder only the host's `PATH` has.
+const HOST_PATH: &str = "/only/on/the/host/bin";
 
 #[test]
 fn remote_entry() {
@@ -56,6 +58,8 @@ fn open(dir: &Path) -> Core {
             ("CLAUDE_CONFIG_DIR".to_owned(), agents.join("claude").display().to_string()),
             ("CODEX_HOME".to_owned(), agents.join("codex").display().to_string()),
             ("GROK_HOME".to_owned(), agents.join("grok").display().to_string()),
+            // The host's own `PATH`, which its terminals keep.
+            ("PATH".to_owned(), format!("{}:{HOST_PATH}", std::env::var("PATH").unwrap_or_default())),
         ],
     };
     Core::open(Config {
@@ -149,6 +153,16 @@ fn remote_project(core: &mut Core, work: &Path) -> (ProjectId, PaneId) {
     (project, pane)
 }
 
+/// The home folder, as the helper finds it.
+fn directories_home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+/// Where `program` is on `PATH`, if it is.
+fn which(program: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_file())
+}
+
 fn type_line(core: &Core, pane: PaneId, line: &str) {
     core.terminal(pane).unwrap().write(format!("{line}\r"));
 }
@@ -171,6 +185,17 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     let handle = core.terminal(pane).unwrap();
     assert_eq!(handle.remote().map(|h| h.name()), Some(HOST));
     assert_eq!(handle.shell_pid(), None, "its shell is not a process of this computer");
+
+    // It has the host's `PATH`, not this computer's, with the folders
+    // agents install themselves in.
+    type_line(&core, pane, "case \":$PATH:\" in *:/only/on/the/host/bin:*) echo host-path-kept;; esac");
+    wait_for_text(&mut core, pane, "\nhost-path-kept");
+    type_line(&core, pane, "case \":$PATH:\" in */.local/bin:*) echo install-folder-there;; esac");
+    wait_for_text(&mut core, pane, "\ninstall-folder-there");
+    assert_eq!(core.agent_install_command(pane, AgentKind::Claude).is_some(), {
+        let home = directories_home();
+        !home.join(".local/bin/claude").is_file() && which("claude").is_none()
+    });
 
     // What runs in it is seen by the host.
     type_line(&core, pane, "sleep 30");

@@ -177,6 +177,9 @@ pub(crate) enum Request {
     CompleteDir { partial: String, limit: usize },
     /// Answers `Vec<bool>`.
     AreDirs(Vec<PathBuf>),
+    /// Whether the agent is installed on the host (see
+    /// [`crate::agent::install::is_installed`]). Answers `bool`.
+    AgentInstalled(crate::agent::AgentKind),
     /// Answers `Option<Status>`.
     GitStatus(PathBuf),
     /// Runs a [`Repo`] method there; answers what it returns.

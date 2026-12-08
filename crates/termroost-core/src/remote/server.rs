@@ -464,6 +464,10 @@ impl Server {
             Request::ResolveDir(path) => to_value(crate::files::resolve_dir(&path)),
             Request::CompleteDir { partial, limit } => to_value(crate::files::complete_dir(&partial, limit)),
             Request::AreDirs(paths) => to_value(crate::files::are_dirs(&paths)),
+            Request::AgentInstalled(kind) => {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                to_value(crate::agent::install::is_installed(kind, &path))
+            }
             Request::GitStatus(dir) => to_value(Status::of(&dir)),
             Request::Git { repo, op } => git(&repo, op),
         };
@@ -537,6 +541,15 @@ impl Server {
         let mut env = start.env.clone();
         // Where an agent's MCP server finds the way to Terminal Rooster.
         env.insert(crate::mcp::DIR_ENV.to_owned(), self.dir.display().to_string());
+        // An agent installed while its terminal runs is found right away,
+        // as on the client's own computer (see `agent::install`).
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = crate::agent::install::install_dirs();
+        if let Some(path) =
+            crate::agent::install::path_with_install_dirs(&path, &dirs).and_then(|p| p.into_string().ok())
+        {
+            env.entry("PATH".to_owned()).or_insert(path);
+        }
         if start.shell_integration
             && let Some(dir) = &self.integration
         {

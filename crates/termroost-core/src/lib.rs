@@ -456,6 +456,13 @@ impl Core {
     /// (not from WSL, say): show it before [`Command::InstallAgent`]. `None`:
     /// start the agent with [`Command::StartAgent`].
     pub fn agent_install_command(&self, pane: PaneId, kind: AgentKind) -> Option<String> {
+        if let Some(host) = self.remote_of(pane) {
+            // Whether it is installed there, asked briefly (this is called
+            // on the GUI thread) and only of a connected host: when that
+            // can't be told, the agent is started as it is.
+            let installed: bool = host.call_if_up(Request::AgentInstalled(kind), Duration::from_secs(5))?;
+            return (!installed).then(|| agent::install::install_command(kind, false));
+        }
         let shell = agent::install::InstallShell::of(&self.pane_shell(pane)?)?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         if agent::install::is_installed(kind, &path) {
@@ -1458,7 +1465,8 @@ impl Core {
         let Some(record) = self.state.pane(pane) else { return };
         let Some(tab) = self.state.tab(record.tab) else { return };
         let Some(project) = self.state.project(tab.project) else { return };
-        let mut env = base_env();
+        // Without this computer's `PATH`: the host adds to its own.
+        let mut env = base_env_with(|k| std::env::var_os(k).is_some());
         env.insert("TERMINALROOSTER_PANE_ID".to_owned(), pane.to_string());
         env.insert("TERMINALROOSTER_PROJECT".to_owned(), project.name.clone());
         let settings = &self.state.settings;
@@ -1617,7 +1625,12 @@ impl Core {
         let session = AgentSession::new(kind, args);
         tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
         let mut line = session.launch_command();
-        if install && let Some(shell) = self.pane_shell(pane).as_ref().and_then(agent::install::InstallShell::of) {
+        // A remote host's shell is taken for a POSIX one, as its terminals are.
+        let shell = match self.remote_of(pane) {
+            Some(_) => Some(agent::install::InstallShell::POSIX),
+            None => self.pane_shell(pane).as_ref().and_then(agent::install::InstallShell::of),
+        };
+        if install && let Some(shell) = shell {
             line = agent::install::install_line(kind, shell, &line);
         }
         if fresh {
