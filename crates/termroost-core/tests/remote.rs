@@ -90,9 +90,12 @@ impl Drop for Helpers {
             for entry in entries.flatten() {
                 let Ok(info) = std::fs::read(entry.path()) else { continue };
                 let pid = serde_json::from_slice::<serde_json::Value>(&info).ok().and_then(|v| v["pid"].as_u64());
-                if let Some(pid) = pid {
-                    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
-                }
+                let Some(pid) = pid.map(|pid| pid.to_string()) else { continue };
+                // With their programs: on Windows those don't end with them.
+                #[cfg(windows)]
+                let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).output();
+                #[cfg(unix)]
+                let _ = std::process::Command::new("kill").args(["-9", &pid]).output();
             }
         }
         std::thread::sleep(Duration::from_millis(300));
