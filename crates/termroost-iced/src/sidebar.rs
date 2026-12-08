@@ -311,6 +311,17 @@ impl App {
         self.notice_of(tab.layout.panes())
     }
 
+    /// What a row shows beside its name for the `projects` it stands for:
+    /// what runs in their terminals, then their alert, or a dot for new
+    /// output.
+    pub(crate) fn marks_of<'a>(&'a self, projects: &[&Project]) -> [Element<'a, Message>; 2] {
+        let s = self.core.state();
+        let tabs = || projects.iter().flat_map(|p| s.tabs_of(p.id));
+        let notice = self.notice_of(tabs().flat_map(|t| t.layout.panes()));
+        let busy = self.busy_in(tabs().flat_map(|t| t.layout.panes()));
+        [busy_mark(busy, theme::accent), marker(notice, tabs().any(|t| self.activity.contains(&t.id)))]
+    }
+
     fn rename_input(&self, target: RenameTarget) -> Option<Element<'_, Message>> {
         let r = self.rename.as_ref().filter(|r| r.target == target)?;
         Some(
@@ -429,10 +440,7 @@ impl App {
         if !open {
             // Closed, it stands for its projects: their alerts, and the selection.
             selected = projects.iter().any(|p| s.selected_project == Some(p.id));
-            let tabs = || projects.iter().flat_map(|p| s.tabs_of(p.id));
-            let notice = self.notice_of(tabs().flat_map(|t| t.layout.panes()));
-            label = label.push(busy_mark(self.busy_in(tabs().flat_map(|t| t.layout.panes())), theme::accent));
-            label = label.push(marker(notice, tabs().any(|t| self.activity.contains(&t.id))));
+            label = label.extend(self.marks_of(&projects));
         }
         let label = label.push(ui::badge(projects.len().to_string(), Tone::Neutral));
         let item = Row::Group(group.id);
@@ -476,17 +484,11 @@ impl App {
         let s = self.core.state();
         let machine = self.core.project_machine(p.id);
         let selected = s.selected_project == Some(p.id);
-        let new_output = s.tabs_of(p.id).any(|t| self.activity.contains(&t.id));
-        let notice = self.notice_of(s.tabs_of(p.id).flat_map(|t| t.layout.panes()));
-        let busy = self.busy_in(s.tabs_of(p.id).flat_map(|t| t.layout.panes()));
         let label = column![
-            row![
-                text(&p.name).size(NAME_SIZE).width(Length::Fill),
-                busy_mark(busy, theme::accent),
-                marker(notice, new_output)
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
+            row![text(&p.name).size(NAME_SIZE).width(Length::Fill)]
+                .extend(self.marks_of(&[p]))
+                .spacing(4)
+                .align_y(Alignment::Center),
             // Cut at the item's edge, where the copy button covers its end:
             // a long folder name would otherwise run on past the button.
             container(muted_text(place_label(&machine, &p.working_dir, 24)).wrapping(text::Wrapping::None)).clip(true),
