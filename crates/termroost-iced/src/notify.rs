@@ -15,6 +15,19 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use termroost_core::{AgentEvent, Alert, PaneId};
 
+/// What a notification is about, which pressing it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// A terminal.
+    Pane(PaneId),
+}
+
+impl From<PaneId> for About {
+    fn from(pane: PaneId) -> About {
+        About::Pane(pane)
+    }
+}
+
 /// How loudly to tell the user about one kind of alert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -163,7 +176,7 @@ const INBOX_MAX: usize = 100;
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: u64,
-    pub pane: PaneId,
+    pub about: About,
     pub notice: Notice,
     /// When it came, in seconds since the Unix epoch.
     pub time: i64,
@@ -187,12 +200,12 @@ pub struct Inbox {
 
 impl Inbox {
     /// Adds a notification; returns its id.
-    pub fn push(&mut self, pane: PaneId, notice: Notice, time: i64) -> u64 {
+    pub fn push(&mut self, about: impl Into<About>, notice: Notice, time: i64) -> u64 {
         self.last_id += 1;
         if self.open {
             self.read = self.last_id;
         }
-        self.entries.push_back(Entry { id: self.last_id, pane, notice, time, seen: false });
+        self.entries.push_back(Entry { id: self.last_id, about: about.into(), notice, time, seen: false });
         if self.entries.len() > INBOX_MAX {
             self.entries.pop_front();
         }
@@ -202,14 +215,16 @@ impl Inbox {
     /// A notice repeated the terminal's latest of its category (see
     /// [`PaneNotices::add`]): that one's detail is now `detail`.
     pub fn repeat(&mut self, pane: PaneId, category: Category, detail: Option<String>) {
-        if let Some(e) = self.entries.iter_mut().rev().find(|e| e.pane == pane && e.notice.category == category) {
+        let latest =
+            self.entries.iter_mut().rev().find(|e| e.about == About::Pane(pane) && e.notice.category == category);
+        if let Some(e) = latest {
             e.notice.detail = detail;
         }
     }
 
     /// The user looked at the terminal.
     pub fn seen_pane(&mut self, pane: PaneId) {
-        self.entries.iter_mut().filter(|e| e.pane == pane).for_each(|e| e.seen = true);
+        self.entries.iter_mut().filter(|e| e.about == About::Pane(pane)).for_each(|e| e.seen = true);
     }
 
     /// The user dismissed the notification's pop-up.
@@ -259,7 +274,7 @@ impl Inbox {
 /// A pop-up inside the window about a terminal that is out of view.
 #[derive(Clone, Debug)]
 pub struct Toast {
-    pub pane: PaneId,
+    pub about: About,
     /// Its notification in the [`Inbox`].
     pub entry: u64,
     pub notice: Notice,
@@ -268,13 +283,13 @@ pub struct Toast {
     pub shown: Instant,
 }
 
-/// Shows a desktop notification. `clicked` gets the pane when the user
-/// clicks it. Runs on its own thread: the system calls can block.
-pub fn desktop(title: String, body: String, pane: PaneId, clicked: async_channel::Sender<PaneId>) {
+/// Shows a desktop notification. `clicked` gets what it is `about` when the
+/// user clicks it. Runs on its own thread: the system calls can block.
+pub fn desktop(title: String, body: String, about: About, clicked: async_channel::Sender<About>) {
     std::thread::Builder::new()
         .name("terminalrooster-notification".into())
         .spawn(move || {
-            if let Err(e) = platform::show(&title, &body, pane, clicked) {
+            if let Err(e) = platform::show(&title, &body, about, clicked) {
                 tracing::warn!(error = %e, "desktop notification failed");
             }
         })
@@ -301,7 +316,8 @@ mod platform {
     use std::path::Path;
 
     use tauri_winrt_notification::Toast;
-    use termroost_core::PaneId;
+
+    use super::About;
 
     const ICON: &[u8] = include_bytes!("../../../packaging/icons/terminalrooster-256.png");
 
@@ -323,14 +339,14 @@ mod platform {
     pub fn show(
         title: &str,
         body: &str,
-        pane: PaneId,
-        clicked: async_channel::Sender<PaneId>,
+        about: About,
+        clicked: async_channel::Sender<About>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Toast::new(crate::APP_ID)
             .title(title)
             .text1(body)
             .on_activated(move |_| {
-                let _ = clicked.send_blocking(pane);
+                let _ = clicked.send_blocking(about);
                 Ok(())
             })
             .show()?;
@@ -343,7 +359,8 @@ mod platform {
     use std::path::Path;
 
     use notify_rust::{Hint, Notification};
-    use termroost_core::PaneId;
+
+    use super::About;
 
     pub fn init(_data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
@@ -352,8 +369,8 @@ mod platform {
     pub fn show(
         title: &str,
         body: &str,
-        pane: PaneId,
-        clicked: async_channel::Sender<PaneId>,
+        about: About,
+        clicked: async_channel::Sender<About>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let handle = Notification::new()
             .appname(crate::DISPLAY_NAME)
@@ -366,7 +383,7 @@ mod platform {
         // Blocks this notification's thread until it is clicked or closed.
         handle.wait_for_action(|action| {
             if action == "default" {
-                let _ = clicked.send_blocking(pane);
+                let _ = clicked.send_blocking(about);
             }
         });
         Ok(())
@@ -442,8 +459,8 @@ mod tests {
         inbox.set_open(false);
         assert_eq!(inbox.unread(), 1, "closing a closed list reads nothing");
         // Read or not, the list keeps them all, newest first.
-        let panes: Vec<PaneId> = inbox.entries().map(|e| e.pane).collect();
-        assert_eq!(panes, [PaneId(3), PaneId(1), PaneId(2), PaneId(1)]);
+        let about: Vec<About> = inbox.entries().map(|e| e.about).collect();
+        assert_eq!(about, [PaneId(3), PaneId(1), PaneId(2), PaneId(1)].map(About::Pane));
     }
 
     #[test]
@@ -456,8 +473,8 @@ mod tests {
         assert_eq!(inbox.unread(), 2, "its pop-up was dismissed");
         inbox.seen_pane(PaneId(1));
         assert_eq!(inbox.unread(), 1, "its terminal was looked at");
-        assert!(inbox.entries().all(|e| e.seen == (e.pane == PaneId(1))));
-        inbox.retain(|e| e.pane != PaneId(2));
+        assert!(inbox.entries().all(|e| e.seen == (e.about == About::Pane(PaneId(1)))));
+        inbox.retain(|e| e.about != About::Pane(PaneId(2)));
         assert_eq!(inbox.unread(), 0, "its terminal closed");
     }
 
@@ -468,7 +485,7 @@ mod tests {
             inbox.push(PaneId(i as i64), failed(), 0);
         }
         assert_eq!(inbox.entries().count(), INBOX_MAX);
-        assert_eq!(inbox.entries().last().map(|e| e.pane), Some(PaneId(5)));
+        assert_eq!(inbox.entries().last().map(|e| e.about), Some(About::Pane(PaneId(5))));
         assert_eq!(inbox.unread(), INBOX_MAX);
     }
 

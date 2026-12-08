@@ -92,12 +92,12 @@ impl App {
             let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
             lines = lines.push(text(shorten(&detail, 160)).size(12).style(ink));
         }
-        lines = lines.push(muted_text(self.place_of(e.pane).unwrap_or_default()));
+        lines = lines.push(muted_text(self.place(e.about).unwrap_or_default()));
         button(row![mark, lines].spacing(10))
             .width(Length::Fill)
             .padding(ENTRY_PADDING)
             .style(theme::row_button)
-            .on_press(Message::ShowPane(e.pane))
+            .on_press(Message::ShowNotified(e.about))
             .into()
     }
 }

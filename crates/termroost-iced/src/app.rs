@@ -35,7 +35,7 @@ use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion
 use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
-use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
+use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
@@ -510,9 +510,11 @@ pub enum Message {
     /// The window's id from the system.
     WindowRawId(u64),
     CloseRequested,
-    /// Bring a terminal into view and focus it (from a notification).
-    ShowPane(PaneId),
-    DismissToast(PaneId),
+    /// Bring what a notification is about into view: a terminal, which is
+    /// focused.
+    ShowNotified(About),
+    /// Take down the pop-up of this notification in the list under the bell.
+    DismissToast(u64),
     /// Open or close the list of notifications under the bell.
     ToggleInbox,
     CloseInbox,
@@ -904,8 +906,8 @@ pub struct App {
     /// session, while the window has focus. Programs in it are told they
     /// have focus (if they asked to know), and its alerts are dropped.
     attended: Option<PaneId>,
-    /// Clicks on desktop notifications, by pane.
-    clicks: (async_channel::Sender<PaneId>, async_channel::Receiver<PaneId>),
+    /// Clicks on desktop notifications, by what they are about.
+    clicks: (async_channel::Sender<About>, async_channel::Receiver<About>),
     /// The MCP server, while it is on (see `mcp`).
     pub(crate) mcp: Option<McpServer>,
     /// Why the MCP server is off though turned on.
@@ -964,7 +966,7 @@ impl Hash for Servers {
 }
 
 /// Hashable wrapper for the clicks on desktop notifications.
-struct Clicks(async_channel::Receiver<PaneId>);
+struct Clicks(async_channel::Receiver<About>);
 
 impl Hash for Clicks {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -1155,7 +1157,7 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             Subscription::run_with(Events(self.core.events()), |e| e.0.clone()).map(Message::Core),
-            Subscription::run_with(Clicks(self.clicks.1.clone()), |c| c.0.clone()).map(Message::ShowPane),
+            Subscription::run_with(Clicks(self.clicks.1.clone()), |c| c.0.clone()).map(Message::ShowNotified),
             keyboard::listen().map(Message::Key),
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(|event, _status, id| match event {
@@ -1587,12 +1589,10 @@ impl App {
                 }
             }
             Message::WindowRawId(raw) => crate::drag_pointer::set_window(raw),
-            Message::ShowPane(pane) => return self.show_pane(pane),
-            Message::DismissToast(pane) => {
-                for t in self.toasts.iter().filter(|t| t.pane == pane) {
-                    self.inbox.seen(t.entry);
-                }
-                self.toasts.retain(|t| t.pane != pane);
+            Message::ShowNotified(About::Pane(pane)) => return self.show_pane(pane),
+            Message::DismissToast(entry) => {
+                self.inbox.seen(entry);
+                self.toasts.retain(|t| t.entry != entry);
             }
             Message::ToggleInbox => self.inbox.set_open(!self.inbox.is_open()),
             Message::CloseInbox => self.inbox.set_open(false),
@@ -1639,7 +1639,7 @@ impl App {
                 notify::desktop(
                     crate::DISPLAY_NAME.into(),
                     "Desktop notifications work. Clicking one brings its terminal into view.".into(),
-                    pane,
+                    About::Pane(pane),
                     self.clicks.0.clone(),
                 );
             }
@@ -2930,6 +2930,14 @@ impl App {
         Some(format!("{} · {}", tab.title, project.name))
     }
 
+    /// Where what a notification is about is (see `place_of`). `None` once
+    /// it is gone.
+    pub(crate) fn place(&self, about: About) -> Option<String> {
+        match about {
+            About::Pane(pane) => self.place_of(pane),
+        }
+    }
+
     /// The terminal is on screen: in the visible session, settings closed, no
     /// file shown in place of the terminals.
     fn pane_visible(&self, pane: PaneId) -> bool {
@@ -2952,7 +2960,8 @@ impl App {
         if !notices.add(notice.clone()) {
             // Repeats an alert from a moment ago; keep its pop-up's text current.
             let detail = notices.iter().find(|n| n.category == category).and_then(|n| n.detail.clone());
-            if let Some(t) = self.toasts.iter_mut().find(|t| t.pane == pane && t.notice.category == category) {
+            let about = About::Pane(pane);
+            if let Some(t) = self.toasts.iter_mut().find(|t| t.about == about && t.notice.category == category) {
                 t.notice.detail = detail.clone();
             }
             self.inbox.repeat(pane, category, detail);
@@ -2964,13 +2973,14 @@ impl App {
         }
         if !self.window_focused {
             let body = notice.detail.iter().chain([&place]).cloned().collect::<Vec<_>>().join(" · ");
-            notify::desktop(notice.headline.clone(), body, pane, self.clicks.0.clone());
+            notify::desktop(notice.headline.clone(), body, About::Pane(pane), self.clicks.0.clone());
             if let Some(id) = self.window_id {
                 return window::request_user_attention(id, Some(window::UserAttention::Informational));
             }
         } else if !self.pane_visible(pane) {
-            self.toasts.retain(|t| t.pane != pane);
-            self.toasts.push(Toast { pane, entry, notice, place, shown: std::time::Instant::now() });
+            let about = About::Pane(pane);
+            self.toasts.retain(|t| t.about != about);
+            self.toasts.push(Toast { about, entry, notice, place, shown: std::time::Instant::now() });
             if self.toasts.len() > 4 {
                 self.toasts.remove(0);
             }
@@ -2986,7 +2996,7 @@ impl App {
             self.settings = None;
         }
         self.rename = None;
-        self.toasts.retain(|t| t.pane != pane);
+        self.toasts.retain(|t| t.about != About::Pane(pane));
         self.inbox.set_open(false);
         self.dispatch(Command::SelectTab(tab));
         self.dispatch(Command::FocusPane(pane));
@@ -3023,14 +3033,18 @@ impl App {
         }
         if let Some(p) = attended {
             if self.notices.remove(&p).is_some() {
-                self.toasts.retain(|t| t.pane != p);
+                self.toasts.retain(|t| t.about != About::Pane(p));
             }
             self.inbox.seen_pane(p);
         }
         let s = self.core.state();
         self.notices.retain(|p, n| s.pane(*p).is_some() && n.first().is_some());
-        self.toasts.retain(|t| s.pane(t.pane).is_some());
-        self.inbox.retain(|e| s.pane(e.pane).is_some());
+        // A terminal that closed.
+        let there = |about: About| match about {
+            About::Pane(pane) => s.pane(pane).is_some(),
+        };
+        self.toasts.retain(|t| there(t.about));
+        self.inbox.retain(|e| there(e.about));
     }
 
     fn commit_shell(&mut self) {

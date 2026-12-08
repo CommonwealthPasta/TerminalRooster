@@ -70,8 +70,8 @@ fn toast(t: &Toast) -> Element<'_, Message> {
     }
     body = body.push(muted_text(&t.place));
     let buttons = row![
-        ui::small("Dismiss", theme::button_link(Tone::Neutral)).on_press(Message::DismissToast(t.pane)),
-        ui::small("Show", theme::button_secondary).on_press(Message::ShowPane(t.pane)),
+        ui::small("Dismiss", theme::button_link(Tone::Neutral)).on_press(Message::DismissToast(t.entry)),
+        ui::small("Show", theme::button_secondary).on_press(Message::ShowNotified(t.about)),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
