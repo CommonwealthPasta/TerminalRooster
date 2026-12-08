@@ -1,8 +1,8 @@
 //! A client for language servers, for an editor of Terminal Rooster's own:
 //! it starts the servers Terminal Rooster installed (see [`super`]), keeps
 //! them told of the files open and their text, asks them where something is
-//! defined, what it is, how to rename it and how to format a file, and
-//! takes the problems they find.
+//! defined, what refers to it, what it is, how to rename it and how to format
+//! a file, and takes the problems they find.
 //!
 //! A [`Hub`] holds every server that runs, one for each project (see
 //! [`setup`]). It lives on the thread of whoever uses it and never waits:
@@ -67,6 +67,9 @@ pub type At = (usize, usize);
 pub enum Request {
     /// Where what is at a place is defined.
     Definition(At),
+    /// What refers to what is at a place: its usages, where it is declared
+    /// among them.
+    References(At),
     /// What is at a place: its type, its documentation.
     Hover(At),
     /// Whether what is at a place can be renamed, and what it is called.
@@ -82,6 +85,7 @@ pub enum Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Definition,
+    References,
     Hover,
     PrepareRename,
     Rename,
@@ -92,6 +96,7 @@ impl Request {
     pub fn kind(&self) -> Kind {
         match self {
             Request::Definition(_) => Kind::Definition,
+            Request::References(_) => Kind::References,
             Request::Hover(_) => Kind::Hover,
             Request::PrepareRename(_) => Kind::PrepareRename,
             Request::Rename(..) => Kind::Rename,
@@ -140,6 +145,8 @@ pub struct WorkspaceEdit {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Definition(Vec<Location>),
+    /// File by file, down each file; each place once.
+    References(Vec<Location>),
     /// As Markdown; `None` when there is nothing to say.
     Hover(Option<String>),
     /// `None`: nothing there can be renamed.
@@ -468,6 +475,15 @@ impl Hub {
                 "textDocument/definition",
                 "definitionProvider",
                 json!({ "textDocument": file, "position": place(*at) }),
+            ),
+            Request::References(at) => (
+                "textDocument/references",
+                "referencesProvider",
+                json!({
+                    "textDocument": file,
+                    "position": place(*at),
+                    "context": { "includeDeclaration": true },
+                }),
             ),
             Request::Hover(at) => {
                 ("textDocument/hover", "hoverProvider", json!({ "textDocument": file, "position": place(*at) }))
@@ -847,6 +863,7 @@ fn capabilities() -> Value {
         "textDocument": {
             "synchronization": { "didSave": true },
             "definition": { "linkSupport": true },
+            "references": {},
             "hover": { "contentFormat": ["markdown", "plaintext"] },
             "rename": { "prepareSupport": true },
             "formatting": {},
@@ -983,6 +1000,18 @@ fn answer(kind: Kind, result: &Value, encoding: Encoding, doc: Option<&Doc>) -> 
                 other => one(other).into_iter().collect(),
             };
             Answer::Definition(places)
+        }
+        Kind::References => {
+            let one = |value: &Value| {
+                let path = uri::to_path(value.get("uri")?.as_str()?)?;
+                Some(Location { path, range: Range::of(value.get("range")?)?, encoding })
+            };
+            let mut places: Vec<Location> =
+                result.as_array().map(|list| list.iter().filter_map(one).collect()).unwrap_or_default();
+            // Servers list them in any order, and some a place twice.
+            places.sort_by_cached_key(|place| (uri::key(&place.path), place.range.start, place.range.end));
+            places.dedup_by(|a, b| uri::key(&a.path) == uri::key(&b.path) && a.range == b.range);
+            Answer::References(places)
         }
         Kind::Hover => {
             let contents = result.get("contents").unwrap_or(&Value::Null);

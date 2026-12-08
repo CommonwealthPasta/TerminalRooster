@@ -165,6 +165,27 @@ fn places_are_counted_as_the_server_counts() {
     let events = hub.handle(from(id, json!({ "jsonrpc": "2.0", "id": 4, "result": null })));
     assert_eq!(events, [Event::Answered { id: asked, answer: Ok(Answer::Definition(vec![])) }]);
 
+    // What refers to it, where it is declared included: file by file, down
+    // each file, a place the server lists twice once.
+    assert_eq!(hub.request(&p.file, Request::References((0, 4))), Err(Refused::Unsupported("rust-analyzer")));
+    hub.servers[0].capabilities["referencesProvider"] = json!(true);
+    let asked = hub.request(&p.file, Request::References((0, 10))).unwrap();
+    let params = sent(&to, "textDocument/references");
+    assert_eq!(params["position"], json!({ "line": 0, "character": 9 }));
+    assert_eq!(params["context"], json!({ "includeDeclaration": true }));
+    let other = p.root.join("src").join("lib.rs");
+    let at = |path: &Path, line: u32| json!({ "uri": uri::from_path(path), "range": range((line, 4), (line, 5)) });
+    let listed = json!([at(&p.file, 3), at(&other, 1), at(&p.file, 0), at(&p.file, 3), { "uri": "untitled:1" }]);
+    let events = hub.handle(from(id, json!({ "jsonrpc": "2.0", "id": 5, "result": listed })));
+    let place = |path: &Path, line| Location {
+        path: path.to_path_buf(),
+        range: Range { start: Pos { line, character: 4 }, end: Pos { line, character: 5 } },
+        encoding: Encoding::Utf16,
+    };
+    let places = vec![place(&other, 1), place(&p.file, 0), place(&p.file, 3)];
+    assert_eq!(events, [Event::Answered { id: asked, answer: Ok(Answer::References(places)) }]);
+    assert_eq!(answer(Kind::References, &Value::Null, Encoding::Utf16, None), Answer::References(vec![]));
+
     // What it can't do isn't asked; what it fails at says why.
     assert_eq!(
         hub.request(&p.file, Request::Format { tab_size: 4, spaces: true }),
@@ -173,7 +194,7 @@ fn places_are_counted_as_the_server_counts() {
     assert_eq!(hub.request(&p.file, Request::PrepareRename((0, 4))), Err(Refused::Unsupported("rust-analyzer")));
     let asked = hub.request(&p.file, Request::Hover((0, 4))).unwrap();
     sent(&to, "textDocument/hover");
-    let failed = json!({ "jsonrpc": "2.0", "id": 5, "error": { "code": -32603, "message": "no such thing" } });
+    let failed = json!({ "jsonrpc": "2.0", "id": 6, "error": { "code": -32603, "message": "no such thing" } });
     assert_eq!(hub.handle(from(id, failed)), [Event::Answered { id: asked, answer: Err("no such thing".into()) }]);
     nothing_sent(&to);
 }
@@ -496,6 +517,17 @@ fn rust_analyzer_answers() {
     assert_eq!(path_key(&places[0].path), path_key(&p.file));
     let name = places[0].range;
     assert_eq!((name.start.line, name.start.character, name.end.character), (0, 3, 9));
+
+    // What refers to it: where it is defined, and where it is called.
+    let usages =
+        ask_until(&mut hub, &p.file, Request::References((5, 17)), "what uses double", |answer| match answer {
+            Answer::References(places) if places.len() > 1 => Some(places),
+            _ => None,
+        });
+    let at: Vec<_> =
+        usages.iter().map(|u| (u.range.start.line, u.range.start.character, u.range.end.character)).collect();
+    assert_eq!(at, [(0, 3, 9), (5, 15, 21)], "{usages:?}");
+    assert!(usages.iter().all(|u| path_key(&u.path) == path_key(&p.file)), "{usages:?}");
 
     // Renamed: where it is defined and where it is called.
     let can = Request::PrepareRename((5, 17));
