@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use iced::Task;
 use iced::widget::text_editor::{Action, Cursor, Edit, Position};
+use termroost_core::Machine;
 use termroost_core::lsp::client::{Encoding, FileEdits, TextEdit, WorkspaceEdit, apply_edits, path_key};
 
 use super::code::Content;
@@ -71,22 +72,23 @@ pub(super) fn apply(content: &mut Content, edits: &[TextEdit], encoding: Encodin
     true
 }
 
-/// Makes `edits` to the files that aren't open, on disk. Returns how many
-/// changed, and why each of the others didn't.
-fn rewrite(files: Vec<FileEdits>, encoding: Encoding) -> (usize, Vec<String>) {
+/// Makes `edits` to the files that aren't open, on `machine`'s disk. Returns
+/// how many changed, and why each of the others didn't.
+fn rewrite(machine: &Machine, files: Vec<FileEdits>, encoding: Encoding) -> (usize, Vec<String>) {
     let mut changed = 0;
     let mut failed = Vec::new();
     for file in files {
         let name = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let result = std::fs::read(&file.path)
+        let result = machine
+            .read_file(&file.path, super::text::MAX_SIZE)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned()))
+            .and_then(|(_, bytes)| String::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned()))
             .and_then(|text| {
                 let new = apply_edits(&text, &file.edits, encoding);
                 if new == text {
                     return Ok(false);
                 }
-                std::fs::write(&file.path, new).map(|()| true).map_err(|e| e.to_string())
+                machine.write_file(&file.path, new.as_bytes()).map(|_| true).map_err(|e| e.to_string())
             });
         match result {
             Ok(true) => changed += 1,
@@ -123,6 +125,8 @@ impl App {
     /// disk, on a thread. What came of it is said under the text.
     pub(super) fn rename_in_files(&mut self, asked: DocId, changes: WorkspaceEdit) -> Task<Message> {
         let WorkspaceEdit { files: changes, encoding, more } = changes;
+        // The files are on the computer the file asked about is on.
+        let machine = self.doc_machine(asked);
         let mut tasks = Vec::new();
         let mut on_disk = Vec::new();
         let mut in_editor = 0;
@@ -130,8 +134,9 @@ impl App {
             let key = path_key(&file.path);
             let open: Vec<DocId> = self
                 .editors
-                .values()
-                .flat_map(|f| &f.open)
+                .iter()
+                .filter(|(tab, _)| self.core.tab_machine(**tab) == machine)
+                .flat_map(|(_, f)| &f.open)
                 .filter(|d| matches!(d.kind, DocKind::Text(_)) && path_key(&d.path) == key)
                 .map(|d| d.id)
                 .collect();
@@ -148,7 +153,7 @@ impl App {
         }
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(rewrite(on_disk, encoding));
+            let _ = tx.send_blocking(rewrite(&machine, on_disk, encoding));
         });
         tasks.push(Task::perform(async move { rx.recv().await.unwrap_or_default() }, move |(written, failed)| {
             let mut said = match (in_editor, written) {
@@ -234,7 +239,7 @@ mod tests {
         std::fs::write(&b, [0xff, 0xfe, 0x00]).unwrap();
         let rename =
             |path: &std::path::Path| FileEdits { path: path.to_path_buf(), edits: vec![edit((0, 4), (0, 5), "count")] };
-        let (changed, failed) = rewrite(vec![rename(&a), rename(&b), rename(&gone)], Encoding::Utf16);
+        let (changed, failed) = rewrite(&Machine::Local, vec![rename(&a), rename(&b), rename(&gone)], Encoding::Utf16);
         assert_eq!(changed, 1);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "let count = 1;\r\nx\r\n", "its line endings stay");
         assert_eq!(failed.len(), 2, "{failed:?}");

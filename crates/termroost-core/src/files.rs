@@ -10,6 +10,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+pub mod moves;
+
 /// One file or folder in a listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -149,6 +151,16 @@ pub fn create_folder(path: &Path) -> Result<(), String> {
 /// is then not the name on disk.
 pub fn changed_by_system(name: &str) -> bool {
     cfg!(windows) && name.ends_with(['.', ' '])
+}
+
+/// Deletes a file, or a folder and all in it, for good. A link is deleted,
+/// not what it points to.
+pub fn delete_for_good(path: &Path) -> std::io::Result<()> {
+    if path.symlink_metadata()?.is_dir() || path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 /// What the file at `path` is like.

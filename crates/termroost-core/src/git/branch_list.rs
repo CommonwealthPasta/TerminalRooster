@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{Branches, Head, Repo, git, git_each, git_remote, git_remote_each};
+use crate::remote::wire::GitOp;
 
 /// The file in the repository's shared git directory.
 const MARKS_FILE: &str = "terminalrooster-branches.json";
@@ -27,7 +28,7 @@ const MARKS_FILE: &str = "terminalrooster-branches.json";
 const MAX_ARGS_LEN: usize = 8_000;
 
 /// A branch of a repository: one of its own, or a remote's.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Branch {
     /// The remote it is on; `None` for a local branch.
     pub remote: Option<String>,
@@ -67,7 +68,7 @@ pub struct BranchMarks {
 }
 
 /// A branch, and where it stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub branch: Branch,
     /// The commit it points at (full id). Deleting it checks it is still there.
@@ -90,7 +91,7 @@ pub struct BranchInfo {
 
 /// How a local branch stands, for deleting it with the worktree that has it
 /// checked out.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchStanding {
     /// The commit it points at (full id). It is deleted only while there.
     pub commit: String,
@@ -105,7 +106,7 @@ pub struct BranchStanding {
 
 /// How the commits checked out in a working tree stand against the main
 /// branches (see [`Repo::unmerged`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unmerged {
     /// How many of them are in no main branch.
     pub commits: usize,
@@ -114,7 +115,7 @@ pub struct Unmerged {
 }
 
 /// A repository's branches, for the Branches dialog.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchList {
     /// Local branches, then each remote's; the newest first within each.
     pub branches: Vec<BranchInfo>,
@@ -139,6 +140,9 @@ impl Repo {
     /// remote's default branch (`origin/HEAD`), else `main` or `master`.
     /// Uncommitted changes are counted in all working trees at once.
     pub fn branch_list(&self, mains: Option<&[String]>) -> Result<BranchList, String> {
+        if let Some(out) = self.on_host(GitOp::BranchList(mains.map(<[String]>::to_vec)), Err) {
+            return out;
+        }
         let dir = &self.worktree;
         let (refs, defaults) = read_refs(dir)?;
         let worktrees = Branches::parse("", &git(dir, &["worktree", "list", "--porcelain"])?).worktrees;
@@ -218,6 +222,9 @@ impl Repo {
     /// does. Fails when the marks can't be read: a branch never to delete
     /// would not be known.
     pub fn branch_standing(&self, name: &str) -> Result<BranchStanding, String> {
+        if let Some(out) = self.on_host(GitOp::BranchStanding(name.to_owned()), Err) {
+            return out;
+        }
         let marks = self.branch_marks()?;
         let dir = &self.worktree;
         let (refs, defaults) = read_refs(dir)?;
@@ -238,6 +245,9 @@ impl Repo {
     /// does. `None` when there is no main branch to measure them against,
     /// or no commit yet.
     pub fn unmerged(&self) -> Result<Option<Unmerged>, String> {
+        if let Some(out) = self.on_host(GitOp::Unmerged, Err) {
+            return out;
+        }
         let marks = self.branch_marks()?;
         let dir = &self.worktree;
         let (refs, defaults) = read_refs(dir)?;
@@ -261,6 +271,9 @@ impl Repo {
     /// point (see [`Repo::ref_stamp`]), and which branches are marked main.
     /// While it stays the same, so does the answer. It only reads files.
     pub fn unmerged_stamp(&self) -> u64 {
+        if let Some(out) = self.on_host(GitOp::UnmergedStamp, |_| 0) {
+            return out;
+        }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.ref_stamp().hash(&mut h);
@@ -274,6 +287,9 @@ impl Repo {
 
     /// The marks on the repository's branches.
     pub fn branch_marks(&self) -> Result<BranchMarks, String> {
+        if let Some(out) = self.on_host_quick(GitOp::BranchMarks, Err) {
+            return out;
+        }
         let path = self.marks_file();
         match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -285,6 +301,9 @@ impl Repo {
 
     /// Saves the marks on the repository's branches; none leave no file.
     pub fn set_branch_marks(&self, marks: &BranchMarks) -> Result<(), String> {
+        if let Some(out) = self.on_host_quick(GitOp::SetBranchMarks(marks.clone()), Err) {
+            return out;
+        }
         let path = self.marks_file();
         let failed = |e: std::io::Error| format!("Could not save the branch marks in {}: {e}", path.display());
         if *marks == BranchMarks::default() {
@@ -306,6 +325,9 @@ impl Repo {
     /// remote that is gone, is only forgotten here. Goes on past a branch
     /// that fails, then says what went wrong with each.
     pub fn delete_branches(&self, branches: &[(Branch, String)]) -> Result<(), String> {
+        if let Some(out) = self.on_host(GitOp::DeleteBranches(branches.to_vec()), Err) {
+            return out;
+        }
         let dir = &self.worktree;
         let mut errors = Vec::new();
         let local: Vec<&(Branch, String)> = branches.iter().filter(|(b, _)| b.remote.is_none()).collect();

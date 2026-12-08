@@ -118,7 +118,9 @@ impl App {
     /// The archived projects whose folders are gone, which can't be restored.
     fn missing_folders(&self) -> HashSet<ProjectId> {
         let s = self.core.state();
-        s.archived.iter().filter(|a| !a.project.working_dir.is_dir()).map(|a| a.project.id).collect()
+        // A folder on another computer isn't looked for: it shows as gone once restored.
+        let gone = |p: &termroost_core::Project| p.host.is_none() && !p.working_dir.is_dir();
+        s.archived.iter().filter(|a| gone(&a.project)).map(|a| a.project.id).collect()
     }
 
     /// The listed projects of a row of the projects list.

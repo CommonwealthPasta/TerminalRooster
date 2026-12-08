@@ -78,6 +78,10 @@ fn read_ssh_config(file: &Path, ssh_dir: &Path, found: &mut Vec<String>, depth: 
 
 /// How long a request about files may take.
 const FILES_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long copying, moving or deleting whole folders may take.
+const COPY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The largest file sent to a host in one piece: a request is one frame.
+const MAX_SENT: u64 = 24 << 20;
 
 /// The computer a project's folder is on: this one, or a remote host. What
 /// is asked of it is done there. Cheap to clone. A remote one is asked over
@@ -166,6 +170,119 @@ impl Machine {
         }
     }
 
+    /// See [`crate::files::moves::rename`].
+    pub fn rename(&self, path: &Path, name: &str) -> Result<PathBuf, String> {
+        match self {
+            Machine::Local => crate::files::moves::rename(path, name),
+            Machine::Remote(h) => {
+                h.call(Request::Rename { path: path.into(), name: name.to_owned() }, FILES_TIMEOUT).and_then(|r| r)
+            }
+        }
+    }
+
+    /// Moves files and folders of this machine into its folder `into` (see
+    /// [`crate::files::moves::move_all`]).
+    pub fn move_all(&self, paths: &[PathBuf], into: &Path) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+        match self {
+            Machine::Local => crate::files::moves::move_all(paths, into),
+            Machine::Remote(h) => h
+                .call(Request::MoveAll { paths: paths.to_vec(), into: into.into() }, COPY_TIMEOUT)
+                .unwrap_or_else(|e| (Vec::new(), vec![e])),
+        }
+    }
+
+    /// Copies files and folders of this machine into its folder `into` (see
+    /// [`crate::files::moves::copy_all`]).
+    pub fn copy_all(&self, paths: &[PathBuf], into: &Path) -> (Vec<PathBuf>, Vec<String>) {
+        match self {
+            Machine::Local => crate::files::moves::copy_all(paths, into),
+            Machine::Remote(h) => h
+                .call(Request::CopyAll { paths: paths.to_vec(), into: into.into() }, COPY_TIMEOUT)
+                .unwrap_or_else(|e| (Vec::new(), vec![e])),
+        }
+    }
+
+    /// Deletes a file, or a folder and all in it, for good.
+    pub fn delete_for_good(&self, path: &Path) -> Result<(), String> {
+        match self {
+            Machine::Local => crate::files::delete_for_good(path).map_err(|e| e.to_string()),
+            Machine::Remote(h) => h.call(Request::Delete(path.into()), COPY_TIMEOUT).and_then(|r| r),
+        }
+    }
+
+    /// Copies files and folders of *this computer* (dropped from another
+    /// app, say) into the machine's folder `into`: to a host, they are sent
+    /// over the connection. Returns the copies, and why the others weren't made.
+    pub fn copy_in(&self, files: &[PathBuf], into: &Path) -> (Vec<PathBuf>, Vec<String>) {
+        let Machine::Remote(_) = self else { return crate::files::moves::copy_all(files, into) };
+        let mut copies = Vec::new();
+        let mut errors = Vec::new();
+        for file in files {
+            match self.send_over(file, into) {
+                Ok(to) => copies.push(to),
+                Err(e) => errors.push(e),
+            }
+        }
+        (copies, errors)
+    }
+
+    /// [`Machine::copy_in`], and each file that was copied is then deleted
+    /// here. Returns where each one went (`(from, to)`).
+    pub fn move_in(&self, files: &[PathBuf], into: &Path) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+        let Machine::Remote(h) = self else { return crate::files::moves::move_all(files, into) };
+        let mut moved = Vec::new();
+        let mut errors = Vec::new();
+        for file in files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match self.send_over(file, into) {
+                Ok(to) => match crate::files::delete_for_good(file) {
+                    Ok(()) => moved.push((file.clone(), to)),
+                    Err(e) => errors.push(format!("{name} was copied to {}, but can't be deleted here: {e}", h.name())),
+                },
+                Err(e) => errors.push(e),
+            }
+        }
+        (moved, errors)
+    }
+
+    /// Sends the file or folder `from` of this computer into the host's
+    /// folder `into`, where nothing is replaced.
+    fn send_over(&self, from: &Path, into: &Path) -> Result<PathBuf, String> {
+        let name = from.file_name().ok_or_else(|| format!("{} can't go into a folder", from.display()))?;
+        let shown = name.to_string_lossy().into_owned();
+        let to = into.join(name);
+        match self.metadata(&to) {
+            Err(FsError::NotFound) => {}
+            Ok(_) => return Err(format!("{shown} is already in {}", into.display())),
+            Err(e) => return Err(format!("Can't copy {shown}: {e}")),
+        }
+        if let Err(e) = self.send_tree(from, &to) {
+            // What was sent so far; nothing was there before.
+            let _ = self.delete_for_good(&to);
+            return Err(format!("Can't copy {shown}: {e}"));
+        }
+        Ok(to)
+    }
+
+    fn send_tree(&self, from: &Path, to: &Path) -> Result<(), String> {
+        // A link is sent as what it points to.
+        let meta = std::fs::metadata(from).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            self.create_folder(to)?;
+            for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                self.send_tree(&entry.path(), &to.join(entry.file_name()))?;
+            }
+            return Ok(());
+        }
+        if meta.len() > MAX_SENT {
+            let name = from.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!("{name} is larger than {} MB (send it with scp)", MAX_SENT >> 20));
+        }
+        let bytes = std::fs::read(from).map_err(|e| e.to_string())?;
+        self.write_file(to, &bytes).map(drop).map_err(|e| e.to_string())
+    }
+
     /// See [`crate::files::resolve_dir`]. Connecting to a host that can't
     /// be reached fails with why.
     pub fn resolve_dir(&self, path: &Path) -> Result<PathBuf, String> {
@@ -196,6 +313,16 @@ impl Machine {
         match self {
             Machine::Local => Some(crate::files::are_dirs(paths)),
             Machine::Remote(h) => h.call_if_up(Request::AreDirs(paths.to_vec()), FILES_TIMEOUT),
+        }
+    }
+
+    /// The working tree holding `dir` (see [`Repo::discover`]), whose
+    /// methods run git on this machine; `None` outside a repository, or
+    /// when the host can't be asked.
+    pub fn repo_of(&self, dir: &Path) -> Option<crate::git::Repo> {
+        match self {
+            Machine::Local => crate::git::Repo::discover(dir),
+            Machine::Remote(_) => self.git_status(dir).map(|s| s.repo),
         }
     }
 

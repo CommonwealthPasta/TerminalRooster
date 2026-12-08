@@ -73,6 +73,8 @@ pub struct Removal {
     /// other repositories'.
     pub common_dir: PathBuf,
     pub path: PathBuf,
+    /// The host it is on (`None`: this computer).
+    pub host: Option<String>,
     pub head: Option<Head>,
     /// Why git did not remove it; `None` while it is at it.
     pub failed: Option<String>,
@@ -390,6 +392,7 @@ impl App {
         self.removals.push(Removal {
             common_dir: repo.common_dir.clone(),
             path: path.clone(),
+            host: repo.machine.host().map(str::to_owned),
             head,
             failed: None,
             leftover: false,
@@ -493,7 +496,8 @@ impl App {
             if r.failed.is_none() || !git::same_path(&r.common_dir, common_dir) {
                 return true;
             }
-            if !r.path.exists() {
+            // (What is left on a host shows until it is deleted from here.)
+            if r.host.is_none() && !r.path.exists() {
                 return false;
             }
             r.leftover = !listed.iter().any(|p| git::same_path(p, &r.path));

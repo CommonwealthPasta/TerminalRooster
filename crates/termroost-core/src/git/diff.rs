@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ignored::set_aside;
 use super::{Repo, command, git, let_ask, spawn_error};
-use crate::remote::wire::GitOp;
+use crate::remote::wire::{Bytes, GitOp};
 
 /// How a file changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +173,7 @@ impl Hunk {
 
 /// The files of a repository as some version has them, which line numbers
 /// count in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Version {
     /// As a commit (by id) has them.
     Commit(String),
@@ -369,6 +369,12 @@ impl Repo {
     /// since move it up or down. A line changed since goes to what took its
     /// place.
     pub fn line_now(&self, version: &Version, path: &str, line: u32) -> Result<u32, String> {
+        if *version != Version::WorkTree
+            && let Some(out) =
+                self.on_host(GitOp::LineNow { version: version.clone(), path: path.to_owned(), line }, Err)
+        {
+            return out;
+        }
         let since = match version {
             Version::WorkTree => return Ok(line),
             Version::Index => None,
@@ -390,6 +396,10 @@ impl Repo {
     /// tree's side of a change is often only hashed) and those bigger than
     /// `max_bytes` are left out. Two runs of git, however many there are.
     pub fn blobs(&self, ids: &[&str], max_bytes: u64) -> Result<HashMap<String, Vec<u8>>, String> {
+        let op = GitOp::Blobs { ids: ids.iter().map(|id| (*id).to_owned()).collect(), max_bytes };
+        if let Some(out) = self.on_host::<Result<HashMap<String, Bytes>, String>>(op, Err) {
+            return out.map(|blobs| blobs.into_iter().map(|(id, bytes)| (id, bytes.0)).collect());
+        }
         let mut blobs = HashMap::new();
         // Ids only: `cat-file` would take `HEAD:path` and the like too.
         let ids: Vec<&str> =
@@ -499,6 +509,11 @@ impl Repo {
     /// only those lines of it. Returns the patch taken out, which
     /// [`Repo::unrevert`] puts back.
     pub fn revert_hunk(&self, file: &FileDiff, hunk: usize, lines: Option<&BTreeSet<usize>>) -> Result<String, String> {
+        if let Some(out) =
+            self.on_host(GitOp::RevertHunk { file: Box::new(file.clone()), hunk, lines: lines.cloned() }, Err)
+        {
+            return out;
+        }
         // The working tree is the new side of the hunk, as the index is of
         // a staged one: the same patch, applied in reverse there.
         let patch = patch_of(file, hunk, lines, true, "reverted")?;
@@ -510,6 +525,9 @@ impl Repo {
     /// Puts back in the working tree what [`Repo::revert_hunk`] took out,
     /// if the lines around it are still as they were.
     pub fn unrevert(&self, patch: &str) -> Result<(), String> {
+        if let Some(out) = self.on_host(GitOp::Unrevert(patch.to_owned()), Err) {
+            return out;
+        }
         let args = ["apply", "--recount", "--whitespace=nowarn", "-"];
         git_with_input(&self.worktree, &args, patch.as_bytes()).map(drop)
     }

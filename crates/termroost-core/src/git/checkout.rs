@@ -5,7 +5,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::{Commit, Head, Repo, command, git, joined, let_ask, outcome, spawn_error};
+use crate::remote::wire::GitOp;
 
 /// How many entries of HEAD's reflog are searched for the branch it left.
 const REFLOG_DEPTH: &str = "--max-count=500";
@@ -14,7 +17,7 @@ const REFLOG_DEPTH: &str = "--max-count=500";
 const BRANCHES_TRIED: usize = 5;
 
 /// Where a detached HEAD stands against the branch it was checked out from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Detached {
     /// The branch the working tree was on before HEAD was detached, when
     /// that is known and the branch is still there.
@@ -42,6 +45,9 @@ impl Repo {
     /// nothing changes either unless `leave_behind`. Returns what
     /// happened, in a sentence.
     pub fn check_out_commit(&self, id: &str, leave_behind: bool) -> Result<String, String> {
+        if let Some(out) = self.on_host(GitOp::CheckOutCommit { id: id.to_owned(), leave_behind }, Err) {
+            return out;
+        }
         self.may_leave(leave_behind, short(id))?;
         git(&self.worktree, &["switch", "--detach", id])?;
         Ok(format!("Checked out {}.", short(id)))
@@ -49,6 +55,9 @@ impl Repo {
 
     /// Checks out `branch`, as [`Repo::check_out_commit`] does a commit.
     pub fn check_out_branch(&self, branch: &str, leave_behind: bool) -> Result<String, String> {
+        if let Some(out) = self.on_host(GitOp::CheckOutBranch { branch: branch.to_owned(), leave_behind }, Err) {
+            return out;
+        }
         self.may_leave(leave_behind, branch)?;
         git(&self.worktree, &["switch", branch])?;
         Ok(format!("Switched to {branch}."))
@@ -83,6 +92,9 @@ impl Repo {
     /// signed), nothing is left changed. Returns what happened, in a
     /// sentence.
     pub fn revert(&self, id: &str) -> Result<String, String> {
+        if let Some(out) = self.on_host(GitOp::Revert(id.to_owned()), Err) {
+            return out;
+        }
         // Its conflicts would be taken for this one's, and aborted.
         if let Some(what) = self.in_progress() {
             return Err(format!("Can't revert during {what}: finish or abort it first."));
@@ -183,6 +195,9 @@ impl Repo {
     /// away from a branch that is still there. `None` on a branch, or when
     /// that is not known.
     pub fn detached_from(&self) -> Option<String> {
+        if let Some(out) = self.on_host(GitOp::DetachedFrom, |_| None) {
+            return out;
+        }
         if !matches!(self.head()?, Head::Detached(_)) {
             return None;
         }
@@ -209,6 +224,9 @@ impl Repo {
     /// [`Repo::tracking`] too), with the newest `limit` commits after it.
     /// `None` on a branch.
     pub fn detached(&self, left: Option<&str>, limit: usize) -> Result<Option<Detached>, String> {
+        if let Some(out) = self.on_host(GitOp::Detached { left: left.map(str::to_owned), limit }, Err) {
+            return out;
+        }
         if !matches!(self.head(), Some(Head::Detached(_))) {
             return Ok(None);
         }
@@ -249,6 +267,9 @@ impl Repo {
     /// or are rebasing or bisecting: git checks none of them out here. Read
     /// from their files, without git.
     pub fn branches_elsewhere(&self) -> HashSet<String> {
+        if let Some(out) = self.on_host(GitOp::BranchesElsewhere, |_| HashSet::new()) {
+            return out;
+        }
         let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
         let here = canonical(&self.git_dir);
         let mut dirs = Vec::new();

@@ -70,8 +70,10 @@ struct Helpers(PathBuf);
 impl Drop for Helpers {
     fn drop(&mut self) {
         let Ok(clients) = std::fs::read_dir(remote_root(&self.0).join("clients")) else { return };
-        for client in clients.flatten() {
-            let Ok(entries) = std::fs::read_dir(client.path().join("hosts")) else { continue };
+        // clients/<client>/<host>/hosts/<pane>.json
+        let hosts = clients.flatten().filter_map(|client| std::fs::read_dir(client.path()).ok()).flatten().flatten();
+        for host in hosts {
+            let Ok(entries) = std::fs::read_dir(host.path().join("hosts")) else { continue };
             for entry in entries.flatten() {
                 let Ok(info) = std::fs::read(entry.path()) else { continue };
                 let pid = serde_json::from_slice::<serde_json::Value>(&info).ok().and_then(|v| v["pid"].as_u64());
@@ -264,4 +266,130 @@ fn remote_terminals_that_keep_running_outlive_terminalrooster() {
     // The other one ended with Terminal Rooster: a new shell.
     type_line(&core, ended, "echo now-${MINE:-unset}");
     wait_for_text(&mut core, ended, "now-unset");
+}
+
+/// What master's Files tab and Git tab ask, of a host: each runs there, and
+/// comes back as it does for a folder on this computer.
+#[test]
+fn files_are_moved_and_git_is_run_on_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let _helpers = Helpers(dir.path().to_path_buf());
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let mut core = open(dir.path());
+    let (project, pane) = remote_project(&mut core, &work);
+    type_line(&core, pane, "echo ready");
+    wait_for_text(&mut core, pane, "ready");
+    let machine = core.project_machine(project);
+
+    // Folders, names, moves and copies.
+    machine.create_folder(&work.join("docs/deep")).unwrap();
+    assert!(work.join("docs/deep").is_dir());
+    assert!(machine.create_folder(&work.join("docs")).is_err(), "it is there");
+    assert_eq!(machine.rename(&work.join("a.txt"), "b.txt"), Ok(work.join("b.txt")));
+    assert!(machine.rename(&work.join("b.txt"), "docs").is_err(), "the name is taken");
+    let (moved, errors) = machine.move_all(&[work.join("b.txt"), work.join("gone.txt")], &work.join("docs"));
+    assert_eq!(moved, [(work.join("b.txt"), work.join("docs/b.txt"))]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let (copies, errors) = machine.copy_all(&[work.join("docs")], &work.join("docs/deep"));
+    assert!(copies.is_empty() && errors.len() == 1, "a folder can't go inside itself: {errors:?}");
+    let (copies, errors) = machine.copy_all(&[work.join("docs/b.txt")], &work);
+    assert_eq!((copies, errors), (vec![work.join("b.txt")], vec![]));
+    machine.delete_for_good(&work.join("docs")).unwrap();
+    assert!(!work.join("docs").exists());
+
+    // Files of this computer go there over the connection, folders too.
+    let here = dir.path().join("here");
+    std::fs::create_dir_all(here.join("pack/inner")).unwrap();
+    std::fs::write(here.join("pack/inner/x.bin"), [0u8, 159, 255]).unwrap();
+    std::fs::write(here.join("lone.txt"), "lone").unwrap();
+    let (copies, errors) = machine.copy_in(&[here.join("pack"), here.join("lone.txt")], &work);
+    assert_eq!((copies.len(), errors), (2, vec![]));
+    assert_eq!(std::fs::read(work.join("pack/inner/x.bin")).unwrap(), [0u8, 159, 255]);
+    let (copies, errors) = machine.copy_in(&[here.join("lone.txt")], &work);
+    assert!(copies.is_empty() && errors[0].contains("already"), "nothing is replaced: {errors:?}");
+    let (moved, errors) = machine.move_in(&[here.join("pack")], &work.join("pack"));
+    assert_eq!((moved.len(), errors), (1, vec![]));
+    assert!(!here.join("pack").exists() && work.join("pack/pack/inner/x.bin").is_file());
+    machine.delete_for_good(&work.join("pack")).unwrap();
+    machine.delete_for_good(&work.join("lone.txt")).unwrap();
+
+    // Git, as the Git tab and the editor ask it.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&work).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    git(&["init", "-q", "-b", "main"]);
+    for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+        git(&["config", key, value]);
+    }
+    git(&["add", "b.txt"]);
+    git(&["commit", "-q", "-m", "first"]);
+    let first = git(&["rev-parse", "HEAD"]);
+    std::fs::write(work.join("b.txt"), "one\n2\nthree\n").unwrap();
+    git(&["commit", "-q", "-am", "second"]);
+
+    let repo = machine.repo_of(&work).expect("a repository there");
+    assert_eq!(repo.machine, machine);
+    assert_eq!(repo.head_id(), Some(git(&["rev-parse", "HEAD"])));
+    assert_eq!(repo.uncommitted().unwrap().changes, 0);
+
+    // The editor's marks: the file as committed, and where a line is now.
+    let committed = repo.committed(&work.join("b.txt")).expect("the file as committed");
+    assert_eq!(committed.commit, git(&["rev-parse", "HEAD"]));
+    assert_eq!(repo.line_now(&git::Version::Commit(first.clone()), "b.txt", 3), Ok(3));
+    let blob = git(&["rev-parse", "HEAD:b.txt"]);
+    let blobs = repo.blobs(&[&blob], 1 << 20).unwrap();
+    assert_eq!(blobs.get(&blob).map(Vec::as_slice), Some(&b"one\n2\nthree\n"[..]));
+
+    // Changes: ignored, reverted, put back, stashed.
+    std::fs::write(work.join("b.txt"), "one\n2\nTHREE\n").unwrap();
+    let changes = repo.working_changes().unwrap();
+    assert_eq!(changes.unstaged.len(), 1);
+    repo.ignore_change(&changes.unstaged[0]).unwrap();
+    assert_eq!(repo.uncommitted().unwrap(), git::Uncommitted { changes: 1, ignored: 1 });
+    repo.stop_ignoring(["b.txt"]).unwrap();
+    assert_eq!(repo.uncommitted().unwrap().ignored, 0);
+    let patch = repo.revert_hunk(&changes.unstaged[0], 0, None).unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "one\n2\nthree\n");
+    repo.unrevert(&patch).unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "one\n2\nTHREE\n");
+    repo.stash().unwrap();
+    let stashes = repo.stashes().unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(repo.uncommitted().unwrap().changes, 0);
+    repo.unstash(&stashes[0].id, false).unwrap();
+    assert!(repo.stashes().unwrap().is_empty());
+    git(&["checkout", "-q", "--", "b.txt"]);
+
+    // Branches: listed, marked, checked out, deleted.
+    git(&["branch", "side", &first]);
+    let list = repo.branch_list(None).unwrap();
+    let names: Vec<&str> = list.branches.iter().map(|b| b.branch.name.as_str()).collect();
+    assert!(names.contains(&"main") && names.contains(&"side"), "{names:?}");
+    let marks = git::BranchMarks { keep: vec!["side".into()], ..repo.branch_marks().unwrap() };
+    repo.set_branch_marks(&marks).unwrap();
+    assert_eq!(repo.branch_marks().unwrap().keep, ["side"]);
+    assert!(repo.branch_standing("side").is_ok());
+    repo.check_out_branch("side", false).unwrap();
+    assert_eq!(repo.head(), Some(git::Head::Branch("side".into())));
+    repo.check_out_commit(&git(&["rev-parse", "main"]), false).unwrap();
+    assert_eq!(repo.detached_from().as_deref(), Some("side"));
+    assert!(repo.detached(Some("side"), 50).unwrap().is_some());
+    repo.check_out_branch("main", false).unwrap();
+    assert!(repo.branches_elsewhere().is_empty());
+    let side = list.branches.iter().find(|b| b.branch.name == "side").unwrap();
+    repo.delete_branches(&[(side.branch.clone(), side.commit.clone())]).unwrap();
+    assert_eq!(git(&["branch", "--list", "side"]), "");
+
+    // A commit is reverted there.
+    repo.revert(&git(&["rev-parse", "HEAD"])).unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "one\ntwo\nthree\n");
+    assert!(repo.unmerged_stamp() != 0);
+    assert!(repo.unmerged().is_ok());
 }

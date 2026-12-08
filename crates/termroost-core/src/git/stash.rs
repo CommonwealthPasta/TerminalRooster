@@ -3,10 +3,13 @@
 //! shares one.
 
 use super::checkout::is_commit_id;
+use serde::{Deserialize, Serialize};
+
 use super::{Repo, git, git_in_english};
+use crate::remote::wire::GitOp;
 
 /// Changes set aside in the stash.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stash {
     /// The id of the commit git keeps them in.
     pub id: String,
@@ -21,7 +24,7 @@ pub struct Stash {
 }
 
 /// How a stash came back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unstashed {
     /// What happened, in a sentence.
     pub said: String,
@@ -33,6 +36,9 @@ pub struct Unstashed {
 impl Repo {
     /// What is in the stash, the newest first.
     pub fn stashes(&self) -> Result<Vec<Stash>, String> {
+        if let Some(out) = self.on_host(GitOp::Stashes, Err) {
+            return out;
+        }
         // A repository that never stashed has no stash ref: nothing in it.
         if git(&self.worktree, &["rev-parse", "-q", "--verify", "refs/stash"]).is_err() {
             return Ok(Vec::new());
@@ -45,6 +51,9 @@ impl Repo {
     /// (but ignored ones), leaving the working tree as the last commit left
     /// it. Returns what happened, in a sentence.
     pub fn stash(&self) -> Result<String, String> {
+        if let Some(out) = self.on_host(GitOp::Stash, Err) {
+            return out;
+        }
         let top = || git(&self.worktree, &["rev-parse", "-q", "--verify", "refs/stash"]).ok();
         let before = top();
         git(&self.worktree, &["stash", "push", "--include-untracked"])?;
@@ -60,6 +69,9 @@ impl Repo {
     /// of the stash unless `keep`. When they conflict with the changes
     /// here, the conflicts are left to resolve and the stash is kept.
     pub fn unstash(&self, id: &str, keep: bool) -> Result<Unstashed, String> {
+        if let Some(out) = self.on_host(GitOp::Unstash { id: id.to_owned(), keep }, Err) {
+            return out;
+        }
         // Applied by its id: where it is in the stash moves as stashes are
         // made and taken out, by any working tree. Then dropped by id.
         if !self.stashes()?.iter().any(|s| s.id == id) {
@@ -99,6 +111,9 @@ impl Repo {
 
     /// Deletes stash `id`, and the changes in it.
     pub fn drop_stash(&self, id: &str) -> Result<(), String> {
+        if let Some(out) = self.on_host(GitOp::DropStash(id.to_owned()), Err) {
+            return out;
+        }
         // git drops a stash by where it is only, which moves as stashes are
         // made and taken out: found right before, and should another be
         // dropped (one made in between), that one is put back.

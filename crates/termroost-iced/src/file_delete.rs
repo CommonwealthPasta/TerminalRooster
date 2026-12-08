@@ -11,6 +11,10 @@ use std::path::Path;
 /// What the system calls where deleted files go.
 pub const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
+/// Why the bin doesn't take what is on a remote host: said where a bin's
+/// own refusal is.
+pub const NOT_HERE: &str = "it is on another computer";
+
 /// Where something deleted went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gone {
@@ -68,15 +72,8 @@ fn bin(path: &Path) -> Result<Gone, Kept> {
     trash::delete(path).map(|()| Gone::Binned).map_err(|e| Kept::NoBin(why(e)))
 }
 
-/// Deletes a file, or a folder and all in it, for good. A link is deleted,
-/// not what it points to.
-pub fn for_good(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() || path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-}
+#[cfg(test)]
+use termroost_core::files::delete_for_good as for_good;
 
 #[cfg(test)]
 mod tests {

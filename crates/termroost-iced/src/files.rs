@@ -323,10 +323,11 @@ fn name_to_type_over(path: &Path, is_dir: bool) -> usize {
     text_input::Value::new(&part.unwrap_or_default().to_string_lossy()).len()
 }
 
-/// Moves `paths` into the folder `into`.
-fn move_files(paths: Vec<PathBuf>, into: PathBuf) -> Task<Message> {
+/// Moves `paths` into the folder `into`, on `machine`. `dropped`: they are
+/// files of this computer another app dropped, which go to `machine`.
+fn move_files(machine: Machine, paths: Vec<PathBuf>, into: PathBuf, dropped: bool) -> Task<Message> {
     let dir = into.clone();
-    on_thread(move || file_moves::move_all(&paths, &dir))
+    on_thread(move || if dropped { machine.move_in(&paths, &dir) } else { machine.move_all(&paths, &dir) })
         .map(move |(moved, errors)| Message::Files(FilesMsg::Moved { into: into.clone(), moved, errors }))
 }
 
@@ -706,7 +707,8 @@ impl App {
                 rename.renaming = true;
                 let from = rename.path.clone();
                 let path = from.clone();
-                try_on_thread(move || file_moves::rename(&path, &name))
+                let machine = self.files_machine();
+                try_on_thread(move || machine.rename(&path, &name))
                     .map(move |result| Message::Files(FilesMsg::Renamed { from: from.clone(), result }))
             }
             FilesMsg::Renamed { from, result: Ok(to) } => {
@@ -739,7 +741,9 @@ impl App {
                     // Of a link to a folder only the link goes, which the
                     // question must not take for the folder.
                     let is_dir = is_dir && !self.files.is_link(&path);
-                    self.dialog = Some(Dialog::DeleteFile { path, is_dir, refused: None });
+                    // What is on a remote host can only go for good.
+                    let refused = self.files_machine().is_remote().then(|| file_delete::NOT_HERE.to_owned());
+                    self.dialog = Some(Dialog::DeleteFile { path, is_dir, refused });
                 }
                 Task::none()
             }
@@ -780,7 +784,7 @@ impl App {
             FilesMsg::Move { from, into } => {
                 self.files.menu = None;
                 // The press took the keyboard from the terminal.
-                Task::batch([move_files(vec![from], into), self.focus_active()])
+                Task::batch([move_files(self.files_machine(), vec![from], into, false), self.focus_active()])
             }
             FilesMsg::Moved { into, moved, errors } => {
                 self.show_errors(errors);
@@ -813,11 +817,12 @@ impl App {
             }
             FilesMsg::Take(op) => {
                 let Some(Dialog::DropFiles { files, into }) = self.dialog.take() else { return Task::none() };
+                let machine = self.files_machine();
                 let taken = match op {
-                    Op::Move => move_files(files, into),
+                    Op::Move => move_files(machine, files, into, true),
                     Op::Copy => {
                         let dir = into.clone();
-                        on_thread(move || file_moves::copy_all(&files, &dir)).map(move |(copies, errors)| {
+                        on_thread(move || machine.copy_in(&files, &dir)).map(move |(copies, errors)| {
                             Message::Files(FilesMsg::Copied { into: into.clone(), copies, errors })
                         })
                     }
@@ -899,8 +904,10 @@ impl App {
         self.files.new_file.take_if(|new| new.dir.starts_with(&path));
         self.files.rename.take_if(|rename| rename.path.starts_with(&path));
         let target = path.clone();
+        let machine = self.files_machine();
         let delete = move || match for_good {
-            true => file_delete::for_good(&target).map(|()| Gone::ForGood).map_err(|e| Kept::Failed(e.to_string())),
+            true => machine.delete_for_good(&target).map(|()| Gone::ForGood).map_err(Kept::Failed),
+            false if machine.is_remote() => Err(Kept::NoBin(file_delete::NOT_HERE.into())),
             false => file_delete::to_bin(&target),
         };
         let deleted = on_thread(move || Some(delete())).map(move |done| {

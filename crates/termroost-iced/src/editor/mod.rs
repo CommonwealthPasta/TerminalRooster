@@ -546,7 +546,13 @@ impl App {
     }
 
     /// The computer an open file is on: its session's.
-    fn doc_machine(&self, id: DocId) -> termroost_core::Machine {
+    /// Whether `machine` can be asked now: this computer, or a host that is
+    /// connected (one that isn't is not connected to for a look).
+    pub(crate) fn machine_up(&self, machine: &termroost_core::Machine) -> bool {
+        machine.host().is_none_or(|h| self.core.remote_status(h) == RemoteStatus::Connected)
+    }
+
+    pub(crate) fn doc_machine(&self, id: DocId) -> termroost_core::Machine {
         self.doc(id).map(|(tab, _)| self.core.tab_machine(tab)).unwrap_or_default()
     }
 
@@ -992,7 +998,7 @@ impl App {
             .iter()
             .map(|(tab, f)| (self.core.tab_machine(*tab), f))
             // A host that isn't connected isn't asked (nor connected to) for this.
-            .filter(|(machine, _)| machine.host().is_none_or(|h| self.core.remote_status(h) == RemoteStatus::Connected))
+            .filter(|(machine, _)| self.machine_up(machine))
             .flat_map(|(machine, f)| f.open.iter().map(move |d| (machine.clone(), d)))
             .filter_map(|(machine, d)| match &d.kind {
                 DocKind::Text(t) if !t.saving => Some((d.id, machine, d.path.clone(), t.disk)),

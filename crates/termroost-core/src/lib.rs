@@ -655,8 +655,10 @@ impl Core {
                 Ok(Outcome::None)
             }
             C::RestoreProject(project) => {
-                let dir = &self.state.archived(project).ok_or(Error::NotFound("archived project"))?.project.working_dir;
-                if !dir.is_dir() {
+                let archived = &self.state.archived(project).ok_or(Error::NotFound("archived project"))?.project;
+                // A folder on another computer isn't looked for here.
+                let dir = &archived.working_dir;
+                if archived.host.is_none() && !dir.is_dir() {
                     return Err(Error::Invalid(format!("{} no longer exists", dir.display())));
                 }
                 self.restore(&[project], ops)?;
@@ -738,7 +740,7 @@ impl Core {
                 let found: Vec<ProjectId> = self
                     .state
                     .archived_in(group)
-                    .filter(|a| a.project.working_dir.is_dir())
+                    .filter(|a| a.project.host.is_some() || a.project.working_dir.is_dir())
                     .map(|a| a.project.id)
                     .collect();
                 if found.is_empty() {

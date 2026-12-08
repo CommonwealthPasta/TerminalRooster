@@ -255,6 +255,10 @@ impl Server {
             Request::WriteFile { path, bytes } => to_value(crate::files::write_file(&path, &bytes.0)),
             Request::CreateFile(path) => to_value(crate::files::create_file(&path)),
             Request::CreateFolder(path) => to_value(crate::files::create_folder(&path)),
+            Request::Rename { path, name } => to_value(crate::files::moves::rename(&path, &name)),
+            Request::MoveAll { paths, into } => to_value(crate::files::moves::move_all(&paths, &into)),
+            Request::CopyAll { paths, into } => to_value(crate::files::moves::copy_all(&paths, &into)),
+            Request::Delete(path) => to_value(crate::files::delete_for_good(&path).map_err(|e| e.to_string())),
             Request::ResolveDir(path) => to_value(crate::files::resolve_dir(&path)),
             Request::CompleteDir { partial, limit } => to_value(crate::files::complete_dir(&partial, limit)),
             Request::AreDirs(paths) => to_value(crate::files::are_dirs(&paths)),
@@ -434,6 +438,36 @@ fn git(repo: &Repo, op: GitOp) -> serde_json::Result<serde_json::Value> {
         GitOp::UnstageHunk { file, hunk, lines } => to_value(repo.unstage_hunk(&file, hunk, lines.as_ref())),
         GitOp::Commit { message, amend } => to_value(repo.commit(&message, amend)),
         GitOp::LastMessage => to_value(repo.last_message()),
+        GitOp::Uncommitted => to_value(repo.uncommitted()),
+        GitOp::BranchList(mains) => to_value(repo.branch_list(mains.as_deref())),
+        GitOp::BranchStanding(name) => to_value(repo.branch_standing(&name)),
+        GitOp::Unmerged => to_value(repo.unmerged()),
+        GitOp::UnmergedStamp => to_value(repo.unmerged_stamp()),
+        GitOp::BranchMarks => to_value(repo.branch_marks()),
+        GitOp::SetBranchMarks(marks) => to_value(repo.set_branch_marks(&marks)),
+        GitOp::DeleteBranches(branches) => to_value(repo.delete_branches(&branches)),
+        GitOp::CheckOutCommit { id, leave_behind } => to_value(repo.check_out_commit(&id, leave_behind)),
+        GitOp::CheckOutBranch { branch, leave_behind } => to_value(repo.check_out_branch(&branch, leave_behind)),
+        GitOp::Revert(id) => to_value(repo.revert(&id)),
+        GitOp::DetachedFrom => to_value(repo.detached_from()),
+        GitOp::Detached { left, limit } => to_value(repo.detached(left.as_deref(), limit)),
+        GitOp::BranchesElsewhere => to_value(repo.branches_elsewhere()),
+        GitOp::LineNow { version, path, line } => to_value(repo.line_now(&version, &path, line)),
+        GitOp::Blobs { ids, max_bytes } => {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let blobs = repo.blobs(&ids, max_bytes);
+            to_value(blobs.map(|b| b.into_iter().map(|(id, bytes)| (id, Bytes(bytes))).collect::<HashMap<_, _>>()))
+        }
+        GitOp::RevertHunk { file, hunk, lines } => to_value(repo.revert_hunk(&file, hunk, lines.as_ref())),
+        GitOp::Unrevert(patch) => to_value(repo.unrevert(&patch)),
+        GitOp::IgnoreChange(file) => to_value(repo.ignore_change(&file)),
+        GitOp::StopIgnoring(paths) => to_value(repo.stop_ignoring(paths.iter().map(String::as_str))),
+        GitOp::HeadId => to_value(repo.head_id()),
+        GitOp::Committed(path) => to_value(repo.committed(&path)),
+        GitOp::Stashes => to_value(repo.stashes()),
+        GitOp::Stash => to_value(repo.stash()),
+        GitOp::Unstash { id, keep } => to_value(repo.unstash(&id, keep)),
+        GitOp::DropStash(id) => to_value(repo.drop_stash(&id)),
     }
 }
 

@@ -173,20 +173,16 @@ fn read(repo: &Repo, ids: Asked) -> Vec<(String, Option<Arc<Source>>)> {
     });
     ids.into_iter()
         .map(|(id, path)| {
-            let bytes = blobs.remove(&id).or_else(|| path.as_deref().and_then(read_file));
+            let bytes = blobs.remove(&id).or_else(|| path.as_deref().and_then(|path| read_file(repo, path)));
             let source = bytes.and_then(|b| String::from_utf8(b).ok()).map(|text| Arc::new(Source::new(text)));
             (id, source)
         })
         .collect()
 }
 
-/// A file of the working tree, unless too big.
-fn read_file(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
-    }
-    std::fs::read(path).ok()
+/// A file of `repo`'s working tree, unless too big.
+fn read_file(repo: &Repo, path: &Path) -> Option<Vec<u8>> {
+    repo.machine.read_file(path, MAX_BYTES).ok().map(|(_, bytes)| bytes)
 }
 
 #[cfg(test)]

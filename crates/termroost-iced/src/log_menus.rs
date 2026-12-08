@@ -232,7 +232,12 @@ impl App {
     /// fail in a folder that is gone.
     pub(crate) fn still_there(&mut self, repo: &Repo, not_done: &str) -> bool {
         let removing = self.removal(&repo.worktree).is_some_and(|r| r.failed.is_none());
-        if !removing && repo.worktree.is_dir() {
+        let there = match repo.machine.host() {
+            // A host is asked in the background: as it said last.
+            Some(host) => !self.gone.contains(&(Some(host.to_owned()), repo.worktree.clone())),
+            None => repo.worktree.is_dir(),
+        };
+        if !removing && there {
             return true;
         }
         self.error = Some(format!("{not_done}: {} was removed.", display_dir(&repo.worktree)));
@@ -385,6 +390,7 @@ mod tests {
         let removal = |failed: Option<&str>| Removal {
             common_dir: asked.common_dir.clone(),
             path: asked.worktree.clone(),
+            host: None,
             head: None,
             failed: failed.map(Into::into),
             leftover: false,

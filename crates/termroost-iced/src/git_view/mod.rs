@@ -425,7 +425,7 @@ impl App {
         let (tx, rx) = async_channel::bounded(1);
         let file = path.clone();
         std::thread::spawn(move || {
-            let found = file.is_file().then(|| {
+            let found = repo.machine.metadata(&file).is_ok_and(|meta| meta.is_file).then(|| {
                 repo.line_now(&at.place.version, &at.path, at.line).unwrap_or_else(|e| {
                     // Near enough, most of the time.
                     tracing::warn!(error = %e, "following a line to the working tree failed");

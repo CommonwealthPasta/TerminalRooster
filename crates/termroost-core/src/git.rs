@@ -40,6 +40,10 @@ use crate::remote::wire::GitOp;
 /// take there (see [`REMOTE_TIMEOUT`]).
 const HOST_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 
+/// How long a host gets for what is asked of it on the GUI thread (a small
+/// file read or written): the window waits that long at most.
+const QUICK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The working tree a directory belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repo {
@@ -81,7 +85,7 @@ pub struct Status {
 }
 
 /// How much of a working tree is not committed (see [`Repo::uncommitted`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Uncommitted {
     /// Changed files, and new ones git does not ignore.
     pub changes: usize,
@@ -143,6 +147,15 @@ impl Repo {
         let host = self.machine.remote()?;
         let request = crate::remote::wire::Request::Git { repo: self.clone(), op };
         Some(host.call(request, HOST_TIMEOUT).unwrap_or_else(failed))
+    }
+
+    /// [`Repo::on_host`] for what is quick and may be asked on the GUI
+    /// thread: only of a host that is connected, and not for long.
+    fn on_host_quick<T: serde::de::DeserializeOwned>(&self, op: GitOp, failed: impl FnOnce(String) -> T) -> Option<T> {
+        let host = self.machine.remote()?;
+        let request = crate::remote::wire::Request::Git { repo: self.clone(), op };
+        let answer = host.call_if_up(request, QUICK_TIMEOUT);
+        Some(answer.unwrap_or_else(|| failed(format!("{} can't be asked right now", host.name()))))
     }
 
     /// The working tree holding `dir`, found by looking for `.git` in it and
@@ -312,6 +325,9 @@ impl Repo {
     /// [`Repo::changes`] counts it, and how much of that the user ignored.
     /// Like it, it never takes the index lock.
     pub fn uncommitted(&self) -> Result<Uncommitted, String> {
+        if let Some(out) = self.on_host(GitOp::Uncommitted, Err) {
+            return out;
+        }
         let out = git(&self.worktree, &["--no-optional-locks", "status", "--porcelain", "-z"])?;
         let entries = status_entries(&out);
         Ok(Uncommitted { changes: entries.len(), ignored: self.ignored_among(&entries) })

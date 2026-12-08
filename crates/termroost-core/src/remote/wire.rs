@@ -98,6 +98,14 @@ pub(crate) enum Request {
     CreateFile(PathBuf),
     /// Answers `Result<(), String>`.
     CreateFolder(PathBuf),
+    /// See [`crate::files::moves::rename`]. Answers `Result<PathBuf, String>`.
+    Rename { path: PathBuf, name: String },
+    /// See [`crate::files::moves::move_all`]. Answers `(Vec<(PathBuf, PathBuf)>, Vec<String>)`.
+    MoveAll { paths: Vec<PathBuf>, into: PathBuf },
+    /// See [`crate::files::moves::copy_all`]. Answers `(Vec<PathBuf>, Vec<String>)`.
+    CopyAll { paths: Vec<PathBuf>, into: PathBuf },
+    /// Deletes a file, or a folder and all in it, for good. Answers `Result<(), String>`.
+    Delete(PathBuf),
     /// Answers `Result<PathBuf, String>`.
     ResolveDir(PathBuf),
     /// Answers `Vec<String>`.
@@ -115,29 +123,116 @@ pub(crate) enum Request {
 pub(crate) enum GitOp {
     Head,
     Branches,
-    SamePlaceIn { dir: PathBuf, other: PathBuf },
-    AddWorktree { path: PathBuf, branch: String, plan: Plan, base: Option<String> },
+    SamePlaceIn {
+        dir: PathBuf,
+        other: PathBuf,
+    },
+    AddWorktree {
+        path: PathBuf,
+        branch: String,
+        plan: Plan,
+        base: Option<String>,
+    },
     Changes(PathBuf),
-    RemoveWorktree { path: PathBuf, force: bool },
+    RemoveWorktree {
+        path: PathBuf,
+        force: bool,
+    },
     HasWorktree(PathBuf),
     RemoveLeftover(PathBuf),
-    Tracking { all: bool, limit: usize, left: Option<String> },
+    Tracking {
+        all: bool,
+        limit: usize,
+        left: Option<String>,
+    },
     Remotes,
     Push,
-    Pull { rebase: bool },
+    Pull {
+        rebase: bool,
+    },
     UseRemote(String),
-    AddRemote { name: String, url: String },
-    SetRemoteUrl { name: String, url: String },
-    Log { all: bool, limit: usize },
+    AddRemote {
+        name: String,
+        url: String,
+    },
+    SetRemoteUrl {
+        name: String,
+        url: String,
+    },
+    Log {
+        all: bool,
+        limit: usize,
+    },
     RefStamp,
     CommitDetails(String),
     WorkingChanges,
     StagePaths(Vec<String>),
     UnstagePaths(Vec<String>),
-    StageHunk { file: Box<FileDiff>, hunk: usize, lines: Option<std::collections::BTreeSet<usize>> },
-    UnstageHunk { file: Box<FileDiff>, hunk: usize, lines: Option<std::collections::BTreeSet<usize>> },
-    Commit { message: String, amend: bool },
+    StageHunk {
+        file: Box<FileDiff>,
+        hunk: usize,
+        lines: Option<std::collections::BTreeSet<usize>>,
+    },
+    UnstageHunk {
+        file: Box<FileDiff>,
+        hunk: usize,
+        lines: Option<std::collections::BTreeSet<usize>>,
+    },
+    Commit {
+        message: String,
+        amend: bool,
+    },
     LastMessage,
+    Uncommitted,
+    BranchList(Option<Vec<String>>),
+    BranchStanding(String),
+    Unmerged,
+    UnmergedStamp,
+    BranchMarks,
+    SetBranchMarks(crate::git::BranchMarks),
+    DeleteBranches(Vec<(crate::git::Branch, String)>),
+    CheckOutCommit {
+        id: String,
+        leave_behind: bool,
+    },
+    CheckOutBranch {
+        branch: String,
+        leave_behind: bool,
+    },
+    Revert(String),
+    DetachedFrom,
+    Detached {
+        left: Option<String>,
+        limit: usize,
+    },
+    BranchesElsewhere,
+    LineNow {
+        version: crate::git::Version,
+        path: String,
+        line: u32,
+    },
+    /// Answers `Result<HashMap<String, Bytes>, String>`.
+    Blobs {
+        ids: Vec<String>,
+        max_bytes: u64,
+    },
+    RevertHunk {
+        file: Box<FileDiff>,
+        hunk: usize,
+        lines: Option<std::collections::BTreeSet<usize>>,
+    },
+    Unrevert(String),
+    IgnoreChange(Box<FileDiff>),
+    StopIgnoring(Vec<String>),
+    HeadId,
+    Committed(PathBuf),
+    Stashes,
+    Stash,
+    Unstash {
+        id: String,
+        keep: bool,
+    },
+    DropStash(String),
 }
 
 /// Which helper a terminal gets.
