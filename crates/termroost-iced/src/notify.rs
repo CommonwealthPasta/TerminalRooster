@@ -286,6 +286,10 @@ pub struct Toast {
 /// Shows a desktop notification. `clicked` gets what it is `about` when the
 /// user clicks it. Runs on its own thread: the system calls can block.
 pub fn desktop(title: String, body: String, about: About, clicked: async_channel::Sender<About>) {
+    // Tests make apps on the desk of whoever runs them: nothing shows there.
+    if cfg!(test) {
+        return;
+    }
     std::thread::Builder::new()
         .name("terminalrooster-notification".into())
         .spawn(move || {
