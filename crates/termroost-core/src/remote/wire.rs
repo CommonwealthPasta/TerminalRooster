@@ -27,7 +27,7 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 /// Changes whenever a message changes. Both ends are the same build (the
 /// remote helper is copied from this one), so this only guards against an
 /// old helper found on the host.
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 
 /// The line the remote helper prints before its first frame. What a login
 /// script prints before it is skipped.
@@ -91,6 +91,14 @@ pub(crate) struct ServerHello {
     pub version: u32,
     /// The user's home folder on the host.
     pub home: PathBuf,
+    /// The host's system, as [`std::env::consts::OS`] names it (`linux`,
+    /// `windows`). Empty from a helper that doesn't say.
+    #[serde(default)]
+    pub os: String,
+    /// The program of the shell its terminals start when their project
+    /// names none.
+    #[serde(default)]
+    pub shell: String,
 }
 
 /// A question git or ssh asked on the host (see [`crate::askpass`]).
@@ -180,6 +188,9 @@ pub(crate) enum Request {
     /// Whether the agent is installed on the host (see
     /// [`crate::agent::install::is_installed`]). Answers `bool`.
     AgentInstalled(crate::agent::AgentKind),
+    /// How busy the host is (see [`crate::resources::utilization`]). Answers
+    /// `Option<Utilization>`.
+    Utilization,
     /// Answers `Option<Status>`.
     GitStatus(PathBuf),
     /// Runs a [`Repo`] method there; answers what it returns.

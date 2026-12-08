@@ -89,7 +89,7 @@ struct Server {
 /// `helper` starts a terminal's helper (this program, as `host`). Returns
 /// the process exit code.
 pub fn serve(helper: HostCommand) -> i32 {
-    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(|| "/".into());
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(std::env::temp_dir);
     {
         let mut out = io::stdout();
         // On a line of its own, after whatever a login script printed.
@@ -140,7 +140,9 @@ pub fn serve(helper: HostCommand) -> i32 {
         asked: Mutex::new(HashMap::new()),
         calls: Mutex::new(HashMap::new()),
     });
-    server.send_json(wire::WELCOME, &ServerHello { version: wire::VERSION, home });
+    let welcome =
+        ServerHello { version: wire::VERSION, home, os: std::env::consts::OS.to_owned(), shell: login_shell().program };
+    server.send_json(wire::WELCOME, &welcome);
     server.pass_on_questions();
     // While this lives, agents here reach Terminal Rooster's tools.
     let _mcp = server.pass_on_tool_calls();
@@ -233,15 +235,22 @@ pub fn serve(helper: HostCommand) -> i32 {
 }
 
 /// The name of the script that starts the MCP server on a host, in
-/// Terminal Rooster's folder there.
+/// Terminal Rooster's folder there. A Windows host has a program instead
+/// (see [`write_mcp_script`]).
 pub const MCP_SCRIPT: &str = "terminalrooster-mcp";
 
-/// Writes the script agents on this host start as their MCP server:
-/// `~/.terminalrooster/terminalrooster-mcp`, which runs the helper that
-/// serves now (helpers are replaced as Terminal Rooster is updated; the
-/// script's path stays).
+/// Writes what agents on this host start as their MCP server:
+/// `~/.terminalrooster/terminalrooster-mcp`, a script that runs the helper
+/// that serves now (helpers are replaced as Terminal Rooster is updated; the
+/// script's path stays). On Windows, where a script needs a shell to run
+/// it, it is a copy of the helper instead, started with the argument
+/// `mcp`: `mcp\terminalrooster-mcp.exe` in that folder, as the app keeps
+/// one for agents on its own computer (see [`crate::mcp::keep_copy`]).
 fn write_mcp_script() -> io::Result<()> {
     let helper = std::env::current_exe()?;
+    if cfg!(windows) {
+        return crate::mcp::keep_copy_by_contents(&helper, &bootstrap::remote_root().join("mcp")).map(drop);
+    }
     let script = bootstrap::remote_root().join(MCP_SCRIPT);
     let quoted = helper.display().to_string().replace('\'', r"'\''");
     let text = format!("#!/bin/sh\n# Written by Terminal Rooster at each connection.\nexec '{quoted}' mcp \"$@\"\n");
@@ -466,6 +475,7 @@ impl Server {
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 to_value(crate::agent::install::is_installed(kind, &path))
             }
+            Request::Utilization => to_value(crate::resources::utilization()),
             Request::GitStatus(dir) => to_value(Status::of(&dir)),
             Request::Git { repo, op } => git(&repo, op),
         };
@@ -583,9 +593,15 @@ impl Server {
     }
 }
 
-/// The user's shell as a login shell, as `ssh` itself starts it: so the
-/// profile runs (and puts `~/.local/bin`, where agents install, on `PATH`).
+/// The shell of a terminal whose project names none. The user's shell as a
+/// login shell, as `ssh` itself starts it: so the profile runs (and puts
+/// `~/.local/bin`, where agents install, on `PATH`). On Windows, the shell a
+/// terminal of that computer gets (see [`shell::default_shell`]): PowerShell,
+/// which runs its profile by itself.
 fn login_shell() -> shell::ShellCommand {
+    if cfg!(windows) {
+        return shell::default_shell();
+    }
     let program = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
     shell::ShellCommand { program, args: vec!["-l".into()] }
 }

@@ -37,6 +37,7 @@ mod leave_room;
 mod log_menus;
 mod logging;
 mod mcp;
+mod meter;
 mod notes;
 mod notify;
 mod on_escape;

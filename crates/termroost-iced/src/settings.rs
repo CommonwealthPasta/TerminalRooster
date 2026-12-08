@@ -21,6 +21,7 @@ use crate::dialogs::DialogParts;
 use crate::editor::{EditorApp, EditorMsg, FileEditor};
 use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
+use crate::meter::MeterMsg;
 use crate::notify::{Category, Level};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
@@ -200,7 +201,11 @@ impl App {
         .style(theme::side_column);
 
         let sections = [
-            ("Appearance", "interface theme system light dark terminal colors", self.appearance_section(st)),
+            (
+                "Appearance",
+                "interface theme system light dark terminal colors cpu memory use meter",
+                self.appearance_section(st),
+            ),
             ("Terminal", "font size default shell bash powershell", self.terminal_section(st)),
             (
                 "Dictation",
@@ -329,6 +334,11 @@ impl App {
             ),
             block(themes),
             block(self.terminal_colors()),
+            setting(
+                "Show CPU and memory use",
+                Some("Above the terminals, for the computer the session is on.".to_owned()),
+                ui::switch(self.prefs.show_meter).on_toggle(|on| Message::Meter(MeterMsg::Show(on))),
+            ),
         ])
     }
 

@@ -89,7 +89,7 @@ impl Remotes {
                     shared: self.shared.clone(),
                     state: Mutex::new(State::Down { error: None, lost: false, since: Instant::now() }),
                     changed: Condvar::new(),
-                    home: Mutex::new(None),
+                    said: Mutex::new(None),
                     may_ask: AtomicBool::new(true),
                 }))
             })
@@ -118,8 +118,9 @@ struct Inner {
     state: Mutex<State>,
     /// Signalled whenever `state` changes.
     changed: Condvar,
-    /// The user's home folder there, as the last connection said.
-    home: Mutex<Option<std::path::PathBuf>>,
+    /// What the helper there said of the host as the last connection was
+    /// made: the user's home folder, the system.
+    said: Mutex<Option<ServerHello>>,
     /// SSH may ask the user what it needs to log in, at the next attempt:
     /// the first one, and one after a connection that worked or that the
     /// user asked for. Not those made again by themselves after a failure,
@@ -174,7 +175,20 @@ impl RemoteHost {
 
     /// The user's home folder there, once it was connected.
     pub fn home(&self) -> Option<std::path::PathBuf> {
-        self.0.home.lock().unwrap().clone()
+        self.0.said.lock().unwrap().as_ref().map(|said| said.home.clone())
+    }
+
+    /// Whether the host runs Windows, as its last connection said: its
+    /// paths, shells and programs are Windows' then. `false` before it was
+    /// connected.
+    pub fn is_windows(&self) -> bool {
+        self.0.said.lock().unwrap().as_ref().is_some_and(|said| said.os == "windows")
+    }
+
+    /// The program of the shell the host's terminals start when their
+    /// project names none, once it was connected.
+    pub(crate) fn default_shell(&self) -> Option<String> {
+        self.0.said.lock().unwrap().as_ref().map(|said| said.shell.clone()).filter(|shell| !shell.is_empty())
     }
 
     fn announce(&self, status: RemoteStatus) {
@@ -321,7 +335,12 @@ impl RemoteHost {
         let name = &self.0.name;
         let shared = &self.0.shared;
         let launched = match &shared.transport {
-            Transport::Ssh => bootstrap::launch(name, ask, || self.set_copying())?,
+            Transport::Ssh => {
+                // What it said it runs the last time, if it was connected.
+                let said = self.0.said.lock().unwrap().as_ref().map(|said| said.os.clone());
+                let windows = said.filter(|os| !os.is_empty()).map(|os| os == "windows");
+                bootstrap::launch(name, ask, windows, || self.set_copying())?
+            }
             Transport::Command(cmd) => bootstrap::launch_command(cmd, name)?,
         };
         let Launch { child, stdout, mut stdin, stderr, watchdog } = launched;
@@ -341,9 +360,11 @@ impl RemoteHost {
         watchdog.finish();
         if welcome.version != wire::VERSION {
             bootstrap::end_child(&child);
+            // One this computer copied there would be this version: it was
+            // put there by hand, in that folder or on its PATH.
             return Err(format!(
-                "{name} has a different version of Terminal Rooster's helper, which can't be used (remove it from \
-                 ~/.terminalrooster/bin there)"
+                "{name} has a different version of Terminal Rooster's helper, which can't be used. Update the \
+                 terminalrooster-remote on its PATH, or remove the one in ~/.terminalrooster/bin there."
             ));
         }
         let conn = Arc::new(Conn {
@@ -368,7 +389,7 @@ impl RemoteHost {
             })
             .map_err(|e| e.to_string())?;
         tracing::info!(host = %name, home = %conn.hello.home.display(), "connected");
-        *self.0.home.lock().unwrap() = Some(conn.hello.home.clone());
+        *self.0.said.lock().unwrap() = Some(conn.hello.clone());
         Ok(conn)
     }
 
@@ -732,8 +753,14 @@ impl StderrTail {
         let lines = tail.0.clone();
         let host = host.to_owned();
         let _ = std::thread::Builder::new().name(format!("remote-{host}-stderr")).spawn(move || {
-            for line in BufReader::new(from).lines() {
-                let Ok(line) = line else { break };
+            let mut from = BufReader::new(from);
+            let mut bytes = Vec::new();
+            // Line by line as bytes: what a host says need not be UTF-8
+            // (Windows' shells write in the system's own encoding), and
+            // what follows such a line is read still.
+            while from.read_until(b'\n', &mut bytes).is_ok_and(|read| read > 0) {
+                let line = String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_owned();
+                bytes.clear();
                 tracing::info!(host = %host, "remote: {line}");
                 let mut lines = lines.lock().unwrap();
                 if lines.len() == STDERR_LINES {
@@ -749,5 +776,24 @@ impl StderrTail {
         // What came last may still be on its way.
         std::thread::sleep(Duration::from_millis(100));
         self.0.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_host_says_is_kept_though_it_is_not_utf8() {
+        // As a French Windows says that a path can't be reached, in its own
+        // encoding, and a line after it.
+        let said: &[u8] = b"L'acc\xe8s au chemin est refus\xe9.\r\nthe line after it\n";
+        let tail = StderrTail::follow("winbox", io::Cursor::new(said.to_vec()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut lines = tail.lines();
+        while lines.len() < 2 && Instant::now() < deadline {
+            lines = tail.lines();
+        }
+        assert_eq!(lines, ["L'acc\u{fffd}s au chemin est refus\u{fffd}.", "the line after it"]);
     }
 }

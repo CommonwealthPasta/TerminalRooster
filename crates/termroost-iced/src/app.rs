@@ -32,6 +32,7 @@ use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
 use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
 use crate::mcp::{McpMsg, McpOpening, McpServer};
+use crate::meter::{self, Meter, MeterMsg};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -141,6 +142,9 @@ pub struct Prefs {
     pub dictation_enter: bool,
     /// Coding agents act on the app through its MCP server (see `mcp`).
     pub mcp_server: bool,
+    /// The bar over the terminals says how busy the session's computer is
+    /// (see `meter`).
+    pub show_meter: bool,
 }
 
 impl Default for Prefs {
@@ -182,6 +186,7 @@ impl Default for Prefs {
             dictation_stop_after_ms: Some(2000),
             dictation_enter: true,
             mcp_server: false,
+            show_meter: false,
         }
     }
 }
@@ -708,6 +713,8 @@ pub enum Message {
     /// Where the work in some working trees stands was read: what is not
     /// committed there, and the commits in no main branch.
     Standings(Vec<StandingRead>),
+    /// The meter in the bar over the terminals: how busy the computer is.
+    Meter(MeterMsg),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
     LogRead(Box<LogRead>),
@@ -845,6 +852,8 @@ pub struct App {
     /// Where the work of the listed sessions stands: what is not committed
     /// in their working trees, and their commits in no main branch.
     pub(crate) standings: Standings,
+    /// How busy the computer of the session on screen is, as last read.
+    pub(crate) meter: Meter,
     pub(crate) themes: ThemeStore,
     themes_dirty: bool,
     pub(crate) settings: Option<SettingsState>,
@@ -1009,6 +1018,7 @@ impl App {
             ahead_queue: VecDeque::new(),
             reading_ahead: None,
             standings: Standings::default(),
+            meter: Meter::default(),
             themes,
             themes_dirty: false,
             settings: None,
@@ -1147,6 +1157,9 @@ impl App {
             }),
             iced::time::every(GIT_POLL).map(|_| Message::GitPoll),
         ];
+        if self.meter_shows() {
+            subs.push(iced::time::every(meter::POLL).map(|_| Message::Meter(MeterMsg::Poll)));
+        }
         if let Some(prompts) = &self.askpass {
             subs.push(Subscription::run_with(Prompts(prompts.clone()), |p| p.0.clone()).map(Message::AskPass));
         }
@@ -1463,6 +1476,7 @@ impl App {
             | Message::AskPassInput(_)
             | Message::TaskEditAction(_)
             | Message::Standings(_)
+            | Message::Meter(MeterMsg::Poll | MeterMsg::Read { .. })
             | Message::Files(
                 FilesMsg::Listed { .. } | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
             ) => true,
@@ -2574,6 +2588,7 @@ impl App {
                 return Task::batch([self.refresh_log(), self.read_ahead(), self.read_standings()]);
             }
             Message::Standings(reads) => return self.standings_read(reads),
+            Message::Meter(msg) => return self.update_meter(msg),
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(*read),

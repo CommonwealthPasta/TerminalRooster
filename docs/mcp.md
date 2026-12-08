@@ -40,7 +40,7 @@ The server is **off by default**. While it is off, agents can't reach the app.
 
 ## Agents on another computer
 
-Agents in the terminals of a [project on another computer](remote.md#agents-and-the-mcp-server) reach the same tools. They are added to the agent there, with a script Terminal Rooster keeps on that computer (`~/.terminalrooster/terminalrooster-mcp`), and their calls come over the project's SSH connection. `list_sessions` gives a `host` for sessions on other computers. The paths such an agent gives are its own computer's.
+Agents in the terminals of a [project on another computer](remote.md#agents-and-the-mcp-server) reach the same tools. They are added to the agent there, with a script Terminal Rooster keeps on that computer (`~/.terminalrooster/terminalrooster-mcp`; on Windows a program, `mcp\terminalrooster-mcp.exe` in that folder), and their calls come over the project's SSH connection. `list_sessions` gives a `host` for sessions on other computers. The paths such an agent gives are its own computer's.
 
 ## How it works
 

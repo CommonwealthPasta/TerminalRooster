@@ -13,7 +13,10 @@ const HOST_ENV: &str = "TERMROOST_TEST_REMOTE_HOST";
 const MCP_ENV: &str = "TERMROOST_TEST_REMOTE_MCP";
 const HOST: &str = "testhost";
 /// A folder only the host's `PATH` has.
-const HOST_PATH: &str = "/only/on/the/host/bin";
+const HOST_PATH: &str = if cfg!(windows) { r"C:\only\on\the\host\bin" } else { "/only/on/the/host/bin" };
+/// The shell of the tests' projects: one that runs no profile and keeps no
+/// history, so nothing typed here ends up in the user's own.
+const SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "sh" };
 
 #[test]
 fn remote_entry() {
@@ -59,7 +62,7 @@ fn open(dir: &Path) -> Core {
             ("CODEX_HOME".to_owned(), agents.join("codex").display().to_string()),
             ("GROK_HOME".to_owned(), agents.join("grok").display().to_string()),
             // The host's own `PATH`, which its terminals keep.
-            ("PATH".to_owned(), format!("{}:{HOST_PATH}", std::env::var("PATH").unwrap_or_default())),
+            ("PATH".to_owned(), host_path()),
         ],
     };
     Core::open(Config {
@@ -75,6 +78,25 @@ fn open(dir: &Path) -> Core {
         ..Default::default()
     })
     .expect("open core")
+}
+
+/// The folder the remote helper keeps for this Terminal Rooster's terminals
+/// of the host, once it is there: `clients/<client>/<host>`.
+fn client_dir(dir: &Path) -> Option<PathBuf> {
+    let clients = std::fs::read_dir(remote_root(dir).join("clients")).ok()?;
+    clients.flatten().map(|client| client.path().join(HOST)).find(|there| there.is_dir())
+}
+
+/// This process's `PATH` and a folder only the host has, without the folders
+/// cargo adds for a test run: on Windows those can make it too long for cmd
+/// to find programs.
+fn host_path() -> String {
+    let exe = std::env::current_exe().unwrap();
+    let target = exe.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "target"));
+    let here = std::env::var_os("PATH").unwrap_or_default();
+    let kept = std::env::split_paths(&here).filter(|dir| !target.is_some_and(|target| dir.starts_with(target)));
+    let all = std::env::join_paths(kept.chain([PathBuf::from(HOST_PATH)])).expect("a PATH");
+    all.into_string().expect("a PATH in Unicode")
 }
 
 /// Ends the terminals' helpers a test leaves behind, failed or not.
@@ -138,13 +160,26 @@ fn wait_until(core: &mut Core, what: &str, mut done: impl FnMut(&mut Core) -> bo
     }
 }
 
-/// A remote project in `work`, with `sh` as its shell; its first terminal.
+/// Waits for `needle` on the screen, where it may wrap from one line to
+/// the next (a long path does).
+fn wait_for_wrapped(core: &mut Core, pane: PaneId, needle: &str) {
+    let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+    let needle = squeeze(needle);
+    wait_until(core, &format!("{needle:?} on the screen"), |core| squeeze(&screen_text(core, pane)).contains(&needle));
+}
+
+/// A remote project in `work`, with [`SHELL`] as its shell; its first terminal.
 fn remote_project(core: &mut Core, work: &Path) -> (ProjectId, PaneId) {
+    remote_project_with(core, work, SHELL)
+}
+
+/// A remote project in `work`, whose terminals start `shell`; its first terminal.
+fn remote_project_with(core: &mut Core, work: &Path, shell: &str) -> (ProjectId, PaneId) {
     let project = match core
         .dispatch(Command::CreateProject {
             name: "remote".into(),
             working_dir: work.to_path_buf(),
-            shell: Some("sh".into()),
+            shell: Some(shell.into()),
             host: Some(HOST.into()),
         })
         .unwrap()
@@ -158,16 +193,60 @@ fn remote_project(core: &mut Core, work: &Path) -> (ProjectId, PaneId) {
 
 /// The home folder, as the helper finds it.
 fn directories_home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default())
 }
 
-/// Where `program` is on `PATH`, if it is.
-fn which(program: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_file())
+/// Whether the program `name` is in `dir`, under one of the names it can
+/// have there: on Windows a script counts too (npm installs those).
+fn has_program(dir: &Path, name: &str) -> bool {
+    let names: Vec<String> = if cfg!(windows) {
+        ["exe", "cmd", "bat", "com", "ps1"].iter().map(|ext| format!("{name}.{ext}")).collect()
+    } else {
+        vec![name.to_owned()]
+    };
+    names.iter().any(|name| dir.join(name).is_file())
+}
+
+/// Whether `program` is on `PATH`.
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| has_program(&dir, program)))
 }
 
 fn type_line(core: &Core, pane: PaneId, line: &str) {
     core.terminal(pane).unwrap().write(format!("{line}\r"));
+}
+
+/// A line that prints `text`, written so that the line doesn't hold it:
+/// what is typed shows on the screen too.
+fn say(text: &str) -> String {
+    let (start, end) = text.split_at(text.len() / 2);
+    if cfg!(windows) { format!("echo {start}^{end}") } else { format!("echo {start}\"\"{end}") }
+}
+
+/// A line that sets the shell's variable `name`.
+fn set_var(name: &str, value: &str) -> String {
+    if cfg!(windows) { format!("set {name}={value}") } else { format!("{name}={value}") }
+}
+
+/// A line that prints `before`, then what the shell's variable `name`
+/// holds, or `unset`.
+fn say_var(before: &str, name: &str) -> String {
+    if cfg!(windows) {
+        format!("if defined {name} (echo {before}%{name}%) else (echo {before}^unset)")
+    } else {
+        format!("echo {before}${{{name}:-unset}}")
+    }
+}
+
+/// A line that prints `text` if a folder on the shell's `PATH` ends with `end`.
+fn say_if_on_path(end: &str, text: &str) -> String {
+    if cfg!(windows) {
+        // `set` prints it whole: put on the line itself, a long `PATH`
+        // is more than cmd takes.
+        format!("set PATH | findstr /i /l /c:\"{end}\" >nul && {}", say(text))
+    } else {
+        format!("case \":$PATH:\" in *{end}:*) {};; esac", say(text))
+    }
 }
 
 #[test]
@@ -181,9 +260,14 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     let (project, pane) = remote_project(&mut core, &work);
     assert_eq!(core.state().project(project).unwrap().host.as_deref(), Some(HOST));
 
-    type_line(&core, pane, "echo \"pane=$TERMINALROOSTER_PANE_ID\"; pwd");
+    let where_it_is = if cfg!(windows) {
+        "echo pane=%TERMINALROOSTER_PANE_ID%& cd"
+    } else {
+        "echo \"pane=$TERMINALROOSTER_PANE_ID\"; pwd"
+    };
+    type_line(&core, pane, where_it_is);
     wait_for_text(&mut core, pane, &format!("pane={pane}"));
-    wait_for_text(&mut core, pane, &work.display().to_string());
+    wait_for_wrapped(&mut core, pane, &work.display().to_string());
     assert_eq!(core.remote_status(HOST), RemoteStatus::Connected);
     let handle = core.terminal(pane).unwrap();
     assert_eq!(handle.remote().map(|h| h.name()), Some(HOST));
@@ -191,19 +275,21 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
 
     // It has the host's `PATH`, not this computer's, with the folders
     // agents install themselves in.
-    type_line(&core, pane, "case \":$PATH:\" in *:/only/on/the/host/bin:*) echo host-path-kept;; esac");
-    wait_for_text(&mut core, pane, "\nhost-path-kept");
-    type_line(&core, pane, "case \":$PATH:\" in */.local/bin:*) echo install-folder-there;; esac");
-    wait_for_text(&mut core, pane, "\ninstall-folder-there");
-    assert_eq!(core.agent_install_command(pane, AgentKind::Claude).is_some(), {
-        let home = directories_home();
-        !home.join(".local/bin/claude").is_file() && which("claude").is_none()
-    });
+    type_line(&core, pane, &say_if_on_path(HOST_PATH, "host-path-kept"));
+    wait_for_text(&mut core, pane, "host-path-kept");
+    let installs = Path::new(".local").join("bin");
+    type_line(&core, pane, &say_if_on_path(&installs.display().to_string(), "install-folder-there"));
+    wait_for_text(&mut core, pane, "install-folder-there");
+    assert_eq!(
+        core.agent_install_command(pane, AgentKind::Claude).is_some(),
+        !has_program(&directories_home().join(installs), "claude") && !on_path("claude")
+    );
 
     // What runs in it is seen by the host.
-    type_line(&core, pane, "sleep 30");
-    wait_until(&mut core, "the host to see sleep running", |core| {
-        core.terminal(pane).unwrap().activity().programs.iter().any(|p| p.name == "sleep")
+    let (waits, program) = if cfg!(windows) { ("ping -n 30 127.0.0.1 >nul", "ping") } else { ("sleep 30", "sleep") };
+    type_line(&core, pane, waits);
+    wait_until(&mut core, &format!("the host to see {program} running"), |core| {
+        core.terminal(pane).unwrap().activity().programs.iter().any(|p| p.name.eq_ignore_ascii_case(program))
     });
 
     // Its files, through the host.
@@ -221,6 +307,11 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     assert_eq!(machine.are_dirs(&[work.clone(), work.join("notes.txt")]), Some(vec![true, false]));
     machine.create_file(&work.join("sub/made.txt")).unwrap();
     assert!(work.join("sub/made.txt").is_file());
+
+    // How busy the host is, as it says itself.
+    let busy = machine.utilization().expect("the host says how busy it is");
+    assert!(busy.memory > 0 && busy.memory_used <= busy.memory && busy.processors >= 1, "{busy:?}");
+    assert!((0.0..=100.0).contains(&busy.cpu), "{busy:?}");
 
     // Its git, through the host.
     let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&work).args(args).output();
@@ -248,14 +339,15 @@ fn a_remote_terminal_runs_on_through_a_broken_connection() {
     std::fs::create_dir(&work).unwrap();
     let mut core = open(dir.path());
     let (_, pane) = remote_project(&mut core, &work);
-    type_line(&core, pane, "KEPT=still-here; echo set-$((40+2))");
+    type_line(&core, pane, &set_var("KEPT", "still-here"));
+    type_line(&core, pane, &say("set-42"));
     wait_for_text(&mut core, pane, "set-42");
 
     pump(&mut core);
     core.reconnect(HOST);
     // Typed while it is down, it goes out once the terminal is back (as
     // with SSH, which sends what was typed while it stalled).
-    type_line(&core, pane, "echo typed-$((3+4))-meanwhile");
+    type_line(&core, pane, &say("typed-7-meanwhile"));
     // The terminal connects again by itself (a notice says so meanwhile,
     // which the screen from the host then replaces).
     let mut seen = Vec::new();
@@ -268,7 +360,7 @@ fn a_remote_terminal_runs_on_through_a_broken_connection() {
     });
     wait_for_text(&mut core, pane, "typed-7-meanwhile");
     // It is the same shell, with what it had.
-    type_line(&core, pane, "echo got-$KEPT");
+    type_line(&core, pane, &say_var("got-", "KEPT"));
     wait_for_text(&mut core, pane, "got-still-here");
     assert_eq!(screen_text(&core, pane).matches("set-42").count(), 1, "the screen is the host's, once");
 }
@@ -287,10 +379,11 @@ fn remote_terminals_that_keep_running_outlive_terminalrooster() {
             other => panic!("{other:?}"),
         };
         core.dispatch(Command::SetKeepRunning { pane: kept, on: true }).unwrap();
-        type_line(&core, kept, "MINE=kept; echo before-$((1+1))");
-        type_line(&core, ended, "MINE=lost; echo other-$((2+2))");
-        wait_for_text(&mut core, kept, "before-2");
-        wait_for_text(&mut core, ended, "other-4");
+        for (pane, mine, said) in [(kept, "kept", "before-2"), (ended, "lost", "other-4")] {
+            type_line(&core, pane, &set_var("MINE", mine));
+            type_line(&core, pane, &say(said));
+            wait_for_text(&mut core, pane, said);
+        }
         core.shutdown();
         (kept, ended)
     };
@@ -298,11 +391,72 @@ fn remote_terminals_that_keep_running_outlive_terminalrooster() {
     let mut core = open(dir.path());
     // The one that keeps running is shown as it was, and is the same shell.
     wait_for_text(&mut core, kept, "before-2");
-    type_line(&core, kept, "echo again-$MINE");
+    type_line(&core, kept, &say_var("again-", "MINE"));
     wait_for_text(&mut core, kept, "again-kept");
     // The other one ended with Terminal Rooster: a new shell.
-    type_line(&core, ended, "echo now-${MINE:-unset}");
+    type_line(&core, ended, &say_var("now-", "MINE"));
     wait_for_text(&mut core, ended, "now-unset");
+}
+
+/// A terminal of a host whose shell has shell integration (bash,
+/// PowerShell) gets it there: its own command history is in the helper's
+/// folder on the host. `shell` starts the shell, `ext` ends the name of its
+/// history file, and `command` prints `there-42`.
+fn a_hosts_shell_keeps_its_history_there(shell: &str, ext: &str, command: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let _helpers = Helpers(dir.path().to_path_buf());
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut core = open(dir.path());
+    let (_, pane) = remote_project_with(&mut core, &work, shell);
+    let history = || {
+        let file = Path::new("shell-integration").join("history").join(format!("{pane}.{ext}"));
+        client_dir(dir.path()).map(|client| client.join(file)).filter(|file| file.is_file())
+    };
+    // The file is there before the shell reads its first line: what is
+    // typed can't end up in the user's own history.
+    wait_until(&mut core, "the terminal's own history on the host", |_| history().is_some());
+    type_line(&core, pane, command);
+    wait_for_text(&mut core, pane, "there-42");
+    wait_until(&mut core, "the command in the terminal's history", |_| {
+        std::fs::read_to_string(history().unwrap()).is_ok_and(|text| text.trim_end().ends_with(command))
+    });
+}
+
+#[test]
+fn bash_on_the_host_keeps_its_history_there() {
+    use termroost_core::session::shell;
+    let Some(bash) = shell::detect_shells().into_iter().find(|o| o.name.to_lowercase().contains("bash")) else {
+        eprintln!("no bash installed; skipping");
+        return;
+    };
+    let bash = shell::split_command_line(&bash.command).unwrap().program;
+    eprintln!("using {bash}");
+    let own = tempfile::tempdir().unwrap();
+    let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+    // bash's usual history, in the test's folder instead of the user's.
+    let rc = own.path().join("bashrc");
+    std::fs::write(&rc, format!("HISTFILE='{}'\n", slashes(&own.path().join("bash_history")))).unwrap();
+    let shell = shell::join_command_line(&[bash.as_str(), "--rcfile", &slashes(&rc), "-i"]);
+    a_hosts_shell_keeps_its_history_there(&shell, "bash_history", "echo there-$((6*7))");
+}
+
+/// The same for Windows PowerShell, and PowerShell 7 where installed: what
+/// a Windows host's terminals start when their project names no shell.
+#[cfg(windows)]
+#[test]
+fn powershell_on_the_host_keeps_its_history_there() {
+    use termroost_core::session::shell;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for exe in ["powershell", "pwsh"] {
+        let Some(program) = shell::find_program(exe, &path) else {
+            eprintln!("{exe} not installed; skipping it");
+            continue;
+        };
+        eprintln!("using {}", program.display());
+        let shell = shell::join_command_line(&[program.display().to_string().as_str(), "-NoLogo", "-NoProfile"]);
+        a_hosts_shell_keeps_its_history_there(&shell, "ps_history", "echo \"there-$(6*7)\"");
+    }
 }
 
 /// What master's Files tab and Git tab ask, of a host: each runs there, and
@@ -362,7 +516,9 @@ fn files_are_moved_and_git_is_run_on_the_host() {
         return;
     }
     git(&["init", "-q", "-b", "main"]);
-    for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+    // (Files are compared as written, whatever the machine's setting.)
+    let settings = [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")];
+    for (key, value) in settings {
         git(&["config", key, value]);
     }
     git(&["add", "b.txt"]);
@@ -478,9 +634,9 @@ fn a_folder_on_the_host_is_searched_there() {
     };
     let query = Query { text: "total".into(), ..Query::default() };
     let (files, done) = search(&query);
-    let found: Vec<(String, usize)> =
-        files.iter().map(|f| (f.path.strip_prefix(&work).unwrap().display().to_string(), f.hits.len())).collect();
-    assert_eq!(found, [("notes.md".to_owned(), 1), ("src/a.rs".to_owned(), 2)]);
+    let found: Vec<(&Path, usize)> =
+        files.iter().map(|f| (f.path.strip_prefix(&work).unwrap(), f.hits.len())).collect();
+    assert_eq!(found, [(Path::new("notes.md"), 1), (Path::new("src/a.rs"), 2)]);
     assert_eq!(done.map(|d| d.files), Some(2));
     let only_rust = Query { include: "*.rs".into(), match_case: true, ..query.clone() };
     assert_eq!(search(&only_rust).0.len(), 1);
@@ -535,16 +691,27 @@ fn an_agent_on_the_host_calls_terminalroosters_tools() {
     let (_listener, calls) = mcp::Listener::start(&dir.path().join("app")).unwrap();
     let mut core = open(dir.path());
     let (_, pane) = remote_project(&mut core, &work);
-    type_line(&core, pane, &format!("echo \"dir=${}\"", mcp::DIR_ENV));
-    wait_for_text(&mut core, pane, "dir=/");
+
+    // Where the helper there listens: in this client's folder for the
+    // host, which the terminal's environment names.
+    let listening = || client_dir(dir.path()).filter(|there| there.join("mcp.json").is_file());
+    wait_until(&mut core, "the helper to listen for agents", |_| listening().is_some());
+    let there = listening().unwrap();
+    let var = mcp::DIR_ENV;
+    type_line(&core, pane, &if cfg!(windows) { format!("echo dir=%{var}%") } else { format!("echo \"dir=${var}\"") });
+    wait_for_wrapped(&mut core, pane, &format!("dir={}", there.display()));
     let shell = core.terminal(pane).unwrap().remote_shell_pid();
 
-    // Where the helper there listens, as the terminal's environment says.
-    let said = screen_text(&core, pane);
-    let there = said.lines().find_map(|l| l.trim().strip_prefix("dir=")).unwrap().to_owned();
-    assert!(Path::new(&there).join("mcp.json").is_file(), "{there}");
-    let script = remote_root(dir.path()).join("terminalrooster-mcp");
-    assert!(std::fs::read_to_string(&script).unwrap().contains("mcp \"$@\""));
+    // What agents there are told to start as their MCP server: a script,
+    // or on Windows a copy of the helper.
+    let server = if cfg!(windows) {
+        remote_root(dir.path()).join("mcp").join(mcp::COPY_NAME)
+    } else {
+        let script = remote_root(dir.path()).join("terminalrooster-mcp");
+        assert!(std::fs::read_to_string(&script).unwrap().contains("mcp \"$@\""));
+        std::env::current_exe().unwrap()
+    };
+    assert!(server.is_file(), "{}", server.display());
 
     let answering = std::thread::spawn(move || {
         let call = calls.recv_blocking().unwrap();
@@ -552,7 +719,7 @@ fn an_agent_on_the_host_calls_terminalroosters_tools() {
         call.answer(mcp::ToolResult::ok("two sessions, said the app"));
         (tool, host, ancestors)
     });
-    let mut agent = Process::new(std::env::current_exe().unwrap())
+    let mut agent = Process::new(server)
         .args(["mcp_entry", "--exact", "--nocapture", "--test-threads=1"])
         .env(MCP_ENV, "1")
         .env(mcp::DIR_ENV, &there)

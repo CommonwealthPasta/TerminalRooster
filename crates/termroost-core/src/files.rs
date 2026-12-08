@@ -236,14 +236,15 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<FileMeta, FsError> {
 }
 
 /// The folder `path` names, made absolute: `~` and a path starting with
-/// `~/` are in the home folder, and so is a relative path. `None` when it
-/// is not a folder.
+/// `~/` (on Windows `~\` too) are in the home folder, and so is a relative
+/// path. `None` when it is not a folder.
 pub fn resolve_dir(path: &Path) -> Result<PathBuf, String> {
     let home = || directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default();
     let text = path.to_string_lossy();
+    let in_home = text.strip_prefix("~/").or_else(|| text.strip_prefix(r"~\").filter(|_| cfg!(windows)));
     let full = if text.is_empty() || text == "~" {
         home()
-    } else if let Some(rest) = text.strip_prefix("~/") {
+    } else if let Some(rest) = in_home {
         home().join(rest)
     } else if path.is_absolute() {
         path.to_path_buf()
@@ -276,20 +277,27 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// The folders whose path starts with `partial` (`/srv/a` gives `/srv/app/`
 /// and `/srv/assets/`), for completing a folder as it is typed. At most
-/// `limit` of them, sorted.
+/// `limit` of them, sorted. On Windows a path may be typed with `\` as well
+/// (`C:\Us` gives `C:\Users\`), and names are matched whatever their case,
+/// as the system takes them.
 pub fn complete_dir(partial: &str, limit: usize) -> Vec<String> {
-    let (dir, prefix) = match partial.rfind('/') {
-        Some(i) => (&partial[..=i], &partial[i + 1..]),
-        None => return Vec::new(),
-    };
+    let last = if cfg!(windows) { partial.rfind(['/', '\\']) } else { partial.rfind('/') };
+    let Some(last) = last else { return Vec::new() };
+    let (dir, prefix) = (&partial[..=last], &partial[last + 1..]);
+    // Ends each with the separator the path was typed with.
+    let separator = &partial[last..=last];
     let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "/" } else { dir }) else { return Vec::new() };
     let hidden = prefix.starts_with('.');
+    let starts = |name: &str| match name.get(..prefix.len()) {
+        Some(start) if cfg!(windows) => start.eq_ignore_ascii_case(prefix),
+        start => start == Some(prefix),
+    };
     let mut found: Vec<String> = entries
         .flatten()
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.starts_with(prefix) && (hidden || !name.starts_with('.')))
-        .map(|name| format!("{dir}{name}/"))
+        .filter(|name| starts(name) && (hidden || !name.starts_with('.')))
+        .map(|name| format!("{dir}{name}{separator}"))
         .collect();
     found.sort();
     found.truncate(limit);
@@ -350,5 +358,12 @@ mod tests {
         assert_eq!(complete_dir(&format!("{base}a"), 10), [format!("{base}app/"), format!("{base}assets/")]);
         assert_eq!(complete_dir(&format!("{base}."), 10), [format!("{base}.hidden/")]);
         assert_eq!(complete_dir(&format!("{base}a"), 1).len(), 1);
+        // As Windows' paths are typed: with `\`, in any case.
+        if cfg!(windows) {
+            let base = format!("{}\\", dir.path().display());
+            assert_eq!(complete_dir(&format!("{base}AS"), 10), [format!("{base}assets\\")]);
+        } else {
+            assert!(complete_dir(&format!("{base}AS"), 10).is_empty());
+        }
     }
 }

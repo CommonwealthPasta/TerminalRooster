@@ -48,20 +48,26 @@ pub fn split_remote(input: &str) -> Option<(String, String)> {
     })
 }
 
-/// `input` (`head` then a partial name) completed with what `names` (the
-/// folders there that start with it) share, or `None` when that adds
-/// nothing. A unique match gets a `/`.
-pub fn complete_from(input: &str, mut names: Vec<String>) -> Option<String> {
-    let cut = input.rfind('/').map(|i| i + 1).unwrap_or(0);
-    let head = &input[..cut];
-    names.sort();
-    let first = names.first()?;
-    let common = names.iter().skip(1).fold(first.chars().count(), |n, other| {
+/// Whether a path typed for an SSH host starts at the top there, so its
+/// folders can be asked for: `/srv`, and on a host with Windows `C:\src`
+/// (with either slash) too.
+pub fn rooted_there(path: &str, windows: bool) -> bool {
+    let drive = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && path.as_bytes().get(1) == Some(&b':');
+    path.starts_with('/') || (windows && (drive || path.starts_with('\\')))
+}
+
+/// `input` completed with what `found` share: the folders on a host that
+/// start with it, each whole and ending as the host ends them (with the
+/// separator the path was typed with, in the case the host has the name
+/// in). `None` when that adds nothing. A unique match is taken whole.
+pub fn complete_from(input: &str, found: &[String]) -> Option<String> {
+    let first = found.first()?;
+    let common = found.iter().skip(1).fold(first.chars().count(), |n, other| {
         first.chars().zip(other.chars()).take(n).take_while(|(a, b)| a == b).count()
     });
-    let stem: String = first.chars().take(common).collect();
-    let done = if names.len() == 1 { format!("{head}{stem}/") } else { format!("{head}{stem}") };
-    (done != input).then_some(done)
+    let done: String = first.chars().take(common).collect();
+    // What they share is not less than what was typed (in whichever case).
+    (done != input && done.chars().count() >= input.chars().count()).then_some(done)
 }
 
 /// `input` with its last folder name completed as far as the folders there
@@ -108,11 +114,23 @@ mod tests {
 
     #[test]
     fn remote_names_complete_as_far_as_they_agree() {
-        let found = ["/srv/apple".to_owned(), "/srv/apps".to_owned()];
-        let names = found.iter().map(|f| f.trim_end_matches('/').rsplit('/').next().unwrap().to_owned()).collect();
-        assert_eq!(complete_from("/srv/a", names), Some("/srv/app".into()));
-        assert_eq!(complete_from("/srv/a", vec!["apple".into()]), Some("/srv/apple/".into()));
-        assert_eq!(complete_from("/srv/x", Vec::new()), None);
+        let found = ["/srv/apple/".to_owned(), "/srv/apps/".to_owned()];
+        assert_eq!(complete_from("/srv/a", &found), Some("/srv/app".into()));
+        assert_eq!(complete_from("/srv/app", &found), None, "ambiguous, nothing to add");
+        assert_eq!(complete_from("/srv/a", &found[..1]), Some("/srv/apple/".into()));
+        assert_eq!(complete_from("/srv/x", &[]), None);
+        // As a host with Windows answers: with the separator typed, and
+        // the names in the case it has them in.
+        let found = [r"C:\Users\".to_owned(), r"C:\Users.old\".to_owned()];
+        assert_eq!(complete_from(r"C:\us", &found), Some(r"C:\Users".into()));
+        assert_eq!(complete_from(r"C:\us", &found[..1]), Some(r"C:\Users\".into()));
+    }
+
+    #[test]
+    fn paths_from_the_top_of_a_host() {
+        assert!(rooted_there("/srv/a", false) && rooted_there("/srv/a", true));
+        assert!(rooted_there(r"C:\Us", true) && rooted_there("c:/us", true) && rooted_there(r"\Users", true));
+        assert!(!rooted_there(r"C:\Us", false) && !rooted_there("app", true) && !rooted_there("~/app", true));
     }
 
     fn tree() -> (PathBuf, impl Drop) {

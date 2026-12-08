@@ -99,6 +99,9 @@ impl App {
         }
         header = header.push(place);
         header = header.push(space::horizontal());
+        // Always something here, so what follows keeps its place in the row
+        // as the meter comes and goes.
+        header = header.push(self.view_meter(&machine).unwrap_or_else(|| space::horizontal().width(0).into()));
         if git.is_some() {
             header = header.push(tip(
                 ui::small("Branches", theme::button_tonal).on_press(Message::Branches(BranchesMsg::Open)),
