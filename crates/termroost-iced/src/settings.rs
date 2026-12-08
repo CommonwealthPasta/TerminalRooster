@@ -632,21 +632,21 @@ impl App {
             ),
             ui::switch(st.nvim_setup).on_toggle(Message::NvimSetup),
         ));
-        // The setup's: Neovim with another configuration shows them its own way.
-        if st.nvim_setup {
-            let shown = self.prefs.usages;
-            let views = [(View::List, "List below"), (View::Popup, "Popup"), (View::Panel, "Right panel")]
-                .map(|(view, label)| (label.to_owned(), shown == view, Message::Usages(UsagesMsg::Show(view))));
-            rows.push(setting(
-                "Show usages in",
-                Some(
-                    "What refers to the name under the cursor: grr in Neovim, or Show usages in its right-click \
-                     menu. In a list below the file, a popup at the cursor, or the right panel here."
-                        .to_owned(),
-                ),
-                ui::segmented(views),
-            ));
-        }
+        // The built-in editor's, and the setup's: Neovim with another
+        // configuration shows them its own way.
+        let shown = self.prefs.usages;
+        let views = [(View::List, "List below"), (View::Popup, "Popup"), (View::Panel, "Right panel")]
+            .map(|(view, label)| (label.to_owned(), shown == view, Message::Usages(UsagesMsg::Show(view))));
+        let keys = self.keymap.hint("Show usages in the right-click menu", Action::ShowUsages);
+        let neovim = if st.nvim_setup { "; grr in Neovim" } else { "" };
+        rows.push(setting(
+            "Show usages in",
+            Some(format!(
+                "What refers to the name under the cursor: {keys}{neovim}. In a list below the file, a popup at \
+                 the cursor, or the right panel here."
+            )),
+            ui::segmented(views),
+        ));
         settings_card(rows)
     }
 

@@ -120,7 +120,8 @@ pub struct Prefs {
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
-    /// Where Neovim, with Terminal Rooster's setup, shows a name's usages.
+    /// Where a name's usages show: the built-in editor's, and those of
+    /// Neovim with Terminal Rooster's setup.
     pub usages: termroost_core::lsp::usages::View,
     /// Whether to ask before installing a language's support.
     pub install_languages: InstallMode,
@@ -654,7 +655,7 @@ pub enum Message {
     EditorAppsFound(Vec<EditorApp>),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
-    /// Usages listed by Neovim, in the right panel.
+    /// Usages an editor listed: where they show, and going to one.
     Usages(UsagesMsg),
     Languages(LangMsg),
     NewTaskInput(String),
@@ -779,7 +780,8 @@ pub struct App {
     /// What each file took the place of on screen as it was opened to be
     /// read (`None`: the terminals), to show again if it can't be read.
     pub(crate) shown_before: HashMap<DocId, Option<DocId>>,
-    /// The usages a Neovim of each session last listed for the right panel.
+    /// The usages last listed in each session: by a Neovim for the right
+    /// panel, or by the built-in editor.
     pub(crate) usages: HashMap<TabId, Listed>,
     /// How many files for usages were given to Neovims (see `usages`).
     pub(crate) usages_files: u64,
@@ -3200,6 +3202,7 @@ impl App {
             | Action::EditorSelectAll
             | Action::EditorMenu
             | Action::GoToDefinition
+            | Action::ShowUsages
             | Action::GoBack
             | Action::GoForward
             | Action::ShowInfo

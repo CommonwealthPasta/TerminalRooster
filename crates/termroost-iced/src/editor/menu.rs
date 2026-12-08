@@ -36,6 +36,9 @@ pub enum PopupKind {
     Menu,
     /// The places something is defined at, to pick one.
     Places(Vec<Location>),
+    /// What refers to what is at the cursor, to pick one: the usages the
+    /// session last listed (see `crate::usages`).
+    Usages,
     /// What a language server says of what is at the cursor: its type and
     /// its documentation, as Markdown.
     Info(String),
@@ -87,6 +90,7 @@ impl App {
             }
             Action::EditorSelectAll => act(self, text_editor::Action::SelectAll),
             Action::GoToDefinition => self.go_to_definition(id),
+            Action::ShowUsages => self.show_usages(id),
             Action::GoBack => self.go_back(id, false),
             Action::GoForward => self.go_back(id, true),
             Action::ShowInfo => self.show_info(id),
@@ -134,6 +138,7 @@ impl App {
         let content = match &popup.kind {
             PopupKind::Menu => self.editor_menu(id, t),
             PopupKind::Places(places) => self.places_menu(id, places),
+            PopupKind::Usages => self.usages_popup()?,
             PopupKind::Info(said) => super::info::card(said),
             PopupKind::Rename { name, .. } => self.rename_box(name),
         };
@@ -178,6 +183,7 @@ impl App {
         let served = self.doc(id).is_some_and(|(_, doc)| self.lsp_ready(&doc.path));
         let items = column![
             item("Go to definition", Action::GoToDefinition, served),
+            item("Show usages", Action::ShowUsages, served),
             item("Show type and docs", Action::ShowInfo, served),
             item("Rename…", Action::RenameSymbol, served),
             item("Format file", Action::FormatFile, served),

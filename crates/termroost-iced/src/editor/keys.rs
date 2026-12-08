@@ -8,12 +8,16 @@ use iced::widget::text_editor::{Binding, KeyPress, Status};
 use super::{DocId, EditorMsg};
 use crate::app::Message;
 use crate::keymap::{Action, Keymap};
+use crate::usages::UsagesMsg;
 
-/// Whether there is a place to go back to, and one to go forward to.
+/// Whether there is a place to go back to, and one to go forward to; and
+/// whether a list floats over the text to pick from, which the arrows and
+/// Enter then do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ways {
     pub back: bool,
     pub forward: bool,
+    pub pick: bool,
 }
 
 /// What a key press does in the editor of file `doc`. The editor's own
@@ -31,6 +35,16 @@ pub fn binding(keymap: &Keymap, doc: DocId, ways: Ways, press: KeyPress) -> Opti
     let typed = press.text.as_deref().and_then(|t| t.chars().find(|c| !c.is_control()));
     if let Some(c) = typed.filter(|_| mods.control() && mods.alt()) {
         return Some(Binding::Insert(c));
+    }
+    // A list of usages over the text: up and down it, and to the one picked.
+    if ways.pick && mods.is_empty() {
+        let usages = |msg| Some(Binding::Custom(Message::Usages(msg)));
+        match press.key.as_ref() {
+            Key::Named(Named::ArrowDown) => return usages(UsagesMsg::Step { back: false }),
+            Key::Named(Named::ArrowUp) => return usages(UsagesMsg::Step { back: true }),
+            Key::Named(Named::Enter) => return usages(UsagesMsg::GoToPicked),
+            _ => {}
+        }
     }
     // The editor's shortcuts win over the app's while it has the keyboard.
     match keymap.editor_action(&press.key, press.physical_key, mods) {
@@ -103,6 +117,7 @@ mod tests {
             Some(Binding::Custom(Message::Editor(EditorMsg::Redo(_)))) => "redo".into(),
             Some(Binding::Custom(Message::Editor(EditorMsg::Indent(_, back)))) => format!("indent back={back}"),
             Some(Binding::Custom(Message::Editor(EditorMsg::Run(_, action)))) => format!("{action:?}"),
+            Some(Binding::Custom(Message::Usages(msg))) => format!("{msg:?}"),
             Some(Binding::Insert(c)) => format!("insert {c}"),
             Some(Binding::Copy) => "copy".into(),
             Some(Binding::Paste) => "paste".into(),
@@ -180,9 +195,28 @@ mod tests {
         let nowhere = Ways::default();
         assert_eq!(b(nowhere, left()), "none", "the app's: to the terminal on the left");
         assert_eq!(b(nowhere, right()), "none");
-        let back = Ways { back: true, forward: false };
+        let back = Ways { back: true, ..nowhere };
         assert_eq!(b(back, left()), "GoBack");
         assert_eq!(b(back, right()), "none");
-        assert_eq!(b(Ways { back: false, forward: true }, right()), "GoForward");
+        assert_eq!(b(Ways { forward: true, ..nowhere }, right()), "GoForward");
+    }
+
+    #[test]
+    fn a_list_over_the_text_takes_the_arrows_and_enter() {
+        let keymap = Keymap::new(&BTreeMap::new());
+        let named = |key, code, mods| press(Key::Named(key), code, mods, None, true);
+        let b = |ways, p| describe(binding(&keymap, DocId(1), ways, p));
+        let picking = Ways { pick: true, ..Ways::default() };
+        let none = Modifiers::empty();
+        assert_eq!(b(picking, named(Named::ArrowDown, Code::ArrowDown, none)), "Step { back: false }");
+        assert_eq!(b(picking, named(Named::ArrowUp, Code::ArrowUp, none)), "Step { back: true }");
+        assert_eq!(b(picking, named(Named::Enter, Code::Enter, none)), "GoToPicked");
+        assert_eq!(b(picking, named(Named::Escape, Code::Escape, none)), "none", "the app's: it closes the list");
+        assert_eq!(b(picking, named(Named::F12, Code::F12, Modifiers::SHIFT)), "ShowUsages");
+        // Without one they are the text's.
+        let text = Ways::default();
+        assert_eq!(b(text, named(Named::F12, Code::F12, Modifiers::SHIFT)), "ShowUsages");
+        assert!(b(text, named(Named::ArrowDown, Code::ArrowDown, none)).starts_with("Move"));
+        assert_eq!(b(text, named(Named::Enter, Code::Enter, none)), "Enter");
     }
 }

@@ -127,7 +127,11 @@ impl App {
             DocKind::Text(t) => {
                 let id = doc.id;
                 let keymap = self.keymap.clone();
-                let ways = keys::Ways { back: self.lsp.can_go_back(), forward: self.lsp.can_go_forward() };
+                let ways = keys::Ways {
+                    back: self.lsp.can_go_back(),
+                    forward: self.lsp.can_go_forward(),
+                    pick: self.picking_usage(id),
+                };
                 let dark = self.theme().extended_palette().is_dark;
                 let mut editor = CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, dark))
                     .id(FILE_EDITOR)
@@ -155,6 +159,7 @@ impl App {
                     conflict_banner(id, t.conflict),
                     self.language_note(doc),
                     self.problems_panel(id, t),
+                    self.usages_below(),
                     self.status_line(doc, t)
                 ]
                 .into()

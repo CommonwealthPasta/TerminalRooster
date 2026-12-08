@@ -1,6 +1,6 @@
 //! The right panel: the project's tasks, the git log of the session on
-//! screen, the files of the session's folder, the notes, or the usages
-//! Neovim listed.
+//! screen, the files of the session's folder, the notes, or the usages an
+//! editor listed.
 
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
@@ -57,7 +57,7 @@ impl SideTab {
 
 impl App {
     /// Whether the panel has `tab`: the Git tab needs a session in a
-    /// repository, the Usages tab Neovim showing usages in the panel.
+    /// repository, the Usages tab usages showing in the panel.
     pub(crate) fn has_side_tab(&self, tab: SideTab) -> bool {
         match tab {
             SideTab::Git => self.in_repo(),
