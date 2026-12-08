@@ -71,7 +71,8 @@ impl App {
             .into()
     }
 
-    /// A notification: pressing it shows its terminal.
+    /// A notification: pressing it shows its terminal, or the tasks of the
+    /// project an agent added one to.
     fn inbox_entry<'a>(&self, e: &'a Entry, now: i64) -> Element<'a, Message> {
         let n = &e.notice;
         let seen = e.seen;
@@ -92,12 +93,12 @@ impl App {
             let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
             lines = lines.push(text(shorten(&detail, 160)).size(12).style(ink));
         }
-        lines = lines.push(muted_text(self.place_of(e.pane).unwrap_or_default()));
+        lines = lines.push(muted_text(self.place(e.about).unwrap_or_default()));
         button(row![mark, lines].spacing(10))
             .width(Length::Fill)
             .padding(ENTRY_PADDING)
             .style(theme::row_button)
-            .on_press(Message::ShowPane(e.pane))
+            .on_press(Message::ShowNotified(e.about))
             .into()
     }
 }

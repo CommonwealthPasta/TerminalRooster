@@ -1,7 +1,7 @@
 //! An MCP (Model Context Protocol) server, through which coding agents act
 //! on Terminal Rooster: list its sessions, close them, remove a git
-//! worktree together with its sessions, and show the user a file in its
-//! editor (see [`Tool`]).
+//! worktree together with its sessions, show the user a file in its
+//! editor, and add a task to a project's list (see [`Tool`]).
 //!
 //! It comes in two halves:
 //!
@@ -58,7 +58,7 @@ fn front_end() -> std::sync::MutexGuard<'static, Option<async_channel::Sender<Ca
 /// waits for the answer. Says so when the MCP server is off here.
 pub(crate) fn deliver(tool: Tool, ancestors: Vec<u32>, host: &str) -> ToolResult {
     let Some(calls) = front_end().clone() else { return ToolResult::error(OFF) };
-    tracing::info!(?tool, host, "an agent on a host calls");
+    tracing::info!(tool = ?tool.logged(), host, "an agent on a host calls");
     let (reply, answered) = async_channel::bounded(1);
     let call = Call { tool, ancestors, host: Some(host.to_owned()), reply };
     match calls.send_blocking(call) {
@@ -215,7 +215,7 @@ fn handle(conn: TcpStream, token: &str, calls: &async_channel::Sender<Call>) -> 
         tracing::warn!("MCP call with a wrong token");
         return Ok(());
     }
-    tracing::info!(tool = ?req.tool, "an agent calls");
+    tracing::info!(tool = ?req.tool.logged(), "an agent calls");
     let (call, answered) = Call::new(req.tool, req.ancestors);
     let result = match calls.send_blocking(call) {
         // Every copy of the call dropped unanswered ends the wait too.

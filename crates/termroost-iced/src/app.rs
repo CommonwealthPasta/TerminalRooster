@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::{column, container, operation, pane_grid, row, stack, text_editor};
 use iced::{Element, Length, Subscription, Task, keyboard, window};
@@ -35,7 +35,7 @@ use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion
 use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
-use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
+use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
@@ -59,6 +59,8 @@ pub const RENAME_INPUT: &str = "rename-input";
 pub const PROJECT_SEARCH: &str = "project-search";
 pub const TASK_INPUT: &str = "task-input";
 pub const TASK_EDIT_INPUT: &str = "task-edit-input";
+/// Widget id of the Tasks tab's list, for scrolling it.
+pub const TASKS_LIST: &str = "tasks-list";
 pub const DIALOG_FIRST_INPUT: &str = "dialog-first-input";
 
 /// Front-end preferences, stored in the core as an opaque JSON value.
@@ -510,9 +512,11 @@ pub enum Message {
     /// The window's id from the system.
     WindowRawId(u64),
     CloseRequested,
-    /// Bring a terminal into view and focus it (from a notification).
-    ShowPane(PaneId),
-    DismissToast(PaneId),
+    /// Bring what a notification is about into view: a terminal, which is
+    /// focused, or the tasks of a project.
+    ShowNotified(About),
+    /// Take down the pop-up of this notification in the list under the bell.
+    DismissToast(u64),
     /// Open or close the list of notifications under the bell.
     ToggleInbox,
     CloseInbox,
@@ -894,7 +898,8 @@ pub struct App {
     pub(crate) task_drag: Option<TaskDrag>,
     /// Alerts in terminals the user has not looked at since.
     pub(crate) notices: HashMap<PaneId, PaneNotices>,
-    /// Pop-ups about terminals that are out of view, oldest first.
+    /// Pop-ups about terminals that are out of view, and about tasks agents
+    /// added, oldest first.
     pub(crate) toasts: Vec<Toast>,
     /// Every alert, for the list under the bell.
     pub(crate) inbox: Inbox,
@@ -904,8 +909,8 @@ pub struct App {
     /// session, while the window has focus. Programs in it are told they
     /// have focus (if they asked to know), and its alerts are dropped.
     attended: Option<PaneId>,
-    /// Clicks on desktop notifications, by pane.
-    clicks: (async_channel::Sender<PaneId>, async_channel::Receiver<PaneId>),
+    /// Clicks on desktop notifications, by what they are about.
+    clicks: (async_channel::Sender<About>, async_channel::Receiver<About>),
     /// The MCP server, while it is on (see `mcp`).
     pub(crate) mcp: Option<McpServer>,
     /// Why the MCP server is off though turned on.
@@ -964,7 +969,7 @@ impl Hash for Servers {
 }
 
 /// Hashable wrapper for the clicks on desktop notifications.
-struct Clicks(async_channel::Receiver<PaneId>);
+struct Clicks(async_channel::Receiver<About>);
 
 impl Hash for Clicks {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -1155,7 +1160,7 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             Subscription::run_with(Events(self.core.events()), |e| e.0.clone()).map(Message::Core),
-            Subscription::run_with(Clicks(self.clicks.1.clone()), |c| c.0.clone()).map(Message::ShowPane),
+            Subscription::run_with(Clicks(self.clicks.1.clone()), |c| c.0.clone()).map(Message::ShowNotified),
             keyboard::listen().map(Message::Key),
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(|event, _status, id| match event {
@@ -1587,12 +1592,11 @@ impl App {
                 }
             }
             Message::WindowRawId(raw) => crate::drag_pointer::set_window(raw),
-            Message::ShowPane(pane) => return self.show_pane(pane),
-            Message::DismissToast(pane) => {
-                for t in self.toasts.iter().filter(|t| t.pane == pane) {
-                    self.inbox.seen(t.entry);
-                }
-                self.toasts.retain(|t| t.pane != pane);
+            Message::ShowNotified(About::Pane(pane)) => return self.show_pane(pane),
+            Message::ShowNotified(About::Task { project, task }) => return self.show_task(project, task),
+            Message::DismissToast(entry) => {
+                self.inbox.seen(entry);
+                self.toasts.retain(|t| t.entry != entry);
             }
             Message::ToggleInbox => self.inbox.set_open(!self.inbox.is_open()),
             Message::CloseInbox => self.inbox.set_open(false),
@@ -1639,7 +1643,7 @@ impl App {
                 notify::desktop(
                     crate::DISPLAY_NAME.into(),
                     "Desktop notifications work. Clicking one brings its terminal into view.".into(),
-                    pane,
+                    About::Pane(pane),
                     self.clicks.0.clone(),
                 );
             }
@@ -2952,7 +2956,8 @@ impl App {
         if !notices.add(notice.clone()) {
             // Repeats an alert from a moment ago; keep its pop-up's text current.
             let detail = notices.iter().find(|n| n.category == category).and_then(|n| n.detail.clone());
-            if let Some(t) = self.toasts.iter_mut().find(|t| t.pane == pane && t.notice.category == category) {
+            let about = About::Pane(pane);
+            if let Some(t) = self.toasts.iter_mut().find(|t| t.about == about && t.notice.category == category) {
                 t.notice.detail = detail.clone();
             }
             self.inbox.repeat(pane, category, detail);
@@ -2962,20 +2967,108 @@ impl App {
         if level != Level::Prominent {
             return Task::none();
         }
+        let in_view = self.pane_visible(pane);
+        self.pop_up(Toast { about: About::Pane(pane), entry, notice, place, shown: Instant::now() }, in_view)
+    }
+
+    /// Says a prominent notification: on the desktop while the window is in
+    /// the background, else as a pop-up in the window, unless what it is
+    /// about is `in_view` there.
+    fn pop_up(&mut self, toast: Toast, in_view: bool) -> Task<Message> {
         if !self.window_focused {
-            let body = notice.detail.iter().chain([&place]).cloned().collect::<Vec<_>>().join(" · ");
-            notify::desktop(notice.headline.clone(), body, pane, self.clicks.0.clone());
+            let notice = &toast.notice;
+            let body = notice.detail.iter().chain([&toast.place]).cloned().collect::<Vec<_>>().join(" · ");
+            notify::desktop(notice.headline.clone(), body, toast.about, self.clicks.0.clone());
             if let Some(id) = self.window_id {
                 return window::request_user_attention(id, Some(window::UserAttention::Informational));
             }
-        } else if !self.pane_visible(pane) {
-            self.toasts.retain(|t| t.pane != pane);
-            self.toasts.push(Toast { pane, entry, notice, place, shown: std::time::Instant::now() });
+        } else if !in_view {
+            // One for a terminal, and one for the tasks added to a project:
+            // the latest.
+            let place = |about: About| match about {
+                About::Pane(pane) => (Some(pane), None),
+                About::Task { project, .. } => (None, Some(project)),
+            };
+            let same = place(toast.about);
+            self.toasts.retain(|t| place(t.about) != same);
+            self.toasts.push(toast);
             if self.toasts.len() > 4 {
                 self.toasts.remove(0);
             }
         }
         Task::none()
+    }
+
+    /// A task an agent (`agent`: its name, when known) added to a project's
+    /// list: says so as loudly as the user chose for what agents do. It
+    /// goes in the list under the bell, and pops up when that is prominent,
+    /// wherever the user looks: the task is added at the list's end, which
+    /// may be out of sight. `text`: the task's, as much as is shown.
+    pub(crate) fn task_added(
+        &mut self,
+        project: ProjectId,
+        task: TaskId,
+        agent: Option<&str>,
+        text: &str,
+    ) -> Task<Message> {
+        let level = self.prefs.level(Category::Agent);
+        let about = About::Task { project, task };
+        let Some(place) = self.place(about).filter(|_| level != Level::Off) else { return Task::none() };
+        let notice = Notice::task_added(agent, text);
+        tracing::debug!(%project, headline = %notice.headline, "notification");
+        let entry = self.inbox.push(about, notice.clone(), chrono::Local::now().timestamp());
+        if level != Level::Prominent {
+            return Task::none();
+        }
+        self.pop_up(Toast { about, entry, notice, place, shown: Instant::now() }, false)
+    }
+
+    /// Where what a notification is about is: "Session 2 · my-service" for
+    /// a terminal, "Tasks · my-service" for a task. `None` once it is gone.
+    pub(crate) fn place(&self, about: About) -> Option<String> {
+        match about {
+            About::Pane(pane) => self.place_of(pane),
+            About::Task { project, task } => {
+                let s = self.core.state();
+                s.task(task).filter(|t| t.project == project)?;
+                Some(format!("Tasks · {}", s.project(project)?.name))
+            }
+        }
+    }
+
+    /// Brings the tasks of a project into view, for the task a notification
+    /// is about, and the window too: the project, in the session the task
+    /// is linked to if it is linked to one, and the Tasks tab, its list at
+    /// the end, where new tasks go. The keyboard stays with the terminal.
+    fn show_task(&mut self, project: ProjectId, task: TaskId) -> Task<Message> {
+        let s = self.core.state();
+        let Some(linked) = s.task(task).filter(|t| t.project == project).map(|t| t.tab) else { return Task::none() };
+        if self.settings.is_some() {
+            self.commit_shell();
+            self.settings = None;
+        }
+        self.rename = None;
+        let about = About::Task { project, task };
+        self.toasts.retain(|t| t.about != about);
+        self.inbox.seen_about(about);
+        self.inbox.set_open(false);
+        match linked {
+            Some(session) => self.dispatch(Command::SelectTab(session)),
+            None => self.dispatch(Command::SelectProject(project)),
+        };
+        // "This session only" lists the tasks of the session on screen: a
+        // task of no session would not be among them.
+        if linked.is_none() && self.prefs.tasks_this_tab_only {
+            self.prefs.tasks_this_tab_only = false;
+        }
+        self.prefs.panel_open = true;
+        self.prefs.side_tab = SideTab::Tasks;
+        self.mark_prefs();
+        let shown = Task::batch([self.after_select(), operation::snap_to_end(TASKS_LIST)]);
+        match self.window_id {
+            Some(id) => Task::batch([shown, window::gain_focus(id)]),
+            None => shown,
+        }
     }
 
     /// Brings a terminal into view and focuses it, and the window too.
@@ -2986,7 +3079,7 @@ impl App {
             self.settings = None;
         }
         self.rename = None;
-        self.toasts.retain(|t| t.pane != pane);
+        self.toasts.retain(|t| t.about != About::Pane(pane));
         self.inbox.set_open(false);
         self.dispatch(Command::SelectTab(tab));
         self.dispatch(Command::FocusPane(pane));
@@ -3023,14 +3116,20 @@ impl App {
         }
         if let Some(p) = attended {
             if self.notices.remove(&p).is_some() {
-                self.toasts.retain(|t| t.pane != p);
+                self.toasts.retain(|t| t.about != About::Pane(p));
             }
             self.inbox.seen_pane(p);
         }
         let s = self.core.state();
         self.notices.retain(|p, n| s.pane(*p).is_some() && n.first().is_some());
-        self.toasts.retain(|t| s.pane(t.pane).is_some());
-        self.inbox.retain(|e| s.pane(e.pane).is_some());
+        // A terminal that closed, a task that was deleted, or whose project
+        // was deleted or archived.
+        let there = |about: About| match about {
+            About::Pane(pane) => s.pane(pane).is_some(),
+            About::Task { project, task } => s.task(task).is_some_and(|t| t.project == project),
+        };
+        self.toasts.retain(|t| there(t.about));
+        self.inbox.retain(|e| there(e.about));
     }
 
     fn commit_shell(&mut self) {

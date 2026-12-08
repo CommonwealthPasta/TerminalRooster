@@ -1,8 +1,8 @@
 //! Coding agents acting on the app through its MCP server (see
 //! `termroost_core::mcp`), while it is turned on in Settings: they list
 //! the sessions, close one, remove a git worktree with its sessions, as
-//! the Worktrees dialog does, or show the user a file as the Files tab
-//! does.
+//! the Worktrees dialog does, show the user a file as the Files tab
+//! does, or list the projects and add a task to the list of one.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -13,13 +13,18 @@ use termroost_core::detect;
 use termroost_core::files::FsError;
 use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
 use termroost_core::mcp::{BranchChoice, Call, Listener, Tool, ToolResult};
-use termroost_core::{AppState, Command, Machine, Tab, TabId};
+use termroost_core::{AppState, Command, Machine, Outcome, PaneId, ProjectId, Tab, TabId};
 
 use crate::app::{App, Message};
 use crate::branches::unmerged_label;
 use crate::editor::{DocId, DocKind};
+use crate::git_panel::shorten;
 use crate::sidebar::display_dir;
+use crate::tasks::one_line;
 use crate::worktree_remove::{RemovalPlan, program_list};
+
+/// The most characters of a task's text the notification about it shows.
+const TASK_CHARS: usize = 80;
 
 /// The MCP server while it is on.
 pub(crate) struct McpServer {
@@ -125,6 +130,8 @@ impl App {
                     return self.check_worktree(call, path, discard_changes, branch);
                 }
                 Tool::OpenFile { path, line } => return self.find_file(call, path, line),
+                Tool::ListProjects => call.answer(self.list_projects(&call.ancestors, call.host.as_deref())),
+                Tool::AddTask { title, project } => return self.agent_adds_task(&call, title, project),
             },
             McpMsg::Checked(call, path, checked) => return self.agent_removes(call, path, checked),
             McpMsg::Found(call, tab, line, found) => return self.agent_opens(call, tab, line, found),
@@ -136,6 +143,11 @@ impl App {
     /// `host`: the remote host the agent runs on, whose processes
     /// `ancestors` are (`None`: this computer).
     fn caller(&self, ancestors: &[u32], host: Option<&str>) -> Option<TabId> {
+        Some(self.core.state().pane(self.callers_terminal(ancestors, host)?)?.tab)
+    }
+
+    /// The terminal the agent runs in, if it is one of ours (see `caller`).
+    fn callers_terminal(&self, ancestors: &[u32], host: Option<&str>) -> Option<PaneId> {
         let s = self.core.state();
         let shell = |pane| {
             let terminal = self.core.terminal(pane)?;
@@ -145,8 +157,8 @@ impl App {
                 Some(host) => terminal.remote().filter(|h| h.name() == host).and(terminal.remote_shell_pid()),
             }
         };
-        let shells: Vec<(u32, TabId)> = s.panes.values().filter_map(|p| Some((shell(p.id)?, p.tab))).collect();
-        ancestors.iter().find_map(|pid| shells.iter().find(|(shell, _)| shell == pid).map(|(_, tab)| *tab))
+        let shells: Vec<(u32, PaneId)> = s.panes.values().filter_map(|p| Some((shell(p.id)?, p.id))).collect();
+        ancestors.iter().find_map(|pid| shells.iter().find(|(shell, _)| shell == pid).map(|(_, pane)| *pane))
     }
 
     fn list_sessions(&self, ancestors: &[u32], host: Option<&str>) -> ToolResult {
@@ -273,6 +285,88 @@ impl App {
         // as the update ends (see `App::update`).
         let removed = self.start_removal(plan, Some(McpRemoval { call, closed, kept: checked.kept }));
         Task::batch([removed, self.after_select()])
+    }
+}
+
+impl App {
+    /// The session the agent runs in, if that is one of ours, and the
+    /// project it is in.
+    fn callers_session(&self, ancestors: &[u32], host: Option<&str>) -> Option<(TabId, ProjectId)> {
+        let session = self.caller(ancestors, host)?;
+        Some((session, self.core.state().tab(session)?.project))
+    }
+
+    /// The projects in the list. Archived ones are left out: they take no
+    /// tasks until they are restored.
+    fn list_projects(&self, ancestors: &[u32], host: Option<&str>) -> ToolResult {
+        let s = self.core.state();
+        let yours = self.callers_session(ancestors, host).map(|(_, project)| project);
+        let projects: Vec<Value> = s
+            .projects
+            .iter()
+            .map(|p| {
+                let mut project = json!({ "id": p.id.0, "name": p.name, "folder": p.working_dir });
+                if let Some(group) = p.group.and_then(|g| s.group(g)) {
+                    project["group"] = json!(group.name);
+                }
+                // The computer its folder is on, when that is another one.
+                if let Some(host) = p.host.as_deref() {
+                    project["host"] = json!(host);
+                }
+                if yours == Some(p.id) {
+                    project["yours"] = json!(true);
+                }
+                project
+            })
+            .collect();
+        ToolResult::ok(serde_json::to_string_pretty(&json!({ "projects": projects })).expect("serializes"))
+    }
+
+    /// Adds the task an agent asked for to a project's list: the project it
+    /// named, else the one its own session is in. It goes to the end of the
+    /// list, as one typed into the Tasks tab of the agent's session does:
+    /// linked to no session, or, while "This session only" is checked, to
+    /// that session, whose tasks are the ones the tab then lists. The user
+    /// is told as of other things agents do (see `App::task_added`): the
+    /// list may be out of sight, or another project's.
+    fn agent_adds_task(&mut self, call: &Call, title: String, project: Option<ProjectId>) -> Task<Message> {
+        let refused = |why: String| {
+            call.answer(ToolResult::error(why));
+            Task::none()
+        };
+        let terminal = self.callers_terminal(&call.ancestors, call.host.as_deref());
+        let own = self.callers_session(&call.ancestors, call.host.as_deref());
+        let Some(project) = project.or(own.map(|(_, project)| project)) else {
+            // Not the project on screen: a task in the wrong list is not
+            // seen to be there.
+            return refused(
+                "Terminal Rooster can't tell which session you run in, so it doesn't know which project the task is \
+                 for. Give project: list_projects gives the ids."
+                    .to_owned(),
+            );
+        };
+        let s = self.core.state();
+        let Some(name) = s.project(project).map(|p| p.name.clone()) else {
+            return refused(match s.archived(project) {
+                Some(a) => {
+                    format!("The project {} is archived: it takes tasks once the user restores it.", a.project.name)
+                }
+                None => format!("There is no project {project}. list_projects gives their ids."),
+            });
+        };
+        // The agent in that terminal, as the sessions list names it.
+        let agent = terminal.and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()));
+        // A session of another project can't have it.
+        let linked = self.prefs.tasks_this_tab_only;
+        let tab = own.filter(|(_, its)| linked && *its == project).map(|(session, _)| session);
+        let shown = shorten(&one_line(&title), TASK_CHARS);
+        let Some(Outcome::Task(task)) = self.dispatch(Command::CreateTask { project, title, tab }) else {
+            let why = self.error.clone().unwrap_or_default();
+            return refused(format!("Could not add the task to the project {name}: {why}"));
+        };
+        tracing::info!(%project, "an agent added a task");
+        call.answer(ToolResult::ok(format!("Added the task to the project {name}.")));
+        self.task_added(project, task, agent, &shown)
     }
 }
 
@@ -580,10 +674,12 @@ fn branch_fate(
 
 #[cfg(test)]
 mod tests {
-    use termroost_core::{Config, Core, Outcome, ProjectId};
+    use termroost_core::{Config, Core};
 
     use super::*;
     use crate::editor::{EditorMsg, FileEditor, OpenAs, OpenFile, disk, picture};
+    use crate::notify::{About, Level};
+    use crate::side_panel::SideTab;
 
     /// An app with a project in each of the folders `dir/<name>`, each with
     /// a session whose terminal runs a program that only waits.
@@ -869,6 +965,248 @@ mod tests {
             assert!(!opened.is_error, "{opened:?}");
             assert!(opened.text.starts_with("Opened a.rs in the session ") && opened.text.ends_with(not_at));
         }
+    }
+
+    /// An agent with `ancestors` calls `tool`, which is answered at once.
+    fn calls(app: &mut App, tool: Tool, ancestors: &[u32]) -> ToolResult {
+        let (call, answered) = Call::new(tool, ancestors.to_vec());
+        let _ = app.update(Message::Mcp(McpMsg::Call(call)));
+        answered.try_recv().expect("answered at once")
+    }
+
+    fn add_task(title: &str, project: Option<ProjectId>) -> Tool {
+        Tool::AddTask { title: title.into(), project }
+    }
+
+    #[test]
+    fn an_agent_adds_a_task_to_its_project_or_the_one_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let [a, b] = projects[..] else { unreachable!() };
+        let _ = app.update(Message::SelectProject(a));
+        let (_, from_b) = session_of(&app, b);
+        let titles =
+            |app: &App, project| app.core.state().tasks_of(project).map(|t| t.title.clone()).collect::<Vec<_>>();
+
+        // No project named: the one its session is in, which is not the
+        // one on screen here. A pop-up says so (the terminal here runs no
+        // agent to name).
+        let added = calls(&mut app, add_task("Fix the build", None), &from_b);
+        assert_eq!(added, ToolResult::ok("Added the task to the project b."));
+        assert_eq!((titles(&app, a), titles(&app, b)), (Vec::new(), vec!["Fix the build".to_owned()]));
+        assert_eq!(popped_up(&app), ["An agent added a task: Fix the build (Tasks · b)"]);
+        let task = &app.core.state().tasks[0];
+        assert_eq!((task.tab, task.done), (None, false), "to do, and linked to no session");
+        assert_eq!(app.toasts[0].about, About::Task { project: b, task: task.id });
+
+        // A project named: that one, whoever asks. It goes below the tasks
+        // the list has. Its pop-up takes the place of the project's last,
+        // and names it by its first line; the bell's list keeps both.
+        let docs = "Write the docs\n\n- the tools\n- other computers";
+        let added = calls(&mut app, add_task(docs, Some(b)), &[u32::MAX]);
+        assert_eq!(added, ToolResult::ok("Added the task to the project b."));
+        assert_eq!(titles(&app, b), ["Fix the build", docs]);
+        assert_eq!(popped_up(&app), ["An agent added a task: Write the docs… (Tasks · b)"]);
+        assert_eq!((app.inbox.entries().count(), app.inbox.unread()), (2, 2));
+
+        // Another project than its own, and a long line.
+        let long = "x".repeat(200);
+        let added = calls(&mut app, add_task(&long, Some(a)), &from_b);
+        assert_eq!(added, ToolResult::ok("Added the task to the project a."));
+        assert_eq!(titles(&app, a), [long]);
+        let cut = format!("An agent added a task: {}… (Tasks · a)", "x".repeat(79));
+        assert_eq!(popped_up(&app), ["An agent added a task: Write the docs… (Tasks · b)".to_owned(), cut]);
+        assert!(app.notice.is_none() && app.error.is_none(), "no banner moves the terminals");
+    }
+
+    /// What the pop-ups say, the oldest first: "headline: detail (place)".
+    fn popped_up(app: &App) -> Vec<String> {
+        let said = |t: &crate::notify::Toast| {
+            format!("{}: {} ({})", t.notice.headline, t.notice.detail.as_deref().unwrap_or_default(), t.place)
+        };
+        app.toasts.iter().map(said).collect()
+    }
+
+    #[test]
+    fn an_added_task_is_told_as_loudly_as_what_agents_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a"]);
+        let (_, from) = session_of(&app, projects[0]);
+
+        // Subtle: in the list under the bell only.
+        app.prefs.notify_agents = Level::Subtle;
+        let added = calls(&mut app, add_task("Fix the build", None), &from);
+        assert!(!added.is_error, "{added:?}");
+        assert_eq!((app.toasts.len(), app.inbox.unread()), (0, 1));
+
+        // Off: added all the same, and said nowhere.
+        app.prefs.notify_agents = Level::Off;
+        let added = calls(&mut app, add_task("Write the docs", None), &from);
+        assert!(!added.is_error, "{added:?}");
+        assert_eq!(app.core.state().tasks.len(), 2);
+        assert_eq!((app.toasts.len(), app.inbox.entries().count()), (0, 1));
+
+        // Prominent: the pop-up too. Dismissed, it is seen in the list.
+        app.prefs.notify_agents = Level::Prominent;
+        let _ = calls(&mut app, add_task("Ship it", None), &from);
+        assert_eq!((app.toasts.len(), app.inbox.unread()), (1, 2));
+        let _ = app.update(Message::DismissToast(app.toasts[0].entry));
+        assert_eq!((app.toasts.len(), app.inbox.unread(), app.inbox.entries().count()), (0, 1, 2));
+
+        // A task that is deleted takes what was said of it along.
+        let _ = calls(&mut app, add_task("Rest", None), &from);
+        let About::Task { task, .. } = app.toasts[0].about else { panic!("about a task") };
+        let _ = app.update(Message::DeleteTask(task));
+        assert_eq!((app.toasts.len(), app.inbox.entries().count()), (0, 2));
+    }
+
+    #[test]
+    fn a_tasks_notification_shows_the_tasks_of_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let [a, b] = projects[..] else { unreachable!() };
+        let (in_b, from_b) = session_of(&app, b);
+        // A second session in b, which is the one b shows from here on.
+        let more = Command::CreateTab { project: b, title: None, working_dir: None };
+        app.dispatch(more).expect("a session");
+        let other = app.active_tab_id().expect("on screen");
+        assert_ne!(other, in_b);
+        let _ = app.update(Message::SelectProject(a));
+        let _ = app.update(Message::ClosePanel);
+        let shows_tasks = |app: &App| app.prefs.panel_open && app.shown_side_tab() == SideTab::Tasks;
+
+        // "Show" on the pop-up, its entry under the bell, a click on the
+        // desktop notification: the project, with its tasks.
+        let _ = calls(&mut app, add_task("Fix the build", None), &from_b);
+        let _ = app.update(Message::ShowNotified(app.toasts[0].about));
+        assert_eq!(app.core.state().selected_project, Some(b));
+        assert_eq!(app.active_tab_id(), Some(other), "the session b showed last");
+        assert!(shows_tasks(&app));
+        assert!(app.toasts.is_empty());
+        assert_eq!((app.inbox.unread(), app.inbox.entries().count()), (0, 1), "seen, and kept");
+
+        // A task linked to the agent's session ("This session only" was
+        // checked as it was added): in that session, where the tab lists it.
+        let _ = app.update(Message::SelectProject(a));
+        app.prefs.tasks_this_tab_only = true;
+        let _ = calls(&mut app, add_task("Tidy up", None), &from_b);
+        let _ = app.update(Message::ShowNotified(app.toasts[0].about));
+        assert_eq!(app.active_tab_id(), Some(in_b));
+        assert!(app.prefs.tasks_this_tab_only && shows_tasks(&app));
+
+        // One linked to no session would not be listed while only the
+        // session's are: all of the project's are listed, then.
+        let _ = app.update(Message::SelectProject(a));
+        let _ = calls(&mut app, add_task("Ship it", Some(b)), &[u32::MAX]);
+        let _ = app.update(Message::ShowNotified(app.toasts[0].about));
+        assert_eq!(app.core.state().selected_project, Some(b));
+        assert!(!app.prefs.tasks_this_tab_only && shows_tasks(&app));
+
+        // Its entry under the bell, pressed after the task was deleted or
+        // its project archived, is gone by then: nothing happens.
+        let _ = app.update(Message::SelectProject(a));
+        let gone = About::Task { project: b, task: termroost_core::TaskId(i64::MAX) };
+        let _ = app.update(Message::ShowNotified(gone));
+        assert_eq!(app.core.state().selected_project, Some(a));
+    }
+
+    #[test]
+    fn a_task_is_linked_as_one_typed_in_its_session_would_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let [a, b] = projects[..] else { unreachable!() };
+        let (in_b, from_b) = session_of(&app, b);
+        let link =
+            |app: &App, title: &str| app.core.state().tasks.iter().find(|t| t.title == title).expect("added").tab;
+
+        // "This session only" lists the tasks linked to the session on
+        // screen, and links what is typed there to it: so is what the
+        // agent of a session adds, or the list would not show it.
+        app.prefs.tasks_this_tab_only = true;
+        let _ = calls(&mut app, add_task("Fix the build", None), &from_b);
+        assert_eq!(link(&app, "Fix the build"), Some(in_b));
+        let _ = calls(&mut app, add_task("Tidy up", Some(b)), &from_b);
+        assert_eq!(link(&app, "Tidy up"), Some(in_b));
+
+        // Not one for another project, whose sessions are not the
+        // agent's, nor one from outside the terminals.
+        let added = calls(&mut app, add_task("Write the docs", Some(a)), &from_b);
+        assert_eq!(added, ToolResult::ok("Added the task to the project a."));
+        assert_eq!(link(&app, "Write the docs"), None);
+        let _ = calls(&mut app, add_task("Ship it", Some(b)), &[u32::MAX]);
+        assert_eq!(link(&app, "Ship it"), None);
+
+        // Unchecked: linked to none, as before.
+        app.prefs.tasks_this_tab_only = false;
+        let _ = calls(&mut app, add_task("Rest", None), &from_b);
+        assert_eq!(link(&app, "Rest"), None);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn a_task_is_added_to_listed_projects_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
+        let b = projects[1];
+
+        // An agent started outside the terminals has no project of its
+        // own: not the one on screen.
+        let refused = calls(&mut app, add_task("Fix the build", None), &[u32::MAX]);
+        assert!(
+            refused.is_error && refused.text.ends_with("Give project: list_projects gives the ids."),
+            "{refused:?}"
+        );
+
+        let nowhere = ProjectId(b.0 + 1000);
+        let refused = calls(&mut app, add_task("Fix the build", Some(nowhere)), &[]);
+        let no_project = format!("There is no project {nowhere}. list_projects gives their ids.");
+        assert_eq!(refused, ToolResult::error(no_project));
+
+        app.dispatch(Command::ArchiveProject(b)).expect("archived");
+        let refused = calls(&mut app, add_task("Fix the build", Some(b)), &[]);
+        let archived = "The project b is archived: it takes tasks once the user restores it.";
+        assert_eq!(refused, ToolResult::error(archived));
+
+        let s = app.core.state();
+        assert!(s.tasks.is_empty() && s.archived(b).is_some_and(|a| a.tasks.is_empty()));
+        assert!(app.toasts.is_empty() && app.inbox.is_empty() && app.error.is_none());
+    }
+
+    #[test]
+    fn an_agent_lists_the_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        let grouped = Command::GroupProjects { project: c, with: b };
+        let Some(Outcome::Group(group)) = app.dispatch(grouped) else { panic!("no group") };
+        app.dispatch(Command::RenameGroup { group, name: "Work".into() }).expect("renamed");
+        let (_, from_b) = session_of(&app, b);
+        let listed = |app: &mut App, ancestors: &[u32]| -> Value {
+            let listed = calls(app, Tool::ListProjects, ancestors);
+            assert!(!listed.is_error, "{listed:?}");
+            serde_json::from_str(&listed.text).expect("JSON")
+        };
+        let folder = |name: &str| dir.path().join(name);
+
+        assert_eq!(
+            listed(&mut app, &from_b),
+            json!({ "projects": [
+                { "id": a.0, "name": "a", "folder": folder("a") },
+                { "id": b.0, "name": "b", "folder": folder("b"), "group": "Work", "yours": true },
+                { "id": c.0, "name": "c", "folder": folder("c"), "group": "Work" },
+            ]})
+        );
+
+        // Asked by an agent started outside the terminals: none is its
+        // own. An archived project is not listed.
+        app.dispatch(Command::ArchiveProject(c)).expect("archived");
+        assert_eq!(
+            listed(&mut app, &[u32::MAX]),
+            json!({ "projects": [
+                { "id": a.0, "name": "a", "folder": folder("a") },
+                { "id": b.0, "name": "b", "folder": folder("b"), "group": "Work" },
+            ]})
+        );
     }
 
     #[test]
