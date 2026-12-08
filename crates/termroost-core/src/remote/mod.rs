@@ -87,6 +87,8 @@ fn read_ssh_config(file: &Path, ssh_dir: &Path, found: &mut Vec<String>, depth: 
 const FILES_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long copying, moving or deleting whole folders may take.
 const COPY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a host gets to say how busy it is: it is asked again soon.
+const UTILIZATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest file sent to a host in one piece: a request is one frame.
 const MAX_SENT: u64 = 24 << 20;
 
@@ -415,6 +417,19 @@ impl Machine {
         match self {
             Machine::Local => Some(crate::files::are_dirs(paths)),
             Machine::Remote(h) => h.call_if_up(Request::AreDirs(paths.to_vec()), FILES_TIMEOUT),
+        }
+    }
+
+    /// How busy the computer is: what its processors did since this was
+    /// last asked, and its memory (see [`crate::resources::utilization`]). `None`
+    /// when that can't be told: a host that isn't connected is not asked.
+    /// It takes a moment the first time.
+    pub fn utilization(&self) -> Option<crate::Utilization> {
+        match self {
+            Machine::Local => crate::resources::utilization(),
+            Machine::Remote(h) => {
+                h.call_if_up::<Option<crate::Utilization>>(Request::Utilization, UTILIZATION_TIMEOUT).flatten()
+            }
         }
     }
 

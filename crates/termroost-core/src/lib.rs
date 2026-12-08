@@ -54,6 +54,7 @@ pub use host::HostCommand;
 pub use layout::{Axis, Layout};
 pub use model::*;
 pub use remote::{Machine, RemoteHost, RemoteStatus};
+pub use resources::Utilization;
 pub use session::input::{Key, KeyInput, Modifiers, MouseButton, MouseEventKind, MouseInput, NamedKey};
 pub use session::render::{CellStyle, CursorInfo, CursorShape, Palette, RenderCell, RenderContent, Rgb};
 pub use session::{Activity, GridSize, SelectionKind, TerminalHandle};

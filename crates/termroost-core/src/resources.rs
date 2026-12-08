@@ -7,15 +7,19 @@
 //! often while memory runs out. A computer that ran out of something can say
 //! no more than that, and after it was reset nothing is left to look at: the
 //! lines are on disk by then, and the last ones tell what it was.
+//!
+//! How busy the computer is right now is told here too, for a front end to
+//! show: see [`utilization`].
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::model::PaneId;
@@ -109,6 +113,126 @@ impl Totals {
     pub(crate) fn low(&self) -> bool {
         self.available < self.memory / 20 || self.commit_limit.saturating_sub(self.committed) < self.commit_limit / 10
     }
+}
+
+/// How busy a computer is, for a front end to show: this one (see
+/// [`utilization`]), or the one a project is on (see
+/// [`crate::Machine::utilization`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Utilization {
+    /// How much its processors worked since it was last looked at, all of
+    /// them taken together, in percent (0 to 100).
+    pub cpu: f32,
+    /// How many processors it has.
+    pub processors: u32,
+    /// Its memory, and how much of that is in use, in bytes.
+    pub memory: u64,
+    pub memory_used: u64,
+}
+
+impl Utilization {
+    /// How much of its memory is in use, in percent (0 to 100).
+    pub fn memory_percent(&self) -> f32 {
+        if self.memory == 0 {
+            return 0.0;
+        }
+        (self.memory_used as f64 * 100.0 / self.memory as f64) as f32
+    }
+}
+
+/// What the processors did between two looks takes at least this long to tell.
+const SHORTEST_LOOK: Duration = Duration::from_millis(250);
+
+/// Looks at how busy this computer is.
+struct Sampler {
+    sys: System,
+    /// The last look, and when it was.
+    last: Option<(Instant, Utilization)>,
+    /// The time the processors had spent idle, and in all, at the last look.
+    #[cfg(windows)]
+    times: Option<(u64, u64)>,
+    /// The processors were looked at before.
+    #[cfg(not(windows))]
+    looked: bool,
+}
+
+impl Sampler {
+    fn new() -> Option<Sampler> {
+        Some(Sampler {
+            sys: System::new().ok()?,
+            last: None,
+            #[cfg(windows)]
+            times: None,
+            #[cfg(not(windows))]
+            looked: false,
+        })
+    }
+
+    /// How much the processors worked since this was last called, in
+    /// percent; `None` the first time, with nothing to compare with.
+    #[cfg(windows)]
+    fn processors(&mut self) -> Option<f32> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+        // SAFETY: the three are structs for the call to fill in.
+        if unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) } == 0 {
+            return None;
+        }
+        let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        // The system's own time counts the idle time in.
+        let now = (ticks(idle), ticks(kernel) + ticks(user));
+        let before = self.times.replace(now)?;
+        let all = now.1.checked_sub(before.1).filter(|all| *all > 0)?;
+        let idle = now.0.saturating_sub(before.0).min(all);
+        Some((all - idle) as f32 * 100.0 / all as f32)
+    }
+
+    #[cfg(not(windows))]
+    fn processors(&mut self) -> Option<f32> {
+        self.sys.refresh_cpu_usage();
+        std::mem::replace(&mut self.looked, true).then(|| self.sys.global_cpu_usage())
+    }
+
+    fn look(&mut self) -> Option<Utilization> {
+        // Right after another look, the same: so short a time tells
+        // nothing of the processors.
+        if let Some((at, last)) = self.last
+            && at.elapsed() < SHORTEST_LOOK
+        {
+            return Some(last);
+        }
+        let cpu = match self.processors() {
+            Some(cpu) => cpu,
+            // The first look: what they do in the moment from now.
+            None => {
+                std::thread::sleep(SHORTEST_LOOK);
+                self.processors()?
+            }
+        };
+        let totals = Totals::read(&mut self.sys)?;
+        let usage = Utilization {
+            cpu: cpu.clamp(0.0, 100.0),
+            processors: std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX)),
+            memory: totals.memory,
+            memory_used: totals.memory.saturating_sub(totals.available),
+        };
+        self.last = Some((Instant::now(), usage));
+        Some(usage)
+    }
+}
+
+/// How busy this computer is: what its processors did since this was last
+/// asked (by anyone in this process), and its memory. The first time takes
+/// a moment, in which it looks twice. `None` when the system doesn't say.
+pub fn utilization() -> Option<Utilization> {
+    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    let mut sampler = SAMPLER.lock().unwrap_or_else(PoisonError::into_inner);
+    if sampler.is_none() {
+        *sampler = Sampler::new();
+    }
+    sampler.as_mut()?.look()
 }
 
 /// A running program, as far as the record tells of it.
@@ -450,6 +574,7 @@ mod tests {
     /// with nothing of the process kept open in between.
     #[test]
     fn a_busy_process_is_told_by_the_time_it_used_since_the_last_look() {
+        let _alone = measuring();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spinning = stop.clone();
         let spin = std::thread::spawn(move || {
@@ -470,6 +595,53 @@ mod tests {
         let cpu = mine(&second);
         // One thread spinning: about one processor, less on a busy computer.
         assert!((20.0..400.0).contains(&cpu), "this process used {cpu}% of a processor");
+    }
+
+    /// The tests that keep processors busy to measure them run one at a
+    /// time: each would be in the other's numbers.
+    fn measuring() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How busy this computer is: its memory, and what the processors do
+    /// between two looks.
+    #[test]
+    fn this_computers_use_is_told() {
+        let _alone = measuring();
+        let sane = |busy: &Utilization| {
+            assert!(busy.memory > 0 && busy.memory_used > 0 && busy.memory_used <= busy.memory, "{busy:?}");
+            assert!(busy.processors >= 1 && (0.0..=100.0).contains(&busy.cpu), "{busy:?}");
+            assert!((0.0..=100.0).contains(&busy.memory_percent()), "{busy:?}");
+        };
+        let mut sampler = Sampler::new().expect("the system says");
+        let first = sampler.look().expect("a first look");
+        sane(&first);
+        assert_eq!(sampler.look(), Some(first), "right after it, the same");
+
+        // Half of the processors kept busy for a while: it shows.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spinning: Vec<_> = (0..first.processors.div_ceil(2))
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(700));
+        let busy = sampler.look().expect("a later look");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in spinning {
+            thread.join().unwrap();
+        }
+        sane(&busy);
+        assert!(busy.cpu > 25.0, "half of the processors spinning: {busy:?}");
+        // Asked as the front ends ask.
+        sane(&utilization().expect("the system says"));
+        assert_eq!(Utilization { memory: 0, memory_used: 0, ..busy }.memory_percent(), 0.0);
     }
 
     #[test]

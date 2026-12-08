@@ -188,6 +188,9 @@ pub(crate) enum Request {
     /// Whether the agent is installed on the host (see
     /// [`crate::agent::install::is_installed`]). Answers `bool`.
     AgentInstalled(crate::agent::AgentKind),
+    /// How busy the host is (see [`crate::resources::utilization`]). Answers
+    /// `Option<Utilization>`.
+    Utilization,
     /// Answers `Option<Status>`.
     GitStatus(PathBuf),
     /// Runs a [`Repo`] method there; answers what it returns.

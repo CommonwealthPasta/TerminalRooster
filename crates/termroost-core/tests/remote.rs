@@ -308,6 +308,11 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     machine.create_file(&work.join("sub/made.txt")).unwrap();
     assert!(work.join("sub/made.txt").is_file());
 
+    // How busy the host is, as it says itself.
+    let busy = machine.utilization().expect("the host says how busy it is");
+    assert!(busy.memory > 0 && busy.memory_used <= busy.memory && busy.processors >= 1, "{busy:?}");
+    assert!((0.0..=100.0).contains(&busy.cpu), "{busy:?}");
+
     // Its git, through the host.
     let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&work).args(args).output();
     if git(&["init", "-q", "-b", "main"]).is_ok_and(|o| o.status.success()) {

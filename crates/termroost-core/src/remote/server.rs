@@ -475,6 +475,7 @@ impl Server {
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 to_value(crate::agent::install::is_installed(kind, &path))
             }
+            Request::Utilization => to_value(crate::resources::utilization()),
             Request::GitStatus(dir) => to_value(Status::of(&dir)),
             Request::Git { repo, op } => git(&repo, op),
         };
