@@ -223,7 +223,9 @@ impl RemoteHost {
         *state = State::Connecting;
         drop(state);
         self.announce(RemoteStatus::Connecting);
-        let result = self.dial(self.0.may_ask.swap(false, Ordering::AcqRel));
+        // (An attempt made where no question can be shown doesn't use it up.)
+        let ask = crate::askpass::enabled() && self.0.may_ask.swap(false, Ordering::AcqRel);
+        let result = self.dial(ask);
         let mut state = self.0.state.lock().unwrap();
         let out = match result {
             Ok(conn) => {

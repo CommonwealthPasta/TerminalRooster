@@ -150,6 +150,17 @@ fn main() -> iced::Result {
     // SAFETY: no other threads exist yet.
     unsafe { termroost_core::agent::clear_agent_env() };
 
+    // git and ssh ask for passwords and passphrases in the app, by starting
+    // this executable (see `askpass`). Before the core opens: it connects
+    // to the hosts of remote projects right away, and ssh may have to ask.
+    let prompts = match std::env::current_exe().and_then(termroost_core::askpass::enable) {
+        Ok(prompts) => Some(prompts),
+        Err(e) => {
+            tracing::warn!(error = %e, "git can't ask for passwords in the app");
+            None
+        }
+    };
+
     let config = Config { host: host_exe::command(data_dir.as_deref()), ..Config::default() };
     let core = match Core::open(config) {
         Ok(core) => core,
@@ -188,16 +199,6 @@ fn main() -> iced::Result {
             ..Default::default()
         },
         ..window::Settings::default()
-    };
-
-    // git and ssh ask for passwords and passphrases in the app, by starting
-    // this executable (see `askpass`).
-    let prompts = match std::env::current_exe().and_then(termroost_core::askpass::enable) {
-        Ok(prompts) => Some(prompts),
-        Err(e) => {
-            tracing::warn!(error = %e, "git can't ask for passwords in the app");
-            None
-        }
     };
 
     // `boot` is a `Fn`; hand the already-open core over exactly once.
