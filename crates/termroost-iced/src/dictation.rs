@@ -247,7 +247,11 @@ impl App {
             self.dialog = Some(Dialog::DictationModel { pane });
             return Task::none();
         }
-        let dictation = Dictation::start(Options { model, stop_after: self.prefs.dictation_stop_after() });
+        let dictation = Dictation::start(Options {
+            model,
+            microphone: self.prefs.dictation_microphone.clone(),
+            stop_after: self.prefs.dictation_stop_after(),
+        });
         let updates = dictation.updates();
         let run = self.next_dictation_run();
         self.dictating = Some(Dictating { pane, run, phase: Phase::Listening { dictation, level: 0.0, heard: false } });

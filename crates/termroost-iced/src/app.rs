@@ -128,6 +128,9 @@ pub struct Prefs {
     pub shown_notes: BTreeMap<ProjectId, NoteId>,
     /// The branch each project's new worktrees last started from.
     pub worktree_base: BTreeMap<ProjectId, String>,
+    /// The microphone dictation listens to; `None`: the system's default
+    /// one.
+    pub dictation_microphone: Option<dictation::Microphone>,
     /// The speech model dictation uses.
     pub dictation_model: dictation::Model,
     /// Dictation stops on its own after this many milliseconds of quiet
@@ -173,6 +176,7 @@ impl Default for Prefs {
             install_languages: InstallMode::Ask,
             shown_notes: BTreeMap::new(),
             worktree_base: BTreeMap::new(),
+            dictation_microphone: None,
             dictation_model: dictation::Model::default(),
             dictation_stop_after_ms: Some(2000),
             dictation_enter: true,

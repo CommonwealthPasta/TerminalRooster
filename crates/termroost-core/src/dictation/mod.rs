@@ -1,10 +1,11 @@
 //! Dictation: what the user says, as text.
 //!
-//! [`Dictation::start`] listens to the default microphone until it is
-//! stopped, or (if asked to) until the user has been quiet for a while after
-//! speaking. Whisper (whisper.cpp) then turns the speech into text on this
-//! computer; the sound never leaves it. Whisper needs a speech [`Model`],
-//! which is downloaded once ([`Model::install`]).
+//! [`Dictation::start`] listens to a microphone (the system's default one,
+//! or one of [`microphones`]) until it is stopped, or (if asked to) until
+//! the user has been quiet for a while after speaking. Whisper (whisper.cpp)
+//! then turns the speech into text on this computer; the sound never leaves
+//! it. Whisper needs a speech [`Model`], which is downloaded once
+//! ([`Model::install`]).
 
 mod listen;
 mod mic;
@@ -16,12 +17,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 pub use crate::session::bundle::Progress;
+pub use mic::{Microphone, Microphones, microphones};
 pub use model::Model;
 
 /// How a dictation listens.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub model: Model,
+    /// The microphone it listens to; `None`: the system's default one.
+    pub microphone: Option<Microphone>,
     /// Stop on its own once the user has been quiet this long after
     /// speaking; `None` listens until [`Dictation::stop`].
     pub stop_after: Option<Duration>,
@@ -112,7 +116,8 @@ fn run(options: Options, control: &Arc<AtomicU8>, tx: &async_channel::Sender<Upd
         send(Update::Failed("The speech model isn't downloaded yet".into()));
         return;
     };
-    let heard = match mic::listen(options.stop_after, control, &|level, heard| send(Update::Level { level, heard })) {
+    let report = |level, heard| send(Update::Level { level, heard });
+    let heard = match mic::listen(options.microphone.as_ref(), options.stop_after, control, &report) {
         Ok(Some(heard)) => heard,
         Ok(None) => return,
         Err(e) => {

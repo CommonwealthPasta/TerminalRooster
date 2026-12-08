@@ -1,5 +1,6 @@
-//! Listening to the default microphone, until told to stop or the
-//! [`Listener`] says the user is done.
+//! Listening to a microphone (the system's default one, or one picked from
+//! [`microphones`]), until told to stop or the [`Listener`] says the user is
+//! done.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -8,9 +9,83 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, I24, SampleFormat, SizedSample, U24};
+use serde::{Deserialize, Serialize};
 
 use super::listen::{Listener, State};
 use super::{CANCEL, STOP};
+
+/// A microphone of this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Microphone {
+    /// What the system's sound service knows it by. It stays the same over
+    /// restarts, and while the microphone is unplugged.
+    pub id: String,
+    /// Its name, as the system shows it. Two of one make may share it.
+    pub name: String,
+}
+
+impl Microphone {
+    /// Where among `connected` this one is: the one with its id, or else
+    /// the one with its name (a microphone plugged in elsewhere may come
+    /// back under a new id).
+    pub fn position_in<'a>(&self, connected: impl Iterator<Item = &'a Microphone> + Clone) -> Option<usize> {
+        connected.clone().position(|m| m.id == self.id).or_else(|| connected.clone().position(|m| m.name == self.name))
+    }
+}
+
+/// The microphones connected now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Microphones {
+    pub connected: Vec<Microphone>,
+    /// The one the system uses when none is picked.
+    pub default: Option<Microphone>,
+}
+
+/// Looks for the microphones. The system's sound service is asked, which
+/// may take a moment, and may fail.
+pub fn microphones() -> Result<Microphones, String> {
+    let host = cpal::default_host();
+    let connected = inputs(&host)?.into_iter().map(|(_, mic)| mic).collect();
+    let default = host.default_input_device().and_then(|d| microphone(&d));
+    Ok(Microphones { connected, default })
+}
+
+/// The devices to offer, each with what the user knows it by.
+fn inputs(host: &cpal::Host) -> Result<Vec<(cpal::Device, Microphone)>, String> {
+    // On Windows cpal readies a thread for the sound service (COM) when
+    // asked for the default device, but not when asked for all of them.
+    let _ = host.default_input_device();
+    let devices = host.input_devices().map_err(|e| format!("The microphones can't be listed: {e}"))?;
+    Ok(devices.filter_map(|d| microphone(&d).filter(|mic| listed(&mic.id)).map(|mic| (d, mic))).collect())
+}
+
+fn microphone(device: &cpal::Device) -> Option<Microphone> {
+    let id = device.id().ok()?.to_string();
+    let name = device.description().ok()?.name().to_owned();
+    Some(Microphone { id, name })
+}
+
+/// Whether the device the sound service knows as `id` is one to offer.
+///
+/// ALSA knows one sound card by many names (`hw`, `plughw`, `sysdefault`,
+/// `front`, `dsnoop`…), each both by the card's name and by its number,
+/// which another card may have after a restart; and it lists devices that
+/// are no microphone. Of all those only one per microphone is offered: the
+/// card by its name, through ALSA's conversions (`plughw`), so that any
+/// sound format of the card will do. Other sound services list each
+/// microphone once.
+fn listed(id: &str) -> bool {
+    let Some(alsa) = id.strip_prefix("alsa:") else { return true };
+    let card = alsa.strip_prefix("plughw:CARD=").map(|rest| rest.split(',').next().unwrap_or_default());
+    card.is_some_and(|card| !card.is_empty() && !card.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The device of `wanted`, if it is connected.
+fn device_of(host: &cpal::Host, wanted: &Microphone) -> Result<Option<cpal::Device>, String> {
+    let mut found = inputs(host)?;
+    let at = wanted.position_in(found.iter().map(|(_, mic)| mic));
+    Ok(at.map(|at| found.swap_remove(at).0))
+}
 
 /// How often the meter hears how loud it is.
 const REPORT_EVERY: Duration = Duration::from_millis(80);
@@ -23,14 +98,24 @@ pub(super) const SILENT_INPUT: &str = if cfg!(windows) {
     "The microphone sends only silence. Is it muted?"
 };
 
-/// Listens until stopped (or done), reporting how loud it is and whether
-/// speech was heard. `None` if cancelled.
+/// Listens to `microphone` (`None`: the system's default one) until stopped
+/// (or done), reporting how loud it is and whether speech was heard. `None`
+/// if cancelled.
 pub(super) fn listen(
+    microphone: Option<&Microphone>,
     stop_after: Option<Duration>,
     control: &Arc<AtomicU8>,
     report: &dyn Fn(f32, bool),
 ) -> Result<Option<Listener>, String> {
-    let device = cpal::default_host().default_input_device().ok_or("No microphone was found")?;
+    let host = cpal::default_host();
+    let device = match microphone {
+        // Not the default one in its place: that may be the very one the
+        // user picked against.
+        Some(wanted) => {
+            device_of(&host, wanted)?.ok_or_else(|| format!("The microphone “{}” isn't connected", wanted.name))?
+        }
+        None => host.default_input_device().ok_or("No microphone was found")?,
+    };
     let config = device.default_input_config().map_err(|e| cant_use(&e))?;
     tracing::debug!(
         device = ?device.description().map(|d| d.name().to_owned()).ok(),
@@ -191,6 +276,10 @@ fn cant_use(e: &impl std::fmt::Display) -> String {
 mod tests {
     use super::*;
 
+    fn mic(id: &str, name: &str) -> Microphone {
+        Microphone { id: id.into(), name: name.into() }
+    }
+
     /// What [`hear`] makes of a stream, with `patience` for its silence.
     fn heard(
         rx: &mpsc::Receiver<Vec<f32>>,
@@ -253,5 +342,31 @@ mod tests {
     fn a_default_microphone_change_is_not_the_end() {
         assert!(goes_on(ErrorKind::Xrun) && goes_on(ErrorKind::StreamInvalidated) && goes_on(ErrorKind::DeviceChanged));
         assert!(!goes_on(ErrorKind::DeviceNotAvailable) && !goes_on(ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn alsa_offers_each_sound_card_once_by_its_name() {
+        let offered =
+            ["alsa:plughw:CARD=PCH,DEV=0", "alsa:plughw:CARD=Device_1,DEV=0", "wasapi:{0.0.1.00000000}.{00e3}"];
+        assert!(offered.into_iter().all(listed));
+        let left_out = [
+            "alsa:plughw:CARD=0,DEV=0", // by a number that changes
+            "alsa:hw:CARD=PCH,DEV=0",   // without conversions
+            "alsa:sysdefault:CARD=PCH",
+            "alsa:dsnoop:CARD=PCH,DEV=0",
+            "alsa:default",
+            "alsa:null",
+        ];
+        assert!(!left_out.into_iter().any(listed));
+    }
+
+    #[test]
+    fn a_microphone_is_found_by_its_id_or_else_by_its_name() {
+        let connected = [mic("wasapi:a", "Webcam"), mic("wasapi:b", "Headset"), mic("wasapi:c", "Webcam")];
+        let position = |wanted: Microphone| wanted.position_in(connected.iter());
+        assert_eq!(position(mic("wasapi:c", "Webcam")), Some(2), "its id, though another has its name");
+        assert_eq!(position(mic("wasapi:b", "Renamed since")), Some(1));
+        assert_eq!(position(mic("wasapi:old", "Headset")), Some(1), "back under a new id");
+        assert_eq!(position(mic("wasapi:old", "Unplugged")), None);
     }
 }
