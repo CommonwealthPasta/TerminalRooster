@@ -26,6 +26,8 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 ignore = "0.4"
 # File contents in the remote protocol's JSON.
 base64 = "0.22"
+# Searching a folder's files (run where the folder is).
+regex = "1"
 # Checks downloads against the hash their release publishes.
 sha2 = "0.11"
 # Dictation: the microphone, and Whisper (whisper.cpp, which needs CMake and

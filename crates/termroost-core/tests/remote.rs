@@ -393,3 +393,80 @@ fn files_are_moved_and_git_is_run_on_the_host() {
     assert!(repo.unmerged_stamp() != 0);
     assert!(repo.unmerged().is_ok());
 }
+
+/// A search of a host's folder runs there: what it finds comes as it is
+/// found, the lines around a match and replacing it are asked of the host,
+/// and a search that is stopped stops there too.
+#[test]
+fn a_folder_on_the_host_is_searched_there() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use termroost_core::search::engine::{Event, Query};
+    use termroost_core::search::replace::Replacement;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _helpers = Helpers(dir.path().to_path_buf());
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    std::fs::write(work.join("src/a.rs"), "let total = 1;\nlet other = total + 1;\n").unwrap();
+    std::fs::write(work.join("notes.md"), "The Total is here.\n").unwrap();
+    let mut core = open(dir.path());
+    let (project, pane) = remote_project(&mut core, &work);
+    type_line(&core, pane, "echo ready");
+    wait_for_text(&mut core, pane, "ready");
+    let machine = core.project_machine(project);
+
+    let search = |query: &Query| {
+        let (mut files, mut done) = (Vec::new(), None);
+        machine
+            .search(&work, query, &AtomicBool::new(false), |event| {
+                match event {
+                    Event::Found(found) => files.extend(found),
+                    Event::Done(summary) => done = Some(summary),
+                }
+                true
+            })
+            .unwrap();
+        (files, done)
+    };
+    let query = Query { text: "total".into(), ..Query::default() };
+    let (files, done) = search(&query);
+    let found: Vec<(String, usize)> =
+        files.iter().map(|f| (f.path.strip_prefix(&work).unwrap().display().to_string(), f.hits.len())).collect();
+    assert_eq!(found, [("notes.md".to_owned(), 1), ("src/a.rs".to_owned(), 2)]);
+    assert_eq!(done.map(|d| d.files), Some(2));
+    let only_rust = Query { include: "*.rs".into(), match_case: true, ..query.clone() };
+    assert_eq!(search(&only_rust).0.len(), 1);
+    assert!(
+        machine
+            .search(
+                &work,
+                &Query { regex: true, text: "(".into(), ..Query::default() },
+                &AtomicBool::new(false),
+                |_| true
+            )
+            .is_err()
+    );
+
+    // The lines around a match, and replacing one, there.
+    let hit = &files[1].hits[1];
+    let around = machine.search_context(&files[1].path, &query, hit.line as usize, hit.column as usize, 2).unwrap();
+    assert!(!around.lines.is_empty());
+    let with = Replacement { text: "sum".into(), preserve_case: false };
+    let ranges: Vec<_> = files[1].hits.iter().map(|h| h.range.clone()).collect();
+    let kept = machine.replace_in_file(&files[1].path, &query, &with, &ranges[..1], &ranges[1..]).unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("src/a.rs")).unwrap(), "let sum = 1;\nlet other = total + 1;\n");
+    assert_eq!(kept.len(), 1, "the other match, where it is now");
+    assert!(machine.replace_in_file(&files[1].path, &query, &with, &ranges[..1], &[]).is_err(), "it changed since");
+
+    // Stopped after the first news of it: no more comes.
+    let stop = AtomicBool::new(false);
+    let mut news = 0;
+    machine
+        .search(&work, &query, &stop, |_| {
+            news += 1;
+            stop.store(true, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+    assert_eq!(news, 1);
+}

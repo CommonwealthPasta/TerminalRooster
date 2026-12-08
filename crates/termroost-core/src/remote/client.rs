@@ -356,6 +356,18 @@ impl RemoteHost {
         Ok(conn)
     }
 
+    /// Opens a channel over the connection there is (see
+    /// [`Conn::open_channel`]): for what a host sends as it comes.
+    pub(crate) fn open_stream<T: DeserializeOwned>(
+        &self,
+        request: impl FnOnce(u32) -> Request,
+    ) -> Result<(T, ChannelReader, ChannelWriter), String> {
+        self.ready()?.open_channel(request).map_err(|e| match e {
+            OpenError::Connect(e) | OpenError::Failed(e) => e,
+            OpenError::Lost => format!("lost the connection to {}", self.0.name),
+        })
+    }
+
     /// Opens a channel to a terminal's helper on the host (see
     /// [`Request::OpenTerminal`]), connecting first if needed.
     pub(crate) fn open_terminal(
@@ -459,12 +471,22 @@ impl Conn {
         self: &Arc<Self>,
         open: OpenTerminal,
     ) -> Result<(Opened, ChannelReader, ChannelWriter), OpenError> {
+        self.open_channel(|channel| Request::OpenTerminal { channel, open: Box::new(open) })
+    }
+
+    /// Opens a channel with the request `request` makes for its number,
+    /// which answers `Result<T, String>`: what it then sends is read from
+    /// the reader, and dropping the writer closes it.
+    fn open_channel<T: DeserializeOwned>(
+        self: &Arc<Self>,
+        request: impl FnOnce(u32) -> Request,
+    ) -> Result<(T, ChannelReader, ChannelWriter), OpenError> {
         let channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.channels.lock().unwrap().insert(channel, tx);
-        let result = self.call(&Request::OpenTerminal { channel, open: Box::new(open) }, OPEN_TIMEOUT).and_then(|v| {
-            serde_json::from_value::<Result<Opened, String>>(v).map_err(|e| CallError::Failed(e.to_string()))
-        });
+        let result = self
+            .call(&request(channel), OPEN_TIMEOUT)
+            .and_then(|v| serde_json::from_value::<Result<T, String>>(v).map_err(|e| CallError::Failed(e.to_string())));
         let opened = match result {
             Ok(Ok(opened)) => opened,
             failed => {

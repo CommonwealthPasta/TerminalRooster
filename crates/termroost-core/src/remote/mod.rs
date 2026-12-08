@@ -36,8 +36,15 @@ pub fn this_program() -> std::io::Result<PathBuf> {
 pub use client::{RemoteHost, RemoteStatus, Transport};
 pub use server::serve;
 
+use std::io::BufRead;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::files::{Entry, FileMeta, FsError};
 use crate::git::Status;
+use crate::host::client::Duplex;
+use crate::search::engine::{self, Context, Event, Filters, Hit, Matcher, Query};
+use crate::search::replace::Replacement;
 use wire::{Bytes, Request};
 
 /// The hosts named in `~/.ssh/config` (and files it includes), in order,
@@ -281,6 +288,99 @@ impl Machine {
         }
         let bytes = std::fs::read(from).map_err(|e| e.to_string())?;
         self.write_file(to, &bytes).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// Searches the files under `root` for `query` (see
+    /// [`engine::run`]), passing what it finds to `emit` as it comes. It
+    /// stops when `stop` is set or `emit` says no. An error when the
+    /// search can't start: a pattern that can't be read, or a host that
+    /// can't be asked.
+    pub fn search(
+        &self,
+        root: &Path,
+        query: &Query,
+        stop: &AtomicBool,
+        mut emit: impl FnMut(Event) -> bool,
+    ) -> Result<(), String> {
+        let host = match self {
+            Machine::Local => {
+                let matcher = Matcher::new(query)?;
+                let filters = Filters::new(root, &query.include, &query.exclude)?;
+                engine::run(root, query, &matcher, filters, stop, emit);
+                return Ok(());
+            }
+            Machine::Remote(host) => host,
+        };
+        // Dropping the writer closes the channel, which stops the search there.
+        let ((), reader, _writer) =
+            host.open_stream(|channel| Request::Search { channel, root: root.into(), query: query.clone() })?;
+        // Not waited for longer than this, so that being stopped is seen.
+        let _ = reader.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut reader = std::io::BufReader::new(reader);
+        let mut line = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            match reader.read_until(b'\n', &mut line) {
+                // The host closed it: the search is over (or it was lost).
+                Ok(0) => break,
+                Ok(_) if line.ends_with(b"\n") => {
+                    let event = serde_json::from_slice::<Event>(&line);
+                    line.clear();
+                    let Ok(event) = event else { break };
+                    if !emit(event) {
+                        break;
+                    }
+                }
+                // Cut short by the channel ending.
+                Ok(_) => break,
+                // More of the line comes: what was read of it is kept.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(format!("the search on {} stopped: {e}", host.name())),
+            }
+        }
+        Ok(())
+    }
+
+    /// The lines around a match (see [`engine::read_context`]).
+    pub fn search_context(
+        &self,
+        path: &Path,
+        query: &Query,
+        line: usize,
+        column: usize,
+        around: usize,
+    ) -> Result<Context, String> {
+        match self {
+            Machine::Local => engine::read_context(path, &Matcher::new(query)?, line, column, around),
+            Machine::Remote(h) => {
+                let request = Request::SearchContext { path: path.into(), query: query.clone(), line, column, around };
+                h.call(request, FILES_TIMEOUT).and_then(|r| r)
+            }
+        }
+    }
+
+    /// Replaces matches of `query` in the file at `path` (see
+    /// [`crate::search::replace::replace_in_file`]).
+    pub fn replace_in_file(
+        &self,
+        path: &Path,
+        query: &Query,
+        with: &Replacement,
+        replace: &[Range<usize>],
+        keep: &[Range<usize>],
+    ) -> Result<Vec<Hit>, String> {
+        match self {
+            Machine::Local => crate::search::replace::replace_in_file(path, &Matcher::new(query)?, with, replace, keep),
+            Machine::Remote(h) => {
+                let request = Request::ReplaceInFile {
+                    path: path.into(),
+                    query: query.clone(),
+                    with: with.clone(),
+                    replace: replace.to_vec(),
+                    keep: keep.to_vec(),
+                };
+                h.call(request, FILES_TIMEOUT).and_then(|r| r)
+            }
+        }
     }
 
     /// See [`crate::files::resolve_dir`]. Connecting to a host that can't

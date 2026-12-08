@@ -13,7 +13,6 @@ use iced::widget::tooltip::Position;
 use iced::widget::{Column, button, column, container, mouse_area, rich_text, row, space, span, text};
 use iced::{Alignment, Color, Element, Length, Padding, Theme, mouse};
 
-use super::engine::{ContextLine, Hit};
 use super::{
     AROUND_HEADER, AROUND_MATCH, Field, Flag, Folder, LINE, LINE_TEXT, REPLACE_INPUT, RESULTS, ROW, RowRef,
     SEARCH_INPUT, Search, SearchMsg, Target,
@@ -26,6 +25,7 @@ use crate::keymap::Action;
 use crate::sidebar::{muted_text, short_dir};
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::ui::{self, icon_button, tip};
+use termroost_core::search::engine::{ContextLine, Hit};
 
 /// Lines of the list made above and below those in view, so that scrolling
 /// a little shows them at once.

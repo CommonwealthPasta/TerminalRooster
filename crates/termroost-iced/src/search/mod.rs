@@ -17,8 +17,6 @@
 //! is on disk: a file with changes that aren't saved in the built-in editor
 //! is left alone.
 
-mod engine;
-mod replace;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -38,6 +36,8 @@ use crate::editor::{DocKind, EditorMsg};
 use crate::files::try_on_thread;
 use engine::{Context, Event, FileHits, Filters, Hit, Matcher, Query, Summary};
 use replace::Replacement;
+use termroost_core::Machine;
+use termroost_core::search::{engine, replace};
 
 /// Widget ids of the field searched for and of what replaces it, for
 /// focusing them.
@@ -171,7 +171,9 @@ struct Plan {
     id: SearchId,
     /// The search that listed them (see [`Search::started`]).
     started: u64,
-    matcher: Matcher,
+    /// The computer the files are on.
+    machine: Machine,
+    query: Query,
     with: Replacement,
     jobs: Vec<Job>,
     /// Files that are left alone, and why.
@@ -183,10 +185,10 @@ struct Plan {
 impl Plan {
     /// Rewrites the files, and says how it went for each.
     fn run(self) -> Vec<Written> {
-        let Plan { matcher, with, jobs, mut left, writing, .. } = self;
+        let Plan { machine, query, with, jobs, mut left, writing, .. } = self;
         left.extend(jobs.into_iter().map(|Job { path, replace, keep }| Written {
             asked: replace.len(),
-            result: replace::replace_in_file(&path, &matcher, &with, &replace, &keep),
+            result: machine.replace_in_file(&path, &query, &with, &replace, &keep),
             path,
         }));
         drop(writing);
@@ -239,6 +241,8 @@ pub enum SearchMsg {
     Due(SearchId, u64),
     /// News from the thread searching, of the search started as that one.
     News(SearchId, u64, Event),
+    /// That search could not start: the folder's computer can't be asked.
+    Failed(SearchId, u64, String),
     /// Search again for what the list shows.
     Again,
     /// A match was clicked.
@@ -291,8 +295,9 @@ impl SearchMsg {
 /// One search: what is typed into its fields, and what it found.
 pub struct Search {
     id: SearchId,
-    /// The folder it searches.
+    /// The folder it searches, and the computer that is on.
     root: PathBuf,
+    machine: Machine,
     /// Its fields and switches.
     query: Query,
     with: Replacement,
@@ -355,10 +360,11 @@ fn count(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Search {
-    fn new(id: SearchId, root: PathBuf) -> Search {
+    fn new(id: SearchId, root: PathBuf, machine: Machine) -> Search {
         Search {
             id,
             root,
+            machine,
             query: Query::default(),
             with: Replacement::default(),
             replacing: false,
@@ -383,7 +389,7 @@ impl Search {
 
     /// A search with this one's switches and files, and nothing typed.
     fn like(&self, id: SearchId) -> Search {
-        let mut new = Search::new(id, self.root.clone());
+        let mut new = Search::new(id, self.root.clone(), self.machine.clone());
         new.query = Query { text: String::new(), ..self.query.clone() };
         new.with = Replacement { text: String::new(), ..self.with.clone() };
         new.replacing = self.replacing;
@@ -821,6 +827,13 @@ impl App {
                 }
                 Task::none()
             }
+            SearchMsg::Failed(id, started, why) => {
+                if let Some(search) = self.searches.find_mut(id).filter(|s| s.started == started) {
+                    search.running = None;
+                    search.error = Some((search.query.clone(), why));
+                }
+                Task::none()
+            }
             SearchMsg::Select(file, hit) => {
                 let Some(search) = self.searches.shown_mut() else { return Task::none() };
                 if search.files.get(file).is_none_or(|f| hit >= f.hits.len()) {
@@ -1018,7 +1031,8 @@ impl App {
         let ignored = dir.as_ref().is_some_and(|dir| self.files.is_ignored(dir));
         if !self.searches.folders.contains_key(&root) {
             let id = self.searches.next_id();
-            let folder = Folder { tabs: vec![Search::new(id, root.clone())], shown: id };
+            let search = Search::new(id, root.clone(), self.files_machine());
+            let folder = Folder { tabs: vec![search], shown: id };
             self.searches.folders.insert(root.clone(), folder);
         }
         self.searches.root = Some(root.clone());
@@ -1090,25 +1104,39 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         search.running = Some(Running(cancel.clone()));
         let (root, query, started) = (search.root.clone(), search.query.clone(), search.started);
+        let machine = search.machine.clone();
         // A few at a time: the thread waits when the window is behind.
         let (tx, rx) = async_channel::bounded(8);
         std::thread::spawn(move || {
-            engine::run(&root, &query, &matcher, filters, &cancel, |event| tx.send_blocking(event).is_ok());
+            // On this computer, with what was just made of the query.
+            if !machine.is_remote() {
+                engine::run(&root, &query, &matcher, filters, &cancel, |event| tx.send_blocking(Ok(event)).is_ok());
+                return;
+            }
+            let found = machine.search(&root, &query, &cancel, |event| tx.send_blocking(Ok(event)).is_ok());
+            if let Err(why) = found {
+                let _ = tx.send_blocking(Err(why));
+            }
         });
-        let news = Task::run(rx, move |event| Message::Search(SearchMsg::News(id, started, event)));
+        let news = Task::run(rx, move |event| {
+            Message::Search(match event {
+                Ok(event) => SearchMsg::News(id, started, event),
+                Err(why) => SearchMsg::Failed(id, started, why),
+            })
+        });
         if shown { Task::batch([news, scroll_list(0.0)]) } else { news }
     }
 
     /// Reads the lines around `id`'s selected match, on a thread.
     fn read_around(&mut self, id: SearchId) -> Task<Message> {
         let Some(search) = self.searches.find_mut(id) else { return Task::none() };
-        let (Some((file, hit)), Some((_, matcher))) = (search.selected_hit(), &search.ran) else {
+        let (Some((file, hit)), Some((query, _))) = (search.selected_hit(), &search.ran) else {
             search.around = None;
             return Task::none();
         };
-        let (path, at, matcher) = (file.path.clone(), (hit.line, hit.column), matcher.clone());
-        let read = path.clone();
-        try_on_thread(move || engine::read_context(&read, &matcher, at.0 as usize, at.1 as usize, AROUND))
+        let (path, at, query) = (file.path.clone(), (hit.line, hit.column), query.clone());
+        let (read, machine) = (path.clone(), search.machine.clone());
+        try_on_thread(move || machine.search_context(&read, &query, at.0 as usize, at.1 as usize, AROUND))
             .map(move |lines| Message::Search(SearchMsg::Around(id, path.clone(), at, lines)))
     }
 
@@ -1188,7 +1216,7 @@ impl App {
     fn plan_replacing(&mut self, target: Target) -> Option<Plan> {
         let unsaved = self.unsaved_paths();
         let search = self.searches.shown_mut().filter(|s| !s.writing)?;
-        let (_, matcher) = search.ran.as_ref()?;
+        let (query, _) = search.ran.as_ref()?;
         search.asking = false;
         search.said = None;
         let (mut jobs, mut left) = (Vec::new(), Vec::new());
@@ -1216,8 +1244,9 @@ impl App {
             return None;
         }
         search.writing = true;
-        let (matcher, with) = (matcher.clone(), search.with.clone());
-        Some(Plan { id: search.id, started: search.started, matcher, with, jobs, left, writing: Writing::begin() })
+        let (machine, query, with) = (search.machine.clone(), query.clone(), search.with.clone());
+        let (id, started) = (search.id, search.started);
+        Some(Plan { id, started, machine, query, with, jobs, left, writing: Writing::begin() })
     }
 }
 
@@ -1604,7 +1633,7 @@ mod tests {
 
     #[test]
     fn a_long_search_has_a_short_name() {
-        let mut search = Search::new(SearchId(1), PathBuf::from("/r"));
+        let mut search = Search::new(SearchId(1), PathBuf::from("/r"), Machine::Local);
         assert_eq!(search.label(), "New search");
         search.query.text = "  spaced  ".into();
         assert_eq!(search.label(), "spaced");
@@ -1815,7 +1844,7 @@ mod tests {
 
     #[test]
     fn a_search_that_stopped_short_says_so_before_replacing() {
-        let mut search = Search::new(SearchId(1), PathBuf::from("/r"));
+        let mut search = Search::new(SearchId(1), PathBuf::from("/r"), Machine::Local);
         search.with.text = "y".into();
         search.hits = engine::MAX_HITS;
         search.summary = Some(Summary { files: 3, capped: true });

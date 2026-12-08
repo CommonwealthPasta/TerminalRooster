@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod model;
 pub mod paths;
 pub mod remote;
+pub mod search;
 pub mod session;
 pub mod store;
 pub mod subagents;

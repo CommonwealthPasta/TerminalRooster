@@ -16,6 +16,8 @@ use crate::agent::AgentSession;
 use crate::detect::{ObservedAgent, Program};
 use crate::git::{FileDiff, Plan, Repo};
 use crate::model::PaneId;
+use crate::search::engine::Query;
+use crate::search::replace::Replacement;
 use crate::session::GridSize;
 
 /// The largest response sent: a larger one would be refused as a frame,
@@ -25,7 +27,7 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 /// Changes whenever a message changes. Both ends are the same build (the
 /// remote helper is copied from this one), so this only guards against an
 /// old helper found on the host.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// The line the remote helper prints before its first frame. What a login
 /// script prints before it is skipped.
@@ -106,6 +108,21 @@ pub(crate) enum Request {
     CopyAll { paths: Vec<PathBuf>, into: PathBuf },
     /// Deletes a file, or a folder and all in it, for good. Answers `Result<(), String>`.
     Delete(PathBuf),
+    /// Searches the files under `root` (see [`crate::search::engine::run`]).
+    /// Each [`crate::search::engine::Event`] comes as a line of JSON over
+    /// channel `channel`, which then closes; closing it stops the search.
+    /// Answers `Result<(), String>`: why the search can't start.
+    Search { channel: u32, root: PathBuf, query: Query },
+    /// See [`crate::search::engine::read_context`]. Answers `Result<Context, String>`.
+    SearchContext { path: PathBuf, query: Query, line: usize, column: usize, around: usize },
+    /// See [`crate::search::replace::replace_in_file`]. Answers `Result<Vec<Hit>, String>`.
+    ReplaceInFile {
+        path: PathBuf,
+        query: Query,
+        with: Replacement,
+        replace: Vec<std::ops::Range<usize>>,
+        keep: Vec<std::ops::Range<usize>>,
+    },
     /// Answers `Result<PathBuf, String>`.
     ResolveDir(PathBuf),
     /// Answers `Vec<String>`.

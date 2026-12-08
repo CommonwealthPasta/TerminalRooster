@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +21,8 @@ use crate::git::{Repo, Status};
 use crate::host::proto::{self, ConnInfo, FrameReader, Hello, Spec};
 use crate::host::{HostCommand, client};
 use crate::model::PaneId;
+use crate::search::engine::{self, Filters, Matcher, Query};
+use crate::search::replace;
 use crate::session::{GridSize, integration, shell};
 
 /// How long a terminal's helper gets to answer.
@@ -29,10 +31,38 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 /// (ending terminals as Terminal Rooster quits, say).
 const FINISH_WAIT: Duration = Duration::from_secs(5);
 
+/// Where an open channel's bytes go, and what closing it ends.
+#[derive(Clone)]
+enum Sink {
+    /// To a terminal's helper.
+    Helper(Arc<TcpStream>),
+    /// Nowhere: something this process does and sends word of (a search),
+    /// which closing the channel stops.
+    Task(Arc<AtomicBool>),
+}
+
+impl Sink {
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Sink::Helper(stream) => (&**stream).write_all(bytes),
+            Sink::Task(_) => Ok(()),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Sink::Helper(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            Sink::Task(stop) => stop.store(true, Ordering::Release),
+        }
+    }
+}
+
 struct Server {
     out: Mutex<io::Stdout>,
-    /// Each open channel's connection to its terminal's helper.
-    channels: Mutex<HashMap<u32, Arc<TcpStream>>>,
+    /// Each open channel: a terminal's helper, or something being done.
+    channels: Mutex<HashMap<u32, Sink>>,
     /// Channels the client closed before they were open (it gave up waiting).
     abandoned: Mutex<HashSet<u32>>,
     /// Requests being answered.
@@ -136,9 +166,9 @@ pub fn serve(helper: HostCommand) -> i32 {
             }
             wire::DATA => {
                 let Some((channel, bytes)) = wire::split_channel(&frame.payload) else { continue };
-                let stream = server.channels.lock().unwrap().get(&channel).cloned();
-                if let Some(stream) = stream
-                    && (&*stream).write_all(bytes).is_err()
+                let sink = server.channels.lock().unwrap().get(&channel).cloned();
+                if let Some(sink) = sink
+                    && sink.write(bytes).is_err()
                 {
                     server.close_channel(channel);
                 }
@@ -146,9 +176,7 @@ pub fn serve(helper: HostCommand) -> i32 {
             wire::CLOSE => {
                 let Some((channel, _)) = wire::split_channel(&frame.payload) else { continue };
                 match server.channels.lock().unwrap().remove(&channel) {
-                    Some(stream) => {
-                        let _ = stream.shutdown(Shutdown::Both);
-                    }
+                    Some(sink) => sink.close(),
                     // Still being opened: it is closed once it is.
                     None => {
                         server.abandoned.lock().unwrap().insert(channel);
@@ -164,8 +192,8 @@ pub fn serve(helper: HostCommand) -> i32 {
         std::thread::sleep(Duration::from_millis(20));
     }
     // The terminals' helpers run on without this client.
-    for (_, stream) in server.channels.lock().unwrap().drain() {
-        let _ = stream.shutdown(Shutdown::Both);
+    for (_, sink) in server.channels.lock().unwrap().drain() {
+        sink.close();
     }
     tracing::info!("connection closed");
     0
@@ -224,10 +252,53 @@ impl Server {
     }
 
     fn close_channel(&self, channel: u32) {
-        if let Some(stream) = self.channels.lock().unwrap().remove(&channel) {
-            let _ = stream.shutdown(Shutdown::Both);
+        if let Some(sink) = self.channels.lock().unwrap().remove(&channel) {
+            sink.close();
         }
         self.send(wire::CLOSED, &wire::channel(channel, &[]));
+    }
+
+    /// Takes `sink` as channel `channel`'s. `false` when the client gave
+    /// the channel up meanwhile: the sink is closed then.
+    fn open_channel(&self, channel: u32, sink: Sink) -> bool {
+        if self.abandoned.lock().unwrap().remove(&channel) {
+            sink.close();
+            return false;
+        }
+        self.channels.lock().unwrap().insert(channel, sink);
+        true
+    }
+
+    /// Says a channel ended here, unless the client closed it already.
+    fn end_channel(&self, channel: u32) {
+        if self.channels.lock().unwrap().remove(&channel).is_some() {
+            self.send(wire::CLOSED, &wire::channel(channel, &[]));
+        }
+    }
+
+    /// Searches `root` on a thread, sending what it finds over `channel`
+    /// (see [`Request::Search`]).
+    fn search(self: &Arc<Self>, channel: u32, root: PathBuf, query: Query) -> Result<(), String> {
+        let matcher = Matcher::new(&query)?;
+        let filters = Filters::new(&root, &query.include, &query.exclude)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        if !self.open_channel(channel, Sink::Task(stop.clone())) {
+            return Err("given up".into());
+        }
+        let server = self.clone();
+        std::thread::Builder::new()
+            .name(format!("search-{channel}"))
+            .spawn(move || {
+                engine::run(&root, &query, &matcher, filters, &stop, |event| {
+                    let Ok(mut line) = serde_json::to_vec(&event) else { return false };
+                    line.push(b'\n');
+                    server.send(wire::OUTPUT, &wire::channel(channel, &line));
+                    !stop.load(Ordering::Acquire)
+                });
+                server.end_channel(channel);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn handle(self: &Arc<Self>, request: Request) -> Result<serde_json::Value, String> {
@@ -259,6 +330,14 @@ impl Server {
             Request::MoveAll { paths, into } => to_value(crate::files::moves::move_all(&paths, &into)),
             Request::CopyAll { paths, into } => to_value(crate::files::moves::copy_all(&paths, &into)),
             Request::Delete(path) => to_value(crate::files::delete_for_good(&path).map_err(|e| e.to_string())),
+            Request::Search { channel, root, query } => to_value(self.search(channel, root, query)),
+            Request::SearchContext { path, query, line, column, around } => to_value(
+                Matcher::new(&query).and_then(|matcher| engine::read_context(&path, &matcher, line, column, around)),
+            ),
+            Request::ReplaceInFile { path, query, with, replace, keep } => to_value(
+                Matcher::new(&query)
+                    .and_then(|matcher| replace::replace_in_file(&path, &matcher, &with, &replace, &keep)),
+            ),
             Request::ResolveDir(path) => to_value(crate::files::resolve_dir(&path)),
             Request::CompleteDir { partial, limit } => to_value(crate::files::complete_dir(&partial, limit)),
             Request::AreDirs(paths) => to_value(crate::files::are_dirs(&paths)),
@@ -304,12 +383,10 @@ impl Server {
             }
         };
         let reading = stream.try_clone().map_err(|e| e.to_string())?;
-        if self.abandoned.lock().unwrap().remove(&channel) {
-            // The client stopped waiting for it; it opens another.
-            let _ = stream.shutdown(Shutdown::Both);
+        // (When the client stopped waiting for it, it opens another.)
+        if !self.open_channel(channel, Sink::Helper(Arc::new(stream))) {
             return Err("given up".into());
         }
-        self.channels.lock().unwrap().insert(channel, Arc::new(stream));
         let server = self.clone();
         std::thread::Builder::new()
             .name(format!("channel-{channel}"))
@@ -327,10 +404,7 @@ impl Server {
                 Ok(n) => self.send(wire::OUTPUT, &wire::channel(channel, &buf[..n])),
             }
         }
-        // Unless the client closed it already.
-        if self.channels.lock().unwrap().remove(&channel).is_some() {
-            self.send(wire::CLOSED, &wire::channel(channel, &[]));
-        }
+        self.end_channel(channel);
     }
 
     /// What a new helper runs, and a notice when it can't start where it was asked to.
