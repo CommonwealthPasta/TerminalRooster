@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::model::TabId;
+use crate::model::{ProjectId, TabId};
+
+/// The most characters a task added with [`Tool::AddTask`] has: its list
+/// shows every task whole.
+const MAX_TASK_CHARS: usize = 2000;
 
 /// A tool call, its arguments checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +35,37 @@ pub enum Tool {
         /// The line to show it at (from 1).
         line: Option<u32>,
     },
+    /// Every project in the list, with its folder.
+    ListProjects,
+    /// Add a task to a project's task list.
+    AddTask {
+        /// The task's text, which may have several lines.
+        title: String,
+        /// The project whose list it goes to; `None`: the project of the
+        /// session the agent runs in.
+        project: Option<ProjectId>,
+    },
+}
+
+impl Tool {
+    /// The call as a log shows it: without a task's text, which is the
+    /// user's.
+    pub(crate) fn logged(&self) -> impl std::fmt::Debug + '_ {
+        Logged(self)
+    }
+}
+
+struct Logged<'a>(&'a Tool);
+
+impl std::fmt::Debug for Logged<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Tool::AddTask { title, project } => {
+                f.debug_struct("AddTask").field("chars", &title.chars().count()).field("project", project).finish()
+            }
+            tool => std::fmt::Debug::fmt(tool, f),
+        }
+    }
 }
 
 /// What [`Tool::RemoveWorktree`] does with the worktree's branch. A branch
@@ -62,6 +97,8 @@ const LIST_SESSIONS: &str = "list_sessions";
 const CLOSE_SESSION: &str = "close_session";
 const REMOVE_WORKTREE: &str = "remove_worktree";
 const OPEN_FILE: &str = "open_file";
+const LIST_PROJECTS: &str = "list_projects";
+const ADD_TASK: &str = "add_task";
 
 /// The tools, as `tools/list` returns them.
 pub(crate) fn list() -> Value {
@@ -153,6 +190,46 @@ pub(crate) fn list() -> Value {
                 "openWorldHint": false,
             },
         },
+        {
+            "name": LIST_PROJECTS,
+            "title": "List projects",
+            "description": "Lists Terminal Rooster's projects: each is a folder with sessions working in it, and \
+                has a task list of its own. Gives each project's id, name and folder. The project of the session \
+                you run in, when Terminal Rooster can tell, has \"yours\": true.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
+            "name": ADD_TASK,
+            "title": "Add task",
+            "description": "Adds a task to a project's task list in Terminal Rooster, where the user keeps what \
+                is still to do and checks it off. Call it when the user asks for a task or a to-do to be added, \
+                or for something to be noted for later. It goes to the project of the session you run in, or to \
+                the project given.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "maxLength": MAX_TASK_CHARS,
+                        "description": "The task's text: one short line as a rule. More lines may follow it.",
+                    },
+                    "project": {
+                        "type": "integer",
+                        "description": "The project's id, from list_projects. Without it, the project of the \
+                            session you run in.",
+                    },
+                },
+                "required": ["title"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+        },
     ])
 }
 
@@ -172,6 +249,8 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
         CLOSE_SESSION => &["session"],
         REMOVE_WORKTREE => &["path", "discard_changes", "branch"],
         OPEN_FILE => &["path", "line"],
+        LIST_PROJECTS => &[],
+        ADD_TASK => &["title", "project"],
         _ => return Err(ParseError::Unknown),
     };
     if let Some(other) = args.keys().find(|k| !known.contains(&k.as_str())) {
@@ -206,6 +285,25 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             };
             Ok(Tool::OpenFile { path, line })
         }
+        LIST_PROJECTS => Ok(Tool::ListProjects),
+        ADD_TASK => {
+            let title = match args.get("title") {
+                Some(Value::String(title)) if !title.trim().is_empty() => title.trim().to_owned(),
+                Some(_) => return Err(wrong("title", "the task's text")),
+                None => return Err(wrong("title", "given")),
+            };
+            if title.chars().count() > MAX_TASK_CHARS {
+                return Err(wrong("title", &format!("at most {MAX_TASK_CHARS} characters")));
+            }
+            let project = match args.get("project") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let id = v.as_i64().ok_or_else(|| wrong("project", "a project id from list_projects"))?;
+                    Some(ProjectId(id))
+                }
+            };
+            Ok(Tool::AddTask { title, project })
+        }
         _ => {
             let path = path("a folder")?;
             let discard_changes = match args.get("discard_changes") {
@@ -236,7 +334,7 @@ mod tests {
     fn every_listed_tool_parses() {
         let tools = list();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, [LIST_SESSIONS, CLOSE_SESSION, REMOVE_WORKTREE, OPEN_FILE]);
+        assert_eq!(names, [LIST_SESSIONS, CLOSE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK]);
         for t in tools.as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
             assert!(t["description"].as_str().is_some_and(|d| !d.contains("  ")), "{t}");
@@ -277,6 +375,53 @@ mod tests {
             panic!("not read")
         };
         assert_eq!(read.as_os_str(), file.as_os_str());
+    }
+
+    #[test]
+    fn task_calls() {
+        assert_eq!(parse("list_projects", &Map::new()), Ok(Tool::ListProjects));
+        assert_eq!(
+            parse("add_task", &args(json!({"title": "  Fix the build\n\n- on Windows\n"}))),
+            Ok(Tool::AddTask { title: "Fix the build\n\n- on Windows".into(), project: None })
+        );
+        assert_eq!(
+            parse("add_task", &args(json!({"title": "Fix the build", "project": 7}))),
+            Ok(Tool::AddTask { title: "Fix the build".into(), project: Some(ProjectId(7)) })
+        );
+        // As long as a task gets, counted in characters.
+        let longest = "é".repeat(MAX_TASK_CHARS);
+        assert_eq!(
+            parse("add_task", &args(json!({"title": longest}))),
+            Ok(Tool::AddTask { title: longest.clone(), project: None })
+        );
+
+        let refused = |a: Value| match parse("add_task", &args(a)) {
+            Err(ParseError::Arguments(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({})), "title must be given.");
+        assert_eq!(refused(json!({"project": 7})), "title must be given.");
+        for title in [json!(""), json!(" \n "), json!(7), json!(["Fix the build"])] {
+            assert_eq!(refused(json!({"title": title})), "title must be the task's text.");
+        }
+        assert_eq!(refused(json!({"title": format!("{longest}é")})), "title must be at most 2000 characters.");
+        for project in [json!("app"), json!(1.5), json!(true)] {
+            assert_eq!(
+                refused(json!({"title": "Fix the build", "project": project})),
+                "project must be a project id from list_projects."
+            );
+        }
+        assert_eq!(refused(json!({"title": "Fix the build", "session": 3})), "add_task takes no argument session.");
+    }
+
+    #[test]
+    fn a_log_does_not_get_a_tasks_text() {
+        let tool = Tool::AddTask { title: "Rotate the key é12".into(), project: Some(ProjectId(4)) };
+        assert_eq!(format!("{:?}", tool.logged()), "AddTask { chars: 18, project: Some(ProjectId(4)) }");
+        // The other calls are logged whole.
+        let tool = Tool::CloseSession { session: TabId(3) };
+        assert_eq!(format!("{:?}", tool.logged()), format!("{tool:?}"));
+        assert_eq!(format!("{:?}", Tool::ListProjects.logged()), "ListProjects");
     }
 
     #[test]
@@ -323,6 +468,14 @@ mod tests {
         assert_eq!(wire, r#"{"tool":"close_session","session":3}"#);
         for line in [Some(12), None] {
             let tool = Tool::OpenFile { path: "/src/app/main.rs".into(), line };
+            let wire = serde_json::to_string(&tool).unwrap();
+            assert_eq!(serde_json::from_str::<Tool>(&wire).unwrap(), tool);
+        }
+        let wire = serde_json::to_string(&Tool::ListProjects).unwrap();
+        assert_eq!(wire, r#"{"tool":"list_projects"}"#);
+        assert_eq!(serde_json::from_str::<Tool>(&wire).unwrap(), Tool::ListProjects);
+        for project in [Some(ProjectId(4)), None] {
+            let tool = Tool::AddTask { title: "Fix the build\n- on Windows".into(), project };
             let wire = serde_json::to_string(&tool).unwrap();
             assert_eq!(serde_json::from_str::<Tool>(&wire).unwrap(), tool);
         }
