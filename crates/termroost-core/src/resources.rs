@@ -8,7 +8,7 @@
 //! no more than that, and after it was reset nothing is left to look at: the
 //! lines are on disk by then, and the last ones tell what it was.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -140,23 +140,55 @@ fn pane_of(environ: &[OsString], instance: &str) -> Option<PaneId> {
     value(PANE_ENV)?.parse().ok().map(PaneId)
 }
 
-fn processes(sys: &mut System, instance: &str) -> Vec<Proc> {
+/// The processor time each process had used when it was last looked at, in
+/// milliseconds, and when that was.
+#[derive(Default)]
+struct Used {
+    /// By a process's id and when it started (an id goes to another process in time).
+    by_process: HashMap<(u32, u64), u64>,
+    at: Option<(Instant, std::time::SystemTime)>,
+}
+
+/// The processes that run now. Their handles are let go of right away:
+/// kept until the next look, as a list that is only refreshed keeps them,
+/// they would hold every process that ended meanwhile in the system's
+/// memory, hundreds a minute during a build.
+fn processes(instance: &str, used: &mut Used) -> Vec<Proc> {
+    let Ok(mut sys) = System::new() else { return Vec::new() };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        // A program's environment stays as it started with: read once.
-        ProcessRefreshKind::nothing().without_tasks().with_memory().with_cpu().with_environ(UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::nothing().without_tasks().with_memory().with_cpu().with_environ(UpdateKind::Always),
     );
-    sys.processes()
+    let now = (Instant::now(), std::time::SystemTime::now());
+    let since = used.at.map(|(at, _)| now.0.duration_since(at).as_secs_f32().max(0.001));
+    let before =
+        used.at.and_then(|(_, at)| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(u64::MAX, |d| d.as_secs());
+    let mut by_process = HashMap::new();
+    let procs = sys
+        .processes()
         .values()
-        .map(|p| Proc {
-            name: p.name().to_string_lossy().into_owned(),
-            // What it holds for itself; elsewhere, what of it is in memory.
-            memory: if cfg!(windows) { p.virtual_memory() } else { p.memory() },
-            cpu: p.cpu_usage(),
-            pane: pane_of(p.environ(), instance),
+        .map(|p| {
+            let key = (p.pid().as_u32(), p.start_time());
+            let time = p.accumulated_cpu_time();
+            by_process.insert(key, time);
+            // One that started since has used all of its time since.
+            let was = used.by_process.get(&key).copied().or((p.start_time() >= before).then_some(0));
+            let cpu = match (was, since) {
+                (Some(was), Some(since)) => time.saturating_sub(was) as f32 / 10.0 / since,
+                _ => 0.0,
+            };
+            Proc {
+                name: p.name().to_string_lossy().into_owned(),
+                // What it holds for itself; elsewhere, what of it is in memory.
+                memory: if cfg!(windows) { p.virtual_memory() } else { p.memory() },
+                cpu,
+                pane: pane_of(p.environ(), instance),
+            }
         })
-        .collect()
+        .collect();
+    *used = Used { by_process, at: Some(now) };
+    procs
 }
 
 /// Programs of one name, taken together.
@@ -325,13 +357,14 @@ impl Watch {
             let mut record = Record::new(&self.data_dir.join(LOGS_DIR));
             let mut next = Instant::now() + every.min(FIRST);
             let mut low = false;
+            let mut used = Used::default();
             while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(LOOK.min(every)) {
                 let Some(totals) = Totals::read(&mut sys) else { continue };
                 let now_low = totals.low();
                 if now_low == low && Instant::now() < next {
                     continue;
                 }
-                let line = line(&totals, &processes(&mut sys, &self.instance), &self.running());
+                let line = line(&totals, &processes(&self.instance, &mut used), &self.running());
                 record.write(&line);
                 if now_low && !low {
                     tracing::warn!("memory runs out: {line}");
@@ -411,6 +444,32 @@ mod tests {
         assert!(Totals { available: 3 * GB, committed: 60 * GB, ..totals }.low(), "nearly none free");
         let line = line(&Totals { committed: 104 * GB, ..totals }, &[], &HashSet::new());
         assert!(line.contains("| MEMORY RUNS OUT |"), "{line}");
+    }
+
+    /// A process's use of the processors is what it used between two looks,
+    /// with nothing of the process kept open in between.
+    #[test]
+    fn a_busy_process_is_told_by_the_time_it_used_since_the_last_look() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spinning = stop.clone();
+        let spin = std::thread::spawn(move || {
+            while !spinning.load(std::sync::atomic::Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let mine = |procs: &[Proc]| procs.iter().filter(|p| p.name == me).map(|p| p.cpu).fold(0.0, f32::max);
+        let mut used = Used::default();
+        let first = processes("none", &mut used);
+        assert!(first.len() > 5 && first.iter().any(|p| p.memory > 0), "the computer's processes, with what they hold");
+        assert_eq!(mine(&first), 0.0, "nothing to tell from one look");
+        std::thread::sleep(Duration::from_millis(700));
+        let second = processes("none", &mut used);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spin.join().unwrap();
+        let cpu = mine(&second);
+        // One thread spinning: about one processor, less on a busy computer.
+        assert!((20.0..400.0).contains(&cpu), "this process used {cpu}% of a processor");
     }
 
     #[test]
