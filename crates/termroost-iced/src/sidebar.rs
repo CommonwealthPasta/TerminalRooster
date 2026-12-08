@@ -382,9 +382,11 @@ impl App {
         }
         let items = items.push(add_item(Message::NewProject, "New project"));
         let list = ui::scroll(items).height(Length::Fill);
-        // Over it the recent projects, while there are some.
+        // Over it the recent projects, while there are some; it can then be
+        // folded away under its heading, which the section ends with.
         let list: Element<'_, Message> = match self.view_recent() {
             None => list.into(),
+            Some(recent) if self.prefs.all_folded => column![recent, space::vertical()].into(),
             Some(recent) => column![recent, list].into(),
         };
         container(column![header, self.project_search_box(), list, self.all_tasks_button()])

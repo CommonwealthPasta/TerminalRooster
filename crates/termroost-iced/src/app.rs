@@ -158,6 +158,10 @@ pub struct Prefs {
     pub recent_projects: Vec<ProjectId>,
     /// How many of them the projects list shows over the others.
     pub recent_count: usize,
+    /// The projects list's Recent section shows only its heading.
+    pub recent_folded: bool,
+    /// So does the list of every project, under it.
+    pub all_folded: bool,
 }
 
 impl Default for Prefs {
@@ -204,6 +208,8 @@ impl Default for Prefs {
             show_meter: false,
             recent_projects: Vec::new(),
             recent_count: recent::DEFAULT_COUNT,
+            recent_folded: false,
+            all_folded: false,
         }
     }
 }
@@ -3217,8 +3223,9 @@ impl App {
                 }
             }
             Action::NextProject | Action::PrevProject => {
-                // Through the projects the list shows, while searching.
-                let projects: Vec<ProjectId> = self.listed_projects().map(|p| p.id).collect();
+                // Through the projects the list shows: those found, while
+                // searching, and the recent ones while the others are folded.
+                let projects = self.walked_projects();
                 if let Some(next) = cycle(&projects, s.selected_project, action == Action::NextProject) {
                     return self.update(Message::SelectProject(next));
                 }

@@ -2,7 +2,8 @@
 //! into last, or that had something to say (an alert), so the ones being
 //! worked on are together at the top however long the list is. They keep the
 //! order they have in the list: what is recent decides which projects are
-//! there, not where, so rows only come and go. Under it is the whole list.
+//! there, not where, so rows only come and go. Under it is the whole list,
+//! which can be folded away.
 
 use iced::widget::{Column, Row, button, column, container, mouse_area, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
@@ -10,7 +11,7 @@ use termroost_core::{PaneId, Project, ProjectId};
 
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
-use crate::icons::Icon;
+use crate::icons::{Icon, icon};
 use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item, menu};
 use crate::theme::{self, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button};
@@ -31,7 +32,7 @@ const SECTION_GAP: f32 = 6.0;
 /// what is around the section's rows: its header, the search box, the two
 /// headings and the button under the list.
 const AROUND: f32 = 190.0;
-/// How much of it the list under the section keeps.
+/// How much of it the list under the section keeps, while it shows.
 const LIST_ROOM: f32 = 130.0;
 /// The rows get this much however small the window.
 const LEAST_ROOM: f32 = 64.0;
@@ -40,12 +41,22 @@ const LEAST_ROOM: f32 = 64.0;
 pub enum RecentMsg {
     /// The user's typing moved to this terminal.
     Typed(PaneId),
+    /// Fold a section, or unfold it.
+    Fold(Section),
     /// Show this many projects.
     Count(usize),
     /// Take a project out, until it is typed into or heard from again.
     Remove(ProjectId),
     /// Open a menu, or close it (`None`).
     Menu(Option<RecentMenu>),
+}
+
+/// The two parts of the projects list while something is recent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Recent,
+    /// Every project, as the list is without the section.
+    All,
 }
 
 /// A menu of the section, while it is open.
@@ -74,9 +85,10 @@ fn shown(recent: &[ProjectId], listed: &[ProjectId], count: usize) -> Vec<Projec
     listed.iter().copied().filter(|p| latest.contains(p)).collect()
 }
 
-/// What a heading says: its name.
-fn heading_label<'a>(name: &'a str) -> Row<'a, Message> {
-    row![ui::heading(name).width(Length::Fill)].align_y(Alignment::Center)
+/// What a heading says: whether it is folded, and its name.
+fn heading_label<'a>(name: &'a str, folded: bool) -> Row<'a, Message> {
+    let chevron = icon(if folded { Icon::ChevronRight } else { Icon::ChevronDown }, 12.0, theme::muted);
+    row![chevron, ui::heading(name).width(Length::Fill)].spacing(6).align_y(Alignment::Center)
 }
 
 /// What goes where a list item has its buttons, for an item of one line of
@@ -122,6 +134,17 @@ impl App {
         shown.into_iter().filter_map(|p| s.project(p)).collect()
     }
 
+    /// The projects the next and previous project shortcuts go through:
+    /// those the list shows. That is the recent ones alone while the others
+    /// are folded away.
+    pub(crate) fn walked_projects(&self) -> Vec<ProjectId> {
+        let recent = self.recent_projects();
+        if !recent.is_empty() && self.prefs.all_folded && !self.prefs.recent_folded {
+            return recent.iter().map(|p| p.id).collect();
+        }
+        self.listed_projects().map(|p| p.id).collect()
+    }
+
     /// The project of `pane` becomes the latest of the recent ones; whether
     /// it wasn't.
     fn put_first(&mut self, pane: PaneId) -> bool {
@@ -153,6 +176,15 @@ impl App {
             RecentMsg::Typed(pane) => {
                 self.put_first(pane);
             }
+            RecentMsg::Fold(section) => {
+                let folded = match section {
+                    Section::Recent => &mut self.prefs.recent_folded,
+                    Section::All => &mut self.prefs.all_folded,
+                };
+                *folded = !*folded;
+                self.recent_menu = None;
+                self.mark_prefs();
+            }
             RecentMsg::Count(count) => {
                 self.recent_menu = None;
                 self.prefs.recent_count = count;
@@ -182,7 +214,8 @@ impl App {
     /// stay on screen in a small window.
     fn recent_room(&self) -> f32 {
         let Some(window) = self.prefs.window else { return f32::INFINITY };
-        (window.height - AROUND - LIST_ROOM).max(LEAST_ROOM)
+        let list = if self.prefs.all_folded { 0.0 } else { LIST_ROOM };
+        (window.height - AROUND - list).max(LEAST_ROOM)
     }
 
     /// A project of the section: its name and marks on one line. Its folder
@@ -210,9 +243,19 @@ impl App {
             return None;
         }
         let s = self.core.state();
+        let others: Vec<&Project> = s.projects.iter().filter(|p| recent.iter().all(|r| r.id != p.id)).collect();
+        let selected = |projects: &[&Project]| projects.iter().any(|p| s.selected_project == Some(p.id));
+        let fold = |section| Message::Recent(RecentMsg::Fold(section));
 
-        let label = heading_label("Recent");
-        let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill));
+        // Folded, a heading stands for its projects: their marks, and the
+        // selection.
+        let folded = self.prefs.recent_folded;
+        let mut label = heading_label("Recent", folded);
+        if folded {
+            label = label.extend(self.marks_of(&recent));
+        }
+        let body =
+            mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill)).on_press(fold(Section::Recent));
         let more =
             icon_button(Icon::More, Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))), "How many to show");
         let count_menu = (self.recent_menu == Some(RecentMenu::Count)).then(|| count_menu(self.prefs.recent_count));
@@ -221,15 +264,21 @@ impl App {
             .indent(ICON_BUTTON_WIDTH - COUNT_MENU_WIDTH)
             .content_toggles();
         let more = beside_line(theme::TEXT_SM, Some(more.into()));
-        let rows = Column::with_children(recent.iter().map(|p| self.recent_item(p))).spacing(LIST_SPACING);
-        let section =
-            column![list_item(body, more, false, false), container(ui::scroll(rows)).max_height(self.recent_room())]
-                .spacing(LIST_SPACING);
+        let mut section = column![list_item(body, more, folded && selected(&recent), false)].spacing(LIST_SPACING);
+        if !folded {
+            let rows = Column::with_children(recent.iter().map(|p| self.recent_item(p))).spacing(LIST_SPACING);
+            section = section.push(container(ui::scroll(rows)).max_height(self.recent_room()));
+        }
 
-        let label = heading_label("All projects");
+        // The other projects are in no row while their list is folded.
+        let folded = self.prefs.all_folded;
+        let mut label = heading_label("All projects", folded);
+        if folded {
+            label = label.extend(self.marks_of(&others));
+        }
         let label = label.push(ui::badge(s.projects.len().to_string(), Tone::Neutral));
-        let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill));
-        let all = list_item(body, beside_line(theme::TEXT_SM, None), false, false);
+        let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill)).on_press(fold(Section::All));
+        let all = list_item(body, beside_line(theme::TEXT_SM, None), folded && selected(&others), false);
 
         let sections = column![section, space().height(SECTION_GAP), all];
         Some(
@@ -383,6 +432,37 @@ mod tests {
     }
 
     #[test]
+    fn the_sections_fold_and_the_shortcuts_walk_what_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b-side", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        typed(&mut app, c);
+        typed(&mut app, a);
+        assert_eq!(app.walked_projects(), [a, b, c], "the whole list shows");
+
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        assert!(app.prefs.all_folded);
+        assert_eq!(app.walked_projects(), [a, c], "only the recent ones show");
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::Recent)));
+        assert_eq!(app.walked_projects(), [a, b, c], "no project shows: none is left out");
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::Recent)));
+
+        // A search shows what it finds, among all projects. (It looks at
+        // the folder's name too, which they share: a temporary folder's
+        // has no dash.)
+        let _ = app.update(Message::ProjectSearch("b-s".into()));
+        assert!(recent(&app).is_empty() && app.view_recent().is_none());
+        assert_eq!(app.walked_projects(), [b]);
+        let _ = app.update(Message::ProjectSearch(String::new()));
+
+        // With nothing recent the list is whole again, though folded.
+        let _ = app.update(Message::Recent(RecentMsg::Remove(a)));
+        let _ = app.update(Message::Recent(RecentMsg::Remove(c)));
+        assert!(app.view_recent().is_none());
+        assert_eq!(app.walked_projects(), [a, b, c]);
+    }
+
+    #[test]
     fn menus_of_the_list_close_each_other() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, projects) = app_with(dir.path(), &["a", "b"]);
@@ -430,13 +510,13 @@ mod tests {
 
     #[test]
     fn the_section_is_kept_with_the_preferences() {
-        let prefs = Prefs { recent_projects: ids(&[3, 1]), recent_count: 7, ..Prefs::default() };
+        let prefs = Prefs { recent_projects: ids(&[3, 1]), recent_count: 7, all_folded: true, ..Prefs::default() };
         let saved = serde_json::to_string(&prefs).unwrap();
         let read: Prefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(read.recent_projects, ids(&[3, 1]));
-        assert!(read.recent_count == 7);
+        assert!(read.recent_count == 7 && read.all_folded && !read.recent_folded);
         // Preferences saved before there was a section.
         let old: Prefs = serde_json::from_str("{}").unwrap();
-        assert!(old.recent_projects.is_empty() && old.recent_count == DEFAULT_COUNT);
+        assert!(old.recent_projects.is_empty() && old.recent_count == DEFAULT_COUNT && !old.all_folded);
     }
 }
