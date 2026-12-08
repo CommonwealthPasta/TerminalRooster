@@ -233,15 +233,22 @@ pub fn serve(helper: HostCommand) -> i32 {
 }
 
 /// The name of the script that starts the MCP server on a host, in
-/// Terminal Rooster's folder there.
+/// Terminal Rooster's folder there. A Windows host has a program instead
+/// (see [`write_mcp_script`]).
 pub const MCP_SCRIPT: &str = "terminalrooster-mcp";
 
-/// Writes the script agents on this host start as their MCP server:
-/// `~/.terminalrooster/terminalrooster-mcp`, which runs the helper that
-/// serves now (helpers are replaced as Terminal Rooster is updated; the
-/// script's path stays).
+/// Writes what agents on this host start as their MCP server:
+/// `~/.terminalrooster/terminalrooster-mcp`, a script that runs the helper
+/// that serves now (helpers are replaced as Terminal Rooster is updated; the
+/// script's path stays). On Windows, where a script needs a shell to run
+/// it, it is a copy of the helper instead, started with the argument
+/// `mcp`: `mcp\terminalrooster-mcp.exe` in that folder, as the app keeps
+/// one for agents on its own computer (see [`crate::mcp::keep_copy`]).
 fn write_mcp_script() -> io::Result<()> {
     let helper = std::env::current_exe()?;
+    if cfg!(windows) {
+        return crate::mcp::keep_copy_by_contents(&helper, &bootstrap::remote_root().join("mcp")).map(drop);
+    }
     let script = bootstrap::remote_root().join(MCP_SCRIPT);
     let quoted = helper.display().to_string().replace('\'', r"'\''");
     let text = format!("#!/bin/sh\n# Written by Terminal Rooster at each connection.\nexec '{quoted}' mcp \"$@\"\n");

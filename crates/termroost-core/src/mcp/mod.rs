@@ -265,6 +265,17 @@ pub fn keep_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
     keep_copy_of(exe, dir, &format!("{} {modified}", meta.len()))
 }
 
+/// [`keep_copy`] of an `exe` whose time of writing doesn't tell whether it
+/// changed: the helper on a host, which is touched each time it is started.
+/// It is told by what it holds.
+pub(crate) fn keep_copy_by_contents(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
+    use std::hash::Hasher;
+    let bytes = std::fs::read(exe)?;
+    let mut hash = std::hash::DefaultHasher::new();
+    hash.write(&bytes);
+    keep_copy_of(exe, dir, &format!("{} {:016x}", bytes.len(), hash.finish()))
+}
+
 /// Keeps the copy, refreshed when `stamp` is not the one it was made with.
 fn keep_copy_of(exe: &Path, dir: &Path, stamp: &str) -> io::Result<PathBuf> {
     use std::time::UNIX_EPOCH;
@@ -361,6 +372,27 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, [COPY_NAME, "terminalrooster-mcp.stamp"]);
+    }
+
+    /// A host's helper is touched whenever it is started: its copy for
+    /// agents is made again only when the helper is another one.
+    #[test]
+    fn a_touched_helper_is_not_copied_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("terminalrooster-remote.exe");
+        let copies = dir.path().join("mcp");
+        std::fs::write(&exe, "helper 1").unwrap();
+        let copy = keep_copy_by_contents(&exe, &copies).unwrap();
+        // Written again as it was, later: the copy stays as it is.
+        std::fs::write(&copy, "as it is").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(90);
+        std::fs::File::options().write(true).open(&exe).unwrap().set_modified(later).unwrap();
+        assert_eq!(keep_copy_by_contents(&exe, &copies).unwrap(), copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "as it is");
+        // Another helper of the same size: copied.
+        std::fs::write(&exe, "helper 2").unwrap();
+        keep_copy_by_contents(&exe, &copies).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "helper 2");
     }
 
     #[test]

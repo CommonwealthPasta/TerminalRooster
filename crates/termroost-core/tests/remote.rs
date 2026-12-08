@@ -697,9 +697,16 @@ fn an_agent_on_the_host_calls_terminalroosters_tools() {
     wait_for_wrapped(&mut core, pane, &format!("dir={}", there.display()));
     let shell = core.terminal(pane).unwrap().remote_shell_pid();
 
-    // The script agents there are told to start as their MCP server.
-    let script = remote_root(dir.path()).join("terminalrooster-mcp");
-    assert!(std::fs::read_to_string(&script).unwrap().contains("mcp \"$@\""));
+    // What agents there are told to start as their MCP server: a script,
+    // or on Windows a copy of the helper.
+    let server = if cfg!(windows) {
+        remote_root(dir.path()).join("mcp").join(mcp::COPY_NAME)
+    } else {
+        let script = remote_root(dir.path()).join("terminalrooster-mcp");
+        assert!(std::fs::read_to_string(&script).unwrap().contains("mcp \"$@\""));
+        std::env::current_exe().unwrap()
+    };
+    assert!(server.is_file(), "{}", server.display());
 
     let answering = std::thread::spawn(move || {
         let call = calls.recv_blocking().unwrap();
@@ -707,7 +714,7 @@ fn an_agent_on_the_host_calls_terminalroosters_tools() {
         call.answer(mcp::ToolResult::ok("two sessions, said the app"));
         (tool, host, ancestors)
     });
-    let mut agent = Process::new(std::env::current_exe().unwrap())
+    let mut agent = Process::new(server)
         .args(["mcp_entry", "--exact", "--nocapture", "--test-threads=1"])
         .env(MCP_ENV, "1")
         .env(mcp::DIR_ENV, &there)
