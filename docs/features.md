@@ -67,7 +67,7 @@ Files opened from **Files** can be edited directly in place:
 
 With a language's server installed (see [Language support](#language-support-in-neovim); the same servers, offered below the editor when missing), the built-in editor can:
 
-- **Go to definition** (`F12`, or `Ctrl`+click): jumps to where the symbol at the cursor is defined, opening its file if needed. **Go back** (`Alt+Left`) and **Go forward** (`Alt+Right`) return along the way you came. With several definitions, a list lets you pick.
+- **Go to definition** (`F12`, or `Ctrl`+click): jumps to where the symbol at the cursor is defined, opening its file if needed. **Go back** (`Alt+Left`) and **Go forward** (`Alt+Right`) return along the way you came, and so do the mouse's back and forward buttons, wherever the pointer is. With several definitions, a list lets you pick.
 - **Show usages** (`Shift+F12`): lists what refers to the symbol at the cursor (a variable, a function, a class), where it is declared included, each with its file, line, and the line's text. Click one to go there, opening its file if needed; **Go back** returns. **Settings → Editor → Show usages in** picks where, as it does for [Neovim](#language-support-in-neovim):
   - **List below** (the default): under the file. It stays open, also under the files you go to, until you close it.
   - **Popup:** at the cursor. `↑` / `↓` and `Enter`, or a click, go to a usage; `Esc` closes it.
