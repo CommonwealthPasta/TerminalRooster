@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use iced::widget::{container, opaque, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Task, Theme};
-use termroost_core::dictation::{Dictation, Model, Options, Progress, Update};
+use termroost_core::dictation::{Dictation, Microphone, Microphones, Model, Options, Progress, Update};
 use termroost_core::{Key, KeyInput, Modifiers, NamedKey, PaneId};
 
 use crate::app::{App, Dialog, InstallEvent, Message, run_install};
@@ -67,6 +67,13 @@ pub enum DictationMsg {
     Submit(PaneId),
     /// A note's time is up.
     NoteDone(u64),
+    /// Settings: the microphone to listen to; `None`: the system's default
+    /// one.
+    UseMicrophone(Option<Microphone>),
+    /// Settings: look for the microphones again.
+    FindMicrophones,
+    /// The microphones connected; `None` when they couldn't be looked for.
+    MicrophonesFound(Option<Microphones>),
     /// Settings: the speech model.
     UseModel(Model),
     /// Settings: stop after this many milliseconds of quiet; `None`: don't.
@@ -183,6 +190,14 @@ impl App {
                     self.dictating = None;
                 }
             }
+            DictationMsg::UseMicrophone(microphone) => {
+                self.prefs.dictation_microphone = microphone;
+                self.mark_prefs();
+            }
+            DictationMsg::FindMicrophones => return find_microphones(),
+            // Not known this time: what was listed stays.
+            DictationMsg::MicrophonesFound(None) => {}
+            DictationMsg::MicrophonesFound(found) => self.microphones = found,
             DictationMsg::UseModel(model) => {
                 self.prefs.dictation_model = model;
                 self.mark_prefs();
@@ -354,6 +369,23 @@ pub(crate) fn model_name(model: Model) -> &'static str {
         Model::Base => "base.en",
         Model::Small => "small.en",
     }
+}
+
+/// Looks for the connected microphones, on a thread (the system's sound
+/// service is asked, which may be slow to answer).
+pub(crate) fn find_microphones() -> Task<Message> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let found = termroost_core::dictation::microphones();
+        if let Err(e) = &found {
+            tracing::warn!(error = %e, "the microphones could not be looked for");
+        }
+        let _ = tx.send_blocking(found.ok());
+    });
+    // Nothing comes when the thread died of it: not known, either.
+    Task::perform(async move { rx.recv().await.ok().flatten() }, |found| {
+        Message::Dictation(DictationMsg::MicrophonesFound(found))
+    })
 }
 
 /// `msg`, `wait` from now.

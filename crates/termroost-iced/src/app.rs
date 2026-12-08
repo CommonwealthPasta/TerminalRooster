@@ -802,6 +802,10 @@ pub struct App {
     pub(crate) dictating: Option<Dictating>,
     /// How many dictations were started (see [`Dictating`]).
     pub(crate) dictation_runs: u64,
+    /// The microphones connected, for Settings: looked for when settings
+    /// open and when their dropdown does, and kept so that the next time
+    /// starts from what was there. `None` until first known.
+    pub(crate) microphones: Option<dictation::Microphones>,
     /// Tabs with output the user has not looked at yet.
     pub(crate) activity: HashSet<TabId>,
     /// What goes on in the terminals that are not idle (see [`Activity`]).
@@ -985,6 +989,7 @@ impl App {
             notes,
             dictating: None,
             dictation_runs: 0,
+            microphones: None,
             activity: HashSet::new(),
             busy: HashMap::new(),
             error: None,
@@ -1881,8 +1886,13 @@ impl App {
                 });
                 self.codex_hook = self.core.codex_hook_status();
                 // Pick up shells, editor apps, Node or .NET installed since the
-                // last look.
-                return Task::batch([detect_shells(), detect_editor_apps(), self.detect_languages()]);
+                // last look, and the microphones plugged in.
+                return Task::batch([
+                    detect_shells(),
+                    detect_editor_apps(),
+                    self.detect_languages(),
+                    crate::dictation::find_microphones(),
+                ]);
             }
             Message::AddCodexHook => {
                 self.prefs.codex_hook_asked = true;
