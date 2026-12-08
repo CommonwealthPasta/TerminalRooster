@@ -10,6 +10,7 @@ use iced::advanced::widget::{self, Operation, operation::Outcome};
 use iced::widget::operation::{AbsoluteOffset, scroll_to};
 use iced::widget::{Column, button, column, container, pick_list, row, slider, space, text, text_input, tooltip};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Rectangle, Task};
+use termroost_core::dictation::{Microphone, Microphones};
 use termroost_core::lsp::usages::View;
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
@@ -201,7 +202,11 @@ impl App {
         let sections = [
             ("Appearance", "interface theme system light dark terminal colors", self.appearance_section(st)),
             ("Terminal", "font size default shell bash powershell", self.terminal_section(st)),
-            ("Dictation", "speech voice whisper model stop listening pause press enter", self.dictation_section()),
+            (
+                "Dictation",
+                "speech voice microphone whisper model stop listening pause press enter",
+                self.dictation_section(),
+            ),
             (
                 "Editor",
                 "edit files line numbers diffs terminal command neovim vim show usages",
@@ -711,6 +716,14 @@ impl App {
         use crate::dictation::{DictationMsg, model_name};
 
         let p = &self.prefs;
+        // Which one the system's default is, while it is the one listened to.
+        let default_microphone = match (&p.dictation_microphone, &self.microphones) {
+            (None, Some(found)) => Some(match &found.default {
+                Some(default) => format!("System default: {}.", default.name),
+                None => "No microphone was found.".to_owned(),
+            }),
+            _ => None,
+        };
         let models = Model::ALL.map(|m| {
             let label = match m {
                 Model::Tiny => "Fast",
@@ -732,6 +745,7 @@ impl App {
         });
         let shortcut = self.keymap.combos(Action::Dictate).first().map(|c| format!(" or {c}")).unwrap_or_default();
         settings_card(vec![
+            setting("Microphone", default_microphone, self.microphone_picker()),
             setting(
                 "Speech model",
                 Some(format!(
@@ -751,6 +765,24 @@ impl App {
                 ui::switch(p.dictation_enter).on_toggle(|on| Message::Dictation(DictationMsg::PressEnter(on))),
             ),
         ])
+    }
+
+    /// Dropdown of the microphone dictation listens to: the system's
+    /// default one, or one that is connected. Opening it looks for them
+    /// again: one may have been plugged in since.
+    fn microphone_picker<'a>(&self) -> Element<'a, Message> {
+        use crate::dictation::DictationMsg;
+
+        let (choices, set) = microphone_choices(self.microphones.as_ref(), self.prefs.dictation_microphone.as_ref());
+        let picked = choices.get(set).cloned();
+        pick_list(choices, picked, |c: MicrophoneChoice| Message::Dictation(DictationMsg::UseMicrophone(c.microphone)))
+            .on_open(Message::Dictation(DictationMsg::FindMicrophones))
+            .text_size(TEXT)
+            .padding([6, 10])
+            .width(MICROPHONE_WIDTH)
+            .style(theme::dropdown)
+            .menu_style(theme::dropdown_menu)
+            .into()
     }
 
     fn integrations_section(&self) -> Element<'_, Message> {
@@ -953,6 +985,83 @@ impl std::fmt::Display for DiffEditorChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.label)
     }
+}
+
+/// A choice of the microphone dictation listens to: one of them, or (`None`)
+/// the system's default one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MicrophoneChoice {
+    microphone: Option<Microphone>,
+    label: String,
+}
+
+impl std::fmt::Display for MicrophoneChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// What the microphone dropdown lists, and which of it is `set`: the
+/// system's default one, then those connected. The one set stays listed
+/// when it isn't connected, and says so once the microphones have been
+/// looked for (`found`).
+fn microphone_choices(found: Option<&Microphones>, set: Option<&Microphone>) -> (Vec<MicrophoneChoice>, usize) {
+    const GONE: &str = " (not connected)";
+
+    let connected = found.map_or(&[][..], |found| found.connected.as_slice());
+    let mut choices = vec![MicrophoneChoice { microphone: None, label: "System default".to_owned() }];
+    let labels = microphone_labels(connected);
+    choices
+        .extend(connected.iter().zip(labels).map(|(m, label)| MicrophoneChoice { microphone: Some(m.clone()), label }));
+    let Some(set) = set else { return (choices, 0) };
+    if let Some(at) = set.position_in(connected.iter()) {
+        return (choices, at + 1);
+    }
+    let label = match found {
+        Some(_) => format!("{}{GONE}", middle_cut(&set.name, MICROPHONE_CHARS - GONE.len())),
+        None => middle_cut(&set.name, MICROPHONE_CHARS),
+    };
+    choices.push(MicrophoneChoice { microphone: Some(set.clone()), label });
+    let last = choices.len() - 1;
+    (choices, last)
+}
+
+/// What the dropdown calls each of `mics`: its name, cut to fit. Those the
+/// system gives one name (two microphones of one make) are numbered; what
+/// else tells them apart, their ids, tells a person nothing.
+fn microphone_labels(mics: &[Microphone]) -> Vec<String> {
+    let named_alike = |mic: &Microphone, among: &[Microphone]| among.iter().filter(|m| m.name == mic.name).count();
+    mics.iter()
+        .enumerate()
+        .map(|(at, mic)| {
+            if named_alike(mic, mics) == 1 {
+                return middle_cut(&mic.name, MICROPHONE_CHARS);
+            }
+            let number = format!(" ({})", named_alike(mic, &mics[..=at]));
+            format!("{}{number}", middle_cut(&mic.name, MICROPHONE_CHARS - number.len()))
+        })
+        .collect()
+}
+
+/// Width of the microphone dropdown.
+const MICROPHONE_WIDTH: f32 = 360.0;
+/// The longest microphone name the dropdown shows whole: a dropdown breaks a
+/// label it has no room for into lines, which run out of it, and cuts off
+/// the items of its list. Names of this many characters fit
+/// [`MICROPHONE_WIDTH`], unless most of their letters are wide ones.
+const MICROPHONE_CHARS: usize = 46;
+
+/// `name` in at most `max` characters, with "…" for what is left out of its
+/// middle: Windows says what a microphone is at the start ("Headset
+/// Microphone (…)") and whose at the end, ALSA the other way around.
+fn middle_cut(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        return name.to_owned();
+    }
+    let kept = max.saturating_sub(1);
+    let (head, tail) = (kept.div_ceil(2), kept / 2);
+    chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
 }
 
 /// A row for something Terminal Rooster can download for itself: where it
@@ -1197,6 +1306,74 @@ impl App {
             .align_y(Alignment::Center)
             .height(30)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mic(id: &str, name: &str) -> Microphone {
+        Microphone { id: id.into(), name: name.into() }
+    }
+
+    fn labels(choices: &[MicrophoneChoice]) -> Vec<&str> {
+        choices.iter().map(|c| c.label.as_str()).collect()
+    }
+
+    #[test]
+    fn the_microphone_set_stays_listed_when_it_is_not_connected() {
+        let found = Microphones { connected: vec![mic("a", "Webcam"), mic("b", "Headset")], default: None };
+
+        let (choices, set) = microphone_choices(Some(&found), None);
+        assert_eq!(labels(&choices), ["System default", "Webcam", "Headset"]);
+        assert_eq!(choices[set].microphone, None);
+
+        let (choices, set) = microphone_choices(Some(&found), Some(&mic("b", "Headset")));
+        assert_eq!(labels(&choices), ["System default", "Webcam", "Headset"]);
+        assert_eq!(choices[set].label, "Headset");
+
+        let unplugged = mic("c", "Desk microphone");
+        let (choices, set) = microphone_choices(Some(&found), Some(&unplugged));
+        assert_eq!(labels(&choices), ["System default", "Webcam", "Headset", "Desk microphone (not connected)"]);
+        assert_eq!(choices[set].microphone, Some(unplugged.clone()), "picking it again keeps it");
+
+        // Not looked for yet: nothing says it is gone.
+        let (choices, set) = microphone_choices(None, Some(&unplugged));
+        assert_eq!(labels(&choices), ["System default", "Desk microphone"]);
+        assert_eq!(set, 1);
+    }
+
+    #[test]
+    fn microphones_named_alike_are_numbered() {
+        let twin = mic("c", "USB Audio Device");
+        let found = Microphones {
+            connected: vec![mic("a", "USB Audio Device"), mic("b", "Webcam"), twin.clone()],
+            default: None,
+        };
+        let (choices, set) = microphone_choices(Some(&found), Some(&twin));
+        assert_eq!(labels(&choices), ["System default", "USB Audio Device (1)", "Webcam", "USB Audio Device (2)"]);
+        assert_eq!(choices[set].label, "USB Audio Device (2)");
+        assert_eq!(choices[set].microphone, Some(twin), "kept under the system's name for it");
+    }
+
+    #[test]
+    fn a_long_microphone_name_loses_its_middle() {
+        let long = mic("a", "Headset Microphone (SteelSeries Arctis Nova Pro Wireless)");
+        let found = Microphones { connected: vec![long.clone()], default: None };
+
+        let (choices, set) = microphone_choices(Some(&found), Some(&long));
+        assert_eq!(choices[set].label, "Headset Microphone (Ste…tis Nova Pro Wireless)");
+        assert_eq!(choices[set].label.chars().count(), MICROPHONE_CHARS);
+        assert_eq!(choices[set].microphone, Some(long.clone()), "the name kept is the whole one");
+
+        // Unplugged, there is still room to say so.
+        let (choices, set) = microphone_choices(Some(&Microphones::default()), Some(&long));
+        assert_eq!(choices[set].label, "Headset Microph… Pro Wireless) (not connected)");
+        assert_eq!(choices[set].label.chars().count(), MICROPHONE_CHARS);
+
+        assert_eq!(middle_cut("Microphone (Yeti)", MICROPHONE_CHARS), "Microphone (Yeti)");
+        assert_eq!(middle_cut("naïve café", 6), "naï…fé");
     }
 }
 

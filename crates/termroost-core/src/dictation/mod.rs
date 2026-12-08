@@ -1,10 +1,11 @@
 //! Dictation: what the user says, as text.
 //!
-//! [`Dictation::start`] listens to the default microphone until it is
-//! stopped, or (if asked to) until the user has been quiet for a while after
-//! speaking. Whisper (whisper.cpp) then turns the speech into text on this
-//! computer; the sound never leaves it. Whisper needs a speech [`Model`],
-//! which is downloaded once ([`Model::install`]).
+//! [`Dictation::start`] listens to a microphone (the system's default one,
+//! or one of [`microphones`]) until it is stopped, or (if asked to) until
+//! the user has been quiet for a while after speaking. Whisper (whisper.cpp)
+//! then turns the speech into text on this computer; the sound never leaves
+//! it. Whisper needs a speech [`Model`], which is downloaded once
+//! ([`Model::install`]).
 
 mod listen;
 mod mic;
@@ -16,12 +17,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 pub use crate::session::bundle::Progress;
+pub use mic::{Microphone, Microphones, microphones};
 pub use model::Model;
 
 /// How a dictation listens.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub model: Model,
+    /// The microphone it listens to; `None`: the system's default one.
+    pub microphone: Option<Microphone>,
     /// Stop on its own once the user has been quiet this long after
     /// speaking; `None` listens until [`Dictation::stop`].
     pub stop_after: Option<Duration>,
@@ -63,7 +67,9 @@ impl Dictation {
         let (tx, rx) = async_channel::unbounded();
         let worker = control.clone();
         let failed = tx.clone();
-        let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || run(options, &worker, &tx));
+        let spawned = std::thread::Builder::new()
+            .name("dictation".into())
+            .spawn(move || or_say_it_failed(&tx, || run(options, &worker, &tx)));
         if let Err(e) = spawned {
             let _ = failed.send_blocking(Update::Failed(format!("Dictation could not start: {e}")));
         }
@@ -93,6 +99,15 @@ impl Drop for Dictation {
     }
 }
 
+/// Runs a dictation's `work`. Should it panic (the sound library does on
+/// some failures of the system's sound service), the dictation fails rather
+/// than leave whoever follows it waiting for news that never comes.
+fn or_say_it_failed(tx: &async_channel::Sender<Update>, work: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+        let _ = tx.send_blocking(Update::Failed("Dictation stopped unexpectedly".into()));
+    }
+}
+
 fn run(options: Options, control: &Arc<AtomicU8>, tx: &async_channel::Sender<Update>) {
     let send = |u: Update| {
         let _ = tx.send_blocking(u);
@@ -101,7 +116,8 @@ fn run(options: Options, control: &Arc<AtomicU8>, tx: &async_channel::Sender<Upd
         send(Update::Failed("The speech model isn't downloaded yet".into()));
         return;
     };
-    let heard = match mic::listen(options.stop_after, control, &|level, heard| send(Update::Level { level, heard })) {
+    let report = |level, heard| send(Update::Level { level, heard });
+    let heard = match mic::listen(options.microphone.as_ref(), options.stop_after, control, &report) {
         Ok(Some(heard)) => heard,
         Ok(None) => return,
         Err(e) => {
@@ -126,5 +142,20 @@ fn run(options: Options, control: &Arc<AtomicU8>, tx: &async_channel::Sender<Upd
             tracing::warn!(error = %e, "dictation could not transcribe");
             send(Update::Failed(e));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dictation_that_panics_says_it_failed() {
+        let (tx, rx) = async_channel::unbounded();
+        or_say_it_failed(&tx, || panic!("the sound service went away"));
+        assert_eq!(rx.try_recv(), Ok(Update::Failed("Dictation stopped unexpectedly".into())));
+
+        or_say_it_failed(&tx, || {});
+        assert!(rx.try_recv().is_err(), "nothing more to say when it went well");
     }
 }

@@ -153,8 +153,9 @@ Speak instead of typing, into any terminal, whatever runs in it: a shell, Claude
 - **Stop:** Listening ends after a pause (2 s by default), when you click **Send**, or when you press `Ctrl+Shift+D` again. **✕** cancels.
 - **The text:** Whisper (whisper.cpp) turns the speech into text on your computer; the sound is never sent anywhere. The text goes to the terminal as a paste, followed by Enter, so the prompt or command is submitted.
 - **Speech model:** The first time, Terminal Rooster asks before downloading Whisper's model (base.en, 148 MB) into `%LOCALAPPDATA%\TerminalRooster\data\whisper` (or your platform's local data dir). The download is pinned and checked against its SHA-256.
-- **Settings → Dictation:** Pick a model (**Fast** tiny.en, 78 MB; **Balanced** base.en, 148 MB; **Accurate** small.en, 191 MB), how long a pause ends listening (1–5 s, or **Never**), and whether Enter follows the text (off: the text waits in the terminal, followed by a space).
-- Dictation hears English, from the system's default microphone. On Windows, desktop apps need microphone access (**Settings → Privacy & security → Microphone**).
+- **Settings → Dictation:** Pick the microphone, a model (**Fast** tiny.en, 78 MB; **Balanced** base.en, 148 MB; **Accurate** small.en, 191 MB), how long a pause ends listening (1–5 s, or **Never**), and whether Enter follows the text (off: the text waits in the terminal, followed by a space).
+- **Microphone:** **System default** follows the system's choice; any other connected microphone can be picked instead. A picked microphone that is unplugged stays picked (dictation says it isn't connected) until you plug it back in or pick another.
+- Dictation hears English. On Windows, desktop apps need microphone access (**Settings → Privacy & security → Microphone**).
 
 ## Git
 
