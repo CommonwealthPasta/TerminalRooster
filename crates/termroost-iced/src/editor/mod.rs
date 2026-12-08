@@ -7,6 +7,7 @@
 pub(crate) mod apps;
 mod changes;
 pub(crate) mod code;
+pub(crate) mod code_theme;
 pub(crate) mod disk;
 mod edits;
 mod external;

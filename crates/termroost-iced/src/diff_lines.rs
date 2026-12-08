@@ -24,18 +24,18 @@ use std::sync::Arc;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
 use iced::advanced::renderer::{self, Quad, Renderer as _};
-use iced::advanced::text::{self, Highlighter as _, Paragraph as _, Renderer as _};
+use iced::advanced::text::{self, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{self, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
-use iced::highlighter::{self, Highlighter};
 use iced::time::{Duration, Instant};
 use iced::{
     Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, font, keyboard, window,
 };
 use termroost_core::git::{DiffLine, FileDiff, LineKind};
 
-use crate::editor::highlight;
+use crate::editor::code_theme::CodeTheme;
+use crate::editor::highlight::{self, Highlight, Highlighter};
 use crate::theme::{self, MONO};
 
 /// Space before the line numbers, and after the text.
@@ -83,8 +83,8 @@ struct Syntax<'a> {
     /// it was before, when renamed or copied (for the removed lines).
     path: &'a str,
     old_path: Option<&'a str>,
-    /// In colors for a dark interface.
-    dark: bool,
+    /// The theme its colors are from.
+    theme: CodeTheme,
 }
 
 impl<'a, M> DiffLines<'a, M> {
@@ -104,10 +104,10 @@ impl<'a, M> DiffLines<'a, M> {
     }
 
     /// Colors the text as code in the language of file `path` (the removed
-    /// lines in that of `old_path`, when it was renamed), in colors for a
-    /// dark interface or a light one.
-    pub fn highlight(mut self, path: &'a str, old_path: Option<&'a str>, dark: bool) -> Self {
-        self.syntax = Some(Syntax { path, old_path, dark });
+    /// lines in that of `old_path`, when it was renamed), in the colors of
+    /// `theme`.
+    pub fn highlight(mut self, path: &'a str, old_path: Option<&'a str>, theme: CodeTheme) -> Self {
+        self.syntax = Some(Syntax { path, old_path, theme });
         self
     }
 
@@ -219,13 +219,8 @@ struct Look {
 }
 
 impl Look {
-    fn of(highlight: &highlighter::Highlight) -> Look {
-        let f = highlight.font();
-        Look {
-            color: highlight::color(highlight),
-            bold: f.is_some_and(|f| f.weight == font::Weight::Bold),
-            italic: f.is_some_and(|f| f.style == font::Style::Italic),
-        }
+    fn of(highlight: Highlight) -> Look {
+        Look { color: highlight.color, bold: highlight.bold, italic: highlight.italic }
     }
 
     /// The monospaced font, bold or italic as this look is.
@@ -252,7 +247,7 @@ struct Highlights {
     lines: (usize, usize),
     path: String,
     old_path: Option<String>,
-    dark: bool,
+    theme: CodeTheme,
     /// The old file's lines (context and removed) and the new file's
     /// (context and added) are read apart, each as its file goes on: a
     /// comment opened on a removed line doesn't run on in the new file.
@@ -264,17 +259,14 @@ struct Highlights {
 
 impl Highlights {
     fn new(lines: &[DiffLine], syntax: Syntax<'_>) -> Highlights {
-        let settings = |path: &str| highlighter::Settings {
-            theme: highlight::theme(syntax.dark),
-            token: highlight::token(Path::new(path)),
-        };
+        let highlighter = |path: &str| Highlighter::new(syntax.theme, &highlight::token(Path::new(path)));
         Highlights {
             lines: (lines.as_ptr() as usize, lines.len()),
             path: syntax.path.to_owned(),
             old_path: syntax.old_path.map(str::to_owned),
-            dark: syntax.dark,
-            old: Highlighter::new(&settings(syntax.old_path.unwrap_or(syntax.path))),
-            new: Highlighter::new(&settings(syntax.path)),
+            theme: syntax.theme,
+            old: highlighter(syntax.old_path.unwrap_or(syntax.path)),
+            new: highlighter(syntax.path),
             done: Vec::new(),
         }
     }
@@ -283,7 +275,7 @@ impl Highlights {
         self.lines == (lines.as_ptr() as usize, lines.len())
             && self.path == syntax.path
             && self.old_path.as_deref() == syntax.old_path
-            && self.dark == syntax.dark
+            && self.theme == syntax.theme
     }
 
     /// Works out the lines of `lines` up to `last`, until `deadline` (but
@@ -323,7 +315,7 @@ impl Highlights {
 fn spans(highlighter: &mut Highlighter, text: &str) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     for (range, highlight) in highlighter.highlight_line(text) {
-        let look = Look::of(&highlight);
+        let look = Look::of(highlight);
         match out.last_mut() {
             Some(last) if last.look == look => last.end = range.end,
             _ => out.push(Span { end: range.end, look }),
@@ -404,10 +396,9 @@ struct Side {
 }
 
 impl Side {
-    fn new(source: Arc<Source>, path: &str, dark: bool) -> Side {
-        let settings =
-            highlighter::Settings { theme: highlight::theme(dark), token: highlight::token(Path::new(path)) };
-        Side { source, highlighter: Highlighter::new(&settings), done: Vec::new() }
+    fn new(source: Arc<Source>, path: &str, theme: CodeTheme) -> Side {
+        let highlighter = Highlighter::new(theme, &highlight::token(Path::new(path)));
+        Side { source, highlighter, done: Vec::new() }
     }
 
     /// Whether its first `upto` lines (all it has, if fewer) are read.
@@ -436,7 +427,7 @@ impl FileColors {
     /// for a dark interface or a light one. `None` unless its hunks are
     /// what those versions say (another version was read): their colors
     /// would then go with the wrong text.
-    pub fn new(file: &FileDiff, old: Arc<Source>, new: Arc<Source>, dark: bool) -> Option<FileColors> {
+    pub fn new(file: &FileDiff, old: Arc<Source>, new: Arc<Source>, theme: CodeTheme) -> Option<FileColors> {
         let fits = |source: &Source, n: Option<u32>, text: &str| {
             n.and_then(|n| source.line(n)) == Some(text.strip_suffix('\r').unwrap_or(text))
         };
@@ -446,8 +437,8 @@ impl FileColors {
             LineKind::Context => fits(&old, l.old, &l.text) && fits(&new, l.new, &l.text),
         });
         fit.then(|| FileColors {
-            old: Side::new(old, file.old_path.as_deref().unwrap_or(&file.path), dark),
-            new: Side::new(new, &file.path, dark),
+            old: Side::new(old, file.old_path.as_deref().unwrap_or(&file.path), theme),
+            new: Side::new(new, &file.path, theme),
         })
     }
 
@@ -882,7 +873,7 @@ mod tests {
     /// The spans of every line, read as code from `path` (moved from
     /// `old_path`).
     fn highlighted(lines: &[DiffLine], path: &str, old_path: Option<&str>) -> Vec<Vec<Span>> {
-        let mut h = Highlights::new(lines, Syntax { path, old_path, dark: true });
+        let mut h = Highlights::new(lines, Syntax { path, old_path, theme: CodeTheme::Ocean });
         assert!(h.work(lines, lines.len(), Instant::now() + Duration::from_secs(60)));
         h.done
     }
@@ -930,7 +921,7 @@ mod tests {
     #[test]
     fn a_long_hunk_is_colored_a_few_lines_a_frame_when_out_of_time() {
         let lines: Vec<DiffLine> = (0..1000).map(|_| line("let c = 3;")).collect();
-        let mut h = Highlights::new(&lines, Syntax { path: "a.rs", old_path: None, dark: true });
+        let mut h = Highlights::new(&lines, Syntax { path: "a.rs", old_path: None, theme: CodeTheme::Ocean });
         assert!(!h.work(&lines, 999, Instant::now()), "out of time");
         assert_eq!(h.done.len(), HIGHLIGHT_MIN, "but it got on");
         assert!(h.work(&lines, 99, Instant::now() + Duration::from_secs(60)));
@@ -990,7 +981,7 @@ mod tests {
         let (file, old, new) = docstring_change();
         let lines = &file.hunks[0].lines;
         let source = |text: String| Arc::new(Source::new(text));
-        let mut colors = FileColors::new(&file, source(old), source(new), true).expect("the versions fit");
+        let mut colors = FileColors::new(&file, source(old), source(new), CodeTheme::Ocean).expect("the versions fit");
         assert!(colors.work(lines, Instant::now() + Duration::from_secs(60)));
         assert!(colors.has(lines));
         let keyword = look("return x", &highlighted(&[line("return x")], "a.py", None)[0], 0);
@@ -1006,12 +997,15 @@ mod tests {
     fn versions_that_dont_fit_the_hunks_are_not_used() {
         let (file, old, new) = docstring_change();
         let source = |text: &str| Arc::new(Source::new(text.to_owned()));
-        assert!(FileColors::new(&file, source(&old), source(&new), true).is_some());
-        assert!(FileColors::new(&file, source(&new), source(&new), true).is_none(), "the removed line isn't there");
+        assert!(FileColors::new(&file, source(&old), source(&new), CodeTheme::Ocean).is_some());
+        assert!(
+            FileColors::new(&file, source(&new), source(&new), CodeTheme::Ocean).is_none(),
+            "the removed line isn't there"
+        );
         let shifted = format!("\n{new}");
-        assert!(FileColors::new(&file, source(&old), source(&shifted), true).is_none(), "lines moved down");
+        assert!(FileColors::new(&file, source(&old), source(&shifted), CodeTheme::Ocean).is_none(), "lines moved down");
         let crlf = |text: &str| source(&text.replace('\n', "\r\n"));
-        assert!(FileColors::new(&file, crlf(&old), crlf(&new), true).is_some(), "CRLF on disk, LF in git");
+        assert!(FileColors::new(&file, crlf(&old), crlf(&new), CodeTheme::Ocean).is_some(), "CRLF on disk, LF in git");
     }
 
     #[test]

@@ -19,6 +19,7 @@ use super::GitViewMsg;
 use crate::app::{App, Message};
 use crate::diff_lines::{FileColors, Source};
 use crate::editor::DocKind;
+use crate::editor::code_theme::CodeTheme;
 
 /// Versions bigger than this aren't read: their hunks are colored on their
 /// own.
@@ -45,7 +46,7 @@ struct ColorsKey {
     new: String,
     path: String,
     old_path: Option<String>,
-    dark: bool,
+    theme: CodeTheme,
 }
 
 /// The ids of `file`'s versions before and after the change, when its
@@ -74,23 +75,23 @@ impl Sources {
         self.texts.get(id)?.clone()
     }
 
-    /// Colors for `file`'s hunks read from its whole versions, in colors
-    /// for a dark interface or a light one: once the versions are read,
-    /// and if they fit the hunks.
-    pub(crate) fn colors(&self, file: &FileDiff, dark: bool) -> Option<Rc<RefCell<FileColors>>> {
+    /// Colors for `file`'s hunks read from its whole versions, in the
+    /// colors of `theme`: once the versions are read, and if they fit the
+    /// hunks.
+    pub(crate) fn colors(&self, file: &FileDiff, theme: CodeTheme) -> Option<Rc<RefCell<FileColors>>> {
         let (old, new) = versions(file)?;
         let key = ColorsKey {
             old: old.to_owned(),
             new: new.to_owned(),
             path: file.path.clone(),
             old_path: file.old_path.clone(),
-            dark,
+            theme,
         };
         if let Some(colors) = self.colors.borrow().get(&key) {
             return colors.clone();
         }
         let colors =
-            FileColors::new(file, self.source(old)?, self.source(new)?, dark).map(|c| Rc::new(RefCell::new(c)));
+            FileColors::new(file, self.source(old)?, self.source(new)?, theme).map(|c| Rc::new(RefCell::new(c)));
         self.colors.borrow_mut().insert(key, colors.clone());
         colors
     }

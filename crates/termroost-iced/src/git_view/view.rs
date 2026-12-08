@@ -15,6 +15,7 @@ use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, MessagePart, Place};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::diff_lines::{self, DiffLines, FileColors};
+use crate::editor::code_theme::CodeTheme;
 use crate::editor::{DocId, DocKind};
 use crate::files::FilesMsg;
 use crate::icons::{Icon, icon};
@@ -40,7 +41,7 @@ impl App {
             .and_then(|l| l.commits.as_ref()?.as_ref().ok()?.iter().find(|x| x.id == d.id))
             .map_or(&[][..], |x| &x.refs[..]);
         let mut page = column![commit_card(doc, c, d, refs, &self.keymap), summary(doc, c, &d.files)].spacing(12);
-        let dark = self.theme().extended_palette().is_dark;
+        let theme = self.diff_theme();
         for file in &d.files {
             let open = (file.status != FileStatus::Deleted).then(|| {
                 let path = c.repo.worktree.join(&file.path);
@@ -50,10 +51,10 @@ impl App {
             let folded = c.folded(file);
             let mut block = column![file_header(file, folded, toggle, row(open))];
             if !folded {
-                let colors = self.sources.colors(file, dark);
+                let colors = self.sources.colors(file, theme);
                 let place = Place { doc, section: None, version: Version::Commit(d.id.clone()) };
                 let font_size = self.prefs.font_size;
-                block = block.push(file_body(&place, self.line_menu.as_ref(), file, font_size, dark, colors));
+                block = block.push(file_body(&place, self.line_menu.as_ref(), file, font_size, theme, colors));
             }
             page = page.push(container(block).width(Length::Fill).style(theme::diff_file));
         }
@@ -360,20 +361,20 @@ pub(super) fn file_body_with<'a>(
 }
 
 /// A file's hunks of a commit, shown at `place`, to look at (a line's
-/// menu `open`), its code in colors for a dark interface or a light one
-/// (`colors` once the whole file is read).
+/// menu `open`), its code in the colors of `theme` (`colors` once the whole
+/// file is read).
 fn file_body<'a>(
     place: &Place,
     open: Option<&LineAt>,
     file: &'a FileDiff,
     font_size: f32,
-    dark: bool,
+    theme: CodeTheme,
     colors: Option<Rc<RefCell<FileColors>>>,
 ) -> Element<'a, Message> {
     let digits = file_digits(file);
     let lines = |i, hunk: &'a Hunk| {
         let lines = DiffLines::new(&hunk.lines, digits, font_size)
-            .highlight(&file.path, file.old_path.as_deref(), dark)
+            .highlight(&file.path, file.old_path.as_deref(), theme)
             .file_colors(colors.clone());
         with_menu(lines, place, open, file, i)
     };

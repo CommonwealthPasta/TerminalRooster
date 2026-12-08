@@ -4,6 +4,7 @@ use iced::widget::{Button, Row, button, center, column, container, mouse_area, r
 use iced::{Alignment, Element, Length, Padding, Theme};
 
 use super::code::CodeEditor;
+use super::code_theme::CodeTheme;
 use super::picture::{self, PictureDoc, Zoom};
 use super::text::char_column;
 use super::{Conflict, DocId, DocKind, EditorMsg, FILE_EDITOR, MenuOf, OpenFile, Side, TextDoc, highlight, keys};
@@ -128,14 +129,14 @@ impl App {
                 let id = doc.id;
                 let keymap = self.keymap.clone();
                 let ways = keys::Ways { back: self.lsp.can_go_back(), forward: self.lsp.can_go_forward() };
-                let dark = self.theme().extended_palette().is_dark;
-                let mut editor = CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, dark))
-                    .id(FILE_EDITOR)
-                    .size(self.prefs.font_size)
-                    .line_numbers(self.prefs.line_numbers)
-                    .changes(&t.compared.lines)
-                    .marks(&t.problems.marks)
-                    .key_binding(move |press| keys::binding(&keymap, id, ways, press));
+                let mut editor =
+                    CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, self.code_theme()))
+                        .id(FILE_EDITOR)
+                        .size(self.prefs.font_size)
+                        .line_numbers(self.prefs.line_numbers)
+                        .changes(&t.compared.lines)
+                        .marks(&t.problems.marks)
+                        .key_binding(move |press| keys::binding(&keymap, id, ways, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
                 if self.dialog.is_none() {
@@ -160,6 +161,20 @@ impl App {
                 .into()
             }
         }
+    }
+}
+
+impl App {
+    /// The theme code gets in the file editor: the one for the interface's
+    /// tone.
+    pub(crate) fn code_theme(&self) -> CodeTheme {
+        CodeTheme::default_for(self.theme().extended_palette().is_dark)
+    }
+
+    /// The theme code gets in diffs, which are on the interface's
+    /// background.
+    pub(crate) fn diff_theme(&self) -> CodeTheme {
+        CodeTheme::default_for(self.theme().extended_palette().is_dark)
     }
 }
 

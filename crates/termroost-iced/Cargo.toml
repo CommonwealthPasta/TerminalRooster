@@ -35,6 +35,9 @@ chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender = "0.2"
+# The languages and themes code is colored with; the version iced's own
+# highlighter is built with, so they are compiled once.
+two-face = { version = "0.4", default-features = false, features = ["syntect-default-fancy"] }
 
 # Desktop notifications: Windows toasts (with a click handler), and D-Bus elsewhere.
 [target.'cfg(windows)'.dependencies]
@@ -64,9 +67,6 @@ trash = "5.4"
 tempfile = "3"
 # Mouse and keyboard input for widgets, without a window.
 iced_test = "0.14"
-# The syntaxes iced's highlighter is built with (its own aren't public), to
-# check the names the editor asks it with.
-two-face = { version = "0.4", default-features = false, features = ["syntect-default-fancy"] }
 
 # A test looks into the real Recycle Bin, and empties it of what it put there.
 [target.'cfg(windows)'.dev-dependencies]

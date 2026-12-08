@@ -219,8 +219,8 @@ impl App {
         if !folded {
             let digits = file_digits(file);
             let font_size = self.prefs.font_size;
-            let dark = self.theme().extended_palette().is_dark;
-            let colors = self.sources.colors(file, dark);
+            let theme = self.diff_theme();
+            let colors = self.sources.colors(file, theme);
             // An ignored change is looked at, not staged bit by bit.
             let splittable = file.splittable() && section != Section::Ignored;
             let chosen = |i: usize| c.chosen.as_ref().filter(|ch| ch.is(section, &file.path, i)).map(|ch| &ch.lines);
@@ -229,7 +229,7 @@ impl App {
             let place = Place { doc, section: Some(section), version };
             let lines = |i: usize, hunk: &'a termroost_core::git::Hunk| {
                 let lines = DiffLines::new(&hunk.lines, digits, font_size)
-                    .highlight(&file.path, file.old_path.as_deref(), dark)
+                    .highlight(&file.path, file.old_path.as_deref(), theme)
                     .file_colors(colors.clone());
                 let lines = with_menu(lines, &place, self.line_menu.as_ref(), file, i);
                 if !splittable {

@@ -1,40 +1,167 @@
-//! Syntax highlighting in the file editor, by the file's name. Diffs
-//! (`diff_lines`) take their language and colors from here too, so a
-//! change looks like the file.
+//! Syntax highlighting in the file editor, by the file's name, in the colors
+//! of a [`CodeTheme`]. Diffs (`diff_lines`) take their language and colors
+//! from here too, so a change looks like the file.
 //!
-//! iced's highlighter starts over only when its settings change, and one
-//! editor shows every file in turn: switching between two `.rs` files would
-//! keep the first one's state. So the settings name the file too.
+//! The highlighter is iced's (`iced_highlighter` 0.14, see
+//! `LICENSE-iced.txt`), made to take any theme: iced's own knows five.
+//!
+//! The editor's highlighter starts over only when its settings change, and
+//! one editor shows every file in turn: switching between two `.rs` files
+//! would keep the first one's state. So the settings name the file too.
 
+use std::ops::Range;
 use std::path::Path;
+use std::sync::LazyLock;
 
-use iced::advanced::text::Highlighter;
+use iced::advanced::text;
 use iced::advanced::text::highlighter::Format;
-use iced::highlighter;
-use iced::{Color, Font};
+use iced::{Color, Font, font};
+use two_face::re_exports::syntect::{highlighting, parsing};
 
 use super::DocId;
+use super::code_theme::{self, CodeTheme};
 use crate::theme::MONO;
 
-/// iced's highlighter, started over for each file.
-pub struct DocHighlighter(highlighter::Highlighter);
+/// The languages: the ones iced's highlighter has.
+static SYNTAXES: LazyLock<parsing::SyntaxSet> = LazyLock::new(two_face::syntax::extra_no_newlines);
+
+/// How far apart the highlighter remembers where it was, in lines: after a
+/// change it reads again from the last such line before it.
+const LINES_PER_SNAPSHOT: usize = 50;
+
+/// Reads code line by line, and says how each piece of a line looks.
+pub struct Highlighter {
+    syntax: &'static parsing::SyntaxReference,
+    rules: highlighting::Highlighter<'static>,
+    /// The page color of the theme, which marks nothing as text.
+    page: highlighting::Color,
+    caches: Vec<(parsing::ParseState, parsing::ScopeStack)>,
+    current_line: usize,
+}
+
+impl Highlighter {
+    /// For code in the language `token` names (see [`token`]), in the
+    /// colors of `theme`.
+    pub fn new(theme: CodeTheme, token: &str) -> Highlighter {
+        let syntax = SYNTAXES.find_syntax_by_token(token).unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        let rules = theme.rules();
+        Highlighter {
+            syntax,
+            rules: highlighting::Highlighter::new(rules),
+            page: rules.settings.background.unwrap_or(highlighting::Color::BLACK),
+            caches: vec![(parsing::ParseState::new(syntax), parsing::ScopeStack::new())],
+            current_line: 0,
+        }
+    }
+
+    /// The text changed at `line`: reading goes on from before it.
+    pub fn change_line(&mut self, line: usize) {
+        let snapshot = line / LINES_PER_SNAPSHOT;
+        if snapshot <= self.caches.len() {
+            self.caches.truncate(snapshot);
+            self.current_line = snapshot * LINES_PER_SNAPSHOT;
+        } else {
+            self.caches.truncate(1);
+            self.current_line = 0;
+        }
+        let (parser, stack) = self
+            .caches
+            .last()
+            .cloned()
+            .unwrap_or_else(|| (parsing::ParseState::new(self.syntax), parsing::ScopeStack::new()));
+        self.caches.push((parser, stack));
+    }
+
+    /// The pieces of the next line, and how each looks.
+    pub fn highlight_line<'a>(&'a mut self, line: &str) -> impl Iterator<Item = (Range<usize>, Highlight)> + use<'a> {
+        if self.current_line / LINES_PER_SNAPSHOT >= self.caches.len() {
+            let last = self.caches.last().expect("the first line's state is kept").clone();
+            self.caches.push(last);
+        }
+        self.current_line += 1;
+        let (parser, stack) = self.caches.last_mut().expect("the first line's state is kept");
+        let ops = parser.parse_line(line, &SYNTAXES).unwrap_or_default();
+        let (rules, page) = (&self.rules, self.page);
+        // Each piece ends where the next change of scope is, and the last
+        // one where the line does.
+        let ends = ops.iter().map(|(at, _)| *at).chain([line.len()]).collect::<Vec<_>>();
+        let changes = std::iter::once(parsing::ScopeStackOp::Noop).chain(ops.into_iter().map(|(_, op)| op));
+        let mut start = 0;
+        ends.into_iter().zip(changes).filter_map(move |(end, op)| {
+            let _ = stack.apply(&op);
+            let range = start..end;
+            start = end;
+            (!range.is_empty()).then(|| (range, Highlight::of(rules.style_mod_for_stack(&stack.scopes), page)))
+        })
+    }
+
+    /// The line read next.
+    pub fn current_line(&self) -> usize {
+        self.current_line
+    }
+}
+
+/// How a piece of code looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Highlight {
+    /// Its color; none: the text's own.
+    pub color: Option<Color>,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Highlight {
+    /// What a theme's `style` comes to on a page of color `page`. Themes
+    /// mark what a language doesn't allow (a key without quotes in JSON) by
+    /// a background, some under text in the color of the page. Backgrounds
+    /// aren't drawn here, which would leave that text invisible: it gets
+    /// the color of its background instead.
+    fn of(style: highlighting::StyleModifier, page: highlighting::Color) -> Highlight {
+        let color = match (style.foreground, style.background) {
+            (Some(text), Some(mark)) if text == page && mark != page => Some(mark),
+            (text, _) => text,
+        };
+        let font = style.font_style.unwrap_or_default();
+        Highlight {
+            color: color.map(code_theme::color),
+            bold: font.contains(highlighting::FontStyle::BOLD),
+            italic: font.contains(highlighting::FontStyle::ITALIC),
+        }
+    }
+
+    /// The bundled monospaced font in its weight and style, when it is bold
+    /// or italic. (Not the generic monospaced family, which isn't the
+    /// bundled font: such code came out in another font, narrower, out of
+    /// line.)
+    pub fn font(&self) -> Option<Font> {
+        (self.bold || self.italic).then_some(Font {
+            weight: if self.bold { font::Weight::Bold } else { font::Weight::Normal },
+            style: if self.italic { font::Style::Italic } else { font::Style::Normal },
+            ..MONO
+        })
+    }
+
+    /// Its color and font, for the editor's text.
+    pub fn format(&self) -> Format<Font> {
+        Format { color: self.color, font: self.font() }
+    }
+}
+
+/// The file editor's highlighter, started over for each file.
+pub struct DocHighlighter(Highlighter);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     doc: DocId,
-    inner: highlighter::Settings,
+    theme: CodeTheme,
+    token: String,
 }
 
 impl Settings {
-    /// For file `path` (shown as `doc`), in colors for a dark or light interface.
-    pub fn new(doc: DocId, path: &Path, dark: bool) -> Settings {
-        Settings { doc, inner: highlighter::Settings { theme: theme(dark), token: token(path) } }
+    /// For file `path` (shown as `doc`), in the colors of `theme`.
+    pub fn new(doc: DocId, path: &Path, theme: CodeTheme) -> Settings {
+        Settings { doc, theme, token: token(path) }
     }
-}
-
-/// The colors code gets in a dark or a light interface.
-pub(crate) fn theme(dark: bool) -> highlighter::Theme {
-    if dark { highlighter::Theme::Base16Ocean } else { highlighter::Theme::InspiredGitHub }
 }
 
 /// What the highlighter knows a file's language by. It is asked with one
@@ -279,18 +406,18 @@ const KNOWN_WITH_DOT: &[&str] = &[
     "xml.j2",
 ];
 
-impl Highlighter for DocHighlighter {
+impl text::Highlighter for DocHighlighter {
     type Settings = Settings;
-    type Highlight = highlighter::Highlight;
-    type Iterator<'a> = <highlighter::Highlighter as Highlighter>::Iterator<'a>;
+    type Highlight = Highlight;
+    type Iterator<'a> = Box<dyn Iterator<Item = (Range<usize>, Highlight)> + 'a>;
 
     fn new(settings: &Settings) -> Self {
-        DocHighlighter(highlighter::Highlighter::new(&settings.inner))
+        DocHighlighter(Highlighter::new(settings.theme, &settings.token))
     }
 
     fn update(&mut self, settings: &Settings) {
         // Starts over, also for another file of the same language.
-        self.0.update(&settings.inner);
+        self.0 = Highlighter::new(settings.theme, &settings.token);
     }
 
     fn change_line(&mut self, line: usize) {
@@ -298,32 +425,12 @@ impl Highlighter for DocHighlighter {
     }
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        self.0.highlight_line(line)
+        Box::new(self.0.highlight_line(line))
     }
 
     fn current_line(&self) -> usize {
         self.0.current_line()
     }
-}
-
-/// The color of a highlight (none: the text's own). The dark theme marks
-/// what a language doesn't allow (a key without quotes in JSON) by a red
-/// background under text in the color of the page. Backgrounds aren't
-/// drawn here, which would leave that text invisible: it is red instead,
-/// as in the light theme.
-pub(crate) fn color(highlight: &highlighter::Highlight) -> Option<Color> {
-    const PAGE: Color = Color::from_rgb8(0x2b, 0x30, 0x3b);
-    const MARKED: Color = Color::from_rgb8(0xbf, 0x61, 0x6a);
-    highlight.color().map(|c| if c == PAGE { MARKED } else { c })
-}
-
-/// The text format of a highlight: its color, and for bold or italic code
-/// the bundled monospaced font in that weight and style. (iced's own format
-/// names the generic monospaced family instead, which isn't the bundled
-/// font: such code came out in another font, narrower, out of line.)
-pub fn format(highlight: &highlighter::Highlight, _theme: &iced::Theme) -> Format<Font> {
-    let font = highlight.font().map(|f| Font { weight: f.weight, style: f.style, ..MONO });
-    Format { color: color(highlight), font }
 }
 
 #[cfg(test)]
@@ -332,9 +439,9 @@ mod tests {
 
     use super::*;
 
-    /// The syntaxes iced's highlighter has.
-    fn syntaxes() -> SyntaxSet {
-        two_face::syntax::extra_no_newlines()
+    /// The syntaxes the highlighter has.
+    fn syntaxes() -> &'static SyntaxSet {
+        &SYNTAXES
     }
 
     /// The language the highlighter takes file `name` to be in.
@@ -401,12 +508,12 @@ mod tests {
             ("meson.build", "Python"),
         ];
         for (name, expected) in cases {
-            assert_eq!(language(&set, name), expected, "{name}");
+            assert_eq!(language(set, name), expected, "{name}");
         }
-        assert_eq!(language(&set, "config"), "none", "git's and ssh's `config` aren't XML");
-        assert_eq!(language(&set, "notes.backup"), "none");
+        assert_eq!(language(set, "config"), "none", "git's and ssh's `config` aren't XML");
+        assert_eq!(language(set, "notes.backup"), "none");
         for name in ["c.in", "go.sample", "java.old"] {
-            assert_eq!(language(&set, name), "none", "{name}: a copy's stem alone names no format");
+            assert_eq!(language(set, name), "none", "{name}: a copy's stem alone names no format");
         }
     }
 
@@ -444,21 +551,56 @@ mod tests {
 
     #[test]
     fn another_file_of_the_same_language_starts_over() {
-        let a = Settings::new(DocId(1), Path::new("a.rs"), true);
-        let b = Settings::new(DocId(2), Path::new("b.rs"), true);
+        let a = Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean);
+        let b = Settings::new(DocId(2), Path::new("b.rs"), CodeTheme::Ocean);
         assert_ne!(a, b);
-        assert_eq!(a, Settings::new(DocId(1), Path::new("a.rs"), true));
-        assert_ne!(a, Settings::new(DocId(1), Path::new("a.rs"), false), "the theme changed");
+        assert_eq!(a, Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean));
+        assert_ne!(a, Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Dracula), "the theme changed");
+    }
+
+    #[test]
+    fn a_line_is_cut_into_pieces_that_cover_it() {
+        let line = "fn main() { let s = \"a\"; } // done";
+        for theme in CodeTheme::ALL {
+            let mut h = Highlighter::new(theme, "rs");
+            let pieces: Vec<(Range<usize>, Highlight)> = h.highlight_line(line).collect();
+            let mut at = 0;
+            for (range, _) in &pieces {
+                assert_eq!(range.start, at, "{theme}: no gap, no overlap");
+                assert!(range.end > range.start, "{theme}");
+                at = range.end;
+            }
+            assert_eq!(at, line.len(), "{theme}");
+            // The comment isn't the color of the keyword.
+            let color_at = |text: &str| {
+                let from = line.find(text).unwrap();
+                pieces.iter().find(|(range, _)| range.contains(&from)).unwrap().1.color
+            };
+            assert_ne!(color_at("fn"), color_at("// done"), "{theme}");
+            assert_eq!(h.current_line(), 1);
+        }
+    }
+
+    #[test]
+    fn reading_goes_on_from_the_line_before() {
+        // A comment opened on one line runs on in the next.
+        let mut h = Highlighter::new(CodeTheme::Ocean, "rs");
+        let comment = h.highlight_line("/* a").last().unwrap().1;
+        let inside: Vec<Highlight> = h.highlight_line("let x = 1;").map(|(_, x)| x).collect();
+        assert!(inside.iter().all(|x| x.color == comment.color), "{inside:?}");
+        // Started over, the same line is code.
+        h.change_line(0);
+        assert_eq!(h.current_line(), 0);
+        h.highlight_line("// a").for_each(drop);
+        let code: Vec<Highlight> = h.highlight_line("let x = 1;").map(|(_, x)| x).collect();
+        assert!(code.iter().any(|x| x.color != comment.color), "{code:?}");
     }
 
     #[test]
     fn bold_and_italic_code_is_in_the_bundled_font() {
         // The light theme has bold keywords and italic comments.
-        let settings = highlighter::Settings { theme: theme(false), token: "py".into() };
-        let mut h = highlighter::Highlighter::new(&settings);
-        let theme = iced::Theme::Light;
-        let fonts: Vec<Font> =
-            h.highlight_line("def f(): pass  # done").filter_map(|(_, x)| format(&x, &theme).font).collect();
+        let mut h = Highlighter::new(CodeTheme::InspiredGitHub, "py");
+        let fonts: Vec<Font> = h.highlight_line("def f(): pass  # done").filter_map(|(_, x)| x.format().font).collect();
         assert!(fonts.iter().any(|f| f.weight == iced::font::Weight::Bold), "{fonts:?}");
         assert!(fonts.iter().any(|f| f.style == iced::font::Style::Italic), "{fonts:?}");
         assert!(fonts.iter().all(|f| f.family == MONO.family), "{fonts:?}");
@@ -466,18 +608,21 @@ mod tests {
 
     #[test]
     fn what_a_language_doesnt_allow_stays_readable() {
-        // A key without quotes isn't JSON: the dark theme gives it the
-        // page's color, on a background that isn't drawn.
-        let page = Color::from_rgb8(0x2b, 0x30, 0x3b);
-        for dark in [true, false] {
-            let settings = highlighter::Settings { theme: theme(dark), token: "json".into() };
-            let mut h = highlighter::Highlighter::new(&settings);
-            let colors: Vec<Option<Color>> = h.highlight_line("{ key: 1 }").map(|(_, x)| color(&x)).collect();
-            assert!(colors.iter().any(Option::is_some), "dark: {dark}");
-            assert!(!colors.contains(&Some(page)), "dark: {dark}, {colors:?}");
+        // A key without quotes isn't JSON: some themes give it the page's
+        // color, on a background that isn't drawn.
+        for theme in CodeTheme::ALL {
+            let page = theme.page().background;
+            let mut h = Highlighter::new(theme, "json");
+            let colors: Vec<Option<Color>> = h.highlight_line("{ key: 1 }").map(|(_, x)| x.color).collect();
+            assert!(colors.iter().any(Option::is_some), "{theme}");
+            assert!(!colors.contains(&Some(page)), "{theme}: {colors:?}");
         }
-        let settings = highlighter::Settings { theme: theme(true), token: "json".into() };
-        let mut h = highlighter::Highlighter::new(&settings);
-        assert!(h.highlight_line("{ key: 1 }").any(|(_, x)| x.color() == Some(page)), "the theme still does that");
+        // Ocean is one that does.
+        let rules = CodeTheme::Ocean.rules();
+        let invalid = highlighting::Highlighter::new(rules)
+            .style_mod_for_stack(&"source.json invalid.illegal".parse::<parsing::ScopeStack>().unwrap().scopes);
+        assert_eq!(invalid.foreground, rules.settings.background);
+        let red = Color::from_rgb8(0xbf, 0x61, 0x6a);
+        assert_eq!(Highlight::of(invalid, rules.settings.background.unwrap()).color, Some(red));
     }
 }

@@ -1,5 +1,6 @@
-code.rs in this folder is adapted from src/text_editor.rs of iced_widget 0.14
-(https://github.com/iced-rs/iced), which is used under this license:
+code.rs in this folder is adapted from src/text_editor.rs of iced_widget 0.14,
+and the highlighter in highlight.rs from src/lib.rs of iced_highlighter 0.14
+(https://github.com/iced-rs/iced), which are used under this license:
 
 Copyright 2019 Héctor Ramón, Iced contributors
 
