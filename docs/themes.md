@@ -10,4 +10,6 @@ Open **Settings** via the `⚙` icon in the projects header.
   - Enter `#rrggbb` hex values directly, or click a color swatch to pick from presets, existing theme colors, or HSL sliders.
   - Changes apply live and save automatically.
 
+The colors of code are chosen apart from these, under **Settings → Editor → Theme**: see [Built-in editor](features.md#built-in-editor) for the file editor and diffs, and [Language support in Neovim](features.md#language-support-in-neovim) for Neovim.
+
 Terminals and their scrollback update immediately, and programs querying terminal colors receive the new palette. Coding agents manage their own light/dark mode separately (for example, via `/theme` in Claude Code).
