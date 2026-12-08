@@ -118,7 +118,9 @@ impl App {
             UsagesMsg::Show(view) => {
                 self.prefs.usages = view;
                 self.mark_prefs();
-                // The Neovims that run take it from their next `grr` on.
+                // The Neovims that run take it from their next `grr` on. A
+                // test's app would write the settings of the user's own.
+                #[cfg(not(test))]
                 if let Err(e) = termroost_core::lsp::nvim::write_settings(self.nvim_settings()) {
                     tracing::warn!(error = %e, "could not write the settings of Terminal Rooster's Neovim setup");
                 }
