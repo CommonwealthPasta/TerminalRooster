@@ -1,5 +1,6 @@
 //! Project and tab columns. Both lists can be reordered by dragging, and a
-//! search box filters the projects.
+//! search box filters the projects. Over the projects are the recent ones
+//! (see `recent`).
 
 use std::path::Path;
 
@@ -26,9 +27,9 @@ use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 use crate::worktree::WorktreeMsg;
 
 /// Width of the edit/delete buttons in the selected list item.
-const ACTIONS_WIDTH: f32 = 26.0;
+pub(crate) const ACTIONS_WIDTH: f32 = 26.0;
 /// Space between the items of the project and session lists.
-const LIST_SPACING: f32 = 2.0;
+pub(crate) const LIST_SPACING: f32 = 2.0;
 /// How far right a group's projects are.
 const GROUP_INDENT: f32 = 12.0;
 /// Space between a column's edges and its list.
@@ -148,7 +149,7 @@ pub struct ListMenu {
 const MENU_WIDTH: f32 = 170.0;
 
 /// A menu of actions, each a label and what it sends.
-fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
+pub(crate) fn menu<'a>(items: impl IntoIterator<Item = (&'a str, Message)>) -> Element<'a, Message> {
     let items = items.into_iter().map(|(label, msg)| {
         button(text(label).size(13)).width(Length::Fill).padding([5, 10]).style(theme::row_button).on_press(msg).into()
     });
@@ -169,9 +170,9 @@ fn archive_button<'a>(count: usize) -> Element<'a, Message> {
 }
 
 /// Text size of a list item's name.
-const NAME_SIZE: f32 = 14.0;
+pub(crate) const NAME_SIZE: f32 = 14.0;
 /// Space around the text of a list item.
-const ITEM_PADDING: Padding = Padding { top: 7.0, right: 6.0, bottom: 7.0, left: 6.0 };
+pub(crate) const ITEM_PADDING: Padding = Padding { top: 7.0, right: 6.0, bottom: 7.0, left: 6.0 };
 
 /// `content` centered on the first line of a list item's name, where it
 /// stays when the name wraps.
@@ -185,7 +186,7 @@ fn on_first_line<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Me
 /// not, so the mouse area keeps its click state and a double click on an
 /// unselected item still registers. `drop_target` outlines it while a task is
 /// held over it.
-fn list_item<'a>(
+pub(crate) fn list_item<'a>(
     body: MouseArea<'a, Message>,
     actions: Element<'a, Message>,
     selected: bool,
@@ -311,6 +312,17 @@ impl App {
         self.notice_of(tab.layout.panes())
     }
 
+    /// What a row shows beside its name for the `projects` it stands for:
+    /// what runs in their terminals, then their alert, or a dot for new
+    /// output.
+    pub(crate) fn marks_of<'a>(&'a self, projects: &[&Project]) -> [Element<'a, Message>; 2] {
+        let s = self.core.state();
+        let tabs = || projects.iter().flat_map(|p| s.tabs_of(p.id));
+        let notice = self.notice_of(tabs().flat_map(|t| t.layout.panes()));
+        let busy = self.busy_in(tabs().flat_map(|t| t.layout.panes()));
+        [busy_mark(busy, theme::accent), marker(notice, tabs().any(|t| self.activity.contains(&t.id)))]
+    }
+
     fn rename_input(&self, target: RenameTarget) -> Option<Element<'_, Message>> {
         let r = self.rename.as_ref().filter(|r| r.target == target)?;
         Some(
@@ -370,6 +382,13 @@ impl App {
         }
         let items = items.push(add_item(Message::NewProject, "New project"));
         let list = ui::scroll(items).height(Length::Fill);
+        // Over it the recent projects, while there are some; it can then be
+        // folded away under its heading, which the section ends with.
+        let list: Element<'_, Message> = match self.view_recent() {
+            None => list.into(),
+            Some(recent) if self.prefs.all_folded => column![recent, space::vertical()].into(),
+            Some(recent) => column![recent, list].into(),
+        };
         container(column![header, self.project_search_box(), list, self.all_tasks_button()])
             .width(190)
             .height(Length::Fill)
@@ -429,10 +448,7 @@ impl App {
         if !open {
             // Closed, it stands for its projects: their alerts, and the selection.
             selected = projects.iter().any(|p| s.selected_project == Some(p.id));
-            let tabs = || projects.iter().flat_map(|p| s.tabs_of(p.id));
-            let notice = self.notice_of(tabs().flat_map(|t| t.layout.panes()));
-            label = label.push(busy_mark(self.busy_in(tabs().flat_map(|t| t.layout.panes())), theme::accent));
-            label = label.push(marker(notice, tabs().any(|t| self.activity.contains(&t.id))));
+            label = label.extend(self.marks_of(&projects));
         }
         let label = label.push(ui::badge(projects.len().to_string(), Tone::Neutral));
         let item = Row::Group(group.id);
@@ -476,17 +492,11 @@ impl App {
         let s = self.core.state();
         let machine = self.core.project_machine(p.id);
         let selected = s.selected_project == Some(p.id);
-        let new_output = s.tabs_of(p.id).any(|t| self.activity.contains(&t.id));
-        let notice = self.notice_of(s.tabs_of(p.id).flat_map(|t| t.layout.panes()));
-        let busy = self.busy_in(s.tabs_of(p.id).flat_map(|t| t.layout.panes()));
         let label = column![
-            row![
-                text(&p.name).size(NAME_SIZE).width(Length::Fill),
-                busy_mark(busy, theme::accent),
-                marker(notice, new_output)
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
+            row![text(&p.name).size(NAME_SIZE).width(Length::Fill)]
+                .extend(self.marks_of(&[p]))
+                .spacing(4)
+                .align_y(Alignment::Center),
             // Cut at the item's edge, where the copy button covers its end:
             // a long folder name would otherwise run on past the button.
             container(muted_text(place_label(&machine, &p.working_dir, 24)).wrapping(text::Wrapping::None)).clip(true),

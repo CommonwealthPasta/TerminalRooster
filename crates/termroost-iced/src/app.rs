@@ -36,12 +36,13 @@ use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
+use crate::recent::{self, RecentMenu, RecentMsg};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
 use crate::sidebar::ListMenu;
 use crate::standing::{StandingRead, Standings};
-use crate::terminal_view::{self, KeyboardFocus};
+use crate::terminal_view::{self, KeyboardFocus, LastTyped};
 use crate::theme;
 use crate::themes::{self, ColorField, Hex, ThemeDef, ThemeStore};
 use crate::toasts;
@@ -156,6 +157,15 @@ pub struct Prefs {
     /// The bar over the terminals says how busy the session's computer is
     /// (see `meter`).
     pub show_meter: bool,
+    /// The projects typed into or heard from, the latest first (see
+    /// `recent`).
+    pub recent_projects: Vec<ProjectId>,
+    /// How many of them the projects list shows over the others.
+    pub recent_count: usize,
+    /// The projects list's Recent section shows only its heading.
+    pub recent_folded: bool,
+    /// So does the list of every project, under it.
+    pub all_folded: bool,
 }
 
 impl Default for Prefs {
@@ -201,6 +211,10 @@ impl Default for Prefs {
             dictation_enter: true,
             mcp_server: false,
             show_meter: false,
+            recent_projects: Vec::new(),
+            recent_count: recent::DEFAULT_COUNT,
+            recent_folded: false,
+            all_folded: false,
         }
     }
 }
@@ -741,6 +755,8 @@ pub enum Message {
     Standings(Vec<StandingRead>),
     /// The meter in the bar over the terminals: how busy the computer is.
     Meter(MeterMsg),
+    /// The projects list's Recent section.
+    Recent(RecentMsg),
     Worktree(WorktreeMsg),
     RemoveWorktree(RemoveMsg),
     LogRead(Box<LogRead>),
@@ -781,6 +797,8 @@ pub struct App {
     pub(crate) project_search: String,
     /// The menu of a row of the projects list, while it is open.
     pub(crate) list_menu: Option<ListMenu>,
+    /// The menu of the list's Recent section, while it is open.
+    pub(crate) recent_menu: Option<RecentMenu>,
     pub(crate) dialog: Option<Dialog>,
     /// Questions from git and ssh, shown above any dialog.
     pub(crate) asks: Asks,
@@ -902,6 +920,8 @@ pub struct App {
     pub(crate) shortcut_edit: ShortcutEdit,
     /// Which terminal has the keyboard; shared with the terminals.
     pub(crate) keyboard_focus: KeyboardFocus,
+    /// Which terminal was typed into last; shared with the terminals.
+    pub(crate) last_typed: LastTyped,
     /// A task held with the mouse, to be dropped on a session.
     pub(crate) task_drag: Option<TaskDrag>,
     /// Alerts in terminals the user has not looked at since.
@@ -1003,6 +1023,7 @@ impl App {
             rename: None,
             project_search: String::new(),
             list_menu: None,
+            recent_menu: None,
             dialog: None,
             asks: Asks::default(),
             askpass,
@@ -1064,6 +1085,7 @@ impl App {
             keymap,
             shortcut_edit: ShortcutEdit::default(),
             keyboard_focus: KeyboardFocus::default(),
+            last_typed: LastTyped::default(),
             task_drag: None,
             notices: HashMap::new(),
             toasts: Vec::new(),
@@ -1437,6 +1459,7 @@ impl App {
         if self.settings.is_some() || self.dialog.is_some() || self.asks.open() {
             self.close_inbox();
             self.list_menu = None;
+            self.recent_menu = None;
         }
         self.sync_attention();
         let task = Task::batch([task, revived, refocus]);
@@ -1681,6 +1704,7 @@ impl App {
                 if self.task_drag.take().is_some()
                     || self.close_inbox()
                     || self.list_menu.take().is_some()
+                    || self.recent_menu.take().is_some()
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
@@ -1851,6 +1875,9 @@ impl App {
                 // The ⋯ button that opened it closes it.
                 let again = menu.is_some_and(|m| !m.at_pointer) && menu == self.list_menu;
                 self.list_menu = if again { None } else { menu };
+                if self.list_menu.is_some() {
+                    self.recent_menu = None;
+                }
             }
             Message::Archive(msg) => return self.update_archive(msg),
             Message::MoveTab(tab, to_index) => {
@@ -2636,6 +2663,7 @@ impl App {
             }
             Message::Standings(reads) => return self.standings_read(reads),
             Message::Meter(msg) => return self.update_meter(msg),
+            Message::Recent(msg) => self.update_recent(msg),
             Message::Worktree(msg) => return self.update_worktree(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(*read),
@@ -2953,6 +2981,7 @@ impl App {
             return Task::none();
         }
         let entry = self.inbox.push(pane, notice.clone(), chrono::Local::now().timestamp());
+        self.project_used(pane);
         if level != Level::Prominent {
             return Task::none();
         }
@@ -3282,8 +3311,9 @@ impl App {
                 }
             }
             Action::NextProject | Action::PrevProject => {
-                // Through the projects the list shows, while searching.
-                let projects: Vec<ProjectId> = self.listed_projects().map(|p| p.id).collect();
+                // Through the projects the list shows: those found, while
+                // searching, and the recent ones while the others are folded.
+                let projects = self.walked_projects();
                 if let Some(next) = cycle(&projects, s.selected_project, action == Action::NextProject) {
                     return self.update(Message::SelectProject(next));
                 }

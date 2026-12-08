@@ -288,6 +288,8 @@ impl App {
     /// Types what was said into `pane`, then Enter.
     fn send_dictated(&mut self, pane: PaneId, said: &str) -> Task<Message> {
         let Some(h) = self.core.terminal(pane) else { return Task::none() };
+        // Said into it, as good as typed.
+        self.project_used(pane);
         if !self.prefs.dictation_enter {
             // Room for what is said next.
             h.paste(&format!("{said} "));
