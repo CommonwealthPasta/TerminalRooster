@@ -9,7 +9,7 @@
 //! when a ref moved, or the branches marked main changed.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use iced::Task;
@@ -30,6 +30,9 @@ pub struct Standing {
 
 /// A working tree's [`Standing`], and what says when to read it again.
 struct Kept {
+    /// The host the working tree is on (`None`: this computer): the same
+    /// path is another folder on another computer.
+    host: Option<String>,
     standing: Standing,
     /// [`Repo::unmerged_stamp`] as the commits were measured; `None` when
     /// they have to be measured again whatever it is.
@@ -41,6 +44,7 @@ struct Kept {
 #[derive(Clone, Debug)]
 pub struct StandingRead {
     worktree: PathBuf,
+    host: Option<String>,
     uncommitted: Option<Uncommitted>,
     /// As [`Kept::stamp`].
     stamp: Option<u64>,
@@ -60,8 +64,13 @@ pub struct Standings {
 
 impl Standings {
     /// Where the work in a working tree stands, as last read.
-    pub fn of(&self, worktree: &Path) -> Option<&Standing> {
-        self.known.get(worktree).map(|k| &k.standing)
+    pub fn of(&self, repo: &Repo) -> Option<&Standing> {
+        self.kept(repo).map(|k| &k.standing)
+    }
+
+    /// What is kept of `repo`'s working tree, on its computer.
+    fn kept(&self, repo: &Repo) -> Option<&Kept> {
+        self.known.get(&repo.worktree).filter(|k| k.host.as_deref() == repo.machine.host())
     }
 
     /// Forgets the working trees not among `kept`.
@@ -71,10 +80,15 @@ impl Standings {
 
     /// Takes in what a round read.
     fn take(&mut self, read: StandingRead, now: Instant) {
-        let StandingRead { worktree, uncommitted, stamp, unmerged } = read;
-        // Forgotten while it was read: what was not measured is not known.
-        let known = self.known.contains_key(&worktree);
-        let kept = self.known.entry(worktree).or_insert(Kept { standing: Standing::default(), stamp: None, read: now });
+        let StandingRead { worktree, host, uncommitted, stamp, unmerged } = read;
+        // Forgotten while it was read (or it is that folder of another
+        // computer that is kept): what was not measured is not known.
+        let known = self.known.get(&worktree).is_some_and(|k| k.host == host);
+        if !known {
+            self.known.remove(&worktree);
+        }
+        let new = || Kept { host, standing: Standing::default(), stamp: None, read: now };
+        let kept = self.known.entry(worktree).or_insert_with(new);
         kept.standing.uncommitted = uncommitted;
         kept.stamp = stamp.filter(|_| known || unmerged.is_some());
         if let Some(unmerged) = unmerged {
@@ -104,7 +118,9 @@ fn read(repo: &Repo, known: Option<u64>) -> StandingRead {
             (None, Some(None))
         }
     };
-    StandingRead { worktree: repo.worktree.clone(), uncommitted: uncommitted.map_err(failed).ok(), stamp, unmerged }
+    let host = repo.machine.host().map(str::to_owned);
+    let uncommitted = uncommitted.map_err(failed).ok();
+    StandingRead { worktree: repo.worktree.clone(), host, uncommitted, stamp, unmerged }
 }
 
 /// The count shown for `n` changes or commits: three figures at most.
@@ -120,7 +136,7 @@ pub fn uncommitted_label(n: usize) -> String {
 impl App {
     /// Where the work of a session stands, as last read.
     pub(crate) fn standing_of(&self, tab: &Tab) -> Option<&Standing> {
-        self.standings.of(&self.git_of(tab)?.repo.worktree)
+        self.standings.of(&self.git_of(tab)?.repo)
     }
 
     /// The working trees the next round reads (see the module), of those
@@ -136,7 +152,7 @@ impl App {
             .map(|g| &g.repo)
             .filter(|r| seen.insert(&r.worktree))
             .collect();
-        let kept = |r: &Repo| self.standings.known.get(&r.worktree);
+        let kept = |r: &Repo| self.standings.kept(r);
         let oldest = listed
             .iter()
             .filter(|r| Some(&r.worktree) != on_screen)
@@ -195,12 +211,24 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    /// The repository whose working tree is `worktree`, on this computer.
+    fn at(worktree: &str) -> Repo {
+        Repo {
+            machine: Default::default(),
+            worktree: worktree.into(),
+            git_dir: PathBuf::from(worktree).join(".git"),
+            common_dir: PathBuf::from(worktree).join(".git"),
+        }
+    }
 
     fn read_of(worktree: &str, changes: usize, stamp: Option<u64>, unmerged: Option<Option<usize>>) -> StandingRead {
         let unmerged = unmerged.map(|n| n.map(|commits| Unmerged { commits, mains: vec!["main".into()] }));
         let uncommitted = Some(Uncommitted { changes, ignored: 0 });
-        StandingRead { worktree: worktree.into(), uncommitted, stamp, unmerged }
+        StandingRead { worktree: worktree.into(), host: None, uncommitted, stamp, unmerged }
     }
 
     #[test]
@@ -208,7 +236,7 @@ mod tests {
         let mut all = Standings::default();
         let now = Instant::now();
         let shown = |all: &Standings| {
-            let s = all.of(Path::new("/w")).unwrap();
+            let s = all.of(&at("/w")).unwrap();
             (s.uncommitted.map(|n| n.changes), s.unmerged.as_ref().map(|u| u.commits))
         };
         all.take(read_of("/w", 2, Some(7), Some(Some(3))), now);
@@ -230,10 +258,10 @@ mod tests {
         let mut all = Standings::default();
         all.take(read_of("/w", 1, Some(7), Some(Some(3))), Instant::now());
         all.keep(&HashSet::new());
-        assert!(all.of(Path::new("/w")).is_none());
+        assert!(all.of(&at("/w")).is_none());
         // Read with the stamp it had, so its commits were not measured.
         all.take(read_of("/w", 1, Some(7), None), Instant::now());
         assert_eq!(all.known[Path::new("/w")].stamp, None, "the commits are not known");
-        assert_eq!(all.of(Path::new("/w")).unwrap().unmerged, None);
+        assert_eq!(all.of(&at("/w")).unwrap().unmerged, None);
     }
 }
