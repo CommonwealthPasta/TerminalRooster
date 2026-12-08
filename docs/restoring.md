@@ -8,6 +8,18 @@ When Terminal Rooster closes or crashes, running programs exit unless their term
 
 Restored sessions start lazily when you first open them, preventing dozens of shells and agents from launching all at once.
 
+## What closing a terminal ends
+
+Closing a terminal, deleting its session, restarting it or quitting ends its shell and the programs that ran in it. On Windows that includes what those programs started on consoles nobody sees, which closing a terminal tells nothing: coding agents run their commands, language servers and builds that way. They get a moment to exit by themselves once their agent is gone, and are ended if they don't. The log names what was ended.
+
+What left the terminal on purpose keeps running, as it does on Linux when a terminal hangs up:
+
+- A program with a window, such as an editor opened from the terminal.
+- A program that detached itself and has no console: a build tool's daemon (Gradle's, `adb`) or Codex's background server, which other terminals may be using.
+- Everything those started.
+
+Such programs are listed as *left by closed terminals* in [`resources.log`](installing.md#what-takes-up-the-computer). If Terminal Rooster itself is killed or crashes, the shells and what ran on their consoles end with it, but nothing ends the programs on hidden consoles.
+
 ## Terminals that keep running
 
 Open a terminal's settings (`⚙` in its title bar) and enable **Keep running when Terminal Rooster quits** to run it under a dedicated helper process:
