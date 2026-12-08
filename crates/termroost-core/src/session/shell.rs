@@ -102,7 +102,11 @@ impl EditorProgram {
         }
         if let Some(bin) = program.parent().filter(|_| super::bundled_nvim::installed().as_ref() == Some(&program)) {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            let dirs = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path));
+            // Fugitive can use the same Git as the app when only our Bash supplies it.
+            let git = crate::git::git_program();
+            let bundled_git = git.parent().filter(|dir| dir.is_absolute());
+            let dirs =
+                std::iter::once(bin).chain(bundled_git).map(Path::to_path_buf).chain(std::env::split_paths(&path));
             if let Ok(joined) = std::env::join_paths(dirs) {
                 env.push(("PATH".to_owned(), joined.to_string_lossy().into_owned()));
             }

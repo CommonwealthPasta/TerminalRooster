@@ -690,18 +690,30 @@ impl App {
                 space::horizontal().width(0),
             );
         }
-        let mb = bundled_nvim::download_size().div_ceil(1_000_000);
+        let installed = bundled_nvim::installed();
+        let kind = if installed.is_some() && matches!(self.nvim_install, crate::app::InstallState::Failed(_)) {
+            self.nvim_install_kind
+        } else {
+            bundled_nvim::Install::EditorAndPlugin
+        };
+        let mb = kind.download_size().div_ceil(1_000_000);
         let version = bundled_nvim::NVIM_VERSION;
         install_row(
             "Neovim",
             &self.nvim_install,
-            bundled_nvim::installed().map(|exe| format!("Neovim {version} is installed in {}.", exe.display())),
-            format!(
-                "Neovim {version}: a {mb} MB download, unpacked into Terminal Rooster's own folder. Nothing else on the \
-                 system changes."
-            ),
-            "Could not install Neovim",
-            Message::InstallNvim,
+            installed.filter(|_| !bundled_nvim::needs_git_plugin()).map(|exe| {
+                format!("Neovim with Fugitive is installed in {}. Use :Git for status and staging.", exe.display())
+            }),
+            match kind {
+                bundled_nvim::Install::PluginOnly => {
+                    "Add the Fugitive Git plugin to the existing Neovim installation.".to_owned()
+                }
+                bundled_nvim::Install::EditorAndPlugin => format!(
+                    "Install Neovim {version} with the Fugitive Git plugin ({mb} MB) in Terminal Rooster's own folder."
+                ),
+            },
+            "Installation failed",
+            Message::InstallNvim(kind),
         )
     }
 

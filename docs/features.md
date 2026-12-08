@@ -88,6 +88,7 @@ In **Settings → Editor**, choose **Edit files with: Neovim or Vim** to open fi
 - **Behavior:** `:q` closes the tab. Focus events pass through so `autoread` picks up external edits. `Ctrl+Shift` shortcuts and `Alt+Arrows` remain handled by Terminal Rooster.
 - **Closing:** Closing a file tab sends `:qa` to Neovim/Vim (staying open and focusing the tab if there are unsaved buffers), terminates other custom editors, and prompts before quitting Terminal Rooster.
 - **Installing on Windows:** If `nvim` is not on `PATH`, click **Settings → Editor → Neovim → Install and use** to download a pinned official release, verify its SHA-256, and extract it via Windows' `tar.exe` into `%LOCALAPPDATA%\TerminalRooster\data\nvim` (delete that folder to uninstall). Any `nvim` on `PATH` takes precedence.
+- **Git in the Windows download:** Terminal Rooster also installs [Fugitive](https://github.com/tpope/vim-fugitive). Open a file in a repository and type `:Git` to see its status. Press `g?` there for staging and commit shortcuts, or use `:Gdiffsplit` from a file for a side-by-side diff. Fugitive uses Git on your PATH or the Git included with Terminal Rooster's Bash. If Terminal Rooster already installed Neovim, it downloads just the plugin in the background the next time the app starts. Open a new Neovim session after the download finishes.
 - **Installing on Linux:** Install via your package manager (`apt`, `dnf`, `pacman`). Settings indicates when Neovim isn't found.
 
 ### Language support in Neovim
