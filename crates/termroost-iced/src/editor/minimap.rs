@@ -1,0 +1,197 @@
+//! The file in miniature, in a strip at the right edge of the file editor.
+//!
+//! Each line is a row of dashes where it has text, and the part in view is
+//! shaded. A file with more lines than fit moves through the strip as it
+//! is scrolled.
+
+use iced::advanced::graphics::text::cosmic_text;
+use iced::advanced::{Renderer as _, renderer};
+use iced::{Color, Rectangle};
+
+/// How wide the strip is.
+pub(super) const WIDTH: f32 = EDGE + GAP + COLUMNS as f32 * COLUMN + GAP;
+/// An editor narrower than this has no strip: its text needs the room.
+pub(super) const HIDE_BELOW: f32 = 480.0;
+/// How tall a line of the file is here, and how much of that its dashes take.
+const ROW: f32 = 3.0;
+const INK: f32 = 2.0;
+/// How wide a character is, and how many of a line are shown.
+const COLUMN: f32 = 1.0;
+const COLUMNS: usize = 90;
+/// How far apart tab stops are, in characters.
+const TAB: usize = 4;
+/// The line that sets the strip off from the text.
+const EDGE: f32 = 1.0;
+/// The room left and right of the lines.
+const GAP: f32 = 3.0;
+
+/// The strip, and what of the file it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Minimap {
+    strip: Rectangle,
+    /// How many lines the file has: one at least.
+    lines: usize,
+    /// The first line in view.
+    first: usize,
+    /// How many lines are in view.
+    visible: usize,
+    /// How many lines fit in the view.
+    page: usize,
+}
+
+impl Minimap {
+    /// The strip at `strip`, of the text in `buffer` as it is laid out in a
+    /// view `text_height` tall.
+    pub(super) fn new(strip: Rectangle, buffer: &cosmic_text::Buffer, text_height: f32) -> Minimap {
+        let lines = buffer.lines.len().max(1);
+        let first = buffer.scroll().line.min(lines - 1);
+        let last = buffer.layout_runs().map(|run| run.line_i).max().unwrap_or(first).max(first);
+        let row = buffer.metrics().line_height.max(1.0);
+        Minimap { strip, lines, first, visible: last - first + 1, page: ((text_height / row) as usize).max(1) }
+    }
+
+    /// Where the lines of the file are drawn.
+    fn body(&self) -> Rectangle {
+        Rectangle { x: self.strip.x + EDGE, width: self.strip.width - EDGE, ..self.strip }
+    }
+
+    /// How many lines the strip has room for.
+    fn rows(&self) -> usize {
+        ((self.strip.height / ROW) as usize).max(1)
+    }
+
+    /// The last line the view can start at.
+    fn max_top(&self) -> usize {
+        self.lines.saturating_sub(self.page)
+    }
+
+    /// How far down the file the view is: 0 at its start, 1 at its end.
+    fn fraction(&self) -> f32 {
+        match self.max_top() {
+            0 => 0.0,
+            max => (self.first as f32 / max as f32).min(1.0),
+        }
+    }
+
+    /// The first line the strip shows: the file moves through it as the
+    /// view moves through the file.
+    fn start(&self) -> usize {
+        let hidden = self.lines.saturating_sub(self.rows());
+        ((self.fraction() * hidden as f32).round() as usize).min(hidden).min(self.first)
+    }
+
+    /// The shade over the lines in view.
+    fn slider(&self) -> Rectangle {
+        let body = self.body();
+        let top = (self.first - self.start()) as f32 * ROW;
+        let height = (self.visible as f32 * ROW).min(body.height - top).max(0.0);
+        Rectangle { y: body.y + top, height, ..body }
+    }
+
+    /// Draws the strip: the text of `buffer` in the color `ink`, and where
+    /// the view is.
+    pub(super) fn draw(&self, renderer: &mut iced::Renderer, ink: Color, buffer: &cosmic_text::Buffer) {
+        let (strip, body) = (self.strip, self.body());
+        let mut fill = |part: Rectangle, within: Rectangle, color: Color| {
+            if let Some(bounds) = within.intersection(&part) {
+                renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, color);
+            }
+        };
+        fill(Rectangle { width: EDGE, ..strip }, strip, ink.scale_alpha(0.1));
+
+        // The lines, from the first one shown.
+        let start = self.start();
+        let end = (start + self.rows()).min(buffer.lines.len());
+        let text_x = body.x + GAP;
+        let dashes = ink.scale_alpha(0.42);
+        for (row, line) in buffer.lines.get(start..end).unwrap_or_default().iter().enumerate() {
+            let y = body.y + row as f32 * ROW;
+            runs(line.text(), |from, to| {
+                let dash =
+                    Rectangle { x: text_x + from as f32 * COLUMN, y, width: (to - from) as f32 * COLUMN, height: INK };
+                fill(dash, body, dashes);
+            });
+        }
+        fill(self.slider(), body, ink.scale_alpha(0.12));
+    }
+}
+
+/// The stretches of `text` that have something in them, each from its
+/// first column to the one past its last, as far as the strip shows a
+/// line. Words a single space apart are one stretch.
+fn runs(text: &str, mut each: impl FnMut(usize, usize)) {
+    let mut column = 0;
+    let mut run: Option<(usize, usize)> = None;
+    for c in text.chars() {
+        if column >= COLUMNS {
+            break;
+        }
+        if c == '\t' {
+            column += TAB - column % TAB;
+        } else if c.is_whitespace() {
+            column += 1;
+        } else {
+            match &mut run {
+                Some((_, end)) if column <= *end + 1 => *end = column + 1,
+                _ => {
+                    if let Some((from, to)) = run.replace((column, column + 1)) {
+                        each(from, to);
+                    }
+                }
+            }
+            column += 1;
+        }
+    }
+    if let Some((from, to)) = run {
+        each(from, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runs_of(text: &str) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        runs(text, |from, to| found.push((from, to)));
+        found
+    }
+
+    #[test]
+    fn a_line_is_dashes_where_it_has_text() {
+        assert_eq!(runs_of(""), []);
+        assert_eq!(runs_of("    "), []);
+        assert_eq!(runs_of("fn main() {"), [(0, 11)], "a space apart: one stretch");
+        assert_eq!(runs_of("    let x = 1;  // why"), [(4, 14), (16, 22)]);
+        assert_eq!(runs_of("\tx\t\ty"), [(4, 5), (12, 13)], "tabs go to the next stop");
+        assert_eq!(runs_of(" \tx"), [(4, 5)]);
+        let long = "x".repeat(500);
+        assert_eq!(runs_of(&long), [(0, COLUMNS)], "no further than the strip is wide");
+        assert_eq!(runs_of(&format!("{}x", " ".repeat(COLUMNS))), []);
+    }
+
+    /// A strip 300 tall (room for 100 lines) at the right of a view that
+    /// starts at line `first` of `lines` and shows 20.
+    fn strip(lines: usize, first: usize) -> Minimap {
+        let strip = Rectangle { x: 500.0, y: 10.0, width: WIDTH, height: 300.0 };
+        Minimap { strip, lines, first, visible: 20.min(lines - first), page: 20 }
+    }
+
+    #[test]
+    fn a_short_file_is_all_in_the_strip() {
+        let mini = strip(60, 10);
+        assert_eq!(mini.start(), 0);
+        let slider = mini.slider();
+        assert_eq!((slider.y, slider.height), (10.0 + 10.0 * ROW, 20.0 * ROW));
+    }
+
+    #[test]
+    fn a_long_file_moves_through_the_strip() {
+        // 1000 lines, of which the strip shows 100.
+        assert_eq!(strip(1000, 0).start(), 0);
+        assert_eq!(strip(1000, 980).start(), 900, "at the end: its last hundred lines");
+        let mini = strip(1000, 490);
+        assert_eq!(mini.start(), 450);
+        assert_eq!(mini.slider().y, 10.0 + 40.0 * ROW);
+    }
+}

@@ -17,6 +17,7 @@ mod info;
 mod keys;
 mod language;
 mod menu;
+mod minimap;
 pub(crate) mod picture;
 mod problems;
 mod saved;

@@ -32,6 +32,7 @@ use termroost_core::git::LineChange;
 
 use super::code_theme::Page;
 use super::highlight::{self, DocHighlighter};
+use super::minimap::{self, Minimap};
 use crate::context_menu::MenuOverlay;
 use crate::theme;
 
@@ -177,6 +178,7 @@ pub struct CodeEditor<'a, Message> {
     highlighter_settings: highlight::Settings,
     page: Option<Page>,
     line_numbers: bool,
+    minimap: bool,
     changes: &'a [(usize, LineChange)],
     marks: &'a [Mark],
     popup: Option<(Element<'a, Message>, PopupAt, Message)>,
@@ -202,6 +204,7 @@ impl<'a, Message> CodeEditor<'a, Message> {
             highlighter_settings,
             page: None,
             line_numbers: true,
+            minimap: false,
             changes: &[],
             marks: &[],
             popup: None,
@@ -249,6 +252,12 @@ impl<'a, Message> CodeEditor<'a, Message> {
         self
     }
 
+    /// Shows the file in miniature at the right edge (see [`minimap`]).
+    pub fn minimap(mut self, minimap: bool) -> Self {
+        self.minimap = minimap;
+        self
+    }
+
     /// The page the text is on, when it is a code theme's: the interface's
     /// otherwise.
     pub fn page(mut self, page: Option<Page>) -> Self {
@@ -288,8 +297,28 @@ impl<'a, Message> CodeEditor<'a, Message> {
     /// `numbers` wide.
     fn text_bounds(&self, bounds: Rectangle, numbers: f32) -> Rectangle {
         let inner = bounds.shrink(self.padding);
+        // The miniature of the file has the right edge.
+        let right = self.strip(bounds).map_or(0.0, |strip| strip.width);
+        let inner = Rectangle { width: (inner.width - right).max(0.0), ..inner };
         let left = (numbers + STRIP + TEXT_GAP).min(inner.width);
         Rectangle { x: inner.x + left, width: inner.width - left, ..inner }
+    }
+
+    /// Where the miniature of the file is, in an editor at `bounds`: at its
+    /// right edge, inside its border. None when it is off, or the editor is
+    /// too narrow to give it room.
+    fn strip(&self, bounds: Rectangle) -> Option<Rectangle> {
+        (self.minimap && bounds.width >= minimap::HIDE_BELOW).then(|| {
+            let inside = bounds.shrink(1.0);
+            Rectangle { x: inside.x + inside.width - minimap::WIDTH, width: minimap::WIDTH, ..inside }
+        })
+    }
+
+    /// The miniature of the file, as the text is laid out now.
+    fn miniature(&self, bounds: Rectangle, numbers: f32) -> Option<Minimap> {
+        let strip = self.strip(bounds)?;
+        let height = self.text_bounds(bounds, numbers).height;
+        Some(Minimap::new(strip, self.content.0.borrow().buffer(), height))
     }
 
     fn line_height_px(&self) -> f32 {
@@ -825,6 +854,10 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         }
         self.draw_gutter(renderer, theme, &style, bounds, state.numbers);
         self.draw_marks(renderer, theme, text_bounds, state.digit);
+        if let Some(mini) = self.miniature(bounds, state.numbers) {
+            let editor = self.content.0.borrow();
+            mini.draw(renderer, style.value, editor.buffer());
+        }
 
         let translation = text_bounds.position() - Point::ORIGIN;
         if let Some(focus) = state.focus.as_ref() {
