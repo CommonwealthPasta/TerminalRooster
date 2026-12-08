@@ -710,13 +710,15 @@ impl App {
     /// Tab completion of a folder on SSH host `host`, while connected
     /// (asking it to connect would hold up the keyboard).
     fn complete_remote(&self, host: &str, path: &str) -> Option<String> {
-        if self.core.remote_status(host) != RemoteStatus::Connected || !path.starts_with('/') {
+        if self.core.remote_status(host) != RemoteStatus::Connected {
             return None;
         }
-        let found = self.core.machine(Some(host)).complete_dir(path, 200);
-        let names =
-            found.iter().filter_map(|f| f.trim_end_matches('/').rsplit('/').next().map(str::to_owned)).collect();
-        folders::complete_from(path, names)
+        let machine = self.core.machine(Some(host));
+        let windows = matches!(&machine, termroost_core::Machine::Remote(there) if there.is_windows());
+        if !folders::rooted_there(path, windows) {
+            return None;
+        }
+        folders::complete_from(path, &machine.complete_dir(path, 200))
     }
 
     /// Shows the project working in `dir` (on SSH host `host`, or this
