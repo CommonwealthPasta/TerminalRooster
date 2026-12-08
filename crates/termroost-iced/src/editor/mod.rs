@@ -1646,6 +1646,35 @@ mod tests {
         assert_eq!((app.code_theme(), app.code_page()), (usual, None));
     }
 
+    #[test]
+    fn neovim_gets_the_chosen_theme_or_the_terminals_page() {
+        use super::code_theme::CodeTheme;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_project(dir.path(), dir.path());
+        // None chosen: the terminal's page, under the code colors for its tone.
+        let terminal = app.terminal_theme().terminal;
+        let colors = app.nvim_colors();
+        assert!(!colors.page && colors.plugin.is_none());
+        assert_eq!(
+            (colors.background, colors.foreground),
+            (terminal.background.to_string(), terminal.foreground.to_string())
+        );
+        assert_eq!(colors.name, CodeTheme::default_for(colors.dark).name());
+
+        let _ = app.update(Message::Editor(EditorMsg::Theme(Some(CodeTheme::SolarizedLight))));
+        let colors = app.nvim_colors();
+        assert_eq!(colors, CodeTheme::SolarizedLight.for_neovim(None));
+        assert!(colors.page && !colors.dark);
+
+        // A colorscheme no plugin has is none, and the editor's colors stay.
+        let _ = app.update(Message::NvimTheme(Some("no-such-colorscheme".into())));
+        assert_eq!(app.prefs.nvim_theme.as_deref(), Some("no-such-colorscheme"));
+        assert_eq!(app.nvim_colors(), CodeTheme::SolarizedLight.for_neovim(None));
+        let _ = app.update(Message::NvimTheme(None));
+        assert_eq!(app.prefs.nvim_theme, None);
+    }
+
     /// Opens file `path` in the visible session, read as from the Files tab.
     pub(crate) fn open(app: &mut App, path: &Path) -> DocId {
         let _ = app.open_file(path.to_path_buf());

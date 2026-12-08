@@ -10,7 +10,7 @@ use iced::widget::{column, container, operation, pane_grid, row, stack, text_edi
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
 use termroost_core::session::shell::{self, ShellOption};
-use termroost_core::session::{bundled_bash, bundled_nvim};
+use termroost_core::session::{bundled_bash, bundled_nvim, nvim_themes};
 use termroost_core::{
     Activity, AgentEvent, AgentKind, Alert, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId,
     RemoteStatus, TabId, TaskId, dictation, git,
@@ -121,6 +121,9 @@ pub struct Prefs {
     /// The theme code is colored in; `None` takes the one for the
     /// interface's tone, on the interface's background.
     pub code_theme: Option<CodeTheme>,
+    /// The colorscheme Neovim gets, with Terminal Rooster's setup: one of a
+    /// theme plugin (by its key), or (`None`) the colors of `code_theme`.
+    pub nvim_theme: Option<String>,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
@@ -168,6 +171,7 @@ impl Default for Prefs {
             confirm_quit: true,
             line_numbers: true,
             code_theme: None,
+            nvim_theme: None,
             log_all_branches: false,
             pull_rebase: true,
             file_editor: FileEditor::Builtin,
@@ -655,6 +659,9 @@ pub enum Message {
     EditorAppsFound(Vec<EditorApp>),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
+    /// Give Neovim this colorscheme of a theme plugin, or (`None`) the
+    /// editor's colors (settings).
+    NvimTheme(Option<String>),
     /// Usages listed by Neovim, in the right panel.
     Usages(UsagesMsg),
     Languages(LangMsg),
@@ -695,6 +702,8 @@ pub enum Message {
     BashInstall(InstallEvent),
     InstallNvim,
     NvimInstall(InstallEvent),
+    InstallNvimThemes,
+    NvimThemesInstall(InstallEvent),
 
     /// Time to read the visible sessions' branches again.
     GitPoll,
@@ -850,6 +859,7 @@ pub struct App {
     pub(crate) ssh_hosts: Vec<String>,
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
+    pub(crate) nvim_themes_install: InstallState,
     pub(crate) languages: Languages,
     pub(crate) system_mode: iced::theme::Mode,
     ui_theme: iced::Theme,
@@ -1010,6 +1020,7 @@ impl App {
             ssh_hosts: Vec::new(),
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
+            nvim_themes_install: InstallState::Idle,
             languages: Languages::default(),
             system_mode: iced::theme::Mode::None,
             ui_theme: ThemeDef::dark().iced_theme(),
@@ -1957,6 +1968,33 @@ impl App {
             Message::NvimInstall(InstallEvent::Done(Err(e))) => {
                 tracing::warn!(error = %e, "installing Neovim failed");
                 self.nvim_install = InstallState::Failed(e);
+            }
+            Message::InstallNvimThemes => {
+                if matches!(self.nvim_themes_install, InstallState::Running(_)) {
+                    return Task::none();
+                }
+                let total = nvim_themes::download_size();
+                self.nvim_themes_install = InstallState::Running(nvim_themes::Progress::Downloading { done: 0, total });
+                return Task::run(run_install(|p| nvim_themes::install(p)), Message::NvimThemesInstall);
+            }
+            Message::NvimThemesInstall(InstallEvent::Progress(p)) => {
+                if matches!(self.nvim_themes_install, InstallState::Running(_)) {
+                    self.nvim_themes_install = InstallState::Running(p);
+                }
+            }
+            Message::NvimThemesInstall(InstallEvent::Done(Ok(_))) => {
+                self.nvim_themes_install = InstallState::Idle;
+                // One of them may be chosen already.
+                self.sync_nvim_colors();
+            }
+            Message::NvimThemesInstall(InstallEvent::Done(Err(e))) => {
+                tracing::warn!(error = %e, "installing the Neovim themes failed");
+                self.nvim_themes_install = InstallState::Failed(e);
+            }
+            Message::NvimTheme(key) => {
+                self.prefs.nvim_theme = key;
+                self.mark_prefs();
+                self.sync_nvim_colors();
             }
             Message::BashInstall(InstallEvent::Progress(p)) => {
                 if matches!(self.bash_install, InstallState::Running(_)) {

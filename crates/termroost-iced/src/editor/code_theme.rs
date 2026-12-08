@@ -287,6 +287,7 @@ impl CodeTheme {
             .filter(shows)
             .map_or_else(|| warning.clone(), hex);
         Colors {
+            plugin: None,
             name: self.name().to_owned(),
             dark,
             page: terminal.is_none(),
@@ -323,11 +324,10 @@ impl CodeTheme {
     }
 }
 
-/// What is wrong or removed, and what is added, where a theme has no color
-/// for it: on a light page, and on a dark one.
+/// What is wrong or removed, what is added, and what to mind, where a theme
+/// has no color for it: on a light page, and on a dark one.
 const RED: [&str; 2] = ["#c4302b", "#e06c75"];
 const GREEN: [&str; 2] = ["#2a7f3a", "#98c379"];
-
 const AMBER: [&str; 2] = ["#9a6700", "#e0af68"];
 
 /// How far `c`'s hue is from `hue`, in degrees. None for a gray.

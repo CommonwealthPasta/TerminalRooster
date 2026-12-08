@@ -27,10 +27,38 @@ end
 
 vim.diagnostic.config({ virtual_text = true, severity_sort = true })
 
--- The colors: the setup's colorscheme (colors/terminalrooster.lua here),
--- which reads them from colors.json.
+-- The colors, as colors.json says: the setup's own colorscheme
+-- (colors/terminalrooster.lua here, which reads its colors from that
+-- file), or one of a theme plugin Terminal Rooster downloaded with its own
+-- Neovim (a folder each in nvim-themes, beside this folder).
 vim.opt.runtimepath:prepend(here)
+local themes = vim.fs.joinpath(vim.fs.dirname(here), 'nvim-themes')
+local found = {}
 local function color()
+  -- Looked for each time: themes can come while Neovim runs. Only a
+  -- folder with colorschemes is one, not what a download leaves meanwhile.
+  for name, kind in vim.fs.dir(themes) do
+    local plugin = vim.fs.joinpath(themes, name)
+    if kind == 'directory' and not found[name] and vim.uv.fs_stat(vim.fs.joinpath(plugin, 'colors')) then
+      found[name] = true
+      vim.opt.runtimepath:prepend(plugin)
+    end
+  end
+  local chosen
+  local file = io.open(vim.fs.joinpath(here, 'colors.json'), 'r')
+  if file then
+    local ok, colors = pcall(vim.json.decode, file:read('*a'))
+    file:close()
+    chosen = ok and type(colors) == 'table' and type(colors.plugin) == 'table' and colors.plugin or nil
+  end
+  if chosen then
+    if chosen.background == 'dark' or chosen.background == 'light' then
+      vim.o.background = chosen.background
+    end
+    if pcall(vim.cmd.colorscheme, chosen.colorscheme) then
+      return
+    end
+  end
   pcall(vim.cmd.colorscheme, 'terminalrooster')
 end
 color()

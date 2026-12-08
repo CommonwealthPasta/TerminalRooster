@@ -2,7 +2,8 @@
 
 use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Theme};
-use termroost_core::lsp::nvim::Colors;
+use termroost_core::lsp::nvim::{Colors, Plugin};
+use termroost_core::session::nvim_themes;
 
 use super::code::CodeEditor;
 use super::code_theme::{CodeTheme, Page};
@@ -184,7 +185,7 @@ impl App {
     /// theme's, on its page. With none chosen, the terminal's own page
     /// stays, under the code colors for its tone.
     pub(crate) fn nvim_colors(&self) -> Colors {
-        match self.prefs.code_theme {
+        let colors = match self.prefs.code_theme {
             Some(theme) => theme.for_neovim(None),
             None => {
                 let terminal = self.terminal_theme().terminal;
@@ -192,7 +193,16 @@ impl App {
                 let dark = background.relative_luminance() < 0.4;
                 CodeTheme::default_for(dark).for_neovim(Some((background, text)))
             }
-        }
+        };
+        Colors { plugin: self.nvim_plugin(), ..colors }
+    }
+
+    /// The colorscheme of a theme plugin chosen for Neovim, while the
+    /// plugins are installed.
+    fn nvim_plugin(&self) -> Option<Plugin> {
+        let scheme = nvim_themes::find(self.prefs.nvim_theme.as_deref()?)?;
+        nvim_themes::installed()?;
+        Some(Plugin { colorscheme: scheme.colorscheme.to_owned(), background: scheme.background.map(str::to_owned) })
     }
 
     /// Tells the Neovims that run with the setup of the colors now: after

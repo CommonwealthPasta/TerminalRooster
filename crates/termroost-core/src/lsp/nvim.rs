@@ -40,6 +40,9 @@ const COLORS: &str = "colors.json";
 /// code has in Terminal Rooster's own editor. Each is `#rrggbb`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Colors {
+    /// A colorscheme of a plugin to use in place of the setup's own, with
+    /// these colors for when Neovim doesn't find it.
+    pub plugin: Option<Plugin>,
     /// The theme they are from.
     pub name: String,
     pub dark: bool,
@@ -82,6 +85,15 @@ pub struct Colors {
     pub added: String,
     pub changed: String,
     pub removed: String,
+}
+
+/// A colorscheme from a plugin (see [`crate::session::nvim_themes`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Plugin {
+    /// What Neovim's `:colorscheme` takes.
+    pub colorscheme: String,
+    /// The `background` to set first: `dark` or `light`.
+    pub background: Option<String>,
 }
 
 /// How a kind of code is written: its color, and whether bold or italic.
@@ -213,8 +225,15 @@ mod tests {
         let json = serde_json::to_value(Colors::default()).unwrap();
         for key in json.as_object().unwrap().keys() {
             let read = COLORSCHEME.contains(&format!("c.{key}")) || COLORSCHEME.contains(&format!("c['{key}']"));
-            assert!(read, "colorscheme.lua doesn't read {key}");
+            // Which colorscheme to use is for the setup to read.
+            assert!(read || (key == "plugin" && INIT.contains("colors.plugin")), "colorscheme.lua doesn't read {key}");
         }
+        let plugin = Plugin { colorscheme: "gruvbox".into(), background: Some("light".into()) };
+        assert_eq!(serde_json::to_string(&plugin).unwrap(), r#"{"colorscheme":"gruvbox","background":"light"}"#);
+        assert!(INIT.contains("chosen.colorscheme") && INIT.contains("chosen.background"));
+        let themes = crate::session::nvim_themes::dir().unwrap();
+        assert_eq!(themes.parent(), dir().unwrap().parent(), "the setup looks for the themes beside itself");
+        assert!(INIT.contains(&format!("'{}'", themes.file_name().unwrap().to_string_lossy())));
         let ink = serde_json::to_string(&Ink { color: "#102030".into(), bold: true, italic: false }).unwrap();
         assert_eq!(ink, r##"{"color":"#102030","bold":true,"italic":false}"##);
         assert!(COLORSCHEME.contains(COLORS) && COLORSCHEME.contains(&format!("colors_name = '{COLORSCHEME_NAME}'")));
@@ -233,7 +252,7 @@ mod tests {
             assert!(setup.join(file).is_file(), "{file}");
         }
         let written = std::fs::read_to_string(setup.join(COLORS)).unwrap();
-        assert!(written.contains(r#""name":"Nord","dark":true,"page":false"#), "{written}");
+        assert!(written.contains(r#""plugin":null,"name":"Nord","dark":true,"page":false"#), "{written}");
         // Written again, the same files stay.
         write_setup(&setup, Settings::default(), &colors).unwrap();
         assert!(std::fs::read_dir(&setup).unwrap().all(|e| e.unwrap().path().extension().is_none_or(|x| x != "part")));
