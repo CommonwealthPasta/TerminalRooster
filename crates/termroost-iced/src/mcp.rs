@@ -442,54 +442,19 @@ impl McpRemoval {
 
 /// The program agents start as their MCP server, with the argument `mcp`.
 ///
-/// On Windows it is a copy of this executable in the data folder: an agent
-/// keeps its MCP server running as long as the agent runs, and a running
-/// executable can't be replaced, so running the original would block
-/// updating or rebuilding it. The copy is refreshed once this executable
-/// changed; one that agents still run is renamed out of the way (Windows
-/// allows that) and deleted on a later refresh.
+/// On Windows it is a copy of this executable in the data folder, which
+/// agents can keep running while this one is updated or rebuilt (see
+/// [`termroost_core::mcp::keep_copy`]).
 fn server_exe(data_dir: &Path) -> Option<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| tracing::warn!(error = %e, "can't find this executable")).ok()?;
     #[cfg(windows)]
-    let exe = refresh_copy(&exe, &data_dir.join("mcp")).unwrap_or_else(|e| {
+    let exe = termroost_core::mcp::keep_copy(&exe, &data_dir.join("mcp")).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "can't copy this executable for agents; they run the original");
         exe
     });
     #[cfg(not(windows))]
     let _ = data_dir;
     Some(exe)
-}
-
-/// Keeps `dir/terminalrooster-mcp.exe` a copy of `exe` (see [`server_exe`]).
-#[cfg(windows)]
-fn refresh_copy(exe: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    use std::time::UNIX_EPOCH;
-
-    let meta = std::fs::metadata(exe)?;
-    let modified = meta.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let stamp = format!("{} {modified}\n", meta.len());
-    let target = dir.join("terminalrooster-mcp.exe");
-    let stamp_file = dir.join("terminalrooster-mcp.stamp");
-    if target.is_file() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
-        return Ok(target);
-    }
-    std::fs::create_dir_all(dir)?;
-    if target.exists() {
-        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        std::fs::rename(&target, dir.join(format!("terminalrooster-mcp.{now}.old")))?;
-    }
-    let tmp = dir.join(format!("terminalrooster-mcp.{}.tmp", std::process::id()));
-    std::fs::copy(exe, &tmp)?;
-    std::fs::rename(&tmp, &target)?;
-    std::fs::write(&stamp_file, stamp)?;
-    tracing::info!(copy = %target.display(), "copied this executable for agents' MCP servers");
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        // One an agent still runs can't be deleted; it goes next time.
-        if entry.path().extension().is_some_and(|e| e == "old") {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-    Ok(target)
 }
 
 /// The file at `path` for a session working in `root` to open, named as
@@ -971,31 +936,6 @@ mod tests {
             fate(Err("broken marks".into()), BranchChoice::Delete),
             (None, Some("Kept the branch feature: could not check it: broken marks".into()))
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn agents_run_a_copy_that_follows_rebuilds() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("terminalrooster.exe");
-        let copies = dir.path().join("mcp");
-        std::fs::write(&exe, "build 1").unwrap();
-        let copy = refresh_copy(&exe, &copies).unwrap();
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 1");
-        // The same build: left as it is.
-        std::fs::write(&copy, "as it is").unwrap();
-        assert_eq!(refresh_copy(&exe, &copies).unwrap(), copy);
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "as it is");
-        // Rebuilt: copied again, and the old copy, which nothing runs, is gone.
-        std::fs::write(&exe, "build 2!").unwrap();
-        assert_eq!(refresh_copy(&exe, &copies).unwrap(), copy);
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 2!");
-        let mut names: Vec<String> = std::fs::read_dir(&copies)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["terminalrooster-mcp.exe", "terminalrooster-mcp.stamp"]);
     }
 
     #[test]

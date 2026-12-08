@@ -249,6 +249,51 @@ fn call_app(data_dir: Option<&Path>, tool: Tool, ancestors: Vec<u32>) -> ToolRes
     ask().unwrap_or_else(|e| ToolResult::error(format!("Could not reach Terminal Rooster: {e}")))
 }
 
+/// The name of the copy [`keep_copy`] keeps.
+pub const COPY_NAME: &str = "terminalrooster-mcp.exe";
+
+/// Keeps `dir/terminalrooster-mcp.exe` a copy of the program `exe`, for
+/// agents on Windows to start as their MCP server, and returns it. An agent
+/// keeps its MCP server running as long as the agent runs, and Windows can't
+/// replace a running program: a server started from `exe` itself would block
+/// updating it. The copy is refreshed once `exe` changed (it has another
+/// size, or was written since); one that agents still run is renamed out of
+/// the way (Windows allows that) and deleted on a later refresh.
+pub fn keep_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let meta = std::fs::metadata(exe)?;
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    keep_copy_of(exe, dir, &format!("{} {modified}", meta.len()))
+}
+
+/// Keeps the copy, refreshed when `stamp` is not the one it was made with.
+fn keep_copy_of(exe: &Path, dir: &Path, stamp: &str) -> io::Result<PathBuf> {
+    use std::time::UNIX_EPOCH;
+
+    let stamp = format!("{stamp}\n");
+    let target = dir.join(COPY_NAME);
+    let stamp_file = dir.join("terminalrooster-mcp.stamp");
+    if target.is_file() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(dir)?;
+    if target.exists() {
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::fs::rename(&target, dir.join(format!("terminalrooster-mcp.{now}.old")))?;
+    }
+    let tmp = dir.join(format!("terminalrooster-mcp.{}.tmp", std::process::id()));
+    std::fs::copy(exe, &tmp)?;
+    std::fs::rename(&tmp, &target)?;
+    std::fs::write(&stamp_file, stamp)?;
+    tracing::info!(copy = %target.display(), "copied this program for agents' MCP servers");
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        // One an agent still runs can't be deleted; it goes next time.
+        if entry.path().extension().is_some_and(|e| e == "old") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(target)
+}
+
 fn read_info(path: &Path) -> Option<Info> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
@@ -292,6 +337,30 @@ mod tests {
         drop(listener);
         assert!(!dir.path().join("mcp.json").exists());
         assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![]), ToolResult::error(OFF));
+    }
+
+    #[test]
+    fn agents_run_a_copy_that_follows_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("terminalrooster.exe");
+        let copies = dir.path().join("mcp");
+        std::fs::write(&exe, "build 1").unwrap();
+        let copy = keep_copy(&exe, &copies).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 1");
+        // The same build: left as it is.
+        std::fs::write(&copy, "as it is").unwrap();
+        assert_eq!(keep_copy(&exe, &copies).unwrap(), copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "as it is");
+        // Rebuilt: copied again, and the old copy, which nothing runs, is gone.
+        std::fs::write(&exe, "build 2!").unwrap();
+        assert_eq!(keep_copy(&exe, &copies).unwrap(), copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 2!");
+        let mut names: Vec<String> = std::fs::read_dir(&copies)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [COPY_NAME, "terminalrooster-mcp.stamp"]);
     }
 
     #[test]
