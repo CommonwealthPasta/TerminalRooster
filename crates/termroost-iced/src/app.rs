@@ -119,6 +119,8 @@ pub struct Prefs {
     pub diff_editor: Option<EditorApp>,
     /// The built-in editor numbers the lines of a file.
     pub line_numbers: bool,
+    /// The built-in editor shows a file in miniature beside its text.
+    pub minimap: bool,
     /// The theme code is colored in; `None` takes the one for the
     /// interface's tone, on the interface's background.
     pub code_theme: Option<CodeTheme>,
@@ -178,6 +180,7 @@ impl Default for Prefs {
             toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
             line_numbers: true,
+            minimap: true,
             code_theme: None,
             nvim_theme: None,
             log_all_branches: false,

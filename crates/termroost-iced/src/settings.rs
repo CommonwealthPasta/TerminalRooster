@@ -637,6 +637,17 @@ impl App {
                 ui::switch(self.prefs.line_numbers).on_toggle(|on| Message::Editor(EditorMsg::LineNumbers(on))),
             ),
         );
+        rows.insert(
+            3,
+            setting(
+                "Minimap",
+                Some(
+                    "In the built-in editor: the file in miniature beside its text. Click it to scroll there."
+                        .to_owned(),
+                ),
+                ui::switch(self.prefs.minimap).on_toggle(|on| Message::Editor(EditorMsg::Minimap(on))),
+            ),
+        );
         rows.push(self.neovim_row(st));
         rows.extend(self.neovim_themes_row(st));
         rows.push(setting(

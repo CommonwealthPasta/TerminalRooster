@@ -141,7 +141,7 @@ impl App {
                         .size(self.prefs.font_size)
                         .page(self.code_page())
                         .line_numbers(self.prefs.line_numbers)
-                        .minimap(true)
+                        .minimap(self.prefs.minimap)
                         .changes(&t.compared.lines)
                         .marks(&t.problems.marks)
                         .key_binding(move |press| keys::binding(&keymap, id, ways, press));

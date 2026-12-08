@@ -323,6 +323,8 @@ pub enum EditorMsg {
     AsPicture(DocId),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
+    /// Show files in miniature beside their text, or don't (from Settings).
+    Minimap(bool),
     /// Color code in this theme (from Settings); none: in the one for the
     /// interface's tone.
     Theme(Option<code_theme::CodeTheme>),
@@ -1500,6 +1502,11 @@ impl App {
                 self.mark_prefs();
                 Task::none()
             }
+            EditorMsg::Minimap(on) => {
+                self.prefs.minimap = on;
+                self.mark_prefs();
+                Task::none()
+            }
             EditorMsg::Theme(theme) => {
                 self.prefs.code_theme = theme;
                 self.mark_prefs();
@@ -1663,6 +1670,27 @@ mod tests {
         assert_eq!(serde_json::from_str::<crate::app::Prefs>(&saved).unwrap().code_theme, Some(other));
         let _ = app.update(Message::Editor(EditorMsg::Theme(None)));
         assert_eq!((app.code_theme(), app.code_page()), (usual, None));
+    }
+
+    #[test]
+    fn the_minimap_is_on_until_the_settings_turn_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_project(dir.path(), dir.path());
+        assert!(app.prefs.minimap);
+        assert!(serde_json::from_str::<crate::app::Prefs>("{}").unwrap().minimap, "also for settings saved before it");
+
+        // The settings have a switch for it.
+        let _ = app.update(Message::OpenSettings);
+        let fonts = crate::theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+        let settings = iced::Settings { default_font: crate::theme::UI, fonts, ..iced::Settings::default() };
+        let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(1250.0, 1500.0), app.view());
+        assert!(ui.find("Minimap").is_ok());
+        drop(ui);
+
+        let _ = app.update(Message::Editor(EditorMsg::Minimap(false)));
+        assert!(!app.prefs.minimap);
+        let saved = serde_json::to_string(&app.prefs).unwrap();
+        assert!(saved.contains(r#""minimap":false"#), "{saved}");
     }
 
     #[test]
