@@ -56,7 +56,7 @@ These apply only while a file open in the built-in editor has the keyboard, wher
 | `F8` / `Shift+F8` | Next / previous problem |
 | `Shift+Alt+P` | Show / hide problems |
 
-`Ctrl`+click goes to a definition, `Shift`+click extends the selection, and `Tab` / `Shift+Tab` indent; these are fixed.
+`Ctrl`+click goes to a definition, the mouse's back and forward buttons go back and forward (wherever the pointer is, while a file is shown), `Shift`+click extends the selection, and `Tab` / `Shift+Tab` indent; these are fixed.
 
 ## Fixed shortcuts
 

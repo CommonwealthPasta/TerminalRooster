@@ -21,6 +21,7 @@ use super::menu::{Popup, PopupKind, RENAME_INPUT};
 use super::text::Indent;
 use super::{DocId, DocKind, EditorMsg, OpenFile, TextDoc};
 use crate::app::{App, Message};
+use crate::keymap::Action;
 use crate::theme;
 
 /// What the editor waits to hear from a language server.
@@ -534,6 +535,21 @@ impl App {
         self.open_at_column(place.path, place.line, (column, Encoding::Utf8))
     }
 
+    /// The mouse's back button was pressed, or its `forward` one, wherever
+    /// the pointer is: with a file of the built-in editor on screen, that
+    /// goes back or forward as the editor's own shortcuts do.
+    pub(crate) fn back_button(&mut self, forward: bool) -> Task<Message> {
+        // Not behind a dialog or a question, and not from the settings.
+        if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
+            return Task::none();
+        }
+        let shown = self.shown_doc().filter(|doc| matches!(doc.kind, DocKind::Text(_))).map(|doc| doc.id);
+        match shown {
+            Some(id) => self.run_editor_action(id, if forward { Action::GoForward } else { Action::GoBack }),
+            None => Task::none(),
+        }
+    }
+
     /// Where a file's language support stands, for the line under its text:
     /// nothing for a file no server knows, or one that is ready.
     pub(super) fn lsp_status(&self, path: &Path) -> Option<String> {
@@ -617,6 +633,59 @@ mod tests {
         );
         assert_eq!(arrive(&mut app, 2), (b.clone(), Position { line: 2, column: 2 }));
         assert_eq!(app.session_files().unwrap().open.len(), 2);
+    }
+
+    #[test]
+    fn the_mouses_back_and_forward_buttons_go_back_and_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(&b, "first\nsecond\nlast\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let id = open(&mut app, &a);
+        app.text_mut(id).unwrap().content.set_cursor(Position { line: 2, column: 3 });
+        let back = || Message::BackButton { forward: false };
+
+        // Nowhere to go back to yet.
+        let _ = app.update(back());
+        assert_eq!(app.shown_doc().unwrap().path, a);
+
+        let asked = Asked { doc: id, what: Waiting::Definition };
+        let _ = app.lsp_answered(asked, Ok(Answer::Definition(vec![place(&b, 1, 2)])));
+        assert_eq!(arrive(&mut app, 1), (b.clone(), Position { line: 1, column: 2 }));
+        let there = app.shown_doc().unwrap().id;
+
+        // Not from behind a dialog, nor while the terminals are shown.
+        app.dialog = Some(crate::app::Dialog::EditorShortcuts);
+        let _ = app.update(back());
+        app.dialog = None;
+        let _ = app.update(Message::Editor(EditorMsg::Show(None)));
+        let _ = app.update(back());
+        assert!(app.shown_doc().is_none());
+        let _ = app.update(Message::Editor(EditorMsg::Show(Some(there))));
+        assert!(app.lsp.can_go_back() && !app.lsp.can_go_forward(), "nothing was gone back to");
+
+        let _ = app.update(back());
+        assert_eq!(arrive(&mut app, 2), (a.clone(), Position { line: 2, column: 3 }));
+        let _ = app.update(Message::BackButton { forward: true });
+        assert_eq!(arrive(&mut app, 1), (b.clone(), Position { line: 1, column: 2 }));
+        assert!(!app.lsp.can_go_forward());
+    }
+
+    #[test]
+    fn the_window_says_when_the_mouses_back_and_forward_buttons_are_pressed() {
+        use iced::mouse::Button;
+
+        let heard = |button| {
+            let press = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button));
+            crate::app::window_event(press, iced::event::Status::Ignored, iced::window::Id::unique())
+        };
+        assert!(matches!(heard(Button::Back), Some(Message::BackButton { forward: false })));
+        assert!(matches!(heard(Button::Forward), Some(Message::BackButton { forward: true })));
+        assert!(heard(Button::Left).is_none());
+        assert!(heard(Button::Other(6)).is_none());
     }
 
     #[test]

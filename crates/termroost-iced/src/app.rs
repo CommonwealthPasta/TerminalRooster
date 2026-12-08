@@ -121,6 +121,8 @@ pub struct Prefs {
     pub diff_editor: Option<EditorApp>,
     /// The built-in editor numbers the lines of a file.
     pub line_numbers: bool,
+    /// The built-in editor shows a file in miniature beside its text.
+    pub minimap: bool,
     /// The theme code is colored in; `None` takes the one for the
     /// interface's tone, on the interface's background.
     pub code_theme: Option<CodeTheme>,
@@ -180,6 +182,7 @@ impl Default for Prefs {
             toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
             line_numbers: true,
+            minimap: true,
             code_theme: None,
             nvim_theme: None,
             log_all_branches: false,
@@ -539,6 +542,11 @@ pub enum Message {
     },
     /// Enter, even when captured (confirms dialogs without text fields).
     Enter,
+    /// The mouse's back button (or its forward one) was pressed, wherever
+    /// the pointer is.
+    BackButton {
+        forward: bool,
+    },
     Shortcut(Action),
 
     SelectProject(ProjectId),
@@ -1163,27 +1171,7 @@ impl App {
             Subscription::run_with(Clicks(self.clicks.1.clone()), |c| c.0.clone()).map(Message::ShowNotified),
             keyboard::listen().map(Message::Key),
             iced::system::theme_changes().map(Message::SystemTheme),
-            iced::event::listen_with(|event, _status, id| match event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                }) => Some(Message::Escape),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Tab),
-                    modifiers,
-                    ..
-                }) if !modifiers.control() && !modifiers.alt() => Some(Message::TabKey { shift: modifiers.shift() }),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                    ..
-                }) => Some(Message::Enter),
-                iced::Event::Window(window::Event::Moved(p)) => Some(Message::WindowMoved(p)),
-                iced::Event::Window(window::Event::Resized(s)) => Some(Message::WindowResized(s)),
-                iced::Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
-                iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocus(id, true)),
-                iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(id, false)),
-                _ => None,
-            }),
+            iced::event::listen_with(window_event),
             iced::time::every(GIT_POLL).map(|_| Message::GitPoll),
         ];
         if self.meter_shows() {
@@ -1818,6 +1806,7 @@ impl App {
                 }
             }
             Message::Key(_) => {}
+            Message::BackButton { forward } => return self.back_button(forward),
             Message::Shortcut(sc) => return self.shortcut(sc),
 
             Message::ConnectHost(host) => self.core.connect(&host),
@@ -3414,6 +3403,39 @@ impl App {
     /// there reaches a program (Escape, which closes them, would stop an agent).
     pub(crate) fn terminals_take_keys(&self) -> bool {
         self.dialog.is_none() && !self.asks.open() && !self.inbox.is_open()
+    }
+}
+
+/// What the app hears of whatever happens in its window, also when a
+/// widget took it: the keys that close, confirm and move through dialogs,
+/// the mouse's back and forward buttons, and what becomes of the window.
+pub(crate) fn window_event(event: iced::Event, _status: iced::event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::Escape),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        }) if !modifiers.control() && !modifiers.alt() => Some(Message::TabKey { shift: modifiers.shift() }),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        }) => Some(Message::Enter),
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+            Some(Message::BackButton { forward: false })
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Forward)) => {
+            Some(Message::BackButton { forward: true })
+        }
+        iced::Event::Window(window::Event::Moved(p)) => Some(Message::WindowMoved(p)),
+        iced::Event::Window(window::Event::Resized(s)) => Some(Message::WindowResized(s)),
+        iced::Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+        iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocus(id, true)),
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(id, false)),
+        _ => None,
     }
 }
 
