@@ -175,7 +175,7 @@ Each session displays its current branch in the header.
 In the sessions list, two marks follow a session's branch while its work still waits for something, each with a count (hover for the words):
 
 - **Uncommitted changes** (a square with a dot, amber): files changed or new in the session's working tree. Changes you [ignored](#commits-and-changes) are not counted.
-- **Unmerged commits** (a commit on its line, in the accent color): commits of what is checked out that are in no [main branch](#branches). A main branch itself shows none; commits merged by squashing or rebasing still count, as Git sees other commits.
+- **Unmerged commits** (a commit on its line, in the accent color): commits of what is checked out that are in no [main branch](#branches). A main branch itself shows none. A commit that was rebased or cherry-picked into a main branch is in it, though Git gave it another ID there: its change is what is compared. A merge commit counts only when it changed something itself, such as a conflict resolved by hand. Commits squashed into one still count.
 
 The marks follow the files and the repository on their own: within ~2 seconds for the session on screen, a few seconds more for the others.
 
@@ -195,7 +195,7 @@ Open **Worktrees** from the session bar or the branch icon in the sessions heade
 
 Open **Branches** from the session bar to inspect local and remote branches (as of the last fetch) with their latest commit, worktree checkout location, and uncommitted change count.
 
-- **Main & Keep markers:** Mark branches as **Main** (e.g., `master`, `testing`) to measure merge status against them (**in master**, or **3 commits not in master or testing**). Each main branch tracks its own upstream rather than every remote, avoiding confusion with forks; before you mark one, the remote's default branch is used. Mark any branch **Keep** to protect it from deletion (main branches are always kept). Markers match by branch name (e.g., `master` covers `origin/master`) and are stored inside `.git` so all worktrees share them.
+- **Main & Keep markers:** Mark branches as **Main** (e.g., `master`, `testing`) to measure merge status against them (**in master**, or **3 commits not in master or testing**). A commit is in a main branch when it is part of its history, or when the main branch made the same change in a commit of its own (after a rebase or cherry-pick). Each main branch tracks its own upstream rather than every remote, avoiding confusion with forks; before you mark one, the remote's default branch is used. Mark any branch **Keep** to protect it from deletion (main branches are always kept). Markers match by branch name (e.g., `master` covers `origin/master`) and are stored inside `.git` so all worktrees share them.
 - **Bulk deletion:** Select local or remote branches manually, or use **Select merged**, **Select all**, and **Select none** (main, kept, and checked-out branches cannot be selected). Click **Delete** to confirm; unmerged branches require checking **Delete anyway**.
 - **Remote safety:** Remote deletions skip branches that received new pushes since your last fetch; branches already missing from the remote (or belonging to a deleted remote) are cleaned up locally only. Deletions run in the background (**Deleting…**) and prompt if you quit before they finish.
 
