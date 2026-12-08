@@ -746,8 +746,14 @@ impl StderrTail {
         let lines = tail.0.clone();
         let host = host.to_owned();
         let _ = std::thread::Builder::new().name(format!("remote-{host}-stderr")).spawn(move || {
-            for line in BufReader::new(from).lines() {
-                let Ok(line) = line else { break };
+            let mut from = BufReader::new(from);
+            let mut bytes = Vec::new();
+            // Line by line as bytes: what a host says need not be UTF-8
+            // (Windows' shells write in the system's own encoding), and
+            // what follows such a line is read still.
+            while from.read_until(b'\n', &mut bytes).is_ok_and(|read| read > 0) {
+                let line = String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_owned();
+                bytes.clear();
                 tracing::info!(host = %host, "remote: {line}");
                 let mut lines = lines.lock().unwrap();
                 if lines.len() == STDERR_LINES {
@@ -763,5 +769,24 @@ impl StderrTail {
         // What came last may still be on its way.
         std::thread::sleep(Duration::from_millis(100));
         self.0.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_host_says_is_kept_though_it_is_not_utf8() {
+        // As a French Windows says that a path can't be reached, in its own
+        // encoding, and a line after it.
+        let said: &[u8] = b"L'acc\xe8s au chemin est refus\xe9.\r\nthe line after it\n";
+        let tail = StderrTail::follow("winbox", io::Cursor::new(said.to_vec()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut lines = tail.lines();
+        while lines.len() < 2 && Instant::now() < deadline {
+            lines = tail.lines();
+        }
+        assert_eq!(lines, ["L'acc\u{fffd}s au chemin est refus\u{fffd}.", "the line after it"]);
     }
 }
