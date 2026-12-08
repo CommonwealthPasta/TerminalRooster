@@ -710,7 +710,7 @@ pub enum Message {
     PickDefaultShell(ShellOption),
     InstallBash,
     BashInstall(InstallEvent),
-    InstallNvim,
+    InstallNvim(bundled_nvim::Install),
     NvimInstall(InstallEvent),
     InstallNvimThemes,
     NvimThemesInstall(InstallEvent),
@@ -879,6 +879,7 @@ pub struct App {
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
     pub(crate) nvim_themes_install: InstallState,
+    pub(crate) nvim_install_kind: bundled_nvim::Install,
     pub(crate) languages: Languages,
     pub(crate) system_mode: iced::theme::Mode,
     ui_theme: iced::Theme,
@@ -1042,6 +1043,7 @@ impl App {
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
             nvim_themes_install: InstallState::Idle,
+            nvim_install_kind: bundled_nvim::Install::EditorAndPlugin,
             languages: Languages::default(),
             system_mode: iced::theme::Mode::None,
             ui_theme: ThemeDef::dark().iced_theme(),
@@ -1084,6 +1086,11 @@ impl App {
         app.sync_attention();
         let task = Task::batch([
             revived,
+            if bundled_nvim::needs_git_plugin() {
+                Task::done(Message::InstallNvim(bundled_nvim::Install::PluginOnly))
+            } else {
+                Task::none()
+            },
             app.focus_active(),
             iced::system::theme().map(Message::SystemTheme),
             detect_shells(),
@@ -1972,13 +1979,14 @@ impl App {
                 self.bash_install = InstallState::Running(bundled_bash::Progress::Downloading { done: 0, total });
                 return Task::run(run_install(|p| bundled_bash::install(p)), Message::BashInstall);
             }
-            Message::InstallNvim => {
+            Message::InstallNvim(kind) => {
                 if matches!(self.nvim_install, InstallState::Running(_)) {
                     return Task::none();
                 }
-                let total = bundled_nvim::download_size();
-                self.nvim_install = InstallState::Running(bundled_nvim::Progress::Downloading { done: 0, total });
-                return Task::run(run_install(|p| bundled_nvim::install(p)), Message::NvimInstall);
+                self.nvim_install_kind = kind;
+                self.nvim_install =
+                    InstallState::Running(bundled_nvim::Progress::Downloading { done: 0, total: kind.download_size() });
+                return Task::run(run_install(move |p| kind.run(p)), Message::NvimInstall);
             }
             Message::NvimInstall(InstallEvent::Progress(p)) => {
                 if matches!(self.nvim_install, InstallState::Running(_)) {
@@ -1988,9 +1996,11 @@ impl App {
             Message::NvimInstall(InstallEvent::Done(Ok(_))) => {
                 self.nvim_install = InstallState::Idle;
                 // The button says "Install and use": files open in Neovim now.
-                self.prefs.file_editor = FileEditor::Terminal;
-                self.prefs.editor_command.clear();
-                self.mark_prefs();
+                if self.nvim_install_kind == bundled_nvim::Install::EditorAndPlugin {
+                    self.prefs.file_editor = FileEditor::Terminal;
+                    self.prefs.editor_command.clear();
+                    self.mark_prefs();
+                }
                 if let Some(st) = &mut self.settings {
                     st.editor_found = shell::find_terminal_editor().map(|e| e.program);
                 }

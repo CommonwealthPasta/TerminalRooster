@@ -944,7 +944,7 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// The git program: `git` on PATH or, on Windows, the one in TerminalRooster's own bash.
-fn git_program() -> PathBuf {
+pub(crate) fn git_program() -> PathBuf {
     #[cfg(windows)]
     if !crate::session::shell::find_in_path("git.exe")
         && let Some(exe) = crate::session::bundled_bash::install_dir().map(|d| d.join("cmd").join("git.exe"))
