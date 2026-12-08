@@ -140,7 +140,9 @@ pub fn serve(helper: HostCommand) -> i32 {
         asked: Mutex::new(HashMap::new()),
         calls: Mutex::new(HashMap::new()),
     });
-    server.send_json(wire::WELCOME, &ServerHello { version: wire::VERSION, home });
+    let welcome =
+        ServerHello { version: wire::VERSION, home, os: std::env::consts::OS.to_owned(), shell: login_shell().program };
+    server.send_json(wire::WELCOME, &welcome);
     server.pass_on_questions();
     // While this lives, agents here reach Terminal Rooster's tools.
     let _mcp = server.pass_on_tool_calls();

@@ -67,7 +67,14 @@ fn main() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    core.terminal(pane).unwrap().write("echo rooster-$((6*7)); uname -sr; pwd\r");
+    // Its shell is the host's own: PowerShell on Windows.
+    let windows = matches!(core.machine(Some(&host)), Machine::Remote(there) if there.is_windows());
+    let (first, again) = if windows {
+        ("echo \"rooster-$(6*7)\"; cmd /c ver; (Get-Location).Path\r", "echo \"back-$(50+5)\"\r")
+    } else {
+        ("echo rooster-$((6*7)); uname -sr; pwd\r", "echo back-$((50+5))\r")
+    };
+    core.terminal(pane).unwrap().write(first);
     wait(&mut core, "rooster-42");
     say("the terminal runs there:");
     println!("{}", screen(&core).trim_end());
@@ -85,7 +92,7 @@ fn main() {
     core.reconnect(&host);
     say("dropped the connection");
     // Typed while it is down, it goes out once the terminal is back.
-    core.terminal(pane).unwrap().write("echo back-$((50+5))\r");
+    core.terminal(pane).unwrap().write(again);
     wait(&mut core, "back-55");
     say("connected again: the same shell, which got what was typed meanwhile");
     core.shutdown();

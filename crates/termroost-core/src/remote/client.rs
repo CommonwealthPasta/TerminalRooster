@@ -89,7 +89,7 @@ impl Remotes {
                     shared: self.shared.clone(),
                     state: Mutex::new(State::Down { error: None, lost: false, since: Instant::now() }),
                     changed: Condvar::new(),
-                    home: Mutex::new(None),
+                    said: Mutex::new(None),
                     may_ask: AtomicBool::new(true),
                 }))
             })
@@ -118,8 +118,9 @@ struct Inner {
     state: Mutex<State>,
     /// Signalled whenever `state` changes.
     changed: Condvar,
-    /// The user's home folder there, as the last connection said.
-    home: Mutex<Option<std::path::PathBuf>>,
+    /// What the helper there said of the host as the last connection was
+    /// made: the user's home folder, the system.
+    said: Mutex<Option<ServerHello>>,
     /// SSH may ask the user what it needs to log in, at the next attempt:
     /// the first one, and one after a connection that worked or that the
     /// user asked for. Not those made again by themselves after a failure,
@@ -174,7 +175,14 @@ impl RemoteHost {
 
     /// The user's home folder there, once it was connected.
     pub fn home(&self) -> Option<std::path::PathBuf> {
-        self.0.home.lock().unwrap().clone()
+        self.0.said.lock().unwrap().as_ref().map(|said| said.home.clone())
+    }
+
+    /// Whether the host runs Windows, as its last connection said: its
+    /// paths, shells and programs are Windows' then. `false` before it was
+    /// connected.
+    pub fn is_windows(&self) -> bool {
+        self.0.said.lock().unwrap().as_ref().is_some_and(|said| said.os == "windows")
     }
 
     fn announce(&self, status: RemoteStatus) {
@@ -368,7 +376,7 @@ impl RemoteHost {
             })
             .map_err(|e| e.to_string())?;
         tracing::info!(host = %name, home = %conn.hello.home.display(), "connected");
-        *self.0.home.lock().unwrap() = Some(conn.hello.home.clone());
+        *self.0.said.lock().unwrap() = Some(conn.hello.clone());
         Ok(conn)
     }
 
