@@ -44,6 +44,7 @@ Neither brings the other's yet: Terminal Rooster on Windows has no helper for a 
 - **Search and replace** run on that computer, and list matches as they are found.
 - **The editor:** Files open in the built-in editor with their changed lines marked, pictures in the viewer. With **Edit files with: Neovim or Vim**, files open in Neovim (or Vim) on that computer, over SSH, at the line asked for.
 - **Git:** The **Git** tab, **Branches**, and **Worktrees** work as for a local project: the log, staging and committing, pull and push, the stash, checking out branches and commits, reverting, ignored changes, and the marks beside each session. When git there needs a login (an HTTPS password for a push, say), the prompt says which computer asked.
+- **CPU and memory use:** With [the setting on](features.md#projects-and-sessions), the bar above the terminals shows that computer's, not this one's.
 - **The sidebar** says when a host is connecting, can't be reached (hover for why, click to try again), or has lost its connection.
 
 ### Not there yet
