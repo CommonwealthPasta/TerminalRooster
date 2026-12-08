@@ -3,6 +3,10 @@
 //! are uncommitted there), and which main branches have all of its commits,
 //! or how many of them are in none.
 //!
+//! A main branch has a commit that is behind it, and one whose change it
+//! made in a commit of its own: rebasing and cherry-picking write a commit
+//! anew, with another id (see [`count_changes`]).
+//!
 //! Main branches, and branches never to delete, are marks the user puts on
 //! branch names: `master` covers `origin/master` too. They are kept as JSON
 //! in the git directory all working trees of the repository share, which
@@ -26,6 +30,10 @@ const MARKS_FILE: &str = "terminalrooster-branches.json";
 /// together. Windows cuts a command line off at 32,767 characters; this
 /// leaves room for the rest of it.
 const MAX_ARGS_LEN: usize = 8_000;
+
+/// How many branch tips [`Repo::branch_list`] asks git about at once:
+/// starting git is most of what each costs, and there may be hundreds.
+const TIPS_AT_ONCE: usize = 8;
 
 /// A branch of a repository: one of its own, or a remote's.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -164,8 +172,8 @@ impl Repo {
                 }
             }
         }
-        // The commits of any branch that are in no main branch, with their
-        // parents, to count each branch's.
+        // The commits of any branch that are behind no main branch, with
+        // their parents, to tell each branch's.
         let outside = if main_refs.is_empty() {
             String::new()
         } else {
@@ -174,6 +182,22 @@ impl Repo {
             git(dir, &args)?
         };
         let graph = parse_parents(&outside);
+        // A branch that has some may still be merged: by its changes. Asked
+        // per tip, which a branch and its remote copy often share; the
+        // merges among them are looked at once for all.
+        let changed = if graph.values().any(|parents| parents.len() > 1) {
+            changed_merges(dir, &["--branches", "--remotes"], &main_refs)?
+        } else {
+            HashSet::new()
+        };
+        let mut tips: Vec<(&str, usize)> = Vec::new();
+        for r in &refs {
+            let behind_none = reachable(&graph, &r.commit);
+            if !behind_none.is_empty() && !tips.iter().any(|(tip, _)| *tip == r.commit) {
+                tips.push((&r.commit, behind_none.iter().filter(|id| changed.contains(**id)).count()));
+            }
+        }
+        let own = own_of_tips(dir, &tips, &mains, &main_refs)?;
 
         // Uncommitted changes, in every working tree at once.
         let checked_out: Vec<(&str, &PathBuf, bool)> = worktrees
@@ -198,11 +222,15 @@ impl Repo {
                     None => checked_out.iter().position(|(b, ..)| *b == r.branch.name),
                     Some(_) => None,
                 };
+                let own = own.get(&r.commit);
                 BranchInfo {
                     worktree: at.map(|i| checked_out[i].1.clone()),
                     changes: at.and_then(|i| changes[i]),
-                    merged_into: merged_into.remove(&r.branch.refname()).unwrap_or_default(),
-                    unmerged: count_reachable(&graph, &r.commit),
+                    merged_into: match own {
+                        Some(own) => own.into.clone(),
+                        None => merged_into.remove(&r.branch.refname()).unwrap_or_default(),
+                    },
+                    unmerged: own.map_or(0, |own| own.commits),
                     commit: r.commit,
                     time: r.time,
                     subject: r.subject,
@@ -477,12 +505,105 @@ fn batches<T>(items: &[T], len: impl Fn(&T) -> usize) -> Vec<&[T]> {
     out
 }
 
-/// How many commits of `rev` (called `name`) are behind none of `main_refs`.
+/// How many commits of `rev` (called `name`) are in none of `main_refs`.
 fn count_outside(dir: &Path, name: &str, rev: &str, main_refs: &[(String, String)]) -> Result<usize, String> {
-    let mut args = vec!["rev-list", "--count", rev, "--not"];
+    let mut args = vec!["rev-list", "--parents", rev, "--not"];
     args.extend(main_refs.iter().map(|(_, refname)| refname.as_str()));
+    let behind_none = git(dir, &args)?;
+    let graph = parse_parents(&behind_none);
+    if graph.is_empty() {
+        return Ok(0);
+    }
+    let merges =
+        if graph.values().any(|parents| parents.len() > 1) { changed_merges(dir, &[rev], main_refs)?.len() } else { 0 };
+    Ok(count_changes(dir, name, rev, main_refs)? + merges)
+}
+
+/// How many commits of `rev` (called `name`), merges aside, hold a change
+/// that none of `main_refs` has.
+///
+/// A commit behind no main ref is still a main ref's when that made the
+/// same change in a commit of its own. git compares the changes
+/// (`--cherry-pick`) of the two sides of a range per main ref. What is
+/// behind both ends of a range is on neither side, which leaves the commits
+/// of `rev` that are behind no main ref on one side, and what the main refs
+/// have besides on the other. To git, commits that change nothing are all
+/// the same change.
+fn count_changes(dir: &Path, name: &str, rev: &str, main_refs: &[(String, String)]) -> Result<usize, String> {
+    let ranges: Vec<String> = main_refs.iter().map(|(_, refname)| format!("{refname}...{rev}")).collect();
+    let mut args = vec!["rev-list", "--count", "--cherry-pick", "--right-only", "--no-merges"];
+    args.extend(ranges.iter().map(String::as_str));
     let count = git(dir, &args)?;
     count.trim().parse().map_err(|_| format!("git counted the commits of {name} as {count:?}"))
+}
+
+/// The merges behind `revs` and none of `main_refs` that changed something
+/// themselves, such as a conflict settled by hand. A merge has no change of
+/// its own to compare with a main ref's commits (see [`count_changes`]), so
+/// these count and the others don't.
+///
+/// What a merge changed is what differs from all of its parents at once
+/// (`--cc`): nothing in one git made alone.
+fn changed_merges(dir: &Path, revs: &[&str], main_refs: &[(String, String)]) -> Result<HashSet<String>, String> {
+    let mut args = vec!["-c", "log.showSignature=false", "log", "--merges", "--cc", "--unified=0"];
+    args.extend(["--no-color", "--no-ext-diff", "--no-textconv", "--format=%x01%H"]);
+    args.extend(revs);
+    args.push("--not");
+    args.extend(main_refs.iter().map(|(_, refname)| refname.as_str()));
+    // A mark and its id per merge, then what it changed.
+    let merges = git(dir, &args)?;
+    Ok(merges
+        .split('\u{1}')
+        .filter_map(|merge| merge.split_once('\n'))
+        .filter(|(_, changed)| !changed.trim().is_empty())
+        .map(|(id, _)| id.trim().to_owned())
+        .collect())
+}
+
+/// What [`Repo::branch_list`] says of a branch whose tip is behind no main
+/// ref.
+struct Own {
+    /// How many of its commits are in no main branch.
+    commits: usize,
+    /// When none: the main branches that have all of them.
+    into: Vec<String>,
+}
+
+/// The [`Own`] of each of `tips` (a commit, and how many merges that
+/// changed something themselves are among its commits behind no main ref),
+/// asked of git a few at once.
+fn own_of_tips(
+    dir: &Path,
+    tips: &[(&str, usize)],
+    mains: &[String],
+    main_refs: &[(String, String)],
+) -> Result<HashMap<String, Own>, String> {
+    let own_of = |tip: &str, merges: usize| -> Result<Own, String> {
+        let commits = count_changes(dir, tip, tip, main_refs)? + merges;
+        let mut into = Vec::new();
+        if commits == 0 {
+            // Merged by its changes: into which, each main branch on its own.
+            for main in mains {
+                let its: Vec<(String, String)> = main_refs.iter().filter(|(of, _)| of == main).cloned().collect();
+                if !its.is_empty() && count_outside(dir, tip, tip, &its)? == 0 {
+                    into.push(main.clone());
+                }
+            }
+        }
+        Ok(Own { commits, into })
+    };
+    let own_of = &own_of;
+    let mut own = HashMap::new();
+    for some in tips.chunks(TIPS_AT_ONCE) {
+        let read: Vec<Result<Own, String>> = std::thread::scope(|s| {
+            let threads: Vec<_> = some.iter().map(|&(tip, merges)| s.spawn(move || own_of(tip, merges))).collect();
+            threads.into_iter().map(super::joined).collect()
+        });
+        for (&(tip, _), its) in some.iter().zip(read) {
+            own.insert(tip.to_owned(), its?);
+        }
+    }
+    Ok(own)
 }
 
 /// The refs that measure the others for each main branch: the main branch
@@ -580,8 +701,8 @@ fn parse_parents(out: &str) -> HashMap<&str, Vec<&str>> {
         .collect()
 }
 
-/// How many commits of `graph` can be reached from `tip`, following parents.
-fn count_reachable(graph: &HashMap<&str, Vec<&str>>, tip: &str) -> usize {
+/// The commits of `graph` that can be reached from `tip`, following parents.
+fn reachable<'a>(graph: &HashMap<&'a str, Vec<&'a str>>, tip: &'a str) -> HashSet<&'a str> {
     let mut seen = HashSet::new();
     let mut stack = vec![tip];
     while let Some(id) = stack.pop() {
@@ -591,12 +712,12 @@ fn count_reachable(graph: &HashMap<&str, Vec<&str>>, tip: &str) -> usize {
             stack.extend(parents.iter().copied());
         }
     }
-    seen.len()
+    seen
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::diff::tests::{repo, run};
+    use super::super::diff::tests::{repo, run, write};
     use super::*;
 
     fn remotes(names: &[&str]) -> Vec<String> {
@@ -692,10 +813,10 @@ mod tests {
         // c3 -> c2 -> c1 (c1's parent m is in a main); merge -> c2, x.
         let out = "c3 c2\nc2 c1\nc1 m\nmerge c2 x\nx m\n";
         let graph = parse_parents(out);
-        assert_eq!(count_reachable(&graph, "c3"), 3);
-        assert_eq!(count_reachable(&graph, "c1"), 1);
-        assert_eq!(count_reachable(&graph, "merge"), 4);
-        assert_eq!(count_reachable(&graph, "m"), 0, "in a main");
+        assert_eq!(reachable(&graph, "c3").len(), 3);
+        assert_eq!(reachable(&graph, "c1").len(), 1);
+        assert_eq!(reachable(&graph, "merge").len(), 4);
+        assert_eq!(reachable(&graph, "m").len(), 0, "in a main");
     }
 
     #[test]
@@ -721,7 +842,13 @@ mod tests {
     #[test]
     fn lists_and_deletes_branches_with_git() {
         let Some((dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
-        let commit = |msg: &str| run(&repo, &["commit", "-q", "--allow-empty", "-m", msg]);
+        // A change each: to git, commits that change nothing are all the
+        // same change, so those of one branch would be in any other.
+        let commit = |msg: &str| {
+            write(&repo, &format!("{msg}.txt"), msg);
+            run(&repo, &["add", "-A"]);
+            run(&repo, &["commit", "-q", "-m", msg]);
+        };
         commit("first");
         run(&repo, &["branch", "testing"]);
         run(&repo, &["switch", "-q", "-c", "done"]);
@@ -859,6 +986,75 @@ mod tests {
         // Marks that can't be read.
         std::fs::write(repo.marks_file(), "{").unwrap();
         assert!(wip.unmerged().is_err());
+    }
+
+    /// A commit rebased or cherry-picked into a main branch is in it, though
+    /// it has another id there. A merge counts by what it changed itself.
+    #[test]
+    fn a_change_a_main_branch_made_too_is_in_it_with_git() {
+        let Some((dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        let commit = |repo: &Repo, file: &str, text: &str| {
+            write(repo, file, text);
+            run(repo, &["add", "-A"]);
+            run(repo, &["commit", "-q", "-m", file]);
+        };
+        commit(&repo, "base.txt", "base\n");
+        run(&repo, &["branch", "testing"]);
+        let other = dir.path().join("app-fix");
+        run(&repo, &["worktree", "add", "-q", "-b", "fix", &other.to_string_lossy()]);
+        let fix = Repo::discover(&other).unwrap();
+        commit(&fix, "fix.txt", "fix\n");
+        commit(&fix, "more.txt", "more\n");
+        let mains = vec!["main".to_owned(), "testing".to_owned()];
+        repo.set_branch_marks(&BranchMarks { main: Some(mains.clone()), keep: Vec::new() }).unwrap();
+        let commits = |repo: &Repo| repo.unmerged().unwrap().map(|u| u.commits);
+        let listed = |name: &str| {
+            let list = repo.branch_list(Some(&mains)).unwrap();
+            let b = list.branches.iter().find(|b| b.branch.name == name).unwrap();
+            (b.unmerged, b.merged_into.clone())
+        };
+        assert_eq!(commits(&fix), Some(2));
+
+        // testing goes on, then makes the first change in a commit of its own.
+        run(&repo, &["switch", "-q", "testing"]);
+        commit(&repo, "theirs.txt", "theirs\n");
+        run(&repo, &["cherry-pick", "fix~1"]);
+        assert_eq!(commits(&fix), Some(1), "the other is still in none");
+        assert_eq!(fix.branch_standing("fix").unwrap().unmerged, Some(1));
+        assert_eq!(listed("fix"), (1, Vec::new()));
+
+        // Then the other: all of it is in testing, none of it behind testing.
+        run(&repo, &["cherry-pick", "fix"]);
+        assert_eq!(run(&repo, &["rev-list", "--count", "fix", "--not", "main", "testing"]).trim(), "2");
+        assert_eq!(commits(&fix), Some(0));
+        assert_eq!(fix.branch_standing("fix").unwrap().unmerged, Some(0));
+        assert_eq!(listed("fix"), (0, vec!["testing".to_owned()]));
+        // main made neither.
+        repo.set_branch_marks(&BranchMarks::default()).unwrap();
+        assert_eq!(commits(&fix), Some(2));
+        repo.set_branch_marks(&BranchMarks { main: Some(mains.clone()), keep: Vec::new() }).unwrap();
+
+        // A merge git made alone changed nothing itself.
+        run(&repo, &["switch", "-q", "main"]);
+        commit(&repo, "main.txt", "main\n");
+        run(&fix, &["merge", "-q", "--no-edit", "main"]);
+        assert_eq!(run(&fix, &["rev-list", "--count", "--merges", "HEAD", "--not", "main", "testing"]).trim(), "1");
+        assert_eq!(commits(&fix), Some(0));
+        // It brought main's commit along, which testing has not: merged, but
+        // into no main branch alone.
+        assert_eq!(listed("fix"), (0, Vec::new()));
+
+        // One with a conflict settled by hand did.
+        commit(&repo, "both.txt", "main\n");
+        commit(&fix, "both.txt", "fix\n");
+        assert_eq!(commits(&fix), Some(1));
+        assert!(git(&fix.worktree, &["merge", "-q", "--no-edit", "main"]).is_err(), "a conflict");
+        write(&fix, "both.txt", "both\n");
+        run(&fix, &["add", "-A"]);
+        run(&fix, &["commit", "-q", "-m", "settled"]);
+        assert_eq!(commits(&fix), Some(2), "the commit and the merge");
+        assert_eq!(fix.branch_standing("fix").unwrap().unmerged, Some(2));
+        assert_eq!(listed("fix"), (2, Vec::new()));
     }
 
     /// A branch merged only into a fork's main branch is not merged.
