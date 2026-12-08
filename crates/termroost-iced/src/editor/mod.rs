@@ -915,12 +915,13 @@ impl App {
         let use_setup = self.nvim_setup_on() && !machine.is_remote();
         self.nvim_setup_now = use_setup;
         let settings = self.nvim_settings();
+        let colors = self.nvim_colors();
         let mut with_setup = false;
         let setup = || {
             if !use_setup {
                 return None;
             }
-            match lsp::nvim::prepare(settings) {
+            match lsp::nvim::prepare(settings, &colors) {
                 Ok(init) => {
                     with_setup = true;
                     Some(init)
@@ -1486,6 +1487,7 @@ impl App {
             EditorMsg::Theme(theme) => {
                 self.prefs.code_theme = theme;
                 self.mark_prefs();
+                self.sync_nvim_colors();
                 Task::none()
             }
             EditorMsg::Server(incoming) => self.lsp_incoming(incoming),

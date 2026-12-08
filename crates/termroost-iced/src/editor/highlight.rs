@@ -147,6 +147,27 @@ impl Highlight {
     }
 }
 
+/// How `theme` writes code of the kind `scopes` name (as a TextMate grammar
+/// names it, outermost first: `source.rust comment.line`). `None` when no
+/// rule of the theme is for it.
+pub(crate) fn look(theme: CodeTheme, scopes: &str) -> Option<Highlight> {
+    let rules = theme.rules();
+    let stack: parsing::ScopeStack = scopes.parse().ok()?;
+    let style = highlighting::Highlighter::new(rules).style_mod_for_stack(&stack.scopes);
+    let page = rules.settings.background.unwrap_or(highlighting::Color::BLACK);
+    let look = Highlight::of(style, page);
+    look.color.is_some().then_some(look)
+}
+
+/// The color `theme` marks code of the kind `scopes` name with: that of a
+/// background it puts under it, else that of its text.
+pub(crate) fn mark(theme: CodeTheme, scopes: &str) -> Option<Color> {
+    let rules = theme.rules();
+    let stack: parsing::ScopeStack = scopes.parse().ok()?;
+    let style = highlighting::Highlighter::new(rules).style_mod_for_stack(&stack.scopes);
+    style.background.filter(|mark| Some(*mark) != rules.settings.background).or(style.foreground).map(code_theme::color)
+}
+
 /// The file editor's highlighter, started over for each file.
 pub struct DocHighlighter(Highlighter);
 

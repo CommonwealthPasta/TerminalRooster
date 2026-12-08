@@ -664,7 +664,8 @@ impl App {
         .width(200)
         .style(theme::dropdown)
         .menu_style(theme::dropdown_menu);
-        let help = "Colors of code in the built-in editor and in diffs.".to_owned();
+        let help =
+            "Colors of code in the built-in editor, in diffs, and in Neovim with Terminal Rooster's setup.".to_owned();
         let top = row![container(about("Theme", Some(help))).width(Length::Fill), picker]
             .spacing(24)
             .align_y(Alignment::Center);

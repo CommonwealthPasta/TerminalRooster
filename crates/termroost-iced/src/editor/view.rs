@@ -2,6 +2,7 @@
 
 use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Theme};
+use termroost_core::lsp::nvim::Colors;
 
 use super::code::CodeEditor;
 use super::code_theme::{CodeTheme, Page};
@@ -177,6 +178,31 @@ impl App {
     /// none chosen, code is on the interface's background.
     pub(crate) fn code_page(&self) -> Option<Page> {
         self.prefs.code_theme.map(CodeTheme::page)
+    }
+
+    /// The colors Neovim gets, with Terminal Rooster's setup: the chosen
+    /// theme's, on its page. With none chosen, the terminal's own page
+    /// stays, under the code colors for its tone.
+    pub(crate) fn nvim_colors(&self) -> Colors {
+        match self.prefs.code_theme {
+            Some(theme) => theme.for_neovim(None),
+            None => {
+                let terminal = self.terminal_theme().terminal;
+                let (background, text) = (terminal.background.color(), terminal.foreground.color());
+                let dark = background.relative_luminance() < 0.4;
+                CodeTheme::default_for(dark).for_neovim(Some((background, text)))
+            }
+        }
+    }
+
+    /// Tells the Neovims that run with the setup of the colors now: after
+    /// a change of theme, the interface's or the code's.
+    pub(crate) fn sync_nvim_colors(&self) {
+        // A test's app would write the setup of the user's own.
+        #[cfg(not(test))]
+        if let Err(e) = termroost_core::lsp::nvim::write_colors(&self.nvim_colors()) {
+            tracing::warn!(error = %e, "could not write the colors of Terminal Rooster's Neovim setup");
+        }
     }
 
     /// The theme code gets in diffs, which are on the interface's

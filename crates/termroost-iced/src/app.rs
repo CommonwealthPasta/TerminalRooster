@@ -1100,6 +1100,7 @@ impl App {
         tracing::debug!(theme = %def.name, terminal = %term.name, "applying theme");
         self.ui_theme = def.iced_theme();
         self.core.set_palette(term.palette());
+        self.sync_nvim_colors();
     }
 
     pub fn title(&self) -> String {
