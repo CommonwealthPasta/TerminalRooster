@@ -1,5 +1,5 @@
-//! Pop-ups about terminals that are out of view, in the corner or edge of
-//! the window chosen in Settings.
+//! Pop-ups about terminals that are out of view, and about tasks agents
+//! added, in the corner or edge of the window chosen in Settings.
 
 use iced::widget::{Column, column, container, row, text};
 use iced::{Alignment, Element, Length, Padding};

@@ -1,5 +1,7 @@
 //! Notifications about terminals: failed commands and coding agents that
 //! finished or need the user, as quiet or as loud as chosen in Settings.
+//! A task an agent added to a project's list is told the same way (it has
+//! no terminal to mark).
 //!
 //! The core turns what programs send into [`Alert`]s; this decides how to
 //! show them. Every alert for a terminal the user isn't looking at leaves a
@@ -13,13 +15,15 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use termroost_core::{AgentEvent, Alert, PaneId};
+use termroost_core::{AgentEvent, Alert, PaneId, ProjectId, TaskId};
 
 /// What a notification is about, which pressing it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum About {
     /// A terminal.
     Pane(PaneId),
+    /// A task an agent added to a project's list: the project's tasks.
+    Task { project: ProjectId, task: TaskId },
 }
 
 impl From<PaneId> for About {
@@ -116,6 +120,17 @@ impl Notice {
         Notice { category, headline, detail, at: Instant::now() }
     }
 
+    /// An agent (`agent`: its name, when known) added a task to a project's
+    /// list; `task` is the task's text.
+    pub fn task_added(agent: Option<&str>, task: &str) -> Notice {
+        Notice {
+            category: Category::Agent,
+            headline: format!("{} added a task", agent.unwrap_or("An agent")),
+            detail: Some(task.to_owned()),
+            at: Instant::now(),
+        }
+    }
+
     /// The terminal's shell itself exited with an error.
     pub fn shell_exited(code: i32) -> Notice {
         Notice {
@@ -180,8 +195,8 @@ pub struct Entry {
     pub notice: Notice,
     /// When it came, in seconds since the Unix epoch.
     pub time: i64,
-    /// The user has seen it some other way: looked at its terminal since, or
-    /// dismissed its pop-up.
+    /// The user has seen it some other way: looked at its terminal since,
+    /// dismissed its pop-up, or had it shown.
     pub seen: bool,
 }
 
@@ -224,7 +239,12 @@ impl Inbox {
 
     /// The user looked at the terminal.
     pub fn seen_pane(&mut self, pane: PaneId) {
-        self.entries.iter_mut().filter(|e| e.about == About::Pane(pane)).for_each(|e| e.seen = true);
+        self.seen_about(About::Pane(pane));
+    }
+
+    /// The user looked at what these notifications are about.
+    pub fn seen_about(&mut self, about: About) {
+        self.entries.iter_mut().filter(|e| e.about == about).for_each(|e| e.seen = true);
     }
 
     /// The user dismissed the notification's pop-up.
@@ -271,14 +291,15 @@ impl Inbox {
     }
 }
 
-/// A pop-up inside the window about a terminal that is out of view.
+/// A pop-up inside the window about a terminal that is out of view, or a
+/// task an agent added.
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub about: About,
     /// Its notification in the [`Inbox`].
     pub entry: u64,
     pub notice: Notice,
-    /// Where the terminal is: "Session 2 · my-service".
+    /// Where it is: "Session 2 · my-service", "Tasks · my-service".
     pub place: String,
     pub shown: Instant,
 }
@@ -505,5 +526,26 @@ mod tests {
         inbox.repeat(PaneId(1), Category::Agent, Some("All tests pass".into()));
         let details: Vec<Option<&str>> = inbox.entries().map(|e| e.notice.detail.as_deref()).collect();
         assert_eq!(details, [Some("Exit status 1"), Some("All tests pass"), None]);
+    }
+
+    #[test]
+    fn a_task_an_agent_added_is_told_as_what_agents_do() {
+        let n = Notice::task_added(Some("Claude Code"), "Fix the build");
+        assert_eq!(
+            (n.category, n.headline.as_str(), n.detail.as_deref()),
+            (Category::Agent, "Claude Code added a task", Some("Fix the build"))
+        );
+        assert_eq!(Notice::task_added(None, "Fix the build").headline, "An agent added a task");
+
+        // In the list it is no terminal's: one looked at leaves it new.
+        let mut inbox = Inbox::default();
+        let task = About::Task { project: ProjectId(7), task: TaskId(9) };
+        inbox.push(task, n, 0);
+        inbox.push(PaneId(1), failed(), 0);
+        inbox.seen_pane(PaneId(1));
+        assert_eq!(inbox.unread(), 1);
+        inbox.seen_about(task);
+        assert_eq!(inbox.unread(), 0);
+        assert_eq!(inbox.entries().last().map(|e| e.about), Some(task), "the older of the two");
     }
 }

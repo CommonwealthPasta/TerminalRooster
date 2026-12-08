@@ -10,7 +10,7 @@ use iced::widget::{column, container, mouse_area, pick_list, pin, row, space, st
 use iced::{Alignment, Element, Length, Point, mouse};
 use termroost_core::Task;
 
-use crate::app::{App, DropTarget, Message, TASK_EDIT_INPUT, TASK_INPUT, TabChoice, TaskEdit, TaskList};
+use crate::app::{App, DropTarget, Message, TASK_EDIT_INPUT, TASK_INPUT, TASKS_LIST, TabChoice, TaskEdit, TaskList};
 use crate::icons::Icon;
 use crate::keymap::{self, Keymap};
 use crate::sidebar::muted_text;
@@ -128,7 +128,7 @@ impl App {
             .filter(|t| (self.prefs.show_done || !t.done) && (!self.prefs.tasks_this_tab_only || t.tab == active_tab));
         let list = column(visible.map(|t| self.task_item(t, &choices, active_tab))).spacing(8);
 
-        column![counts, filters, input, ui::scroll(list).height(Length::Fill)].spacing(10).into()
+        column![counts, filters, input, ui::scroll(list).id(TASKS_LIST).height(Length::Fill)].spacing(10).into()
     }
 
     fn task_item<'a>(
@@ -220,7 +220,7 @@ impl App {
 
 /// A task's text where there is room for one line of it: its first line,
 /// with … when more follow.
-fn one_line(title: &str) -> Cow<'_, str> {
+pub(crate) fn one_line(title: &str) -> Cow<'_, str> {
     match title.split_once('\n') {
         Some((first, _)) => Cow::Owned(format!("{}…", first.trim_end())),
         None => Cow::Borrowed(title),

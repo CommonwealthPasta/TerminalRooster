@@ -71,7 +71,8 @@ impl App {
             .into()
     }
 
-    /// A notification: pressing it shows its terminal.
+    /// A notification: pressing it shows its terminal, or the tasks of the
+    /// project an agent added one to.
     fn inbox_entry<'a>(&self, e: &'a Entry, now: i64) -> Element<'a, Message> {
         let n = &e.notice;
         let seen = e.seen;
