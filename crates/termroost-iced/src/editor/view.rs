@@ -2,8 +2,11 @@
 
 use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Theme};
+use termroost_core::lsp::nvim::{Colors, Plugin};
+use termroost_core::session::nvim_themes;
 
 use super::code::CodeEditor;
+use super::code_theme::{CodeTheme, Page};
 use super::picture::{self, PictureDoc, Zoom};
 use super::text::char_column;
 use super::{Conflict, DocId, DocKind, EditorMsg, FILE_EDITOR, MenuOf, OpenFile, Side, TextDoc, highlight, keys};
@@ -132,14 +135,15 @@ impl App {
                     forward: self.lsp.can_go_forward(),
                     pick: self.picking_usage(id),
                 };
-                let dark = self.theme().extended_palette().is_dark;
-                let mut editor = CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, dark))
-                    .id(FILE_EDITOR)
-                    .size(self.prefs.font_size)
-                    .line_numbers(self.prefs.line_numbers)
-                    .changes(&t.compared.lines)
-                    .marks(&t.problems.marks)
-                    .key_binding(move |press| keys::binding(&keymap, id, ways, press));
+                let mut editor =
+                    CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, self.code_theme()))
+                        .id(FILE_EDITOR)
+                        .size(self.prefs.font_size)
+                        .page(self.code_page())
+                        .line_numbers(self.prefs.line_numbers)
+                        .changes(&t.compared.lines)
+                        .marks(&t.problems.marks)
+                        .key_binding(move |press| keys::binding(&keymap, id, ways, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
                 if self.dialog.is_none() {
@@ -165,6 +169,63 @@ impl App {
                 .into()
             }
         }
+    }
+}
+
+impl App {
+    /// The theme code gets in the file editor: the one chosen, else the one
+    /// for the interface's tone.
+    pub(crate) fn code_theme(&self) -> CodeTheme {
+        let dark = self.theme().extended_palette().is_dark;
+        self.prefs.code_theme.unwrap_or_else(|| CodeTheme::default_for(dark))
+    }
+
+    /// The page the file editor puts code on: a chosen theme's own. With
+    /// none chosen, code is on the interface's background.
+    pub(crate) fn code_page(&self) -> Option<Page> {
+        self.prefs.code_theme.map(CodeTheme::page)
+    }
+
+    /// The colors Neovim gets, with Terminal Rooster's setup: the chosen
+    /// theme's, on its page. With none chosen, the terminal's own page
+    /// stays, under the code colors for its tone.
+    pub(crate) fn nvim_colors(&self) -> Colors {
+        let colors = match self.prefs.code_theme {
+            Some(theme) => theme.for_neovim(None),
+            None => {
+                let terminal = self.terminal_theme().terminal;
+                let (background, text) = (terminal.background.color(), terminal.foreground.color());
+                let dark = background.relative_luminance() < 0.4;
+                CodeTheme::default_for(dark).for_neovim(Some((background, text)))
+            }
+        };
+        Colors { plugin: self.nvim_plugin(), ..colors }
+    }
+
+    /// The colorscheme of a theme plugin chosen for Neovim, while the
+    /// plugins are installed.
+    fn nvim_plugin(&self) -> Option<Plugin> {
+        let scheme = nvim_themes::find(self.prefs.nvim_theme.as_deref()?)?;
+        nvim_themes::installed()?;
+        Some(Plugin { colorscheme: scheme.colorscheme.to_owned(), background: scheme.background.map(str::to_owned) })
+    }
+
+    /// Tells the Neovims that run with the setup of the colors now: after
+    /// a change of theme, the interface's or the code's.
+    pub(crate) fn sync_nvim_colors(&self) {
+        // A test's app would write the setup of the user's own.
+        #[cfg(not(test))]
+        if let Err(e) = termroost_core::lsp::nvim::write_colors(&self.nvim_colors()) {
+            tracing::warn!(error = %e, "could not write the colors of Terminal Rooster's Neovim setup");
+        }
+    }
+
+    /// The theme code gets in diffs, which are on the interface's
+    /// background: the one chosen when it is made for that tone, else the
+    /// one for it.
+    pub(crate) fn diff_theme(&self) -> CodeTheme {
+        let dark = self.theme().extended_palette().is_dark;
+        self.prefs.code_theme.filter(|theme| theme.is_dark() == dark).unwrap_or_else(|| CodeTheme::default_for(dark))
     }
 }
 

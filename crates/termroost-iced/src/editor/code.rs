@@ -30,6 +30,7 @@ use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size
 
 use termroost_core::git::LineChange;
 
+use super::code_theme::Page;
 use super::highlight::{self, DocHighlighter};
 use crate::context_menu::MenuOverlay;
 use crate::theme;
@@ -174,6 +175,7 @@ pub struct CodeEditor<'a, Message> {
     on_right_press: Option<Box<dyn Fn(Pointed) -> Message + 'a>>,
     on_command_click: Option<Box<dyn Fn(Position) -> Message + 'a>>,
     highlighter_settings: highlight::Settings,
+    page: Option<Page>,
     line_numbers: bool,
     changes: &'a [(usize, LineChange)],
     marks: &'a [Mark],
@@ -198,6 +200,7 @@ impl<'a, Message> CodeEditor<'a, Message> {
             on_right_press: None,
             on_command_click: None,
             highlighter_settings,
+            page: None,
             line_numbers: true,
             changes: &[],
             marks: &[],
@@ -243,6 +246,13 @@ impl<'a, Message> CodeEditor<'a, Message> {
 
     pub fn line_numbers(mut self, line_numbers: bool) -> Self {
         self.line_numbers = line_numbers;
+        self
+    }
+
+    /// The page the text is on, when it is a code theme's: the interface's
+    /// otherwise.
+    pub fn page(mut self, page: Option<Page>) -> Self {
+        self.page = page;
         self
     }
 
@@ -791,7 +801,13 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         let state = tree.state.downcast_ref::<State>();
         let text_bounds = self.text_bounds(bounds, state.numbers);
         let status = if self.on_edit.is_none() { Status::Disabled } else { self.last_status.unwrap_or(Status::Active) };
-        let style = (self.style)(theme, status);
+        let mut style = (self.style)(theme, status);
+        if let Some(page) = self.page {
+            style.background = page.background.into();
+            style.value = page.text;
+            style.placeholder = page.numbers;
+            style.selection = page.selection;
+        }
         {
             let mut editor = self.content.0.borrow_mut();
             // Another theme has other colors for code.
@@ -800,9 +816,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
                 state.highlighter.borrow_mut().change_line(0);
                 let _ = state.last_theme.borrow_mut().replace(theme_name.to_owned());
             }
-            editor.highlight(self.font, state.highlighter.borrow_mut().deref_mut(), |highlight| {
-                highlight::format(highlight, theme)
-            });
+            editor.highlight(self.font, state.highlighter.borrow_mut().deref_mut(), |highlight| highlight.format());
             renderer.fill_quad(
                 renderer::Quad { bounds, border: style.border, ..renderer::Quad::default() },
                 style.background,
@@ -951,6 +965,7 @@ pub fn to_start(content: &mut Content) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::code_theme::CodeTheme;
     use super::*;
 
     #[test]
@@ -1007,7 +1022,8 @@ mod tests {
     /// it said.
     fn send(content: &mut Content, with_input: bool, at: Point, events: Vec<Event>) -> Vec<Said> {
         let said: Vec<Said> = {
-            let settings = highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), true);
+            let settings =
+                highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), CodeTheme::Ocean);
             let mut editor = CodeEditor::new(content, settings)
                 .on_right_press(Said::RightPressed)
                 .on_command_click(Said::CommandClicked);
@@ -1071,7 +1087,8 @@ mod tests {
     fn dragging_along_the_line_numbers_selects_whole_lines() {
         let mut content = Content::with_text("one\ntwo\nthree\nfour");
         let said: Vec<Said> = {
-            let settings = highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), true);
+            let settings =
+                highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.txt"), CodeTheme::Ocean);
             let editor = CodeEditor::new(&content, settings).on_action(Said::Did);
             let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
             let mut ui =

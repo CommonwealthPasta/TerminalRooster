@@ -3,8 +3,9 @@
 //!
 //! On request it downloads a pinned Neovim release (the official Windows
 //! zip, which also holds `win32yank.exe` for the clipboard) and unpacks it
-//! into the local data directory (see [`super::bundle`]). Elsewhere Neovim
-//! comes from the system's package manager.
+//! into the local data directory (see [`super::bundle`]), and with it a
+//! few themes (see [`super::nvim_themes`]). Elsewhere Neovim comes from the
+//! system's package manager.
 
 use std::path::PathBuf;
 
@@ -63,6 +64,11 @@ pub fn install(progress: impl Fn(Progress)) -> crate::Result<PathBuf> {
     bundle::install(ASSET, &dir, Layout::SingleFolder, &progress)?;
     std::fs::write(dir.join(VERSION_FILE), NVIM_VERSION)?;
     tracing::info!(dir = %dir.display(), version = NVIM_VERSION, "installed Neovim for TerminalRooster");
+    // Its themes come with it. Neovim works without them, and the
+    // settings offer them again.
+    if let Err(e) = super::nvim_themes::install(&progress) {
+        tracing::warn!(error = %e, "Neovim is installed, its themes are not");
+    }
     installed().ok_or_else(|| crate::Error::Invalid("the download did not contain bin\\nvim.exe".into()))
 }
 

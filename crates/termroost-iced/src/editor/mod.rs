@@ -7,6 +7,7 @@
 pub(crate) mod apps;
 mod changes;
 pub(crate) mod code;
+pub(crate) mod code_theme;
 pub(crate) mod disk;
 mod edits;
 mod external;
@@ -321,6 +322,9 @@ pub enum EditorMsg {
     AsPicture(DocId),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
+    /// Color code in this theme (from Settings); none: in the one for the
+    /// interface's tone.
+    Theme(Option<code_theme::CodeTheme>),
     /// What a language server sent.
     Server(termroost_core::lsp::client::Incoming),
     /// Time to tell the language servers of what was typed.
@@ -923,12 +927,13 @@ impl App {
         let use_setup = self.nvim_setup_on() && !machine.is_remote();
         self.nvim_setup_now = use_setup;
         let settings = self.nvim_settings();
+        let colors = self.nvim_colors();
         let mut with_setup = false;
         let setup = || {
             if !use_setup {
                 return None;
             }
-            match lsp::nvim::prepare(settings) {
+            match lsp::nvim::prepare(settings, &colors) {
                 Ok(init) => {
                     with_setup = true;
                     Some(init)
@@ -1494,6 +1499,12 @@ impl App {
                 self.mark_prefs();
                 Task::none()
             }
+            EditorMsg::Theme(theme) => {
+                self.prefs.code_theme = theme;
+                self.mark_prefs();
+                self.sync_nvim_colors();
+                Task::none()
+            }
             EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
             EditorMsg::SyncServers => {
                 self.lsp_sync();
@@ -1626,6 +1637,60 @@ mod tests {
         let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None, host: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         App::new(core, None).0
+    }
+
+    #[test]
+    fn a_chosen_theme_colors_the_editor_and_the_diffs_of_its_tone() {
+        use super::code_theme::CodeTheme;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_project(dir.path(), dir.path());
+        let dark = app.theme().extended_palette().is_dark;
+        let usual = CodeTheme::default_for(dark);
+        assert_eq!((app.code_theme(), app.code_page(), app.diff_theme()), (usual, None, usual));
+
+        let (same, other) = (CodeTheme::Dracula, CodeTheme::SolarizedLight);
+        let (same, other) = if dark { (same, other) } else { (other, same) };
+        let _ = app.update(Message::Editor(EditorMsg::Theme(Some(same))));
+        assert_eq!((app.code_theme(), app.code_page(), app.diff_theme()), (same, Some(same.page()), same));
+        let _ = app.update(Message::Editor(EditorMsg::Theme(Some(other))));
+        assert_eq!((app.code_theme(), app.code_page()), (other, Some(other.page())));
+        assert_eq!(app.diff_theme(), usual, "diffs are on the interface's background");
+
+        let saved = serde_json::to_string(&app.prefs).unwrap();
+        assert!(saved.contains(&format!(r#""code_theme":"{}""#, other.id())), "{saved}");
+        assert_eq!(serde_json::from_str::<crate::app::Prefs>(&saved).unwrap().code_theme, Some(other));
+        let _ = app.update(Message::Editor(EditorMsg::Theme(None)));
+        assert_eq!((app.code_theme(), app.code_page()), (usual, None));
+    }
+
+    #[test]
+    fn neovim_gets_the_chosen_theme_or_the_terminals_page() {
+        use super::code_theme::CodeTheme;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_project(dir.path(), dir.path());
+        // None chosen: the terminal's page, under the code colors for its tone.
+        let terminal = app.terminal_theme().terminal;
+        let colors = app.nvim_colors();
+        assert!(!colors.page && colors.plugin.is_none());
+        assert_eq!(
+            (colors.background, colors.foreground),
+            (terminal.background.to_string(), terminal.foreground.to_string())
+        );
+        assert_eq!(colors.name, CodeTheme::default_for(colors.dark).name());
+
+        let _ = app.update(Message::Editor(EditorMsg::Theme(Some(CodeTheme::SolarizedLight))));
+        let colors = app.nvim_colors();
+        assert_eq!(colors, CodeTheme::SolarizedLight.for_neovim(None));
+        assert!(colors.page && !colors.dark);
+
+        // A colorscheme no plugin has is none, and the editor's colors stay.
+        let _ = app.update(Message::NvimTheme(Some("no-such-colorscheme".into())));
+        assert_eq!(app.prefs.nvim_theme.as_deref(), Some("no-such-colorscheme"));
+        assert_eq!(app.nvim_colors(), CodeTheme::SolarizedLight.for_neovim(None));
+        let _ = app.update(Message::NvimTheme(None));
+        assert_eq!(app.prefs.nvim_theme, None);
     }
 
     /// Opens file `path` in the visible session, read as from the Files tab.

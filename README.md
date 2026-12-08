@@ -52,4 +52,4 @@ See [Installing and running](docs/installing.md) for build prerequisites, Bash o
 
 Released under the [MIT License](LICENSE).
 
-Bundled fonts (**JetBrains Mono** and **Noto Sans Symbols 2**) remain under the SIL Open Font License 1.1; see `crates/termroost-iced/fonts/`.
+Bundled fonts (**JetBrains Mono** and **Noto Sans Symbols 2**) remain under the SIL Open Font License 1.1; see `crates/termroost-iced/fonts/`. Bundled code themes (**Tokyo Night**, Apache License 2.0, and **Catppuccin**, MIT) remain under their licenses; see `crates/termroost-iced/src/editor/themes/`.

@@ -10,7 +10,7 @@ use iced::widget::{column, container, operation, pane_grid, row, stack, text_edi
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
 use termroost_core::session::shell::{self, ShellOption};
-use termroost_core::session::{bundled_bash, bundled_nvim};
+use termroost_core::session::{bundled_bash, bundled_nvim, nvim_themes};
 use termroost_core::{
     Activity, AgentEvent, AgentKind, Alert, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId,
     RemoteStatus, TabId, TaskId, dictation, git,
@@ -22,6 +22,7 @@ use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::dictation::{Dictating, DictationMsg};
+use crate::editor::code_theme::CodeTheme;
 use crate::editor::{DocId, EditorApp, EditorMsg, FileEditor, MenuOf, SessionFiles};
 use crate::files::{FilesMsg, FilesState};
 use crate::git_panel::{Done, GitLog, GitOp, GitRun, LogRead};
@@ -118,6 +119,12 @@ pub struct Prefs {
     pub diff_editor: Option<EditorApp>,
     /// The built-in editor numbers the lines of a file.
     pub line_numbers: bool,
+    /// The theme code is colored in; `None` takes the one for the
+    /// interface's tone, on the interface's background.
+    pub code_theme: Option<CodeTheme>,
+    /// The colorscheme Neovim gets, with Terminal Rooster's setup: one of a
+    /// theme plugin (by its key), or (`None`) the colors of `code_theme`.
+    pub nvim_theme: Option<String>,
     /// Neovim runs with Terminal Rooster's setup (language servers and
     /// such); `None` does unless the user has a configuration of their own.
     pub nvim_setup: Option<bool>,
@@ -171,6 +178,8 @@ impl Default for Prefs {
             toast_position: toasts::Position::TopCenter,
             confirm_quit: true,
             line_numbers: true,
+            code_theme: None,
+            nvim_theme: None,
             log_all_branches: false,
             pull_rebase: true,
             file_editor: FileEditor::Builtin,
@@ -660,6 +669,9 @@ pub enum Message {
     EditorAppsFound(Vec<EditorApp>),
     /// Run Neovim with Terminal Rooster's setup, or not (settings).
     NvimSetup(bool),
+    /// Give Neovim this colorscheme of a theme plugin, or (`None`) the
+    /// editor's colors (settings).
+    NvimTheme(Option<String>),
     /// Usages an editor listed: where they show, and going to one.
     Usages(UsagesMsg),
     Languages(LangMsg),
@@ -700,6 +712,8 @@ pub enum Message {
     BashInstall(InstallEvent),
     InstallNvim,
     NvimInstall(InstallEvent),
+    InstallNvimThemes,
+    NvimThemesInstall(InstallEvent),
 
     /// Time to read the visible sessions' branches again.
     GitPoll,
@@ -864,6 +878,7 @@ pub struct App {
     pub(crate) ssh_hosts: Vec<String>,
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
+    pub(crate) nvim_themes_install: InstallState,
     pub(crate) languages: Languages,
     pub(crate) system_mode: iced::theme::Mode,
     ui_theme: iced::Theme,
@@ -1026,6 +1041,7 @@ impl App {
             ssh_hosts: Vec::new(),
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
+            nvim_themes_install: InstallState::Idle,
             languages: Languages::default(),
             system_mode: iced::theme::Mode::None,
             ui_theme: ThemeDef::dark().iced_theme(),
@@ -1116,6 +1132,7 @@ impl App {
         tracing::debug!(theme = %def.name, terminal = %term.name, "applying theme");
         self.ui_theme = def.iced_theme();
         self.core.set_palette(term.palette());
+        self.sync_nvim_colors();
     }
 
     pub fn title(&self) -> String {
@@ -1981,6 +1998,33 @@ impl App {
             Message::NvimInstall(InstallEvent::Done(Err(e))) => {
                 tracing::warn!(error = %e, "installing Neovim failed");
                 self.nvim_install = InstallState::Failed(e);
+            }
+            Message::InstallNvimThemes => {
+                if matches!(self.nvim_themes_install, InstallState::Running(_)) {
+                    return Task::none();
+                }
+                let total = nvim_themes::download_size();
+                self.nvim_themes_install = InstallState::Running(nvim_themes::Progress::Downloading { done: 0, total });
+                return Task::run(run_install(|p| nvim_themes::install(p)), Message::NvimThemesInstall);
+            }
+            Message::NvimThemesInstall(InstallEvent::Progress(p)) => {
+                if matches!(self.nvim_themes_install, InstallState::Running(_)) {
+                    self.nvim_themes_install = InstallState::Running(p);
+                }
+            }
+            Message::NvimThemesInstall(InstallEvent::Done(Ok(_))) => {
+                self.nvim_themes_install = InstallState::Idle;
+                // One of them may be chosen already.
+                self.sync_nvim_colors();
+            }
+            Message::NvimThemesInstall(InstallEvent::Done(Err(e))) => {
+                tracing::warn!(error = %e, "installing the Neovim themes failed");
+                self.nvim_themes_install = InstallState::Failed(e);
+            }
+            Message::NvimTheme(key) => {
+                self.prefs.nvim_theme = key;
+                self.mark_prefs();
+                self.sync_nvim_colors();
             }
             Message::BashInstall(InstallEvent::Progress(p)) => {
                 if matches!(self.bash_install, InstallState::Running(_)) {
@@ -3406,7 +3450,7 @@ mod tests {
         // Choices of a later build, and a value of another kind, among
         // ones that read.
         let saved = r#"{"font_size":20.0,"toast_position":"middle","shortcuts":{"next_session":["F2"]},
-            "diff_editor":"some-later-app","notify_errors":7,"confirm_quit":false}"#;
+            "diff_editor":"some-later-app","code_theme":"some-later-theme","notify_errors":7,"confirm_quit":false}"#;
         assert!(serde_json::from_str::<Prefs>(saved).is_err());
         let prefs = Prefs::read(saved);
         assert_eq!(prefs.font_size, 20.0);
@@ -3416,6 +3460,7 @@ mod tests {
         assert_eq!(prefs.toast_position, defaults.toast_position);
         assert_eq!(prefs.notify_errors, defaults.notify_errors);
         assert_eq!(prefs.diff_editor, None);
+        assert_eq!(prefs.code_theme, None);
 
         // Read whole when all of it reads, and nothing of what isn't preferences.
         let whole = serde_json::to_string(&Prefs { font_size: 11.0, confirm_quit: false, ..Prefs::default() }).unwrap();

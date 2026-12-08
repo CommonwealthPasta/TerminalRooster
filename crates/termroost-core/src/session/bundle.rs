@@ -84,6 +84,10 @@ impl std::fmt::Display for Progress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const MB: u64 = 1_000_000;
         match self {
+            // A small download would be "0 of 0 MB" all along.
+            Progress::Downloading { done, total } if *total < 2 * MB => {
+                write!(f, "Downloading… {} of {} kB", done / 1000, total / 1000)
+            }
             Progress::Downloading { done, total } => write!(f, "Downloading… {} of {} MB", done / MB, total / MB),
             Progress::Verifying => f.write_str("Checking the download…"),
             Progress::Unpacking => f.write_str("Unpacking… (this takes a few seconds)"),
@@ -363,6 +367,13 @@ mod tests {
         assert!(imp::reads_xz(with));
         assert!(!imp::reads_xz("bsdtar 3.5.2 - libarchive 3.5.2 zlib/1.2.5.f-ipp"));
         assert!(!imp::reads_xz(""));
+    }
+
+    #[test]
+    fn progress_is_told_in_a_unit_that_shows_it() {
+        let downloading = |done, total| Progress::Downloading { done, total }.to_string();
+        assert_eq!(downloading(5_500_000, 12_624_741), "Downloading… 5 of 12 MB");
+        assert_eq!(downloading(120_000, 378_251), "Downloading… 120 of 378 kB");
     }
 
     #[test]

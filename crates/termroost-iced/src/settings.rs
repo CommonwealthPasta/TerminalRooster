@@ -8,16 +8,20 @@ use std::path::PathBuf;
 
 use iced::advanced::widget::{self, Operation, operation::Outcome};
 use iced::widget::operation::{AbsoluteOffset, scroll_to};
-use iced::widget::{Column, button, column, container, pick_list, row, slider, space, text, text_input, tooltip};
+use iced::widget::{
+    Column, button, column, container, pick_list, row, slider, space, text, text_editor, text_input, tooltip,
+};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Rectangle, Task};
 use termroost_core::dictation::{Microphone, Microphones};
 use termroost_core::lsp::usages::View;
 use termroost_core::session::shell::{self, ShellOption};
-use termroost_core::session::{bundled_bash, bundled_nvim};
+use termroost_core::session::{bundled_bash, bundled_nvim, nvim_themes};
 
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
 use crate::dialogs::DialogParts;
+use crate::editor::code_theme::{CodeTheme, Page};
+use crate::editor::highlight::Highlighter;
 use crate::editor::{EditorApp, EditorMsg, FileEditor};
 use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
@@ -214,7 +218,7 @@ impl App {
             ),
             (
                 "Editor",
-                "edit files line numbers diffs terminal command neovim vim show usages",
+                "edit files theme colors syntax line numbers diffs terminal command neovim vim show usages",
                 self.editor_section(st),
             ),
             ("Languages", "language servers lsp install support", settings_card(self.languages_rows())),
@@ -624,8 +628,9 @@ impl App {
                 ui::input(&placeholder, &self.prefs.editor_command).on_input(Message::EditorCommand),
             ),
         ];
+        rows.insert(1, self.code_theme_row());
         rows.insert(
-            1,
+            2,
             setting(
                 "Line numbers",
                 Some("In the built-in editor.".to_owned()),
@@ -633,15 +638,24 @@ impl App {
             ),
         );
         rows.push(self.neovim_row(st));
+        rows.extend(self.neovim_themes_row(st));
         rows.push(setting(
             "Terminal Rooster's Neovim setup",
             Some(
-                "Language servers (see Languages), completion and diagnostics. Off: Neovim runs your own \
-                 configuration."
+                "Language servers (see Languages), completion, diagnostics and the theme. Off: Neovim runs your \
+                 own configuration."
                     .to_owned(),
             ),
             ui::switch(st.nvim_setup).on_toggle(Message::NvimSetup),
         ));
+        // The setup's: Neovim with another configuration has its own colors.
+        if st.nvim_setup && nvim_themes::installed().is_some() {
+            rows.push(setting(
+                "Neovim theme",
+                Some("The editor's theme, or a colorscheme of one of the theme plugins.".to_owned()),
+                self.nvim_theme_picker(),
+            ));
+        }
         // The built-in editor's, and the setup's: Neovim with another
         // configuration shows them its own way.
         let shown = self.prefs.usages;
@@ -658,6 +672,28 @@ impl App {
             ui::segmented(views),
         ));
         settings_card(rows)
+    }
+
+    /// The theme code is colored in: a dropdown of them, over a few lines
+    /// of code as the one chosen colors them.
+    fn code_theme_row<'a>(&self) -> Element<'a, Message> {
+        let chosen = self.prefs.code_theme;
+        let choices: Vec<CodeThemeChoice> =
+            std::iter::once(None).chain(CodeTheme::ALL.map(Some)).map(CodeThemeChoice).collect();
+        let picker = pick_list(choices, Some(CodeThemeChoice(chosen)), |c: CodeThemeChoice| {
+            Message::Editor(EditorMsg::Theme(c.0))
+        })
+        .text_size(TEXT)
+        .padding([6, 10])
+        .width(200)
+        .style(theme::dropdown)
+        .menu_style(theme::dropdown_menu);
+        let help =
+            "Colors of code in the built-in editor, in diffs, and in Neovim with Terminal Rooster's setup.".to_owned();
+        let top = row![container(about("Theme", Some(help))).width(Length::Fill), picker]
+            .spacing(24)
+            .align_y(Alignment::Center);
+        column![top, code_sample(self.code_theme(), self.code_page())].spacing(12).padding(ROW_PADDING).into()
     }
 
     /// Dropdown of what lines of diffs open in: as files do, or an editor
@@ -684,6 +720,49 @@ impl App {
             .style(theme::dropdown)
             .menu_style(theme::dropdown_menu)
             .into()
+    }
+
+    /// Dropdown of the colorscheme Neovim gets: the editor's theme, or one
+    /// of a theme plugin.
+    fn nvim_theme_picker<'a>(&self) -> Element<'a, Message> {
+        let chosen = self.prefs.nvim_theme.as_deref().and_then(nvim_themes::find).map(|scheme| scheme.key);
+        let choices: Vec<NvimThemeChoice> = std::iter::once(None)
+            .chain(nvim_themes::schemes().map(|scheme| Some(scheme.key)))
+            .map(NvimThemeChoice)
+            .collect();
+        pick_list(choices, Some(NvimThemeChoice(chosen)), |c: NvimThemeChoice| {
+            Message::NvimTheme(c.0.map(str::to_owned))
+        })
+        .text_size(TEXT)
+        .padding([6, 10])
+        .width(200)
+        .style(theme::dropdown)
+        .menu_style(theme::dropdown_menu)
+        .into()
+    }
+
+    /// The theme plugins that come with Terminal Rooster's own Neovim:
+    /// where they are, or a button to get them (a Neovim it installed
+    /// before they came with it has none). No row for another Neovim.
+    fn neovim_themes_row<'a>(&'a self, st: &'a SettingsState) -> Option<Element<'a, Message>> {
+        if st.nvim_on_path.is_some() || bundled_nvim::installed().is_none() {
+            return None;
+        }
+        let names: Vec<&str> = nvim_themes::PACKS.iter().map(|pack| pack.name).collect();
+        let listed = match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => names.concat(),
+        };
+        let mb = nvim_themes::download_size().div_ceil(1_000_000);
+        Some(install_row(
+            "Neovim themes",
+            &self.nvim_themes_install,
+            nvim_themes::installed().map(|dir| format!("{listed}, in {}.", dir.display())),
+            format!("{listed}: a {mb} MB download from GitHub, unpacked into Terminal Rooster's own folder."),
+            "Could not install the themes",
+            "Install",
+            Message::InstallNvimThemes,
+        ))
     }
 
     /// Getting Neovim: on Windows Terminal Rooster can install it for itself;
@@ -716,6 +795,7 @@ impl App {
                  system changes."
             ),
             "Could not install Neovim",
+            "Install and use",
             Message::InstallNvim,
         )
     }
@@ -978,6 +1058,7 @@ impl App {
                  few hundred MB unpacked into Terminal Rooster's own folder. Nothing else on the system changes."
             ),
             "Could not install bash",
+            "Install and use",
             Message::InstallBash,
         )
     }
@@ -1074,15 +1155,75 @@ fn middle_cut(name: &str, max: usize) -> String {
     chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
 }
 
+/// A choice of the theme code is colored in: one, or (`None`) the one for
+/// the interface's tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeThemeChoice(Option<CodeTheme>);
+
+impl std::fmt::Display for CodeThemeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.map_or("Match the interface", CodeTheme::name))
+    }
+}
+
+/// A few lines of code in the colors of `theme`, on `page` (none: on the
+/// file editor's own, the interface's).
+fn code_sample<'a>(theme: CodeTheme, page: Option<Page>) -> Element<'a, Message> {
+    const SAMPLE: &str = "// Says hello to each name.
+fn greet(names: &[&str]) -> usize {
+    for name in names {
+        println!(\"Hello, {name}!\");
+    }
+    names.len() + 1
+}";
+    let mut highlighter = Highlighter::new(theme, "rs");
+    let mut lines = column![];
+    for line in SAMPLE.lines() {
+        let mut pieces = row![];
+        for (range, look) in highlighter.highlight_line(line) {
+            let piece = text(&line[range]).font(look.font().unwrap_or(MONO)).size(12);
+            pieces = pieces.push(match look.color.or(page.map(|p| p.text)) {
+                Some(color) => piece.color(color),
+                None => piece,
+            });
+        }
+        lines = lines.push(pieces);
+    }
+    container(lines)
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |t: &iced::Theme| {
+            let editor = theme::file_editor(t, text_editor::Status::Active);
+            container::Style {
+                background: Some(page.map_or(editor.background, |p| p.background.into())),
+                border: Border { width: 1.0, color: theme::line(t), radius: theme::RADIUS_SM.into() },
+                ..container::Style::default()
+            }
+        })
+        .into()
+}
+
+/// A choice of the colorscheme Neovim gets: one of a theme plugin (by its
+/// key), or (`None`) the editor's theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NvimThemeChoice(Option<&'static str>);
+
+impl std::fmt::Display for NvimThemeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.unwrap_or("Same as the editor"))
+    }
+}
+
 /// A row for something Terminal Rooster can download for itself: where it
 /// is once installed, how the download goes, or what it would be and a
-/// button to get it.
+/// button (`action`) to get it.
 fn install_row<'a>(
     name: &'a str,
     state: &crate::app::InstallState,
     installed: Option<String>,
     offer: String,
     failed: &str,
+    action: &'a str,
     install: Message,
 ) -> Element<'a, Message> {
     use crate::app::InstallState;
@@ -1101,7 +1242,7 @@ fn install_row<'a>(
             .align_y(Alignment::Center),
         ),
         (InstallState::Idle, None) => {
-            setting(name, Some(offer), ui::small("Install and use", theme::button_primary).on_press(install))
+            setting(name, Some(offer), ui::small(action, theme::button_primary).on_press(install))
         }
     }
 }
