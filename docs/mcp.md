@@ -38,6 +38,10 @@ The server is **off by default**. While it is off, agents can't reach the app.
 - **Same file, one tab:** A file in the session's folder is the same open file as when you click it in **Files**, also when the agent reaches the folder through a link or writes the path another way.
 - **Refusals:** It refuses a path with no file at it, and a folder. A file the editor can't show (binary, not UTF-8, or over 5 MB in the built-in editor) is not opened, the agent is told why, and the session shows what it showed before.
 
+## Agents on another computer
+
+Agents in the terminals of a [project on another computer](remote.md#agents-and-the-mcp-server) reach the same tools. They are added to the agent there, with a script Terminal Rooster keeps on that computer (`~/.terminalrooster/terminalrooster-mcp`), and their calls come over the project's SSH connection. `list_sessions` gives a `host` for sessions on other computers. The paths such an agent gives are its own computer's.
+
 ## How it works
 
 `terminalrooster mcp` is a small MCP server that speaks protocol revision 2025-11-25 over standard input and output. Clients that also speak the newer 2026-07-28 revision fall back to it.

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::Task;
-use termroost_core::git::{Committed, LineChange, Repo, line_changes};
+use termroost_core::Machine;
+use termroost_core::git::{Committed, LineChange, line_changes};
 
 use super::{DocId, DocKind, EditorMsg};
 use crate::app::{App, Message};
@@ -31,9 +32,9 @@ impl Compared {
     }
 }
 
-/// The file at `path` as the last commit of its repository has it.
-fn committed(path: &Path) -> Option<Committed> {
-    Repo::discover(path.parent()?)?.committed(path)
+/// The file at `path` on `machine` as the last commit of its repository has it.
+fn committed(machine: &Machine, path: &Path) -> Option<Committed> {
+    machine.repo_of(path.parent()?)?.committed(path)
 }
 
 impl App {
@@ -41,9 +42,10 @@ impl App {
     pub(super) fn read_base(&self, id: DocId) -> Task<Message> {
         let Some((_, doc)) = self.doc(id) else { return Task::none() };
         let path = doc.path.clone();
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(vec![(id, committed(&path))]);
+            let _ = tx.send_blocking(vec![(id, committed(&machine, &path))]);
         });
         Task::perform(async move { rx.recv().await.unwrap_or_default() }, |bases| {
             Message::Editor(EditorMsg::Bases(bases))
@@ -54,12 +56,15 @@ impl App {
     /// editor (a commit, a checkout), on a thread, and reads those it moved
     /// under again as it has them now.
     pub(super) fn poll_bases(&self) -> Task<Message> {
-        let files: Vec<(DocId, PathBuf, Option<String>)> = self
+        let files: Vec<(DocId, Machine, PathBuf, Option<String>)> = self
             .editors
-            .values()
-            .flat_map(|f| &f.open)
-            .filter_map(|d| match &d.kind {
-                DocKind::Text(t) => Some((d.id, d.path.clone(), t.compared.commit().map(str::to_owned))),
+            .iter()
+            .map(|(tab, f)| (self.core.tab_machine(*tab), f))
+            // A host that isn't connected isn't asked (nor connected to) for this.
+            .filter(|(machine, _)| self.machine_up(machine))
+            .flat_map(|(machine, f)| f.open.iter().map(move |d| (machine.clone(), d)))
+            .filter_map(|(machine, d)| match &d.kind {
+                DocKind::Text(t) => Some((d.id, machine, d.path.clone(), t.compared.commit().map(str::to_owned))),
                 _ => None,
             })
             .collect();
@@ -68,10 +73,11 @@ impl App {
         }
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let moved = files.into_iter().filter_map(|(id, path, known)| {
+            let moved = files.into_iter().filter_map(|(id, machine, path, known)| {
                 // Only files under `.git` are read to see where HEAD is.
-                let head = path.parent().and_then(Repo::discover).and_then(|repo| repo.head_id());
-                (head != known).then(|| (id, committed(&path)))
+                let repo = path.parent().and_then(|dir| machine.repo_of(dir));
+                let head = repo.as_ref().and_then(|repo| repo.head_id());
+                (head != known).then(|| (id, repo.and_then(|repo| repo.committed(&path))))
             });
             let _ = tx.send_blocking(moved.collect::<Vec<_>>());
         });
@@ -144,8 +150,8 @@ mod tests {
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "x\n").unwrap();
         // The folder for temporary files may itself be in a repository.
-        if Repo::discover(dir.path()).is_none() {
-            assert_eq!(committed(&file), None);
+        if termroost_core::git::Repo::discover(dir.path()).is_none() {
+            assert_eq!(committed(&Machine::Local, &file), None);
         }
     }
 }

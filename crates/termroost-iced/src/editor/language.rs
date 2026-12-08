@@ -141,6 +141,11 @@ impl App {
     /// hears of it. Where that isn't installed, whether it can be is looked
     /// at, to offer it.
     pub(super) fn lsp_open(&mut self, id: DocId) -> Task<Message> {
+        // Language servers run on this computer, for its files: a file on
+        // another one has none (see `lsp_there`).
+        if self.doc_machine(id).is_remote() {
+            return Task::none();
+        }
         let Some(OpenFile { path, kind: DocKind::Text(doc), .. }) = self.doc_mut(id) else { return Task::none() };
         let path = path.clone();
         doc.synced = Some(doc.version);
@@ -209,6 +214,11 @@ impl App {
     /// Asks the server of a file something, once it has heard of the text
     /// as it is. Why not, if it can't be asked, is said under the text.
     fn lsp_ask(&mut self, id: DocId, request: Request, what: Waiting) {
+        if let Some(host) = self.doc_machine(id).host() {
+            let why = format!("Language servers don't run for files on another computer ({host}) yet.");
+            self.lsp.note = Some((id, why));
+            return;
+        }
         self.lsp_sync_doc(id);
         let Some((_, doc)) = self.doc(id) else { return };
         let path = doc.path.clone();
@@ -531,7 +541,8 @@ mod tests {
         let (id, path) = (shown.id, shown.path.clone());
         if matches!(shown.kind, DocKind::Loading) {
             assert_eq!(app.go_to.get(&id), Some(&(line as u32 + 1)), "the line waits for the file to be read");
-            let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&path))));
+            let _ =
+                app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path))));
         }
         for step in [GoStep::Past, GoStep::Above, GoStep::On] {
             let _ = app.update(Message::Editor(EditorMsg::GoTo(id, line, step)));

@@ -4604,13 +4604,16 @@ version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "base64 0.22.1",
  "cc",
  "chrono",
  "clang-sys",
  "cpal",
  "directories",
+ "ignore",
  "pkg-config",
  "polling",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4634,11 +4637,9 @@ dependencies = [
  "directories",
  "iced",
  "iced_test",
- "ignore",
  "image",
  "notify",
  "notify-rust",
- "regex",
  "rfd",
  "serde",
  "serde_json",
@@ -4657,6 +4658,15 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.101.0",
  "winresource",
+]
+
+[[package]]
+name = "termroost-remote"
+version = "0.2.0"
+dependencies = [
+ "termroost-core",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

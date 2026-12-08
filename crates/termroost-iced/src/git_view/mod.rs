@@ -390,7 +390,9 @@ impl App {
                 return self.revert_pick(doc, pick);
             }
             GitViewMsg::LineFound(path, Some(line)) => {
-                return match self.prefs.diff_editor {
+                // An app of this computer can't open a file on another one.
+                let app = self.prefs.diff_editor.filter(|_| !self.files_machine().is_remote());
+                return match app {
                     Some(app) => self.open_in_app(app, path, line),
                     None => self.open_file_at(path, Some(line)),
                 };
@@ -425,7 +427,7 @@ impl App {
         let (tx, rx) = async_channel::bounded(1);
         let file = path.clone();
         std::thread::spawn(move || {
-            let found = file.is_file().then(|| {
+            let found = repo.machine.metadata(&file).is_ok_and(|meta| meta.is_file).then(|| {
                 repo.line_now(&at.place.version, &at.path, at.line).unwrap_or_else(|e| {
                     // Near enough, most of the time.
                     tracing::warn!(error = %e, "following a line to the working tree failed");
@@ -491,7 +493,12 @@ mod tests {
 
     #[test]
     fn every_file_of_a_commit_folds_and_unfolds_at_once() {
-        let repo = Repo { worktree: "/w".into(), git_dir: "/w/.git".into(), common_dir: "/w/.git".into() };
+        let repo = Repo {
+            machine: Default::default(),
+            worktree: "/w".into(),
+            git_dir: "/w/.git".into(),
+            common_dir: "/w/.git".into(),
+        };
         let mut c = CommitDoc::new(repo, "abc".into());
         let (small, big) = (file("small.rs", 3), file("big.rs", FOLD_LINES + 1));
         let files = [small.clone(), big.clone()];
@@ -516,7 +523,12 @@ mod tests {
     #[test]
     fn a_commits_message_is_selected_not_changed() {
         use iced::widget::text_editor::{Action, Edit};
-        let repo = Repo { worktree: "/w".into(), git_dir: "/w/.git".into(), common_dir: "/w/.git".into() };
+        let repo = Repo {
+            machine: Default::default(),
+            worktree: "/w".into(),
+            git_dir: "/w/.git".into(),
+            common_dir: "/w/.git".into(),
+        };
         let mut c = CommitDoc::new(repo, "abc".into());
         let who = termroost_core::git::Signature { name: "Ann".into(), email: "ann@example.com".into(), time: 0 };
         c.set_details(Ok(CommitDetails {

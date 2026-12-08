@@ -96,6 +96,15 @@ fn main() -> iced::Result {
     // A terminal's helper process, or a window of its own (see `host_exe`),
     // not the app.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Terminal Rooster's helper on a remote host, started over SSH (this
+    // program copied there when no terminalrooster-remote was at hand).
+    if args.first().is_some_and(|a| a == termroost_core::remote::REMOTE_ARG) {
+        logging::init_stderr();
+        let exe = termroost_core::remote::this_program().expect("this program");
+        let helper =
+            termroost_core::HostCommand { program: exe, args: vec![host_exe::HOST_ARG.to_owned()], env: Vec::new() };
+        std::process::exit(termroost_core::remote::serve(helper));
+    }
     if args.first().is_some_and(|a| a == host_exe::HOST_ARG) {
         let log_guard = logging::init_as(data_dir.as_deref(), "terminalrooster-host");
         let code = termroost_core::host::serve();
@@ -141,6 +150,17 @@ fn main() -> iced::Result {
     // SAFETY: no other threads exist yet.
     unsafe { termroost_core::agent::clear_agent_env() };
 
+    // git and ssh ask for passwords and passphrases in the app, by starting
+    // this executable (see `askpass`). Before the core opens: it connects
+    // to the hosts of remote projects right away, and ssh may have to ask.
+    let prompts = match std::env::current_exe().and_then(termroost_core::askpass::enable) {
+        Ok(prompts) => Some(prompts),
+        Err(e) => {
+            tracing::warn!(error = %e, "git can't ask for passwords in the app");
+            None
+        }
+    };
+
     let config = Config { host: host_exe::command(data_dir.as_deref()), ..Config::default() };
     let core = match Core::open(config) {
         Ok(core) => core,
@@ -179,16 +199,6 @@ fn main() -> iced::Result {
             ..Default::default()
         },
         ..window::Settings::default()
-    };
-
-    // git and ssh ask for passwords and passphrases in the app, by starting
-    // this executable (see `askpass`).
-    let prompts = match std::env::current_exe().and_then(termroost_core::askpass::enable) {
-        Ok(prompts) => Some(prompts),
-        Err(e) => {
-            tracing::warn!(error = %e, "git can't ask for passwords in the app");
-            None
-        }
     };
 
     // `boot` is a `Fn`; hand the already-open core over exactly once.

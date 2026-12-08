@@ -4,7 +4,7 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
 
 ## Projects and sessions
 
-- **Projects:** Listed on the left, each bound to a working directory. Hover a project to copy its path.
+- **Projects:** Listed on the left, each bound to a working directory: on this computer, or on another one you reach with SSH (see [Projects on other computers](remote.md)). Hover a project to copy its path.
 - **Sessions:** Vertical per-project list; double-click to rename. Each session holds terminals arranged in horizontal or vertical splits.
 - **Quick search (`Ctrl+Shift+P`):** Filters projects matching every word you type against project name or folder (case-insensitive).
   - `Enter` opens the top match and restores the full list.
@@ -189,7 +189,7 @@ Repositories display a **Git** tab in the right panel (between **Tasks** and **F
 - **Reverting:** Right-click a commit and choose **Revert…**, then confirm, to make a new commit that undoes it (`git revert`; a merge is undone against its first parent). If that conflicts with later changes, or the commit fails (for example, it can't be signed), nothing is changed. Reverting waits until nothing is staged and no merge, revert, cherry-pick, or rebase is under way.
 - **Stashing:** Right-click **Uncommitted changes** and choose **Stash changes** (or press **Stash changes** on the changes page) to set every change aside, untracked files included. Stashes are listed under **Uncommitted changes**: click one to see what it changed, or right-click it to **Pop**, **Apply** (keeping it), or **Delete…** it. What was staged comes back staged when it still can (a note says when it came back unstaged); a stash that conflicts with the changes here leaves the conflicts to resolve and is kept.
 - **Syncing:** Unpushed commits are labeled **not pushed**, alongside ahead/behind status (e.g., `2 commits to push · 1 to pull (origin/main)`). **Pull** (with **Rebase** enabled by default) and **Push** (setting upstream to `origin` if unset) run with a 5-minute timeout.
-- **Credential prompts:** When `git` or `ssh` requests a passphrase, password, username, or host-key confirmation (during pull, push, fetch, or commit signing), Terminal Rooster opens a small prompt overlay. Passwords stay hidden, retries indicate rejected credentials, and canceling aborts the command. Keys in `ssh-agent` and stored credential-helper passwords work seamlessly without prompting.
+- **Credential prompts:** When `git` or `ssh` requests a passphrase, password, username, or host-key confirmation (during pull, push, fetch, or commit signing), Terminal Rooster opens a small prompt overlay. Passwords stay hidden, retries indicate rejected credentials, and canceling aborts the command. Keys in `ssh-agent` and stored credential-helper passwords work seamlessly without prompting. The same prompt appears when SSH needs a login to connect to [another computer](remote.md#logging-in), and when git on that computer asks; a prompt whose command has ended meanwhile closes by itself.
 
 ### Commits and changes
 

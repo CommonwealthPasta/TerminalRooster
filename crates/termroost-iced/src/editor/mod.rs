@@ -31,7 +31,7 @@ use iced::widget::operation;
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use serde::{Deserialize, Serialize};
 use termroost_core::git::{Committed, LineChange};
-use termroost_core::{GridSize, PaneId, TabId, TerminalHandle, lsp};
+use termroost_core::{GridSize, PaneId, RemoteStatus, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
@@ -545,6 +545,17 @@ impl App {
         self.editors.iter().find_map(|(tab, f)| Some((*tab, f.open.iter().find(|d| d.id == id)?)))
     }
 
+    /// The computer an open file is on: its session's.
+    /// Whether `machine` can be asked now: this computer, or a host that is
+    /// connected (one that isn't is not connected to for a look).
+    pub(crate) fn machine_up(&self, machine: &termroost_core::Machine) -> bool {
+        machine.host().is_none_or(|h| self.core.remote_status(h) == RemoteStatus::Connected)
+    }
+
+    pub(crate) fn doc_machine(&self, id: DocId) -> termroost_core::Machine {
+        self.doc(id).map(|(tab, _)| self.core.tab_machine(tab)).unwrap_or_default()
+    }
+
     fn doc_mut(&mut self, id: DocId) -> Option<&mut OpenFile> {
         self.editors.values_mut().flat_map(|f| f.open.iter_mut()).find(|d| d.id == id)
     }
@@ -805,9 +816,10 @@ impl App {
 
     /// Reads a file for the built-in editor, on a thread.
     fn read_doc(&self, id: DocId, path: PathBuf) -> Task<Message> {
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(disk::read(&path));
+            let _ = tx.send_blocking(disk::read(&machine, &path));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
             Message::Editor(EditorMsg::Loaded(id, r))
@@ -826,9 +838,10 @@ impl App {
         path: PathBuf,
         done: fn(DocId, Result<FilePicture, String>) -> EditorMsg,
     ) -> Task<Message> {
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(picture::read(&path));
+            let _ = tx.send_blocking(picture::read(&machine, &path));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
             Message::Editor(done(id, r))
@@ -893,7 +906,9 @@ impl App {
     fn launch_editor(&mut self, tab: TabId, path: &Path, line: Option<u32>) -> Option<(DocKind, Task<Message>)> {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
-        let use_setup = self.nvim_setup_on();
+        let machine = self.core.tab_machine(tab);
+        // The setup is written on this computer, for the Neovim here.
+        let use_setup = self.nvim_setup_on() && !machine.is_remote();
         self.nvim_setup_now = use_setup;
         let settings = self.nvim_settings();
         let mut with_setup = false;
@@ -912,11 +927,16 @@ impl App {
                 }
             }
         };
-        let mut launch = match external::launch_here(&self.prefs.editor_command, path, &root, setup) {
-            Ok(l) => match line {
+        let launch = match machine.host() {
+            // On the host, over SSH of its own: the editor there, in the folder there.
+            Some(host) => Ok(external::launch_over_ssh(host, path, &root, line)),
+            None => external::launch_here(&self.prefs.editor_command, path, &root, setup).map(|l| match line {
                 Some(line) => l.at_line(line),
                 None => l,
-            },
+            }),
+        };
+        let mut launch = match launch {
+            Ok(l) => l,
             Err(e) => {
                 self.error = Some(format!("Can't open {} in an editor: {e}.", self.file_label(Some(tab), path)));
                 return None;
@@ -929,7 +949,13 @@ impl App {
         if let Some(file) = &usages {
             launch.env.push((lsp::usages::FILE_ENV.to_owned(), file.display().to_string()));
         }
-        match self.core.open_program_terminal(&root, launch.command, launch.env, GridSize::default()) {
+        // A remote session's folder isn't here: ssh starts in this one's home.
+        let here = if machine.is_remote() {
+            directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default()
+        } else {
+            root
+        };
+        match self.core.open_program_terminal(&here, launch.command, launch.env, GridSize::default()) {
             Ok(handle) => {
                 let wanted = self.languages_wanted(&languages);
                 let kind = DocKind::Terminal { handle, name: launch.name, started: Instant::now(), languages, usages };
@@ -946,9 +972,10 @@ impl App {
     fn reload_doc(&mut self, id: DocId) -> Task<Message> {
         let Some((_, doc)) = self.doc(id) else { return Task::none() };
         let path = doc.path.clone();
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(disk::read(&path));
+            let _ = tx.send_blocking(disk::read(&machine, &path));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
             Message::Editor(EditorMsg::Reloaded(id, r))
@@ -966,13 +993,16 @@ impl App {
         if self.disk_polling {
             return Task::none();
         }
-        let files: Vec<(DocId, PathBuf, Stamp)> = self
+        let files: Vec<(DocId, termroost_core::Machine, PathBuf, Stamp)> = self
             .editors
-            .values()
-            .flat_map(|f| &f.open)
-            .filter_map(|d| match &d.kind {
-                DocKind::Text(t) if !t.saving => Some((d.id, d.path.clone(), t.disk)),
-                DocKind::Picture(p) => Some((d.id, d.path.clone(), p.file.stamp)),
+            .iter()
+            .map(|(tab, f)| (self.core.tab_machine(*tab), f))
+            // A host that isn't connected isn't asked (nor connected to) for this.
+            .filter(|(machine, _)| self.machine_up(machine))
+            .flat_map(|(machine, f)| f.open.iter().map(move |d| (machine.clone(), d)))
+            .filter_map(|(machine, d)| match &d.kind {
+                DocKind::Text(t) if !t.saving => Some((d.id, machine, d.path.clone(), t.disk)),
+                DocKind::Picture(p) => Some((d.id, machine, d.path.clone(), p.file.stamp)),
                 _ => None,
             })
             .collect();
@@ -982,8 +1012,8 @@ impl App {
         self.disk_polling = true;
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let checked = files.into_iter().map(|(id, path, known)| {
-                let now = disk::check(&path, &known);
+            let checked = files.into_iter().map(|(id, machine, path, known)| {
+                let now = disk::check(&machine, &path, &known);
                 (id, known, now)
             });
             let _ = tx.send_blocking(checked.collect());
@@ -1083,6 +1113,7 @@ impl App {
     /// Unless `force`, a file that changed on disk is not written over, and
     /// one without changes is not written at all.
     pub(crate) fn save_doc(&mut self, id: DocId, then_close: bool, force: bool) -> Task<Message> {
+        let machine = self.doc_machine(id);
         let Some(OpenFile { path, kind: DocKind::Text(doc), .. }) = self.doc_mut(id) else { return Task::none() };
         doc.close_after_save |= then_close;
         if doc.saving {
@@ -1102,7 +1133,7 @@ impl App {
         let path = path.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(disk::write(&path, &bytes, Some(&known), force));
+            let _ = tx.send_blocking(disk::write(&machine, &path, &bytes, Some(&known), force));
         });
         Task::perform(
             async move { rx.recv().await.unwrap_or_else(|_| Err(SaveError::Io("writing it stopped".into()))) },
@@ -1574,7 +1605,7 @@ mod tests {
         let mut core = termroost_core::Core::open(config).unwrap();
         let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
         core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
-        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None };
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None, host: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         App::new(core, None).0
     }
@@ -1583,7 +1614,7 @@ mod tests {
     pub(crate) fn open(app: &mut App, path: &Path) -> DocId {
         let _ = app.open_file(path.to_path_buf());
         let id = app.session_files().unwrap().shown.unwrap();
-        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(path))));
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, path))));
         id
     }
 
@@ -1601,7 +1632,8 @@ mod tests {
             let path = root.join(file);
             let _ = app.open_file(path.clone());
             let id = app.session_files().unwrap().shown.unwrap();
-            let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&path))));
+            let _ =
+                app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path))));
             id
         };
         let (_a, b, notes) = (open("src/a.rs"), open("src/b.rs"), open("notes.md"));

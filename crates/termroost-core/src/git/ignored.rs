@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use super::diff::{FileDiff, FileStatus, WorkingChanges};
 use super::{Repo, StatusEntry};
+use crate::remote::wire::GitOp;
 
 /// The file in a working tree's git directory.
 const FILE: &str = "terminalrooster-ignored.json";
@@ -27,6 +28,9 @@ impl Repo {
     /// Ignores the change of `file`, a file of the unstaged changes, as
     /// `file` has it: what the user saw, even if it changed since.
     pub fn ignore_change(&self, file: &FileDiff) -> Result<(), String> {
+        if let Some(out) = self.on_host(GitOp::IgnoreChange(Box::new(file.clone())), Err) {
+            return out;
+        }
         let fingerprint = match file.status {
             FileStatus::Conflicted | FileStatus::Untracked => None,
             _ => file.fingerprint(),
@@ -39,6 +43,10 @@ impl Repo {
 
     /// Stops ignoring these files' changes, or marking them as ignored before.
     pub fn stop_ignoring<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        if self.machine.is_remote() {
+            let paths = paths.into_iter().map(str::to_owned).collect();
+            return self.on_host(GitOp::StopIgnoring(paths), Err).expect("remote");
+        }
         let mut ignored = self.ignored()?;
         let before = ignored.len();
         for path in paths {
@@ -220,7 +228,7 @@ mod tests {
         write(&repo, "main.rs", "fn main() { run() }\n");
         write(&repo, "new folder/notes.txt", "a note\n");
         assert_eq!(counts(&repo), (3, 0, 3));
-        assert_eq!(Repo::changes(&repo.worktree), Ok(3), "counted as the other count does");
+        assert_eq!(repo.changes(&repo.worktree), Ok(3), "counted as the other count does");
 
         let ignore = |repo: &Repo| {
             let changes = repo.working_changes().unwrap();
@@ -261,7 +269,12 @@ mod tests {
             hunks: Vec::new(),
             lossy: false,
         };
-        let repo = Repo { worktree: "/w".into(), git_dir: "/nowhere".into(), common_dir: "/nowhere".into() };
+        let repo = Repo {
+            machine: Default::default(),
+            worktree: "/w".into(),
+            git_dir: "/nowhere".into(),
+            common_dir: "/nowhere".into(),
+        };
         assert!(repo.ignore_change(&file).is_err());
         let file = FileDiff { status: FileStatus::Conflicted, ..file };
         assert!(repo.ignore_change(&file).is_err());

@@ -11,10 +11,12 @@
 use std::ops::Range;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::engine::{Hit, Matcher, bom_len, line_around, read_exact};
 
 /// What matches are replaced with.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replacement {
     pub text: String,
     /// Written in capitals, or with a first capital, where the match is.

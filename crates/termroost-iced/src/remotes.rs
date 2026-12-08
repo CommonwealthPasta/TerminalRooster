@@ -253,8 +253,7 @@ impl App {
 
     pub(crate) fn view_remotes<'a>(&'a self, f: &'a RemotesForm) -> DialogParts<'a> {
         // The remote the Git tab shows the branch using.
-        let in_use =
-            self.git_logs.get(&f.repo.worktree).and_then(|l| l.tracking.as_ref()).and_then(|t| t.remote.as_deref());
+        let in_use = self.log_of(&f.repo).and_then(|l| l.tracking.as_ref()).and_then(|t| t.remote.as_deref());
         let list: Element<'_, Message> = match &f.remotes {
             None => muted_text("Looking up remotes…").size(12).into(),
             Some(Err(e)) => ui::note_text(Tone::Danger, e),

@@ -8,10 +8,13 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use super::{Repo, command, spawn_error};
+use crate::remote::wire::GitOp;
 
 /// How a line differs from the last commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineChange {
     /// It is new.
     Added,
@@ -24,7 +27,7 @@ pub enum LineChange {
 }
 
 /// A file as the last commit has it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Committed {
     /// The commit HEAD was at.
     pub commit: String,
@@ -42,12 +45,18 @@ impl Repo {
     /// enough to look at now and then, to know when [`Repo::committed`] is
     /// out of date. `None` before the first commit.
     pub fn head_id(&self) -> Option<String> {
+        if let Some(out) = self.on_host(GitOp::HeadId, |_| None) {
+            return out;
+        }
         self.head_commit().filter(|id| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
     /// File `path` (anywhere in this working tree) as the commit HEAD is at
     /// has it. `None` outside the working tree or before the first commit.
     pub fn committed(&self, path: &Path) -> Option<Committed> {
+        if let Some(out) = self.on_host(GitOp::Committed(path.into()), |_| None) {
+            return out;
+        }
         let commit = self.head_id()?;
         let inside = path.strip_prefix(&self.worktree).ok()?;
         let inside: Vec<_> = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect();

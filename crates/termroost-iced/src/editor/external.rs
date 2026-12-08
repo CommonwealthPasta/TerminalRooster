@@ -96,6 +96,26 @@ pub fn line_keys(name: &str, line: u32) -> Option<Vec<u8>> {
     is_vim(name).then(|| format!("\x1c\x0e{line}Gzz").into_bytes())
 }
 
+/// Edits `file` on SSH host `host`, in a terminal here running `ssh`:
+/// Neovim there, else Vim, started in `root` (the session's folder there),
+/// at `line` when one is given.
+pub fn launch_over_ssh(host: &str, file: &Path, root: &Path, line: Option<u32>) -> Launch {
+    let (dir, file) = (sh_quote(&root.display().to_string()), sh_quote(&file_arg(file, root)));
+    let at = line.map(|l| format!("+{l} ")).unwrap_or_default();
+    let script = format!(
+        "cd {dir} 2>/dev/null; if command -v nvim >/dev/null 2>&1; then exec nvim {at}{file}; else exec vim {at}{file}; fi"
+    );
+    let ssh = std::env::var(termroost_core::remote::SSH_ENV).ok().filter(|p| !p.is_empty()).unwrap_or("ssh".into());
+    // Run by the login shell there, whichever it is: all of it goes to sh.
+    let args = vec!["-t".into(), "--".into(), host.to_owned(), format!("exec sh -c {}", sh_quote(&script))];
+    Launch { command: ShellCommand { program: ssh, args }, env: Vec::new(), name: "nvim".into() }
+}
+
+/// `s` in single quotes for `sh`, as one word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 /// [`launch`] with the editor and `PATH` of this machine.
 pub fn launch_here(
     setting: &str,
@@ -110,6 +130,17 @@ pub fn launch_here(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_files_open_in_the_hosts_editor() {
+        let l = launch_over_ssh("droplet", Path::new("/srv/app/src/it's.rs"), Path::new("/srv/app"), None);
+        assert_eq!(l.command.args[..3], ["-t", "--", "droplet"]);
+        let script = &l.command.args[3];
+        assert!(script.starts_with("exec sh -c '"), "{script}");
+        assert!(script.contains("nvim"), "{script}");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+        assert_eq!(quit_keys(&l.name), quit_keys("nvim"));
+    }
 
     fn nvim() -> Option<EditorProgram> {
         Some(EditorProgram { program: PathBuf::from("/opt/nvim/bin/nvim"), env: Vec::new() })

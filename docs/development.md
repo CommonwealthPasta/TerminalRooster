@@ -5,11 +5,12 @@
 ```sh
 cargo test --workspace                                   # unit + real-PTY/real-DB integration tests (including abort() crash recovery)
 cargo run -p termroost-core --example seed -- /some/dir  # populate demo data (combine with TERMINALROOSTER_DATA_DIR)
+cargo run -p termroost-core --example remote -- host:~/app   # connects to an SSH host as the app does, and says what happens
 ```
 
 ## Architecture
 
-The Cargo workspace contains three application crates (plus `xtask` for setup and packaging):
+The Cargo workspace contains four application crates (plus `xtask` for setup and packaging):
 
 - **`termroost-core`** — Headless core with zero GUI dependencies. Owns application state, SQLite persistence (on a dedicated writer thread), terminals (`alacritty_terminal` over PTY / ConPTY), persistent terminal host processes (`host`), autosave, and agent detection. Front ends interact strictly through a GUI-neutral API (no `iced`, `alacritty`, or `rusqlite` types leak out):
   - `Core::open(Config)` — open or initialize the store
@@ -20,15 +21,39 @@ The Cargo workspace contains three application crates (plus `xtask` for setup an
   - `mcp` — the MCP server agents start (`terminalrooster mcp`, stdio) and the app's loopback `Listener`, which hands tool calls to the front end as `mcp::Call`s
 - **`termroost-iced`** — Desktop GUI built on `iced` 0.14 (`terminalrooster`). Implements the terminal widget, pane grid, sidebars, file/Git views, dialogs, settings, and themes (passing terminal palettes to core via `core.set_palette`). Bundles **JetBrains Mono** and **Noto Sans Symbols 2** (SIL OFL 1.1; licenses in `crates/termroost-iced/fonts/`).
 - **`termroost-tui`** — Terminal front end built on `ratatui` (`terminalrooster-tui`). Renders each terminal grid into the `ratatui` buffer and maps default/ANSI colors back to the outer terminal's palette.
+- **`termroost-remote`** — `terminalrooster-remote`, the helper copied to [remote hosts](remote.md). It is a thin `main` around the core's `remote::serve` (and `host::serve` for each terminal there). The app programs can be the helper too (`terminalrooster remote`), which is what gets copied when there is no static build at hand.
+
+### Remote hosts
+
+A project's `host` names the SSH host its folder is on. The core's `remote` module runs `ssh <host>`, which starts the helper there; the module docs say how it is found and copied. One connection per host carries frames both ways (`remote::wire`): numbered requests and their JSON answers, and channels, each a byte stream to one terminal's own helper on the host (the same `host` helper as for terminals that keep running here, reached over loopback TCP there). A terminal's thread connects again whenever the connection breaks, and the helper there shows it as it is. Agent detection runs on the host and reports back through scans.
+
+Front ends reach a project's files and git through `Core::project_machine` / `tab_machine`, a `Machine` that is this computer or the host. `git::Repo` carries its `Machine`, so its methods run git where the repository is. Requests use the connection the terminals made; they don't connect by themselves.
+
+### The helper for remote hosts
+
+`cargo xtask remote` builds `terminalrooster-remote` for Linux with musl, linked statically, into `target/x86_64-unknown-linux-musl/release/`. A build of the app finds it there and copies it to hosts, so it runs on any 64-bit Linux, whatever its C library. It needs the Rust target and a C compiler for the bundled SQLite:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+sudo apt install musl-tools        # or have clang: xtask then uses it with this system's headers
+cargo xtask remote
+```
+
+Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
+
+What a host does for the app lives in the core, where its helper has it too: `files` (listings, reading and writing, `files::moves`), `search`, and `git`. A request may open a channel for what comes as it happens (a terminal's output, a search's matches). The helper also passes two things the other way: what git and ssh ask there (`askpass`), and the tool calls of agents there (`mcp`). `remote::wire::VERSION` changes with the messages.
+
+`tests/remote.rs` runs the protocol end to end without SSH (the core's `remote::Transport::Command` starts the helper directly). For SSH itself, an `sshd` of your own on a spare port, with a `~/.ssh/config`-style file passed by a small `TERMINALROOSTER_SSH` wrapper (`exec ssh -F that-file "$@"`), works with the `remote` example.
 
 ## Packaging (Linux)
 
-`.deb` and `.rpm` packages install the `terminalrooster` binary, desktop entry, icons, and AppStream metadata.
+`.deb` and `.rpm` packages install the `terminalrooster` binary, the static helper for remote hosts, desktop entry, icons, and AppStream metadata.
 
 **Local builds:**
 
 ```sh
 cargo install --locked cargo-deb cargo-generate-rpm   # first time only
+rustup target add x86_64-unknown-linux-musl          # once, for the helper for remote hosts (see above)
 cargo xtask package                                   # or: cargo xtask package deb / rpm
 ```
 

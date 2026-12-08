@@ -687,7 +687,12 @@ mod tests {
     fn form(marks: BranchMarks, list: Vec<BranchInfo>, mains: &[&str]) -> BranchesForm {
         BranchesForm {
             tab: TabId(1),
-            repo: Repo { worktree: "/w".into(), git_dir: "/w/.git".into(), common_dir: "/w/.git".into() },
+            repo: Repo {
+                machine: Default::default(),
+                worktree: "/w".into(),
+                git_dir: "/w/.git".into(),
+                common_dir: "/w/.git".into(),
+            },
             marks: Ok(marks),
             list: Some(Ok(BranchList { branches: list, mains: mains.iter().map(|m| (*m).to_owned()).collect() })),
             reads: 1,

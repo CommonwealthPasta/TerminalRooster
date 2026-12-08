@@ -73,6 +73,8 @@ pub struct Removal {
     /// other repositories'.
     pub common_dir: PathBuf,
     pub path: PathBuf,
+    /// The host it is on (`None`: this computer).
+    pub host: Option<String>,
     pub head: Option<Head>,
     /// Why git did not remove it; `None` while it is at it.
     pub failed: Option<String>,
@@ -210,6 +212,13 @@ impl App {
         Task::none()
     }
 
+    fn remove_form_ref(&self) -> Option<&RemoveForm> {
+        match &self.dialog {
+            Some(Dialog::RemoveWorktree(f)) => Some(f),
+            _ => None,
+        }
+    }
+
     pub(crate) fn remove_form(&mut self) -> Option<&mut RemoveForm> {
         match &mut self.dialog {
             Some(Dialog::RemoveWorktree(f)) => Some(f),
@@ -238,10 +247,22 @@ impl App {
         }
         let leftover = earlier.as_ref().is_some_and(|r| r.leftover);
         let s = self.core.state();
-        let sessions: Vec<TabId> =
-            s.tabs.iter().filter(|t| git::is_within(&s.tab_working_dir(t), &path)).map(|t| t.id).collect();
-        let in_folder =
-            |pane| s.pane(pane).and_then(|p| p.cwd.as_deref()).is_some_and(|cwd| git::is_within(cwd, &path));
+        let host = back.repo.machine.host();
+        // Sessions of the computer the worktree is on.
+        let here =
+            |tab: TabId| s.tab(tab).and_then(|t| s.project(t.project)).is_some_and(|p| p.host.as_deref() == host);
+        let sessions: Vec<TabId> = s
+            .tabs
+            .iter()
+            .filter(|t| here(t.id) && git::is_within(&s.tab_working_dir(t), &path))
+            .map(|t| t.id)
+            .collect();
+        let in_folder = |pane| {
+            s.pane(pane)
+                .filter(|p| here(p.tab))
+                .and_then(|p| p.cwd.as_deref())
+                .is_some_and(|cwd| git::is_within(cwd, &path))
+        };
         let (running, blocking) = self
             .running_terminals()
             .into_iter()
@@ -278,8 +299,9 @@ impl App {
         }
         let (tx, rx) = async_channel::bounded(1);
         let dir = path.clone();
+        let repo = self.remove_form().map(|f| f.back.repo.clone());
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(Repo::changes(&dir));
+            let _ = tx.send_blocking(repo.ok_or_else(|| "no repository".to_owned()).and_then(|r| r.changes(&dir)));
         });
         let at = path.clone();
         let changes = Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |c| {
@@ -302,6 +324,11 @@ impl App {
 
     /// Looks for programs working in the folder other than the terminals'.
     fn look_for_others(&self, path: PathBuf) -> Task<Message> {
+        // Only Windows keeps a folder that programs work in from being
+        // deleted, and remote hosts don't run it.
+        if self.remove_form_ref().is_some_and(|f| f.back.repo.machine.is_remote()) {
+            return Task::done(msg(RemoveMsg::Others(path, Vec::new())));
+        }
         let shells = self.core.shell_pids();
         let (tx, rx) = async_channel::bounded(1);
         let dir = path.clone();
@@ -347,7 +374,7 @@ impl App {
     /// [`App::after_select`].
     pub(crate) fn start_removal(&mut self, plan: RemovalPlan, asked: Option<McpRemoval>) -> Task<Message> {
         let RemovalPlan { repo, path, head, end: others, force, leftover: was_leftover, branch } = plan;
-        let mut left = self.core.leave_dir(&path);
+        let mut left = self.core.leave_dir(repo.machine.host(), &path);
         for tab in left.closed.clone() {
             self.grids.remove(&tab);
             self.activity.remove(&tab);
@@ -365,6 +392,7 @@ impl App {
         self.removals.push(Removal {
             common_dir: repo.common_dir.clone(),
             path: path.clone(),
+            host: repo.machine.host().map(str::to_owned),
             head,
             failed: None,
             leftover: false,
@@ -380,7 +408,8 @@ impl App {
             }
             let result =
                 if was_leftover { repo.remove_leftover(&target) } else { repo.remove_worktree(&target, force) };
-            let leftover = result.is_err() && target.exists() && repo.has_worktree(&target) == Ok(false);
+            let exists = || repo.machine.are_dirs(std::slice::from_ref(&target)).is_some_and(|d| d == [true]);
+            let leftover = result.is_err() && exists() && repo.has_worktree(&target) == Ok(false);
             // Once git no longer has it checked out. The worktree `repo` was
             // found in may be the one just removed.
             let branch = branch.filter(|_| result.is_ok() || leftover).map(|(branch, commit)| {
@@ -467,7 +496,8 @@ impl App {
             if r.failed.is_none() || !git::same_path(&r.common_dir, common_dir) {
                 return true;
             }
-            if !r.path.exists() {
+            // (What is left on a host shows until it is deleted from here.)
+            if r.host.is_none() && !r.path.exists() {
                 return false;
             }
             r.leftover = !listed.iter().any(|p| git::same_path(p, &r.path));
@@ -644,7 +674,12 @@ mod tests {
     }
 
     fn form(head: Option<Head>) -> RemoveForm {
-        let repo = Repo { worktree: "/app".into(), git_dir: "/app/.git".into(), common_dir: "/app/.git".into() };
+        let repo = Repo {
+            machine: Default::default(),
+            worktree: "/app".into(),
+            git_dir: "/app/.git".into(),
+            common_dir: "/app/.git".into(),
+        };
         let back = WorktreeForm {
             tab: TabId(1),
             project: termroost_core::ProjectId(1),

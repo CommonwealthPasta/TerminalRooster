@@ -280,7 +280,8 @@ mod tests {
         let projects: Vec<ProjectId> = names
             .iter()
             .map(|name| {
-                let created = Command::CreateProject { name: (*name).into(), working_dir: dir.into(), shell: None };
+                let created =
+                    Command::CreateProject { name: (*name).into(), working_dir: dir.into(), shell: None, host: None };
                 let Ok(Outcome::Project(p)) = core.dispatch(created) else { panic!("no project") };
                 p
             })

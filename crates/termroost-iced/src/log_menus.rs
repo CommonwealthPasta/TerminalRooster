@@ -232,7 +232,12 @@ impl App {
     /// fail in a folder that is gone.
     pub(crate) fn still_there(&mut self, repo: &Repo, not_done: &str) -> bool {
         let removing = self.removal(&repo.worktree).is_some_and(|r| r.failed.is_none());
-        if !removing && repo.worktree.is_dir() {
+        let there = match repo.machine.host() {
+            // A host is asked in the background: as it said last.
+            Some(host) => !self.gone.contains(&(Some(host.to_owned()), repo.worktree.clone())),
+            None => repo.worktree.is_dir(),
+        };
+        if !removing && there {
             return true;
         }
         self.error = Some(format!("{not_done}: {} was removed.", display_dir(&repo.worktree)));
@@ -312,12 +317,13 @@ mod tests {
         let mut core = termroost_core::Core::open(config).unwrap();
         let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
         core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
-        let created = Command::CreateProject { name: "p".into(), working_dir: root.clone(), shell: None };
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.clone(), shell: None, host: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         let mut app = App::new(core, None).0;
         let s = app.core.state();
         let place = s.tab_working_dir(s.active_tab().unwrap());
-        let _ = app.update(Message::GitStatus { statuses: vec![(place.clone(), Status::of(&place))], gone: vec![] });
+        let _ = app
+            .update(Message::GitStatus { statuses: vec![((None, place.clone()), Status::of(&place))], gone: vec![] });
         let repo = app.active_repo().unwrap().clone();
         let log = GitLog { commits: Some(repo.log(false, 50)), ..GitLog::default() };
         app.git_logs.insert(repo.worktree.clone(), log);
@@ -384,6 +390,7 @@ mod tests {
         let removal = |failed: Option<&str>| Removal {
             common_dir: asked.common_dir.clone(),
             path: asked.worktree.clone(),
+            host: None,
             head: None,
             failed: failed.map(Into::into),
             leftover: false,

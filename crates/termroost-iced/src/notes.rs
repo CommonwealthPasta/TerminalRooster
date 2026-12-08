@@ -474,7 +474,7 @@ mod tests {
         let mut core = termroost_core::Core::open(config).unwrap();
         let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
         core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
-        let created = Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None };
+        let created = Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None, host: None };
         let Ok(Outcome::Project(project)) = core.dispatch(created) else { panic!("no project") };
         (App::new(core, None).0, project)
     }
