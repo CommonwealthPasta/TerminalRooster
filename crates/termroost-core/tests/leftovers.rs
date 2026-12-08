@@ -170,6 +170,23 @@ fn record_says(dir: &Path, what: &str, wanted: impl Fn(&str) -> bool) -> String 
     }
 }
 
+/// Waits for `cmd`'s prompt in the terminal of `pane`.
+fn wait_for_prompt(core: &mut Core, pane: PaneId) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let events = core.events();
+    loop {
+        while let Ok(e) = events.try_recv() {
+            core.apply_event(&e);
+        }
+        let text = core.terminal(pane).map(|h| h.with_content(|c| c.text())).unwrap_or_default();
+        if text.contains('>') {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the shell didn't start:\n{text}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 /// The programs the stand-in agent started, by what they stand for. Ends
 /// them all when dropped, so none outlives the test, failed or not.
 struct Started(Vec<(String, u32)>);
@@ -186,20 +203,8 @@ impl Started {
             std::env::current_exe().unwrap().display()
         );
         std::fs::write(&script, run).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let events = core.events();
         // Once the shell reads what is typed.
-        loop {
-            while let Ok(e) = events.try_recv() {
-                core.apply_event(&e);
-            }
-            let text = core.terminal(pane).map(|h| h.with_content(|c| c.text())).unwrap_or_default();
-            if text.contains('>') {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the shell didn't start:\n{text}");
-            std::thread::sleep(Duration::from_millis(30));
-        }
+        wait_for_prompt(core, pane);
         core.terminal(pane).unwrap().text(&format!("{}\r", script.display()));
         let started = read_when_written(&file)
             .lines()
@@ -271,6 +276,9 @@ fn a_closed_terminal_under_a_helper_ends_what_ran_in_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path(), true);
     let (tab, pane) = project_with_cmd(&mut core, dir.path());
+    // Its first shell is up before it gives way to the helper's: a terminal
+    // closed as it starts is another matter (see `closed_terminals_end_their_shells`).
+    wait_for_prompt(&mut core, pane);
     core.dispatch(Command::SetKeepRunning { pane, on: true }).unwrap();
     let helper = dir.path().join("hosts").join(format!("{}.json", pane.0));
     let deadline = Instant::now() + Duration::from_secs(30);
