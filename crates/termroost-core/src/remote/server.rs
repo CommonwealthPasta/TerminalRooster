@@ -16,6 +16,7 @@ use std::time::Duration;
 use super::bootstrap;
 use super::wire::{self, Bytes, ClientHello, GitOp, OpenMode, OpenTerminal, Opened, Request, Resume, ServerHello};
 use crate::agent::AgentSession;
+use crate::askpass::Prompt;
 use crate::detect::{AgentHomes, Detector};
 use crate::git::{Repo, Status};
 use crate::host::proto::{self, ConnInfo, FrameReader, Hello, Spec};
@@ -76,6 +77,9 @@ struct Server {
     /// How to start a terminal's helper.
     helper: HostCommand,
     home: PathBuf,
+    /// What git and ssh ask here, passed on to the client and waiting for
+    /// its answer (see [`wire::ASK`]).
+    asked: Mutex<HashMap<u64, Prompt>>,
 }
 
 /// Serves one connection on standard input and output until it closes.
@@ -130,8 +134,10 @@ pub fn serve(helper: HostCommand) -> i32 {
         integration,
         helper,
         home: home.clone(),
+        asked: Mutex::new(HashMap::new()),
     });
     server.send_json(wire::WELCOME, &ServerHello { version: wire::VERSION, home });
+    server.pass_on_questions();
     tracing::info!(client = %hello.client, terminals = hello.keep.len(), "serving");
 
     loop {
@@ -173,6 +179,15 @@ pub fn serve(helper: HostCommand) -> i32 {
                     server.close_channel(channel);
                 }
             }
+            wire::ANSWER => {
+                let Ok(answer) = proto::parse::<wire::Answer>(&frame.payload) else { continue };
+                if let Some(prompt) = server.asked.lock().unwrap().remove(&answer.id) {
+                    match answer.answer {
+                        Some(answer) => prompt.answer(answer),
+                        None => prompt.cancel(),
+                    }
+                }
+            }
             wire::CLOSE => {
                 let Some((channel, _)) = wire::split_channel(&frame.payload) else { continue };
                 match server.channels.lock().unwrap().remove(&channel) {
@@ -190,6 +205,10 @@ pub fn serve(helper: HostCommand) -> i32 {
     let deadline = std::time::Instant::now() + FINISH_WAIT;
     while server.busy.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    // Nobody answers what git still asks.
+    for (_, prompt) in server.asked.lock().unwrap().drain() {
+        prompt.cancel();
     }
     // The terminals' helpers run on without this client.
     for (_, sink) in server.channels.lock().unwrap().drain() {
@@ -249,6 +268,41 @@ impl Server {
         if let Ok(json) = serde_json::to_vec(msg) {
             self.send(kind, &json);
         }
+    }
+
+    /// Has what git and ssh ask on this host (a password for a push, a key's
+    /// passphrase) shown by the client: this process is where they ask (see
+    /// [`crate::askpass`]), and each question goes over the connection.
+    fn pass_on_questions(self: &Arc<Self>) {
+        // Its own path, not `/proc/self/exe`: git starts it, as its own child.
+        let prompts = match std::env::current_exe().and_then(crate::askpass::enable) {
+            Ok(prompts) => prompts,
+            Err(e) => {
+                tracing::warn!(error = %e, "git can't ask for passwords here");
+                return;
+            }
+        };
+        let server = self.clone();
+        let _ = std::thread::Builder::new().name("askpass-relay".into()).spawn(move || {
+            while let Ok(prompt) = prompts.recv_blocking() {
+                let ask =
+                    wire::Ask { id: prompt.id, text: prompt.text.clone(), kind: prompt.kind, asker: prompt.asker };
+                server.asked.lock().unwrap().insert(prompt.id, prompt.clone());
+                server.send_json(wire::ASK, &ask);
+                // Until it is answered, or what asked is gone.
+                let server = server.clone();
+                std::thread::spawn(move || {
+                    while server.asked.lock().unwrap().contains_key(&prompt.id) {
+                        if prompt.withdrawn() {
+                            server.asked.lock().unwrap().remove(&prompt.id);
+                            server.send(wire::ASK_GONE, &prompt.id.to_le_bytes());
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
+            }
+        });
     }
 
     fn close_channel(&self, channel: u32) {

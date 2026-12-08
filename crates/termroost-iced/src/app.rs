@@ -519,6 +519,8 @@ pub enum Message {
     Shortcut(Action),
 
     SelectProject(ProjectId),
+    /// Try now to connect to a remote host that couldn't be reached.
+    ConnectHost(String),
     SelectTab(TabId),
     NewTab,
     /// Move or group projects (dragged, or moved with the keyboard): a
@@ -1184,6 +1186,8 @@ impl App {
             || self.open_files_dirty
             || self.notes.unsaved()
             || !self.toasts.is_empty()
+            // A question is taken down when what asked it is gone.
+            || self.asks.open()
         {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick));
         }
@@ -1510,6 +1514,7 @@ impl App {
             Message::Tick => {
                 self.flush_pending();
                 self.toasts.retain(|t| t.shown.elapsed() < notify::TOAST_LIFETIME);
+                return self.drop_withdrawn_asks();
             }
             Message::WindowFocus(id, focused) => {
                 self.window_id = Some(id);
@@ -1760,6 +1765,7 @@ impl App {
             Message::Key(_) => {}
             Message::Shortcut(sc) => return self.shortcut(sc),
 
+            Message::ConnectHost(host) => self.core.connect(&host),
             Message::SelectProject(p) => {
                 self.rename = None;
                 self.dispatch(Command::SelectProject(p));

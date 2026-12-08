@@ -46,6 +46,9 @@ pub(crate) const DATA: u8 = 3;
 /// Closes a channel: its number.
 pub(crate) const CLOSE: u8 = 4;
 
+/// The answer to a question (see [`ASK`]): an [`Answer`].
+pub(crate) const ANSWER: u8 = 5;
+
 // From the remote helper.
 /// [`ServerHello`]: the answer to the hello.
 pub(crate) const WELCOME: u8 = 0x81;
@@ -55,6 +58,12 @@ pub(crate) const RESPONSE: u8 = 0x82;
 pub(crate) const OUTPUT: u8 = 0x83;
 /// A channel ended (its terminal's helper closed the connection).
 pub(crate) const CLOSED: u8 = 0x84;
+/// git or ssh on the host asks the user something (a password, say): an
+/// [`Ask`], to show and answer with [`ANSWER`].
+pub(crate) const ASK: u8 = 0x85;
+/// What asked is gone: the question (its number, u64 little endian) is to
+/// be taken down.
+pub(crate) const ASK_GONE: u8 = 0x86;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ClientHello {
@@ -76,6 +85,23 @@ pub(crate) struct ServerHello {
     pub version: u32,
     /// The user's home folder on the host.
     pub home: PathBuf,
+}
+
+/// A question git or ssh asked on the host (see [`crate::askpass`]).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Ask {
+    pub id: u64,
+    pub text: String,
+    pub kind: crate::askpass::PromptKind,
+    /// The process there that asks.
+    pub asker: u32,
+}
+
+/// The user's answer to an [`Ask`]; `None`: cancelled, or it can't be shown.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Answer {
+    pub id: u64,
+    pub answer: Option<String>,
 }
 
 /// What Terminal Rooster asks of the remote helper.

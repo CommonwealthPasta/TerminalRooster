@@ -90,6 +90,7 @@ impl Remotes {
                     state: Mutex::new(State::Down { error: None, lost: false, since: Instant::now() }),
                     changed: Condvar::new(),
                     home: Mutex::new(None),
+                    may_ask: AtomicBool::new(true),
                 }))
             })
             .clone()
@@ -119,6 +120,11 @@ struct Inner {
     changed: Condvar,
     /// The user's home folder there, as the last connection said.
     home: Mutex<Option<std::path::PathBuf>>,
+    /// SSH may ask the user what it needs to log in, at the next attempt:
+    /// the first one, and one after a connection that worked or that the
+    /// user asked for. Not those made again by themselves after a failure,
+    /// with nobody there to ask.
+    may_ask: AtomicBool,
 }
 
 enum State {
@@ -217,10 +223,11 @@ impl RemoteHost {
         *state = State::Connecting;
         drop(state);
         self.announce(RemoteStatus::Connecting);
-        let result = self.dial();
+        let result = self.dial(self.0.may_ask.swap(false, Ordering::AcqRel));
         let mut state = self.0.state.lock().unwrap();
         let out = match result {
             Ok(conn) => {
+                self.0.may_ask.store(true, Ordering::Release);
                 *state = State::Up(conn.clone());
                 Ok(conn)
             }
@@ -236,6 +243,12 @@ impl RemoteHost {
             Err(e) => self.announce(RemoteStatus::Failed(e.clone())),
         }
         out
+    }
+
+    /// Lets SSH ask the user what it needs at the next attempt to connect,
+    /// though the last one failed: the user asked for this one.
+    pub(crate) fn let_ask_again(&self) {
+        self.0.may_ask.store(true, Ordering::Release);
     }
 
     /// Sets the state shown while connecting.
@@ -302,11 +315,11 @@ impl RemoteHost {
 
     /// Starts the connection: SSH (copying the helper over first if it
     /// isn't there), the hello, and the thread that reads what comes.
-    fn dial(&self) -> Result<Arc<Conn>, String> {
+    fn dial(&self, ask: bool) -> Result<Arc<Conn>, String> {
         let name = &self.0.name;
         let shared = &self.0.shared;
         let launched = match &shared.transport {
-            Transport::Ssh => bootstrap::launch(name, || self.set_copying())?,
+            Transport::Ssh => bootstrap::launch(name, ask, || self.set_copying())?,
             Transport::Command(cmd) => bootstrap::launch_command(cmd, name)?,
         };
         let Launch { child, stdout, mut stdin, stderr, watchdog } = launched;
@@ -341,6 +354,7 @@ impl RemoteHost {
             alive: AtomicBool::new(true),
             child,
             hello: welcome,
+            asked: Mutex::new(HashMap::new()),
         });
         let host = self.clone();
         let reading = conn.clone();
@@ -422,6 +436,9 @@ pub(crate) struct Conn {
     alive: AtomicBool,
     child: Arc<Mutex<Option<Child>>>,
     pub hello: ServerHello,
+    /// The host's questions shown here (see [`wire::ASK`]), by number: set
+    /// to take one down.
+    asked: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 /// What a channel's reader gets.
@@ -509,8 +526,32 @@ impl Conn {
         Ok((opened, reader, writer))
     }
 
+    /// Shows a question git or ssh asked on the host, and sends the answer
+    /// back once there is one (`None` at once when it can't be shown).
+    fn ask(self: &Arc<Self>, ask: wire::Ask) {
+        let id = ask.id;
+        let answer = move |answer: Option<String>| wire::Answer { id, answer };
+        let Some(asked) = crate::askpass::ask_here(ask.text, ask.kind, ask.asker, &self.host) else {
+            let _ = self.send_json(wire::ANSWER, &answer(None));
+            return;
+        };
+        self.asked.lock().unwrap().insert(id, asked.gone);
+        let conn = self.clone();
+        std::thread::spawn(move || {
+            let given = asked.answer.recv_blocking().ok().flatten();
+            // Taken down meanwhile: nothing there waits for it.
+            if conn.asked.lock().unwrap().remove(&id).is_some() {
+                let _ = conn.send_json(wire::ANSWER, &answer(given));
+            }
+        });
+    }
+
+    fn send_json(&self, kind: u8, msg: &impl Serialize) -> io::Result<()> {
+        self.send(kind, &serde_json::to_vec(msg)?)
+    }
+
     /// Reads what comes until the connection ends, then fails what still waits.
-    fn read(&self, mut reader: FrameReader<BufReader<ChildStdout>>) {
+    fn read(self: &Arc<Self>, mut reader: FrameReader<BufReader<ChildStdout>>) {
         loop {
             let frame = match reader.next() {
                 Ok(Some(frame)) => frame,
@@ -542,10 +583,25 @@ impl Conn {
                         let _ = tx.send(ChanMsg::Closed);
                     }
                 }
+                wire::ASK => {
+                    if let Ok(ask) = proto::parse::<wire::Ask>(&frame.payload) {
+                        self.ask(ask);
+                    }
+                }
+                wire::ASK_GONE => {
+                    let id = frame.payload.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+                    if let Some(gone) = id.and_then(|id| self.asked.lock().unwrap().remove(&id)) {
+                        gone.store(true, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
         }
         self.alive.store(false, Ordering::Release);
+        // What asked them can't be answered any more.
+        for (_, gone) in self.asked.lock().unwrap().drain() {
+            gone.store(true, Ordering::Release);
+        }
         for (_, tx) in self.channels.lock().unwrap().drain() {
             let _ = tx.send(ChanMsg::Lost);
         }

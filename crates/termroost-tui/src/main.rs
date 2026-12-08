@@ -40,6 +40,11 @@ terminals run there.
 const HOST_ARG: &str = "host";
 
 fn main() -> ExitCode {
+    // Started by git or ssh to ask for a password, on a remote host this
+    // program serves as Terminal Rooster's helper.
+    if let Some(code) = termroost_core::askpass::run_helper() {
+        std::process::exit(code);
+    }
     match std::env::args().nth(1).as_deref() {
         Some(termroost_core::remote::REMOTE_ARG) => {
             logging::init_stderr();

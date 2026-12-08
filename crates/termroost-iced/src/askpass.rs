@@ -1,6 +1,9 @@
 //! Questions git and ssh ask while they run (passwords, key passphrases, new
 //! host keys; see `termroost_core::askpass`): shown one at a time, above
-//! everything else, dialogs too, until answered.
+//! everything else, dialogs too, until answered. They come from git here,
+//! from the ssh that connects to a remote host, and from git on such a host.
+//! One whose asker is gone meanwhile (it was stopped for taking too long,
+//! say) is taken down.
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -12,6 +15,7 @@ use termroost_core::askpass::{Prompt, PromptKind};
 
 use crate::app::{App, Message};
 use crate::dialogs::{DialogParts, modal, para};
+use crate::sidebar::muted_text;
 use crate::theme::Tone;
 use crate::ui;
 
@@ -34,8 +38,8 @@ pub(crate) struct Ask {
 #[derive(Default)]
 pub(crate) struct Asks {
     pub queue: VecDeque<Ask>,
-    /// The question answered last, and when.
-    last: Option<(String, Instant)>,
+    /// The question answered last, what asked it, and when.
+    last: Option<(String, u32, Instant)>,
 }
 
 impl Asks {
@@ -56,8 +60,12 @@ impl Hash for Prompts {
 
 impl App {
     pub(crate) fn ask(&mut self, prompt: Prompt) -> Task<Message> {
+        // By the same process: another one that asks the same (ssh started
+        // again) hasn't been answered yet.
         let retry = prompt.kind == PromptKind::Secret
-            && self.asks.last.as_ref().is_some_and(|(text, at)| *text == prompt.text && at.elapsed() < RETRY_WINDOW);
+            && self.asks.last.as_ref().is_some_and(|(text, asker, at)| {
+                *text == prompt.text && *asker == prompt.asker && at.elapsed() < RETRY_WINDOW
+            });
         self.asks.queue.push_back(Ask { prompt, input: String::new(), retry });
         if self.asks.queue.len() == 1 { self.focus_ask() } else { Task::none() }
     }
@@ -74,11 +82,16 @@ impl App {
         tracing::info!(ok, kind = ?a.prompt.kind, "git's question answered");
         if ok {
             a.prompt.answer(std::mem::take(&mut a.input));
-            self.asks.last = Some((a.prompt.text.clone(), Instant::now()));
+            self.asks.last = Some((a.prompt.text.clone(), a.prompt.asker, Instant::now()));
         } else {
             a.prompt.cancel();
             self.asks.last = None;
         }
+        self.focus_after_ask()
+    }
+
+    /// Gives the keyboard to the next question, or back to what had it.
+    fn focus_after_ask(&self) -> Task<Message> {
         if self.asks.open() {
             self.focus_ask()
         } else if self.dialog.is_some() {
@@ -86,6 +99,23 @@ impl App {
         } else {
             self.focus_active()
         }
+    }
+
+    /// Takes down the questions whose askers are gone: no answer would
+    /// reach them.
+    pub(crate) fn drop_withdrawn_asks(&mut self) -> Task<Message> {
+        let before = self.asks.queue.len();
+        let shown = self.asks.queue.front().map(|a| a.prompt.id);
+        self.asks.queue.retain(|a| !a.prompt.withdrawn());
+        if self.asks.queue.len() == before {
+            return Task::none();
+        }
+        tracing::info!(left = self.asks.queue.len(), "took down questions nobody waits for any more");
+        // The one on screen stayed: so does the keyboard.
+        if shown.is_some() && shown == self.asks.queue.front().map(|a| a.prompt.id) {
+            return Task::none();
+        }
+        self.focus_after_ask()
     }
 
     /// Gives the shown question's field the keyboard; a yes-or-no question
@@ -102,6 +132,9 @@ impl App {
         let a = self.asks.queue.front()?;
         let p = &a.prompt;
         let mut body = column![para(p.text.trim())].spacing(12);
+        if let Some(host) = &p.origin {
+            body = body.push(muted_text(format!("Asked on {host}.")));
+        }
         if a.retry {
             body = body.push(ui::note(Tone::Warning, para("That wasn't accepted. Try again.")));
         }

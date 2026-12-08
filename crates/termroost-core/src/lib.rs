@@ -288,6 +288,16 @@ impl Core {
         self.remotes.host(host).status()
     }
 
+    /// Connects to `host` now, on a thread, though an attempt may just have
+    /// failed: the user asked, so SSH may ask them what it needs to log in.
+    pub fn connect(&self, host: &str) {
+        let host = self.remotes.host(host);
+        host.let_ask_again();
+        std::thread::spawn(move || {
+            let _ = host.conn(true);
+        });
+    }
+
     /// Drops the connection to `host`, if there is one. Its terminals run on
     /// there and connect again by themselves, as after a broken connection.
     pub fn reconnect(&self, host: &str) {

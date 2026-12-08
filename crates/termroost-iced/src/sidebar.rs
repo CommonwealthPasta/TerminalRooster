@@ -289,7 +289,13 @@ impl App {
         };
         let note = text(line).size(MUTED_SIZE).wrapping(text::Wrapping::None).style(theme::tone_text_style(tone));
         Some(match why {
-            Some(why) => tip(note, why, tooltip::Position::Bottom),
+            // Clicked, it tries again now, and SSH may ask what it needs.
+            Some(why) => {
+                let again = mouse_area(note)
+                    .on_press(Message::ConnectHost(host.to_owned()))
+                    .interaction(iced::mouse::Interaction::Pointer);
+                tip(again, format!("{why}\nClick to try again"), tooltip::Position::Bottom)
+            }
             None => note.into(),
         })
     }

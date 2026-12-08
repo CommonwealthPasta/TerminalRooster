@@ -34,6 +34,9 @@ const NAME: &str = "terminalrooster-remote";
 const KEEP_BUILDS: usize = 4;
 /// How long connecting, SSH included, may take.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long it may take when SSH may ask the user something first (a key's
+/// passphrase, say), which takes them a while to answer.
+const ASKING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// How long copying the helper may take.
 const COPY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -149,11 +152,18 @@ pub(crate) fn launch_command(cmd: &HostCommand, host: &str) -> Result<Launch, St
 }
 
 /// Starts the helper on `host` over SSH, copying it there first if it
-/// isn't. `copying` is called before copying.
-pub(crate) fn launch(host: &str, copying: impl FnOnce()) -> Result<Launch, String> {
+/// isn't. `copying` is called before copying. `ask`: SSH may ask the user
+/// what it needs to log in (see [`crate::askpass`]), where questions are
+/// shown; otherwise it fails rather than ask.
+pub(crate) fn launch(host: &str, ask: bool, copying: impl FnOnce()) -> Result<Launch, String> {
     check_host(host)?;
+    let ask = ask && crate::askpass::enabled();
+    let timeout = if ask { ASKING_TIMEOUT } else { LAUNCH_TIMEOUT };
+    // Copying the helper there takes three connections: a key's passphrase
+    // is asked for once, not by each.
+    let _reuse = ask.then(crate::askpass::reuse_answers);
     let binaries = local_binaries();
-    let mut launch = Launch::start(ssh(host, &launch_script(binaries)), host, LAUNCH_TIMEOUT)?;
+    let mut launch = Launch::start(ssh(host, &launch_script(binaries), ask), host, timeout)?;
     let uname = match launch.started() {
         Started::Serving => return Ok(launch),
         Started::Missing(uname) => uname,
@@ -176,8 +186,9 @@ pub(crate) fn launch(host: &str, copying: impl FnOnce()) -> Result<Launch, Strin
         ));
     };
     copying();
-    copy(host, binary)?;
-    let mut launch = Launch::start(ssh(host, &launch_script(std::slice::from_ref(binary))), host, LAUNCH_TIMEOUT)?;
+    copy(host, binary, ask)?;
+    let script = launch_script(std::slice::from_ref(binary));
+    let mut launch = Launch::start(ssh(host, &script, ask), host, timeout)?;
     match launch.started() {
         Started::Serving => Ok(launch),
         _ => {
@@ -190,7 +201,7 @@ pub(crate) fn launch(host: &str, copying: impl FnOnce()) -> Result<Launch, Strin
 /// Copies the helper to the host, whole or not at all (its size is checked
 /// before it gets its name), and deletes builds there not used for longest
 /// (see [`KEEP_BUILDS`]; the launch script touches the one it starts).
-fn copy(host: &str, binary: &Binary) -> Result<(), String> {
+fn copy(host: &str, binary: &Binary, ask: bool) -> Result<(), String> {
     let name = &binary.name;
     let mut file =
         std::fs::File::open(&binary.path).map_err(|e| format!("can't read {}: {e}", binary.path.display()))?;
@@ -200,7 +211,7 @@ fn copy(host: &str, binary: &Binary) -> Result<(), String> {
         r#"exec sh -c 'set -e; d="$HOME/.terminalrooster/bin"; mkdir -p "$d"; t="$d/.upload-$$"; trap "rm -f \"$t\"" EXIT; cat > "$t"; [ "$(wc -c < "$t" | tr -d " ")" = "{size}" ]; chmod 755 "$t"; mv -f "$t" "$d/{name}"; for f in $(ls -t "$d"/{NAME}-* | tail -n +{keep}); do rm -f "$f"; done'"#
     );
     tracing::info!(host, binary = %binary.path.display(), name, "copying the remote helper");
-    let mut launch = Launch::start(ssh(host, &script), host, COPY_TIMEOUT)?;
+    let mut launch = Launch::start(ssh(host, &script, ask), host, COPY_TIMEOUT)?;
     let sent = std::io::copy(&mut file, &mut launch.stdin).and_then(|_| launch.stdin.flush());
     drop(launch.stdin);
     let status = launch.child.lock().unwrap().take().map(|mut c| c.wait());
@@ -212,16 +223,19 @@ fn copy(host: &str, binary: &Binary) -> Result<(), String> {
 }
 
 /// `ssh` running `script` on `host`, with what SSH needs to carry binary
-/// data and to notice a dead connection.
-fn ssh(host: &str, script: &str) -> Command {
+/// data and to notice a dead connection. `ask`: what it needs to log in (a
+/// key's passphrase, a password, a yes to a host's new key) it asks the
+/// user, in the app; otherwise it never asks, and fails instead.
+fn ssh(host: &str, script: &str, ask: bool) -> Command {
     let program = std::env::var_os(SSH_ENV).filter(|p| !p.is_empty()).unwrap_or_else(|| "ssh".into());
     let mut command = Command::new(program);
+    command.args(["-T", "-e", "none"]);
+    if ask {
+        crate::askpass::let_ask(&mut command);
+    } else {
+        command.args(["-o", "BatchMode=yes"]);
+    }
     command.args([
-        "-T",
-        "-e",
-        "none",
-        "-o",
-        "BatchMode=yes",
         "-o",
         "ConnectTimeout=20",
         "-o",
@@ -274,7 +288,15 @@ pub(crate) fn explain(host: &str, stderr: &[String], otherwise: &str) -> String 
         );
     }
     if said.iter().any(|l| l.contains("Host key verification failed")) {
-        return format!("{host}'s host key isn't known yet. Connect once with ssh {host} in a terminal to accept it.");
+        // Where questions are shown, SSH asks about it when the user tries again.
+        return if crate::askpass::enabled() {
+            format!(
+                "{host}'s host key isn't known yet, and wasn't accepted. Try again and accept it, or connect once \
+                 with ssh {host} in a terminal."
+            )
+        } else {
+            format!("{host}'s host key isn't known yet. Connect once with ssh {host} in a terminal to accept it.")
+        };
     }
     match said.last() {
         Some(last) => format!("Could not connect to {host}: {last}"),

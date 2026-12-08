@@ -20,6 +20,11 @@ SSH; it isn't meant to be run by hand.
 ";
 
 fn main() -> ExitCode {
+    // Started by git or ssh to ask for a password: asks the helper serving
+    // the connection, which has Terminal Rooster show the question.
+    if let Some(code) = termroost_core::askpass::run_helper() {
+        return exit(code);
+    }
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         Some(REMOTE_ARG) => {

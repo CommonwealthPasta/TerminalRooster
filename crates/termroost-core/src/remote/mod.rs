@@ -389,7 +389,9 @@ impl Machine {
         match self {
             Machine::Local => crate::files::resolve_dir(path),
             Machine::Remote(h) => {
-                // Asked for on purpose: worth trying again at once.
+                // Asked for on purpose: worth trying again at once, and SSH
+                // may ask what it needs.
+                h.let_ask_again();
                 h.conn(true)?;
                 h.call(Request::ResolveDir(path.into()), FILES_TIMEOUT).and_then(|r| r)
             }

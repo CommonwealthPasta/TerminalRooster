@@ -390,7 +390,9 @@ impl App {
                 return self.revert_pick(doc, pick);
             }
             GitViewMsg::LineFound(path, Some(line)) => {
-                return match self.prefs.diff_editor {
+                // An app of this computer can't open a file on another one.
+                let app = self.prefs.diff_editor.filter(|_| !self.files_machine().is_remote());
+                return match app {
                     Some(app) => self.open_in_app(app, path, line),
                     None => self.open_file_at(path, Some(line)),
                 };
