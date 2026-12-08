@@ -41,9 +41,13 @@ cargo xtask remote
 
 Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
 
+For a Windows host the helper is `terminalrooster-remote.exe`: a build on Windows puts it next to the app (`cargo build` builds both), where the app finds it, and the installer brings it. `cargo xtask package windows` builds the installer's by itself, with the C runtime linked in (into `target/remote-static/`), so a host needs nothing installed for it; the one a plain `cargo build` makes needs the Visual C++ runtime there. The app itself is not copied there (a release build has no console). A helper built for another system is found by its name next to the app, `terminalrooster-remote-<linux|windows>-<processor>` (`.exe` for Windows), or in that target's folder under `target/`.
+
+What `ssh` is given to run on a host is run by the login shell there, whichever it is, so it is asked in one of two ways (`remote::bootstrap`): through `sh`, which every POSIX shell can start, or as `powershell -EncodedCommand …`, which cmd and PowerShell both take as it is. A host is asked the first way, and the second if its shell failed on that; once connected it has said which system it runs, and is asked the way that fits.
+
 What a host does for the app lives in the core, where its helper has it too: `files` (listings, reading and writing, `files::moves`), `search`, and `git`. A request may open a channel for what comes as it happens (a terminal's output, a search's matches). The helper also passes two things the other way: what git and ssh ask there (`askpass`), and the tool calls of agents there (`mcp`). `remote::wire::VERSION` changes with the messages.
 
-`tests/remote.rs` runs the protocol end to end without SSH (the core's `remote::Transport::Command` starts the helper directly). For SSH itself, an `sshd` of your own on a spare port, with a `~/.ssh/config`-style file passed by a small `TERMINALROOSTER_SSH` wrapper (`exec ssh -F that-file "$@"`), works with the `remote` example.
+`tests/remote.rs` runs the protocol end to end without SSH (the core's `remote::Transport::Command` starts the helper directly). `crates/termroost-remote/tests/ssh.rs` starts the helper program itself the way a host does: it stands in for `ssh`, and runs what it is given with this computer's shells (`sh`; on Windows cmd, PowerShell, and Git's `sh` when there is one), in a home folder of its own. Neither meets a real SSH server. For SSH itself, an `sshd` of your own on a spare port, with a `~/.ssh/config`-style file passed by a small `TERMINALROOSTER_SSH` wrapper (`exec ssh -F that-file "$@"`), works with the `remote` example.
 
 ## Packaging (Linux)
 
