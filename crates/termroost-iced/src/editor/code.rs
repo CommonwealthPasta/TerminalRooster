@@ -263,7 +263,7 @@ impl<'a, Message> CodeEditor<'a, Message> {
     }
 
     /// Shows the file in miniature at the right edge, to see where its
-    /// parts are and go to them (see [`minimap`]).
+    /// parts and its changes are, and go to them (see [`minimap`]).
     pub fn minimap(mut self, minimap: bool) -> Self {
         self.minimap = minimap;
         self
@@ -989,7 +989,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         self.draw_marks(renderer, theme, text_bounds, state.digit);
         if let Some(mini) = self.miniature(bounds, state.numbers) {
             let editor = self.content.0.borrow();
-            mini.draw(renderer, style.value, editor.buffer(), state.mini_drag.is_some());
+            mini.draw(renderer, theme, style.value, editor.buffer(), self.changes, state.mini_drag.is_some());
         }
 
         let translation = text_bounds.position() - Point::ORIGIN;

@@ -1,16 +1,20 @@
 //! The file in miniature, in a strip at the right edge of the file editor.
 //!
-//! Each line is a row of dashes where it has text, and the part in view is
-//! shaded. A file with more lines than fit moves through the strip as it
-//! is scrolled. Pressing the strip goes to that part of the file, and
-//! dragging on scrolls.
+//! Each line is a row of dashes where it has text, the lines changed since
+//! the last commit are marked beside it, and the part in view is shaded. A
+//! file with more lines than fit moves through the strip as it is scrolled.
+//! Pressing the strip goes to that part of the file, and dragging on
+//! scrolls.
 
 use iced::advanced::graphics::text::cosmic_text;
 use iced::advanced::{Renderer as _, renderer};
-use iced::{Color, Point, Rectangle};
+use iced::{Color, Point, Rectangle, Theme};
+use termroost_core::git::LineChange;
+
+use crate::theme::{self, Tone};
 
 /// How wide the strip is.
-pub(super) const WIDTH: f32 = EDGE + GAP + COLUMNS as f32 * COLUMN + GAP;
+pub(super) const WIDTH: f32 = EDGE + BAR + GAP + COLUMNS as f32 * COLUMN + GAP;
 /// An editor narrower than this has no strip: its text needs the room.
 pub(super) const HIDE_BELOW: f32 = 480.0;
 /// How tall a line of the file is here, and how much of that its dashes take.
@@ -23,8 +27,11 @@ const COLUMNS: usize = 90;
 const TAB: usize = 4;
 /// The line that sets the strip off from the text.
 const EDGE: f32 = 1.0;
-/// The room left and right of the lines.
+/// The marks of changed lines, left of the lines.
+const BAR: f32 = 3.0;
 const GAP: f32 = 3.0;
+/// How thick the mark of removed lines is.
+const REMOVED: f32 = 2.0;
 
 /// The strip, and what of the file it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,9 +145,18 @@ impl Minimap {
         Some((fraction * self.max_top() as f32).round() as usize)
     }
 
-    /// Draws the strip: the text of `buffer` in the color `ink`, and where
-    /// the view is, stronger while the strip is `held`.
-    pub(super) fn draw(&self, renderer: &mut iced::Renderer, ink: Color, buffer: &cosmic_text::Buffer, held: bool) {
+    /// Draws the strip: the text of `buffer` in the color `ink`, the lines
+    /// that `changes` say differ from the last commit, and where the view
+    /// is, stronger while the strip is `held`.
+    pub(super) fn draw(
+        &self,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        ink: Color,
+        buffer: &cosmic_text::Buffer,
+        changes: &[(usize, LineChange)],
+        held: bool,
+    ) {
         let (strip, body) = (self.strip, self.body());
         let mut fill = |part: Rectangle, within: Rectangle, color: Color| {
             if let Some(bounds) = within.intersection(&part) {
@@ -152,7 +168,7 @@ impl Minimap {
         // The lines, from the first one shown.
         let start = self.start();
         let end = (start + self.rows()).min(buffer.lines.len());
-        let text_x = body.x + GAP;
+        let text_x = body.x + BAR + GAP;
         let dashes = ink.scale_alpha(0.42);
         for (row, line) in buffer.lines.get(start..end).unwrap_or_default().iter().enumerate() {
             let y = body.y + row as f32 * ROW;
@@ -162,7 +178,35 @@ impl Minimap {
                 fill(dash, body, dashes);
             });
         }
+        // What changed among them, beside them.
+        let shown = &changes[changes.partition_point(|(line, _)| *line < start)..];
+        let shown = &shown[..shown.partition_point(|(line, _)| *line < end)];
+        for (line, count, change) in stretches(shown) {
+            let y = body.y + (line - start) as f32 * ROW;
+            let mark = match change {
+                LineChange::Added | LineChange::Changed => {
+                    Rectangle { y, width: BAR, height: count as f32 * ROW, ..body }
+                }
+                // Between two lines: a dash across where they meet.
+                LineChange::RemovedAbove => {
+                    Rectangle { y: y - REMOVED / 2.0, width: BAR + GAP + 4.0, height: REMOVED, ..body }
+                }
+                LineChange::RemovedBelow => {
+                    Rectangle { y: y + ROW - REMOVED / 2.0, width: BAR + GAP + 4.0, height: REMOVED, ..body }
+                }
+            };
+            fill(mark, body, theme::tone_color(theme, tone(change)));
+        }
         fill(self.slider(), body, ink.scale_alpha(if held { 0.2 } else { 0.12 }));
+    }
+}
+
+/// The color a change is marked in, as beside the line numbers.
+fn tone(change: LineChange) -> Tone {
+    match change {
+        LineChange::Added => Tone::Success,
+        LineChange::Changed => Tone::Accent,
+        LineChange::RemovedAbove | LineChange::RemovedBelow => Tone::Danger,
     }
 }
 
@@ -197,6 +241,14 @@ fn runs(text: &str, mut each: impl FnMut(usize, usize)) {
     }
 }
 
+/// `changes` with lines next to each other that were added, or changed,
+/// taken together: where each stretch starts, and how many lines it is.
+fn stretches(changes: &[(usize, LineChange)]) -> impl Iterator<Item = (usize, usize, LineChange)> + '_ {
+    changes
+        .chunk_by(|a, b| a.1 == b.1 && b.0 == a.0 + 1 && matches!(a.1, LineChange::Added | LineChange::Changed))
+        .map(|stretch| (stretch[0].0, stretch.len(), stretch[0].1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +270,17 @@ mod tests {
         let long = "x".repeat(500);
         assert_eq!(runs_of(&long), [(0, COLUMNS)], "no further than the strip is wide");
         assert_eq!(runs_of(&format!("{}x", " ".repeat(COLUMNS))), []);
+    }
+
+    #[test]
+    fn changed_lines_next_to_each_other_are_one_stretch() {
+        use LineChange::{Added, Changed, RemovedAbove};
+        let changes = [(2, Added), (3, Added), (4, Changed), (5, Changed), (5, RemovedAbove), (9, Added), (11, Added)];
+        let found: Vec<_> = stretches(&changes).collect();
+        assert_eq!(found, [(2, 2, Added), (4, 2, Changed), (5, 1, RemovedAbove), (9, 1, Added), (11, 1, Added)]);
+        // Where lines were removed is a place each, not a stretch.
+        let removed: Vec<_> = stretches(&[(1, RemovedAbove), (2, RemovedAbove)]).collect();
+        assert_eq!(removed, [(1, 1, RemovedAbove), (2, 1, RemovedAbove)]);
     }
 
     /// A strip 300 tall (room for 100 lines) at the right of a view that
