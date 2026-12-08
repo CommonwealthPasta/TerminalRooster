@@ -63,36 +63,67 @@ pub(super) fn listen(
     stream.play().map_err(|e| cant_use(&e))?;
 
     let mut listener = Listener::new(config.sample_rate(), stop_after);
+    let stopped = hear(&rx, &failed, &mut listener, control, report, PATIENCE)?;
+    drop(stream);
+    if !stopped {
+        return Ok(None);
+    }
+    // What came in before the stream stopped still counts.
+    for chunk in rx.try_iter() {
+        listener.feed(&chunk);
+    }
+    Ok(Some(listener))
+}
+
+/// How long a stream may send nothing before it counts as stopped. A
+/// working one sends sound many times a second; one whose microphone was
+/// unplugged doesn't always say so.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Feeds `listener` what a stream sends over `rx`, until stopped or done
+/// (`true`) or cancelled (`false`). The stream has stopped working when it
+/// says so (`failed`), when it is gone, or when it has sent nothing for
+/// `patience`.
+fn hear(
+    rx: &mpsc::Receiver<Vec<f32>>,
+    failed: &Mutex<Option<String>>,
+    listener: &mut Listener,
+    control: &AtomicU8,
+    report: &dyn Fn(f32, bool),
+    patience: Duration,
+) -> Result<bool, String> {
+    let why = || failed.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let stopped_working = |why: Option<String>| match why {
+        Some(why) => format!("The microphone stopped working: {why}"),
+        None => "The microphone stopped working".to_owned(),
+    };
     let mut reported = Instant::now();
+    let mut heard = Instant::now();
     loop {
         match control.load(Ordering::Acquire) {
-            CANCEL => return Ok(None),
-            STOP => break,
+            CANCEL => return Ok(false),
+            STOP => return Ok(true),
             _ => {}
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
+                heard = Instant::now();
                 if listener.feed(&chunk) == State::Done {
-                    break;
+                    return Ok(true);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err("The microphone stopped working".into()),
+            Err(RecvTimeoutError::Timeout) if heard.elapsed() < patience => {}
+            // Quiet for too long, or gone: with what it last said, if anything.
+            Err(_) => return Err(stopped_working(why())),
         }
-        if let Some(e) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            return Err(format!("The microphone stopped working: {e}"));
+        if let Some(why) = why() {
+            return Err(stopped_working(Some(why)));
         }
         if reported.elapsed() >= REPORT_EVERY {
             report(listener.level(), listener.heard());
             reported = Instant::now();
         }
     }
-    drop(stream);
-    // What came in before the stream stopped still counts.
-    for chunk in rx.try_iter() {
-        listener.feed(&chunk);
-    }
-    Ok(Some(listener))
 }
 
 /// An input stream sending its sound, mixed down to one channel, to `tx`.
@@ -129,4 +160,67 @@ fn cant_use(e: &impl std::fmt::Display) -> String {
         ""
     };
     format!("The microphone can't be used: {e}.{hint}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What [`hear`] makes of a stream, with `patience` for its silence.
+    fn heard(
+        rx: &mpsc::Receiver<Vec<f32>>,
+        failed: Option<&str>,
+        control: &AtomicU8,
+        patience: Duration,
+    ) -> Result<bool, String> {
+        let failed = Mutex::new(failed.map(str::to_owned));
+        hear(rx, &failed, &mut Listener::new(16_000, None), control, &|_, _| {}, patience)
+    }
+
+    #[test]
+    fn a_stream_that_sends_nothing_has_stopped_working() {
+        // Its thread lives on (the sender is kept), as when a picked
+        // microphone is unplugged.
+        let (_tx, rx) = mpsc::channel();
+        let control = AtomicU8::new(super::super::RUN);
+        let patience = Duration::from_millis(150);
+        let started = Instant::now();
+        assert_eq!(heard(&rx, None, &control, patience), Err("The microphone stopped working".to_owned()));
+        assert!(started.elapsed() >= patience, "not before its patience is over");
+    }
+
+    #[test]
+    fn a_stream_that_is_gone_says_why() {
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let control = AtomicU8::new(super::super::RUN);
+        let stopped = heard(&rx, Some("unplugged"), &control, Duration::from_secs(60));
+        assert_eq!(stopped, Err("The microphone stopped working: unplugged".to_owned()));
+    }
+
+    #[test]
+    fn sound_keeps_it_listening_until_it_is_stopped() {
+        let (tx, rx) = mpsc::channel();
+        let control = Arc::new(AtomicU8::new(super::super::RUN));
+        let patience = Duration::from_millis(400);
+        let source = {
+            let control = control.clone();
+            std::thread::spawn(move || {
+                // For three times its patience: each piece of sound renews it.
+                let started = Instant::now();
+                while started.elapsed() < patience * 3 {
+                    let _ = tx.send(vec![0.0; 160]);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                control.store(STOP, Ordering::Release);
+                // The stream is still there when listening ends.
+                std::thread::sleep(Duration::from_millis(200));
+            })
+        };
+        assert_eq!(heard(&rx, None, &control, patience), Ok(true));
+        source.join().unwrap();
+
+        control.store(CANCEL, Ordering::Release);
+        assert_eq!(heard(&rx, None, &control, patience), Ok(false), "cancelled");
+    }
 }
