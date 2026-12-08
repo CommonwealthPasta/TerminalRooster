@@ -927,13 +927,16 @@ impl App {
                 }
             }
         };
-        let launch = match machine.host() {
+        let launch = match &machine {
             // On the host, over SSH of its own: the editor there, in the folder there.
-            Some(host) => Ok(external::launch_over_ssh(host, path, &root, line)),
-            None => external::launch_here(&self.prefs.editor_command, path, &root, setup).map(|l| match line {
-                Some(line) => l.at_line(line),
-                None => l,
-            }),
+            termroost_core::Machine::Remote(host) => {
+                Ok(external::launch_over_ssh(host.name(), path, &root, line, host.is_windows()))
+            }
+            termroost_core::Machine::Local => external::launch_here(&self.prefs.editor_command, path, &root, setup)
+                .map(|l| match line {
+                    Some(line) => l.at_line(line),
+                    None => l,
+                }),
         };
         let mut launch = match launch {
             Ok(l) => l,

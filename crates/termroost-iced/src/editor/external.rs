@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use termroost_core::remote;
 use termroost_core::session::shell::{self, EditorProgram, ShellCommand};
 
 /// What to run to edit a file.
@@ -98,16 +99,32 @@ pub fn line_keys(name: &str, line: u32) -> Option<Vec<u8>> {
 
 /// Edits `file` on SSH host `host`, in a terminal here running `ssh`:
 /// Neovim there, else Vim, started in `root` (the session's folder there),
-/// at `line` when one is given.
-pub fn launch_over_ssh(host: &str, file: &Path, root: &Path, line: Option<u32>) -> Launch {
-    let (dir, file) = (sh_quote(&root.display().to_string()), sh_quote(&file_arg(file, root)));
+/// at `line` when one is given. `windows`: the host runs Windows.
+pub fn launch_over_ssh(host: &str, file: &Path, root: &Path, line: Option<u32>, windows: bool) -> Launch {
+    let (dir, file) = (root.display().to_string(), file_arg(file, root));
     let at = line.map(|l| format!("+{l} ")).unwrap_or_default();
-    let script = format!(
-        "cd {dir} 2>/dev/null; if command -v nvim >/dev/null 2>&1; then exec nvim {at}{file}; else exec vim {at}{file}; fi"
-    );
-    let ssh = std::env::var(termroost_core::remote::SSH_ENV).ok().filter(|p| !p.is_empty()).unwrap_or("ssh".into());
-    // Run by the login shell there, whichever it is: all of it goes to sh.
-    let args = vec!["-t".into(), "--".into(), host.to_owned(), format!("exec sh -c {}", sh_quote(&script))];
+    // Run by the login shell there, whichever it is: all of it goes to sh,
+    // or on Windows to PowerShell.
+    let there = if windows {
+        // The folder and the file are not written into the script as they
+        // are: a name is someone's to choose.
+        let (dir, file) = (remote::powershell_string(&dir), remote::powershell_string(&file));
+        let script = format!(
+            "$ProgressPreference = 'SilentlyContinue'; $d = {dir}; $f = {file}; \
+             Set-Location -LiteralPath $d -ErrorAction SilentlyContinue; \
+             $e = 'vim'; if (Get-Command nvim -CommandType Application -ErrorAction SilentlyContinue) {{ $e = 'nvim' }}; \
+             & $e {at}$f; exit $LASTEXITCODE"
+        );
+        remote::powershell_command(&script, true)
+    } else {
+        let (dir, file) = (sh_quote(&dir), sh_quote(&file));
+        let script = format!(
+            "cd {dir} 2>/dev/null; if command -v nvim >/dev/null 2>&1; then exec nvim {at}{file}; else exec vim {at}{file}; fi"
+        );
+        format!("exec sh -c {}", sh_quote(&script))
+    };
+    let ssh = std::env::var(remote::SSH_ENV).ok().filter(|p| !p.is_empty()).unwrap_or("ssh".into());
+    let args = vec!["-t".into(), "--".into(), host.to_owned(), there];
     Launch { command: ShellCommand { program: ssh, args }, env: Vec::new(), name: "nvim".into() }
 }
 
@@ -133,13 +150,47 @@ mod tests {
 
     #[test]
     fn remote_files_open_in_the_hosts_editor() {
-        let l = launch_over_ssh("droplet", Path::new("/srv/app/src/it's.rs"), Path::new("/srv/app"), None);
+        let l = launch_over_ssh("droplet", Path::new("/srv/app/src/it's.rs"), Path::new("/srv/app"), None, false);
         assert_eq!(l.command.args[..3], ["-t", "--", "droplet"]);
         let script = &l.command.args[3];
         assert!(script.starts_with("exec sh -c '"), "{script}");
         assert!(script.contains("nvim"), "{script}");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
         assert_eq!(quit_keys(&l.name), quit_keys("nvim"));
+    }
+
+    /// On a host with Windows the login shell is cmd or PowerShell: what it
+    /// is given holds nothing for either to read, and says it in PowerShell.
+    #[cfg(windows)]
+    #[test]
+    fn files_on_a_windows_host_open_in_its_editor() {
+        let (root, file) = (Path::new(r"C:\Users\me\it's here"), Path::new(r"C:\Users\me\it's here\src\main.rs"));
+        let l = launch_over_ssh("winbox", file, root, Some(12), true);
+        assert_eq!(l.command.args[..3], ["-t", "--", "winbox"]);
+        let there = &l.command.args[3];
+        assert!(there.chars().all(|c| c.is_ascii_alphanumeric() || " -+/=".contains(c)), "{there}");
+        // Run here as cmd would run it there, with a stand-in for Neovim,
+        // which says whether it was started in the folder. Names may hold
+        // what PowerShell reads as the end of a string (a typographic quote
+        // too) or as a variable.
+        let dir = tempfile::tempdir().unwrap();
+        let stand_in = "@echo off\r\nif exist here.txt echo in the folder\r\necho with [%*]\r\n";
+        std::fs::write(dir.path().join("nvim.cmd"), stand_in).unwrap();
+        let work = dir.path().join("it\u{2019}s $HOME; 'here'");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("here.txt"), "").unwrap();
+        let l = launch_over_ssh("winbox", &work.join("src").join("it's $x.rs"), &work, Some(12), true);
+        // A short `PATH`, as a host has: cargo's own for a test run can
+        // be longer than cmd looks through.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let path =
+            std::env::join_paths([dir.path().to_path_buf(), system.join(r"WindowsPowerShell\v1.0"), system]).unwrap();
+        let mut cmd = std::process::Command::new("cmd.exe");
+        std::os::windows::process::CommandExt::raw_arg(&mut cmd, format!("/d /s /c \"{}\"", l.command.args[3]));
+        let out = cmd.env("PATH", path).current_dir(dir.path()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = said.lines().map(str::trim).collect();
+        assert_eq!(lines, ["in the folder", "with [+12 \"src/it's $x.rs\"]"], "{out:?}");
     }
 
     fn nvim() -> Option<EditorProgram> {
