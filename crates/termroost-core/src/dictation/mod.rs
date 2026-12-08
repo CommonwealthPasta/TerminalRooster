@@ -63,7 +63,9 @@ impl Dictation {
         let (tx, rx) = async_channel::unbounded();
         let worker = control.clone();
         let failed = tx.clone();
-        let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || run(options, &worker, &tx));
+        let spawned = std::thread::Builder::new()
+            .name("dictation".into())
+            .spawn(move || or_say_it_failed(&tx, || run(options, &worker, &tx)));
         if let Err(e) = spawned {
             let _ = failed.send_blocking(Update::Failed(format!("Dictation could not start: {e}")));
         }
@@ -90,6 +92,15 @@ impl Dictation {
 impl Drop for Dictation {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// Runs a dictation's `work`. Should it panic (the sound library does on
+/// some failures of the system's sound service), the dictation fails rather
+/// than leave whoever follows it waiting for news that never comes.
+fn or_say_it_failed(tx: &async_channel::Sender<Update>, work: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+        let _ = tx.send_blocking(Update::Failed("Dictation stopped unexpectedly".into()));
     }
 }
 
@@ -126,5 +137,20 @@ fn run(options: Options, control: &Arc<AtomicU8>, tx: &async_channel::Sender<Upd
             tracing::warn!(error = %e, "dictation could not transcribe");
             send(Update::Failed(e));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dictation_that_panics_says_it_failed() {
+        let (tx, rx) = async_channel::unbounded();
+        or_say_it_failed(&tx, || panic!("the sound service went away"));
+        assert_eq!(rx.try_recv(), Ok(Update::Failed("Dictation stopped unexpectedly".into())));
+
+        or_say_it_failed(&tx, || {});
+        assert!(rx.try_recv().is_err(), "nothing more to say when it went well");
     }
 }
