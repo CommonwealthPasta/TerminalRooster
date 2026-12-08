@@ -116,6 +116,12 @@ impl Content {
         self.0.borrow().buffer().scroll().line
     }
 
+    /// How far into its first line the view starts.
+    #[cfg(test)]
+    pub fn top_offset(&self) -> f32 {
+        self.0.borrow().buffer().scroll().vertical
+    }
+
     /// Whether `point`, counted from where the text starts, is on selected
     /// text.
     fn selected_at(&self, point: Point) -> bool {
@@ -1336,9 +1342,13 @@ mod tests {
     }
 
     /// In an editor 1000 wide: a point on the miniature's row `row` (each
-    /// stands for a line).
+    /// stands for a line), and one on its lane, `y` down.
     fn on_miniature(row: usize) -> Point {
         Point::new(1000.0 - minimap::WIDTH + 30.0, 1.0 + (row as f32 + 0.5) * 3.0)
+    }
+
+    fn on_lane(y: f32) -> Point {
+        Point::new(1000.0 - 4.0, 1.0 + y)
     }
 
     fn moved(position: Point) -> (Point, Event) {
@@ -1357,6 +1367,17 @@ mod tests {
         assert_eq!(content.top_line(), 100 - 16, "the line pressed is in the middle of the view");
         assert_eq!(content.cursor().position, at(0, 0), "the cursor stays where it was");
         assert_eq!(said, [Said::Did(Action::Scroll { lines: 0 })], "the app hears that the view moved");
+
+        // The lane is the whole file: half way down it is line 250.
+        with_miniature(&content, 1000.0, vec![(on_lane(299.0), press(mouse::Button::Left))]);
+        assert_eq!(content.top_line(), 250 - 16);
+        // Its end, and no further.
+        with_miniature(&content, 1000.0, vec![(on_lane(597.0), press(mouse::Button::Left))]);
+        let end = content.top_line();
+        assert!((468..=470).contains(&end), "{end}");
+        // And back up from there.
+        with_miniature(&content, 1000.0, vec![(on_lane(1.0), press(mouse::Button::Left))]);
+        assert_eq!((content.top_line(), content.top_offset()), (0, 0.0), "all of the first line shows");
 
         // A right-click there opens no menu.
         let said = with_miniature(&content, 1000.0, vec![(on_miniature(100), press(mouse::Button::Right))]);

@@ -3,8 +3,10 @@
 //! Each line is a row of dashes where it has text, the lines changed since
 //! the last commit are marked beside it, and the part in view is shaded. A
 //! file with more lines than fit moves through the strip as it is scrolled.
-//! Pressing the strip goes to that part of the file, and dragging on
-//! scrolls.
+//! So that all of a long file can be seen at once all the same, a lane at
+//! the strip's right edge stands for the whole file whatever its length:
+//! the same marks, and a thumb where the view is. Pressing either goes to
+//! that part of the file, and dragging on scrolls.
 
 use iced::advanced::graphics::text::cosmic_text;
 use iced::advanced::{Renderer as _, renderer};
@@ -14,7 +16,7 @@ use termroost_core::git::LineChange;
 use crate::theme::{self, Tone};
 
 /// How wide the strip is.
-pub(super) const WIDTH: f32 = EDGE + BAR + GAP + COLUMNS as f32 * COLUMN + GAP;
+pub(super) const WIDTH: f32 = EDGE + BAR + GAP + COLUMNS as f32 * COLUMN + GAP + LANE;
 /// An editor narrower than this has no strip: its text needs the room.
 pub(super) const HIDE_BELOW: f32 = 480.0;
 /// How tall a line of the file is here, and how much of that its dashes take.
@@ -30,6 +32,12 @@ const EDGE: f32 = 1.0;
 /// The marks of changed lines, left of the lines.
 const BAR: f32 = 3.0;
 const GAP: f32 = 3.0;
+/// The lane that stands for the whole file.
+const LANE: f32 = 7.0;
+/// The lane's thumb is this tall at least, to be seen and held in a long file.
+const MIN_THUMB: f32 = 18.0;
+/// A mark in the lane is this tall at least.
+const MIN_MARK: f32 = 2.0;
 /// How thick the mark of removed lines is.
 const REMOVED: f32 = 2.0;
 
@@ -80,7 +88,11 @@ impl Minimap {
 
     /// Where the lines of the file are drawn.
     fn body(&self) -> Rectangle {
-        Rectangle { x: self.strip.x + EDGE, width: self.strip.width - EDGE, ..self.strip }
+        Rectangle { x: self.strip.x + EDGE, width: self.strip.width - EDGE - LANE, ..self.strip }
+    }
+
+    fn lane(&self) -> Rectangle {
+        Rectangle { x: self.strip.x + self.strip.width - LANE, width: LANE, ..self.strip }
     }
 
     /// How many lines the strip has room for.
@@ -116,22 +128,41 @@ impl Minimap {
         Rectangle { y: body.y + top, height, ..body }
     }
 
+    /// The lane's thumb: as much of the lane as the view is of the file.
+    fn thumb(&self) -> Rectangle {
+        let lane = self.lane();
+        let height =
+            (self.page as f32 / self.lines as f32 * lane.height).clamp(MIN_THUMB.min(lane.height), lane.height);
+        Rectangle { y: lane.y + self.fraction() * (lane.height - height), height, ..lane }
+    }
+
     /// The line the view starts at once the strip is pressed at `at`, to
     /// have what was pressed in its middle. `None` for a press on the part
     /// in view, which is held where it is.
     pub(super) fn pressed(&self, at: Point) -> Option<usize> {
-        if self.slider().contains(at) {
-            return None;
-        }
-        let line = self.start() + ((at.y - self.strip.y).max(0.0) / ROW) as usize;
+        let line = if at.x >= self.lane().x {
+            if self.thumb().contains(at) {
+                return None;
+            }
+            ((at.y - self.strip.y) / self.strip.height * self.lines as f32) as usize
+        } else {
+            if self.slider().contains(at) {
+                return None;
+            }
+            self.start() + ((at.y - self.strip.y).max(0.0) / ROW) as usize
+        };
         Some(line.min(self.lines - 1).saturating_sub(self.page / 2).min(self.max_top()))
     }
 
     /// Takes hold of the strip at `at`, to drag on from there.
     pub(super) fn grab(&self, at: Point) -> Drag {
-        // The shade goes down the strip as the view goes down the file, as
-        // far as the lines shown go.
-        let track = self.lines.min(self.rows()).saturating_sub(self.page) as f32 * ROW;
+        let track = if at.x >= self.lane().x {
+            self.lane().height - self.thumb().height
+        } else {
+            // The shade goes down the strip as the view goes down the file,
+            // as far as the lines shown go.
+            self.lines.min(self.rows()).saturating_sub(self.page) as f32 * ROW
+        };
         Drag { y: at.y, fraction: self.fraction(), track }
     }
 
@@ -157,7 +188,7 @@ impl Minimap {
         changes: &[(usize, LineChange)],
         held: bool,
     ) {
-        let (strip, body) = (self.strip, self.body());
+        let (strip, body, lane) = (self.strip, self.body(), self.lane());
         let mut fill = |part: Rectangle, within: Rectangle, color: Color| {
             if let Some(bounds) = within.intersection(&part) {
                 renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, color);
@@ -198,6 +229,24 @@ impl Minimap {
             fill(mark, body, theme::tone_color(theme, tone(change)));
         }
         fill(self.slider(), body, ink.scale_alpha(if held { 0.2 } else { 0.12 }));
+
+        // The whole file, top to bottom.
+        fill(self.thumb(), lane, ink.scale_alpha(if held { 0.36 } else { 0.22 }));
+        let per_line = lane.height / self.lines as f32;
+        // Marks that come to the same spot of the lane are drawn once.
+        let mut drawn: Option<(Tone, f32)> = None;
+        for (line, count, change) in stretches(changes) {
+            let tone = tone(change);
+            let removed = matches!(change, LineChange::RemovedAbove | LineChange::RemovedBelow);
+            let below = if change == LineChange::RemovedBelow { 1.0 } else { 0.0 };
+            let height = if removed { MIN_MARK } else { (count as f32 * per_line).max(MIN_MARK) };
+            let y = (lane.y + (line as f32 + below) * per_line).min(lane.y + lane.height - height);
+            if drawn.is_some_and(|(last, bottom)| last == tone && y + height <= bottom + 0.5) {
+                continue;
+            }
+            drawn = Some((tone, y + height));
+            fill(Rectangle { x: lane.x + 1.0, y, width: LANE - 2.0, height }, lane, theme::tone_color(theme, tone));
+        }
     }
 }
 
@@ -290,9 +339,13 @@ mod tests {
         Minimap { strip, lines, first, visible: 20.min(lines - first), page: 20 }
     }
 
-    /// A point on the lines of the strip, `y` down it.
+    /// A point on the lines of the strip, `y` down it; and one on its lane.
     fn on_lines(y: f32) -> Point {
         Point::new(520.0, 10.0 + y)
+    }
+
+    fn on_lane(y: f32) -> Point {
+        Point::new(500.0 + WIDTH - 3.0, 10.0 + y)
     }
 
     #[test]
@@ -320,6 +373,12 @@ mod tests {
         assert_eq!(mini.slider().y, 10.0 + 40.0 * ROW);
         // The line pressed is one of those shown.
         assert_eq!(mini.pressed(on_lines(10.0 * ROW + 1.0)), Some(450));
+        // The lane is the whole file: its middle is line 500.
+        assert_eq!(mini.pressed(on_lane(150.0)), None, "on the thumb: held");
+        assert_eq!(strip(1000, 0).pressed(on_lane(150.0)), Some(490));
+        assert_eq!(strip(1000, 0).pressed(on_lane(299.0)), Some(980));
+        let thumb = strip(1000, 980).thumb();
+        assert_eq!((thumb.y + thumb.height, thumb.height), (310.0, MIN_THUMB));
     }
 
     #[test]
@@ -331,6 +390,9 @@ mod tests {
         assert_eq!(mini.dragged(drag, 15.0 + 40.0 * ROW), Some(490), "half way down");
         assert_eq!(mini.dragged(drag, 2000.0), Some(980), "no further than the end");
         assert_eq!(mini.dragged(drag, -50.0), Some(0));
+        // By the lane's thumb: from the top of the lane to its bottom.
+        let drag = mini.grab(on_lane(5.0));
+        assert_eq!(mini.dragged(drag, 15.0 + (300.0 - MIN_THUMB) / 2.0), Some(490));
         // A file that is all in view doesn't scroll.
         let small = strip(12, 0);
         assert_eq!(small.dragged(small.grab(on_lines(5.0)), 200.0), None);
