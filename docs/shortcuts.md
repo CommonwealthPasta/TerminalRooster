@@ -48,6 +48,7 @@ These apply only while a file open in the built-in editor has the keyboard, wher
 | `Ctrl+A` | Select all |
 | `Shift+F10`, menu key | Open the menu at the cursor |
 | `F12` | Go to definition |
+| `Shift+F12` | Show usages |
 | `Alt+Left` / `Alt+Right` | Go back / forward |
 | `Ctrl+I` | Show type and docs |
 | `F2` | Rename |

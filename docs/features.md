@@ -66,6 +66,10 @@ Files opened from **Files** can be edited directly in place:
 With a language's server installed (see [Language support](#language-support-in-neovim); the same servers, offered below the editor when missing), the built-in editor can:
 
 - **Go to definition** (`F12`, or `Ctrl`+click): jumps to where the symbol at the cursor is defined, opening its file if needed. **Go back** (`Alt+Left`) and **Go forward** (`Alt+Right`) return along the way you came. With several definitions, a list lets you pick.
+- **Show usages** (`Shift+F12`): lists what refers to the symbol at the cursor (a variable, a function, a class), where it is declared included, each with its file, line, and the line's text. Click one to go there, opening its file if needed; **Go back** returns. **Settings → Editor → Show usages in** picks where, as it does for [Neovim](#language-support-in-neovim):
+  - **List below** (the default): under the file. It stays open, also under the files you go to, until you close it.
+  - **Popup:** at the cursor. `↑` / `↓` and `Enter`, or a click, go to a usage; `Esc` closes it.
+  - **Right panel:** the **Usages** tab of the right panel, grouped by file.
 - **Show type and docs** (`Ctrl+I`): a card with the symbol's signature and documentation.
 - **Rename** (`F2`): type the new name in the box that opens on the symbol. Open files are changed in the editor (one undo step each, saved when you save); other files are rewritten on disk.
 - **Format file** (`Shift+Alt+F`): formats with the language's formatter (rustfmt, for Rust) as one undo step.
@@ -115,7 +119,7 @@ By default, Neovim launches with Terminal Rooster's bundled `init.lua` (`nvim -u
   - **Popup:** a list at the cursor. `Enter` or a click goes to a usage, `Esc` or `q` closes it.
   - **Right panel:** the **Usages** tab of Terminal Rooster's right panel, which is there while this is chosen. The usages are grouped by file; click one and the Neovim that listed them goes to it.
 
-  A change holds in the Neovims that run already.
+  A change holds in the Neovims that run already. The built-in editor follows the same setting (see [Language features](#language-features)).
 - ESLint and Tailwind activate only in projects configured for them. Visual Basic gets syntax highlighting only (Roslyn's published server does not load VB projects).
 - **Python:** Pyright checks against a project's own environment when it has one in `.venv` or `venv` at its top.
 - **Go:** `gopls` is built from source with `go install` (about a minute); what Go downloads and compiles for that is deleted afterwards. A Go on `PATH` older than 1.21 can't build `gopls` and is passed over. A Go that Terminal Rooster downloaded keeps the modules and build files of your projects in `lsp\go-files`, not in your user folder; Go and `gopls` still keep small caches and usage counters of their own in `%LOCALAPPDATA%\gopls`, `%LOCALAPPDATA%\goimports`, and `%APPDATA%\go`.
