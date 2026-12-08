@@ -155,6 +155,7 @@ impl App {
                     conflict_banner(id, t.conflict),
                     self.language_note(doc),
                     self.problems_panel(id, t),
+                    self.usages_below(),
                     self.status_line(doc, t)
                 ]
                 .into()

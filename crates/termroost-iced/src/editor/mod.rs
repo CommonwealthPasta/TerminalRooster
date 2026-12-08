@@ -20,6 +20,7 @@ pub(crate) mod picture;
 mod problems;
 mod saved;
 mod text;
+mod usages;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -328,6 +329,15 @@ pub enum EditorMsg {
     ServersTick,
     /// Go to one of the places a menu lists, by its number.
     JumpTo(DocId, usize),
+    /// The lines of the usages a file's language server listed were read:
+    /// what refers to what was at `at` when that was `asked`.
+    UsagesRead {
+        doc: DocId,
+        at: Position,
+        asked: u64,
+        usages: lsp::usages::Usages,
+        places: Vec<lsp::client::Location>,
+    },
     /// Go to one of a file's problems, by its number.
     GoToProblem(DocId, usize),
     /// Show the list of problems under the text, or hide it.
@@ -376,6 +386,7 @@ impl EditorMsg {
                 | EditorMsg::SyncServers
                 | EditorMsg::RenameInput(..)
                 | EditorMsg::Said(..)
+                | EditorMsg::UsagesRead { .. }
         )
     }
 }
@@ -649,6 +660,7 @@ impl App {
     /// folder is being deleted.
     pub(crate) fn drop_session_files(&mut self, tab: TabId) -> Vec<u32> {
         self.open_files_dirty = true;
+        self.usages.remove(&tab);
         let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
             self.lsp.forget(doc.id);
@@ -1504,6 +1516,9 @@ impl App {
                 Task::none()
             }
             EditorMsg::RenameSubmit => self.submit_rename(),
+            EditorMsg::UsagesRead { doc, at, asked, usages, places } => {
+                self.usages_read(doc, at, asked, usages, places)
+            }
             EditorMsg::GoToProblem(id, index) => Task::batch([self.go_to_problem(id, index), self.focus_active()]),
             EditorMsg::ToggleProblems => self.toggle_problems(),
             EditorMsg::Said(id, said) => {
@@ -1616,6 +1631,23 @@ mod tests {
         let id = app.session_files().unwrap().shown.unwrap();
         let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, path))));
         id
+    }
+
+    /// The file on screen once it is read and its cursor has gone to `line`
+    /// (which tests have to name: the steps there are sent as tasks, and
+    /// tests run none), a step at a time as the editor lays out each.
+    pub(crate) fn arrive(app: &mut App, line: usize) -> (PathBuf, Position) {
+        let shown = app.shown_doc().unwrap();
+        let (id, path) = (shown.id, shown.path.clone());
+        if matches!(shown.kind, DocKind::Loading) {
+            assert_eq!(app.go_to.get(&id), Some(&(line as u32 + 1)), "the line waits for the file to be read");
+            let _ =
+                app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path))));
+        }
+        for step in [GoStep::Past, GoStep::Above, GoStep::On] {
+            let _ = app.update(Message::Editor(EditorMsg::GoTo(id, line, step)));
+        }
+        (path, app.text_mut(id).unwrap().content.cursor().position)
     }
 
     #[test]

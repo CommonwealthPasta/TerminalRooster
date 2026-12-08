@@ -87,6 +87,7 @@ impl App {
             }
             Action::EditorSelectAll => act(self, text_editor::Action::SelectAll),
             Action::GoToDefinition => self.go_to_definition(id),
+            Action::ShowUsages => self.show_usages(id),
             Action::GoBack => self.go_back(id, false),
             Action::GoForward => self.go_back(id, true),
             Action::ShowInfo => self.show_info(id),
@@ -178,6 +179,7 @@ impl App {
         let served = self.doc(id).is_some_and(|(_, doc)| self.lsp_ready(&doc.path));
         let items = column![
             item("Go to definition", Action::GoToDefinition, served),
+            item("Show usages", Action::ShowUsages, served),
             item("Show type and docs", Action::ShowInfo, served),
             item("Rename…", Action::RenameSymbol, served),
             item("Format file", Action::FormatFile, served),

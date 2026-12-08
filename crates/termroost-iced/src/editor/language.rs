@@ -2,7 +2,8 @@
 //! a file's server hears of it when it opens and each time its text
 //! changes, and is asked where something is defined. What it answers moves
 //! the cursor there, in whatever file that is, and the places left this way
-//! can be gone back to.
+//! can be gone back to. It is also asked what refers to something (see
+//! `usages`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,9 @@ struct Asked {
 enum Waiting {
     /// Where what is at the cursor is defined.
     Definition,
+    /// What refers to what is at this place, the `asked`th time that is
+    /// asked, of the text at this version.
+    Usages { at: Position, asked: u64, version: u64 },
     /// What is at this place: its type, its documentation.
     Info(Position),
     /// Whether what is at this place can be renamed.
@@ -73,6 +77,8 @@ pub struct Lsp {
     pub note: Option<(DocId, String)>,
     /// The list of a file's problems shows under its text.
     pub problems_open: bool,
+    /// How often usages were asked for: those last asked for are shown.
+    pub(super) usages_asked: u64,
 }
 
 impl Default for Lsp {
@@ -86,6 +92,7 @@ impl Default for Lsp {
             jump_at: 0,
             note: None,
             problems_open: false,
+            usages_asked: 0,
         }
     }
 }
@@ -116,10 +123,14 @@ impl Lsp {
 }
 
 /// The word the cursor is in or just after: where it starts, and its text.
-fn word_at(content: &Content, at: Position) -> Option<(Position, String)> {
+pub(super) fn word_at(content: &Content, at: Position) -> Option<(Position, String)> {
     let line = content.line(at.line)?.text.into_owned();
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let column = at.column.min(line.len());
+    // A place from before the text changed may be inside a character now.
+    let mut column = at.column.min(line.len());
+    while !line.is_char_boundary(column) {
+        column -= 1;
+    }
     let start = line[..column].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(column, |(i, _)| i);
     let end = column + line[column..].chars().take_while(|c| is_word(*c)).map(char::len_utf8).sum::<usize>();
     (end > start).then(|| (Position { line: at.line, column: start }, line[start..end].to_owned()))
@@ -127,7 +138,7 @@ fn word_at(content: &Content, at: Position) -> Option<(Position, String)> {
 
 /// The text of a file as its server gets it: its lines, each ended the
 /// same way.
-fn text_of(doc: &TextDoc) -> String {
+pub(super) fn text_of(doc: &TextDoc) -> String {
     doc.content.lines().map(|line| line.text).collect::<Vec<_>>().join("\n")
 }
 
@@ -241,6 +252,20 @@ impl App {
         if let Some(at) = self.cursor_of(id) {
             self.lsp_ask(id, Request::Definition((at.line, at.column)), Waiting::Definition);
         }
+        Task::none()
+    }
+
+    /// Asks what refers to what is at the cursor of a file: its usages,
+    /// which show where the settings say when the answer comes.
+    pub(super) fn show_usages(&mut self, id: DocId) -> Task<Message> {
+        let Some(at) = self.cursor_of(id) else { return Task::none() };
+        // Every file as it is: any of them may refer to it.
+        self.lsp_sync();
+        // Asked again before an answer came: only this one is shown.
+        self.lsp.usages_asked += 1;
+        let asked = self.lsp.usages_asked;
+        let version = self.text_mut(id).map_or(0, |doc| doc.version);
+        self.lsp_ask(id, Request::References((at.line, at.column)), Waiting::Usages { at, asked, version });
         Task::none()
     }
 
@@ -371,6 +396,9 @@ impl App {
                     Task::none()
                 }
             },
+            (Waiting::Usages { at, asked, version }, Answer::References(places)) => {
+                self.usages_answered(id, at, asked, version, places)
+            }
             // What is at a place the cursor has left since isn't shown there.
             (Waiting::Info(at) | Waiting::CanRename(at), _) if self.cursor_of(id) != Some(at) => Task::none(),
             (Waiting::Info(at), Answer::Hover(said)) => {
@@ -419,7 +447,7 @@ impl App {
     /// What to say when a file's server had no answer: `nothing`, and that
     /// it is still busy, if it is. A server that hasn't taken in a project
     /// yet knows little of it.
-    fn nothing_found(&self, id: DocId, nothing: &str) -> String {
+    pub(super) fn nothing_found(&self, id: DocId, nothing: &str) -> String {
         let status = self.doc(id).map(|(_, doc)| self.lsp.hub.status(&doc.path));
         match status {
             Some(Status::Busy(server, what)) => format!("{nothing} {server} is still busy ({what})."),
@@ -449,6 +477,22 @@ impl App {
         }
         let start = place.range.start;
         self.open_at_column(place.path, start.line as usize, (start.character, place.encoding))
+    }
+
+    /// Moves the cursor to `place` from wherever it is in the file on
+    /// screen (which can be gone back to), as for a usage picked from a
+    /// list.
+    pub(crate) fn go_to_place(&mut self, place: Location) -> Task<Message> {
+        let from = self.shown_doc().filter(|doc| matches!(doc.kind, DocKind::Text(_))).map(|doc| doc.id);
+        match from {
+            Some(from) => self.jump_to(from, place),
+            // From the terminals, or a file the built-in editor doesn't show.
+            None => {
+                self.editor_popup = None;
+                let start = place.range.start;
+                self.open_at_column(place.path, start.line as usize, (start.character, place.encoding))
+            }
+        }
     }
 
     /// Moves the cursor of an open file to `line` (from 0), at `column` of
@@ -523,31 +567,13 @@ impl App {
 mod tests {
     use termroost_core::lsp::client::{Pos, Range};
 
-    use super::super::tests::{app_with_a_project, open};
-    use super::super::{GoStep, disk};
+    use super::super::tests::{app_with_a_project, arrive, open};
     use super::*;
 
     /// A place a server names: `line`, from `character` on.
     fn place(path: &Path, line: u32, character: u32) -> Location {
         let range = Range { start: Pos { line, character }, end: Pos { line, character: character + 1 } };
         Location { path: path.to_path_buf(), range, encoding: Encoding::Utf16 }
-    }
-
-    /// The file on screen once it is read and its cursor has gone to `line`
-    /// (which tests have to name: the steps there are sent as tasks, and
-    /// tests run none), a step at a time as the editor lays out each.
-    fn arrive(app: &mut App, line: usize) -> (PathBuf, Position) {
-        let shown = app.shown_doc().unwrap();
-        let (id, path) = (shown.id, shown.path.clone());
-        if matches!(shown.kind, DocKind::Loading) {
-            assert_eq!(app.go_to.get(&id), Some(&(line as u32 + 1)), "the line waits for the file to be read");
-            let _ =
-                app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path))));
-        }
-        for step in [GoStep::Past, GoStep::Above, GoStep::On] {
-            let _ = app.update(Message::Editor(EditorMsg::GoTo(id, line, step)));
-        }
-        (path, app.text_mut(id).unwrap().content.cursor().position)
     }
 
     #[test]
@@ -760,6 +786,7 @@ mod edit_tests {
         assert_eq!(word_at(&content, at(15)), Some((at(4), "total_área".to_owned())), "just after it");
         assert_eq!(word_at(&content, at(17)), None, "between = and a space");
         assert_eq!(word_at(&content, at(99)), None, "past the end, after `;`");
+        assert_eq!(word_at(&content, at(11)), Some((at(4), "total_área".to_owned())), "inside á: before it");
         assert_eq!(word_at(&content, Position { line: 9, column: 0 }), None);
     }
 }

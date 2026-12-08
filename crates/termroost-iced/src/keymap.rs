@@ -71,6 +71,7 @@ pub enum Action {
     EditorSelectAll,
     EditorMenu,
     GoToDefinition,
+    ShowUsages,
     GoBack,
     GoForward,
     ShowInfo,
@@ -92,7 +93,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 51] = [
+    pub const ALL: [Action; 52] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -136,6 +137,7 @@ impl Action {
         Action::EditorSelectAll,
         Action::EditorMenu,
         Action::GoToDefinition,
+        Action::ShowUsages,
         Action::GoBack,
         Action::GoForward,
         Action::ShowInfo,
@@ -199,6 +201,7 @@ impl Action {
             Action::EditorSelectAll => ("editor_select_all", "Select all", EDITOR, &["Mod+A"]),
             Action::EditorMenu => ("editor_menu", "Open the menu", EDITOR, &["Shift+F10", "Menu"]),
             Action::GoToDefinition => ("go_to_definition", "Go to definition", EDITOR, &["F12"]),
+            Action::ShowUsages => ("show_usages", "Show usages", EDITOR, &["Shift+F12"]),
             Action::GoBack => ("go_back", "Go back", EDITOR, &["Alt+Left"]),
             Action::GoForward => ("go_forward", "Go forward", EDITOR, &["Alt+Right"]),
             Action::ShowInfo => ("show_info", "Show type and docs", EDITOR, &["Mod+I"]),
