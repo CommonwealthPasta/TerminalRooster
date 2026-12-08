@@ -1,13 +1,13 @@
 //! Listening to the default microphone, until told to stop or the
 //! [`Listener`] says the user is done.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 
 use super::listen::{Listener, State};
 use super::{CANCEL, STOP};
@@ -40,9 +40,15 @@ pub(super) fn listen(
     let channels = usize::from(config.channels().max(1));
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let failed: Arc<Mutex<Option<String>>> = Arc::default();
+    let glitches = Arc::new(AtomicU32::new(0));
     let stream = {
         let failed = failed.clone();
+        let glitches = glitches.clone();
         let on_error = move |e: cpal::Error| {
+            if goes_on(e.kind()) {
+                glitches.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| e.to_string());
         };
         let format = config.sample_format();
@@ -65,6 +71,10 @@ pub(super) fn listen(
     let mut listener = Listener::new(config.sample_rate(), stop_after);
     let stopped = hear(&rx, &failed, &mut listener, control, report, PATIENCE)?;
     drop(stream);
+    let glitches = glitches.load(Ordering::Relaxed);
+    if glitches > 0 {
+        tracing::debug!(glitches, "dictation's microphone reported trouble it went on after");
+    }
     if !stopped {
         return Ok(None);
     }
@@ -124,6 +134,17 @@ fn hear(
             reported = Instant::now();
         }
     }
+}
+
+/// Whether a stream goes on after reporting `trouble`: sound was lost for a
+/// moment (some microphones say so as they start), its thread got no
+/// priority, or the system's default microphone changed. On that last one
+/// some systems move the stream along (`DeviceChanged`) and Windows leaves
+/// it on the microphone it has (`StreamInvalidated`): either way it listens
+/// on, and [`hear`] notices if that microphone is the one that went.
+fn goes_on(trouble: ErrorKind) -> bool {
+    use ErrorKind::{DeviceChanged, RealtimeDenied, StreamInvalidated, Xrun};
+    matches!(trouble, Xrun | RealtimeDenied | DeviceChanged | StreamInvalidated)
 }
 
 /// An input stream sending its sound, mixed down to one channel, to `tx`.
@@ -222,5 +243,11 @@ mod tests {
 
         control.store(CANCEL, Ordering::Release);
         assert_eq!(heard(&rx, None, &control, patience), Ok(false), "cancelled");
+    }
+
+    #[test]
+    fn a_default_microphone_change_is_not_the_end() {
+        assert!(goes_on(ErrorKind::Xrun) && goes_on(ErrorKind::StreamInvalidated) && goes_on(ErrorKind::DeviceChanged));
+        assert!(!goes_on(ErrorKind::DeviceNotAvailable) && !goes_on(ErrorKind::PermissionDenied));
     }
 }
