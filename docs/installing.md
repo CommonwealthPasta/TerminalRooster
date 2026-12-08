@@ -73,3 +73,19 @@ Logs are written to `stderr` and to daily rotating files (kept for 7 days) using
 - Panics include a full backtrace.
 - Set verbosity via `TERMINALROOSTER_LOG` (falling back to `RUST_LOG`; default is `info`). For example, `TERMINALROOSTER_LOG=debug` logs every command and `TERMINALROOSTER_LOG=terminalrooster=trace` logs every UI message.
 - Keystrokes are never logged.
+
+### What takes up the computer
+
+Once a minute a line is added to `resources.log` in the same folder, and every 15 seconds while memory is running out:
+
+```
+2026-12-08 08:18:57 memory 16.6 GB of 63.8 GB, asked for 18.4 GB of 113.8 GB, system 1.0 GB + 1.1 GB, 302 processes, 5553 threads, 143116 handles | in terminals: 41 programs 5.9 GB | left by closed terminals: 3 programs 2.1 GB (java.exe ×2 2.1 GB, adb.exe 0.0 GB) | most memory: rust-analyzer.exe 3.4 GB, … | busiest (100% is one processor): rustc.exe ×12 950%
+```
+
+- **memory**: in use, of what the computer has. **asked for**: what programs reserved, of what they may reserve in all (with the page file). **system**: Windows' own memory, the part that stays in memory and the part that may be paged out.
+- **in terminals**: the programs started in Terminal Rooster's terminals, however far down, and the memory they hold.
+- **left by closed terminals**: programs started in a terminal that has since closed and that [stayed on purpose](restoring.md#what-closing-a-terminal-ends), by name.
+- **most memory**, **busiest**: all programs on the computer, grouped by name.
+- A line says `MEMORY RUNS OUT` when less than a twentieth of the memory is free, or programs reserved nine tenths of what they may.
+
+Each line is on disk before the next thing happens, so after the computer stopped answering and was reset, the last lines tell what it was taken up by. The file starts over at 4 MB; what it held is kept as `resources.old.log`.

@@ -148,9 +148,26 @@ fn open(dir: &Path, helpers: bool) -> Core {
             antigravity: agents.join("antigravity"),
         },
         host: helpers.then_some(host),
+        resource_record: Duration::from_millis(300),
         ..Default::default()
     })
     .expect("open core")
+}
+
+/// The newest line of the record of what takes up the computer, once it
+/// says what `wanted` asks of it.
+fn record_says(dir: &Path, what: &str, wanted: impl Fn(&str) -> bool) -> String {
+    let file = dir.join("logs").join("resources.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let last = text.lines().last().unwrap_or_default();
+        if wanted(last) {
+            return last.to_owned();
+        }
+        assert!(Instant::now() < deadline, "the record never said {what}; its last line:\n{last}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The programs the stand-in agent started, by what they stand for. Ends
@@ -264,6 +281,38 @@ fn a_closed_terminal_under_a_helper_ends_what_ran_in_it() {
     let started = Started::in_terminal(&mut core, pane, dir.path());
 
     core.dispatch(Command::DeleteTab(tab)).unwrap();
+    drop(core);
+    started.check();
+}
+
+/// The record of what takes up the computer tells what the terminals'
+/// programs hold, and what a closed terminal left running: known by the
+/// environment they were started with, since nothing that led to them is
+/// there any more.
+#[test]
+fn the_record_tells_what_a_closed_terminal_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), false);
+    let (tab, pane) = project_with_cmd(&mut core, dir.path());
+    let started = Started::in_terminal(&mut core, pane, dir.path());
+    // How many programs the line counts after `what`.
+    let count =
+        |line: &str, what: &str| -> Option<usize> { line.split_once(what)?.1.split_once(" programs ")?.0.parse().ok() };
+    // The shell, the agent and the five programs it led to; the hosts of
+    // their hidden consoles count too.
+    let running =
+        record_says(dir.path(), "what runs in the terminal", |l| count(l, "| in terminals: ").is_some_and(|n| n >= 7));
+    assert!(!running.contains("left by closed terminals"), "{running}");
+    assert!(running.contains(" processes, ") && running.contains("| most memory: "), "{running}");
+
+    core.dispatch(Command::DeleteTab(tab)).unwrap();
+    // The daemon, what it started, and the program with a window (and the
+    // hosts of the two hidden consoles among them).
+    let left = record_says(dir.path(), "what the closed terminal left", |l| {
+        count(l, "| in terminals: ") == Some(0)
+            && count(l, "| left by closed terminals: ").is_some_and(|n| (3..=5).contains(&n))
+    });
+    assert!(left.to_lowercase().contains("ping.exe"), "by name: {left}");
     drop(core);
     started.check();
 }
