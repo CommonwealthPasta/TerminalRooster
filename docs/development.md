@@ -21,7 +21,7 @@ The Cargo workspace contains four application crates (plus `xtask` for setup and
   - `mcp` — the MCP server agents start (`terminalrooster mcp`, stdio) and the app's loopback `Listener`, which hands tool calls to the front end as `mcp::Call`s
 - **`termroost-iced`** — Desktop GUI built on `iced` 0.14 (`terminalrooster`). Implements the terminal widget, pane grid, sidebars, file/Git views, dialogs, settings, and themes (passing terminal palettes to core via `core.set_palette`). Bundles **JetBrains Mono** and **Noto Sans Symbols 2** (SIL OFL 1.1; licenses in `crates/termroost-iced/fonts/`).
 - **`termroost-tui`** — Terminal front end built on `ratatui` (`terminalrooster-tui`). Renders each terminal grid into the `ratatui` buffer and maps default/ANSI colors back to the outer terminal's palette.
-- **`termroost-remote`**: `terminalrooster-remote`, the helper copied to [remote hosts](remote.md). It is a thin `main` around the core's `remote::serve` (and `host::serve` for each terminal there). The app programs can be the helper too (`terminalrooster remote`), which is what gets copied when there is no static build at hand.
+- **`termroost-remote`** — `terminalrooster-remote`, the helper copied to [remote hosts](remote.md). It is a thin `main` around the core's `remote::serve` (and `host::serve` for each terminal there). The app programs can be the helper too (`terminalrooster remote`), which is what gets copied when there is no static build at hand.
 
 ### Remote hosts
 
@@ -40,6 +40,8 @@ cargo xtask remote
 ```
 
 Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
+
+What a host does for the app lives in the core, where its helper has it too: `files` (listings, reading and writing, `files::moves`), `search`, and `git`. A request may open a channel for what comes as it happens (a terminal's output, a search's matches). The helper also passes two things the other way: what git and ssh ask there (`askpass`), and the tool calls of agents there (`mcp`). `remote::wire::VERSION` changes with the messages.
 
 `tests/remote.rs` runs the protocol end to end without SSH (the core's `remote::Transport::Command` starts the helper directly). For SSH itself, an `sshd` of your own on a spare port, with a `~/.ssh/config`-style file passed by a small `TERMINALROOSTER_SSH` wrapper (`exec ssh -F that-file "$@"`), works with the `remote` example.
 

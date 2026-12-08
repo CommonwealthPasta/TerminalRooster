@@ -16,6 +16,7 @@ A project-based terminal manager for running coding agents (Claude Code, Codex, 
 - **Built-in side panel:** Browse, search, and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, and manage Git (log, staging, commits, branches, and worktrees).
 - **Dictation:** Speak into any terminal, to an agent or a shell; Whisper turns it into text on your own computer.
 - **Agents can drive it:** An optional MCP server lets agents list and close sessions, remove a worktree they merged along with its sessions, and open a file at a line to show you where something is.
+- **Projects on other computers:** A project can live on a server you reach with SSH. Its terminals, agents, files, search, and Git run there, and its terminals keep running when the connection drops.
 - **Themes:** Built-in light and dark themes that follow your OS, plus a live custom theme editor.
 - **Terminal UI:** Run `terminalrooster-tui` inside an existing terminal or over SSH against the same projects and sessions.
 
