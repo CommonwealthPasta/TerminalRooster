@@ -355,9 +355,11 @@ impl RemoteHost {
         watchdog.finish();
         if welcome.version != wire::VERSION {
             bootstrap::end_child(&child);
+            // One this computer copied there would be this version: it was
+            // put there by hand, in that folder or on its PATH.
             return Err(format!(
-                "{name} has a different version of Terminal Rooster's helper, which can't be used (remove it from \
-                 ~/.terminalrooster/bin there)"
+                "{name} has a different version of Terminal Rooster's helper, which can't be used. Update the \
+                 terminalrooster-remote on its PATH, or remove the one in ~/.terminalrooster/bin there."
             ));
         }
         let conn = Arc::new(Conn {
