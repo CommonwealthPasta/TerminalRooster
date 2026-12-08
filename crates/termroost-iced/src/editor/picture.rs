@@ -6,6 +6,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use termroost_core::Machine;
+
 use iced::Vector;
 use iced::advanced::image as raster;
 use iced::advanced::svg;
@@ -108,11 +110,11 @@ pub struct PictureDoc {
     pub deleted: bool,
 }
 
-/// Reads the picture at `path`, or says why it can't be shown.
-pub fn read(path: &Path) -> Result<FilePicture, String> {
+/// Reads the picture at `path` on `machine`, or says why it can't be shown.
+pub fn read(machine: &Machine, path: &Path) -> Result<FilePicture, String> {
     let kind = kind_of(path).ok_or("it is not a picture")?;
     let too_large = || format!("it is larger than {} MB", MAX_SIZE / (1024 * 1024));
-    let (bytes, stamp) = disk::read_bytes(path, MAX_SIZE, too_large)?;
+    let (bytes, stamp) = disk::read_bytes(machine, path, MAX_SIZE, too_large)?;
     let len = bytes.len() as u64;
     let picture = match kind {
         Kind::Raster => decode(&bytes)?,
@@ -211,14 +213,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.png");
         std::fs::write(&file, png(3, 2, 255)).unwrap();
-        let read = read(&file).unwrap();
+        let read = read(&Machine::Local, &file).unwrap();
         let p = &read.picture;
         assert_eq!((p.width, p.height, p.format), (3, 2, "PNG"));
         assert!(!p.transparent, "every pixel is opaque");
         assert_eq!(read.len, std::fs::metadata(&file).unwrap().len());
 
         std::fs::write(&file, png(1, 1, 128)).unwrap();
-        assert!(super::read(&file).unwrap().picture.transparent);
+        assert!(super::read(&Machine::Local, &file).unwrap().picture.transparent);
     }
 
     #[test]
@@ -226,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("really-a-png.jpg");
         std::fs::write(&file, png(2, 2, 255)).unwrap();
-        assert_eq!(read(&file).unwrap().picture.format, "PNG");
+        assert_eq!(read(&Machine::Local, &file).unwrap().picture.format, "PNG");
     }
 
     #[test]
@@ -234,13 +236,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("broken.png");
         std::fs::write(&file, b"not a picture").unwrap();
-        assert!(read(&file).is_err());
+        assert!(read(&Machine::Local, &file).is_err());
         let mut cut = png(4, 4, 255);
         cut.truncate(cut.len() / 2);
         std::fs::write(&file, cut).unwrap();
-        assert!(read(&file).is_err(), "cut short");
-        assert!(read(&dir.path().join("gone.png")).is_err());
-        assert!(read(dir.path()).is_err(), "a folder");
+        assert!(read(&Machine::Local, &file).is_err(), "cut short");
+        assert!(read(&Machine::Local, &dir.path().join("gone.png")).is_err());
+        assert!(read(&Machine::Local, dir.path()).is_err(), "a folder");
     }
 
     #[test]
@@ -250,17 +252,17 @@ mod tests {
         let svg =
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"><rect width="24" height="16"/></svg>"#;
         std::fs::write(&file, svg).unwrap();
-        let p = read(&file).unwrap().picture;
+        let p = read(&Machine::Local, &file).unwrap().picture;
         assert_eq!((p.width, p.height, p.format), (24, 16, "SVG"));
         assert!(matches!(p.image, Image::Vector(_)));
 
         // Only a viewBox: its size.
         std::fs::write(&file, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"/>"#).unwrap();
-        let p = read(&file).unwrap().picture;
+        let p = read(&Machine::Local, &file).unwrap().picture;
         assert_eq!((p.width, p.height), (100, 50));
 
         std::fs::write(&file, "<svg").unwrap();
-        assert!(read(&file).is_err());
+        assert!(read(&Machine::Local, &file).is_err());
     }
 
     #[test]

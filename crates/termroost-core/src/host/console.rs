@@ -11,7 +11,6 @@ use {
     super::client::{self, Connected},
     super::proto::{self, Exited, FrameReader},
     std::io,
-    std::net::TcpStream,
     std::sync::{Arc, Mutex},
     std::time::Duration,
 };
@@ -126,7 +125,7 @@ enum Ending {
 
 /// Writes the program's output to the console until it ends.
 #[cfg(windows)]
-fn show_output(mut reader: FrameReader<TcpStream>, output: &win::Output) -> Ending {
+fn show_output(mut reader: FrameReader<impl std::io::Read>, output: &win::Output) -> Ending {
     // The screen comes first; it is laid out for an empty one.
     output.write(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
     let mut utf8 = Utf8Joiner::default();

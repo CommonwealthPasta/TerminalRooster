@@ -12,13 +12,21 @@
 //! Only git commands that run off the UI thread may ask (see
 //! `git::let_ask`): a question asked while the UI thread waits for git
 //! could never be shown. The others fail instead of asking, as before.
+//!
+//! The `ssh` that connects to a remote host asks the same way (see
+//! [`crate::remote`]), and so does git on that host: its helper there is the
+//! app for git's questions, and passes each on over the connection to be
+//! shown here (see [`ask_here`]).
+//!
+//! A question whose asker ended meanwhile (git was stopped for taking too
+//! long, say) is withdrawn: see [`Prompt::withdrawn`].
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -35,7 +43,14 @@ struct Broker {
     helper: PathBuf,
     addr: SocketAddr,
     token: String,
+    /// Where questions go to be shown.
+    prompts: async_channel::Sender<Prompt>,
+    ids: AtomicU64,
 }
+
+/// How often a question waiting for its answer looks whether its asker is
+/// still there.
+const ASKER_POLL: Duration = Duration::from_millis(250);
 
 static BROKER: OnceLock<Broker> = OnceLock::new();
 
@@ -49,10 +64,16 @@ pub struct Prompt {
     /// The question as git or ssh put it; may span lines (a new host key).
     pub text: String,
     pub kind: PromptKind,
+    /// The process that asks (ssh, or git), to tell a question asked again
+    /// from the same one asked by another; 0 when not known.
+    pub asker: u32,
+    /// The remote host it was asked on; `None`: on this computer.
+    pub origin: Option<String>,
     reply: async_channel::Sender<Option<String>>,
+    gone: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptKind {
     /// A password or passphrase: not shown as it is typed.
     Secret,
@@ -74,6 +95,12 @@ impl Prompt {
         let _ = self.reply.try_send(None);
     }
 
+    /// Whether what asked is gone, so that no answer can reach it: the
+    /// question is to be taken down.
+    pub fn withdrawn(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
     /// Whether ssh asks before connecting to a host whose key it doesn't know.
     pub fn is_new_host(&self) -> bool {
         self.kind == PromptKind::YesNo && self.text.contains("authenticity of host")
@@ -87,6 +114,8 @@ impl Prompt {
             PromptKind::YesNo => "Allow?",
             PromptKind::Text => "Git needs a user name",
             PromptKind::Secret if text.contains("passphrase") => "SSH key passphrase",
+            // `me@host's password: `, as ssh asks.
+            PromptKind::Secret if text.contains("'s password") => "SSH password",
             PromptKind::Secret => "Git needs a password",
         }
     }
@@ -115,16 +144,104 @@ pub fn enable(helper: PathBuf) -> io::Result<async_channel::Receiver<Prompt>> {
     let addr = listener.local_addr()?;
     let token = new_token();
     let (tx, rx) = async_channel::unbounded();
-    let broker = Broker { helper, addr, token: token.clone() };
+    let broker = Broker { helper, addr, token: token.clone(), prompts: tx, ids: AtomicU64::new(1) };
     if BROKER.set(broker).is_err() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "asking for passwords is already set up"));
     }
-    std::thread::Builder::new().name("askpass".into()).spawn(move || serve(listener, token, tx))?;
+    std::thread::Builder::new().name("askpass".into()).spawn(move || serve(listener, token))?;
     tracing::debug!(%addr, "git and ssh ask for passwords here");
     Ok(rx)
 }
 
-/// Makes `cmd` (git) ask through the app, if [`enable`] was called.
+/// Secrets given while answers are reused (see [`reuse_answers`]): by
+/// question, the answer and the process that got it last.
+struct Reused {
+    /// How many [`Reuse`]s are held.
+    held: usize,
+    answers: std::collections::BTreeMap<String, (String, u32)>,
+}
+
+static REUSED: std::sync::Mutex<Reused> =
+    std::sync::Mutex::new(Reused { held: 0, answers: std::collections::BTreeMap::new() });
+
+fn reused() -> std::sync::MutexGuard<'static, Reused> {
+    REUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// While held, a secret the user gave is given again to another process
+/// that asks the very same question: see [`reuse_answers`].
+pub(crate) struct Reuse(());
+
+impl Drop for Reuse {
+    fn drop(&mut self) {
+        let mut reused = reused();
+        reused.held -= 1;
+        if reused.held == 0 {
+            reused.answers.clear();
+        }
+    }
+}
+
+/// Until the returned guard is dropped, a passphrase or password the user
+/// typed answers the same question from other processes too, unseen:
+/// connecting to a host can take several `ssh`s one after another, each
+/// asking for the same key's passphrase. A process that asks again was
+/// given a wrong one, and the user is asked. The secrets are forgotten
+/// with the last guard.
+pub(crate) fn reuse_answers() -> Reuse {
+    reused().held += 1;
+    Reuse(())
+}
+
+/// The answer to `text` given to another process than `asker` while
+/// answers are reused, which `asker` now gets too.
+fn reused_answer(text: &str, kind: PromptKind, asker: u32) -> Option<String> {
+    let mut reused = reused();
+    if reused.held == 0 || kind != PromptKind::Secret || asker == 0 {
+        return None;
+    }
+    let (answer, last) = reused.answers.get_mut(text)?;
+    if *last == asker {
+        return None;
+    }
+    *last = asker;
+    Some(answer.clone())
+}
+
+/// Keeps a secret the user gave `asker`, while answers are reused.
+fn keep_answer(text: &str, kind: PromptKind, asker: u32, answer: &str) {
+    let mut reused = reused();
+    if reused.held > 0 && kind == PromptKind::Secret {
+        reused.answers.insert(text.to_owned(), (answer.to_owned(), asker));
+    }
+}
+
+/// Whether questions can be asked here (see [`enable`]).
+pub(crate) fn enabled() -> bool {
+    BROKER.get().is_some_and(|b| b.prompts.receiver_count() > 0)
+}
+
+/// A question shown here that was asked elsewhere (see [`ask_here`]).
+pub(crate) struct Asked {
+    /// The answer, once given; `None`: cancelled.
+    pub answer: async_channel::Receiver<Option<String>>,
+    /// Set to take the question down, when what asked is gone.
+    pub gone: Arc<AtomicBool>,
+}
+
+/// Shows a question that was asked on remote host `origin`, as one asked
+/// here is. `None` when nothing shows questions here.
+pub(crate) fn ask_here(text: String, kind: PromptKind, asker: u32, origin: &str) -> Option<Asked> {
+    let b = BROKER.get().filter(|b| b.prompts.receiver_count() > 0)?;
+    let (reply, answer) = async_channel::bounded(1);
+    let gone = Arc::new(AtomicBool::new(false));
+    let id = b.ids.fetch_add(1, Ordering::Relaxed);
+    let prompt = Prompt { id, text, kind, asker, origin: Some(origin.to_owned()), reply, gone: gone.clone() };
+    b.prompts.send_blocking(prompt).ok()?;
+    Some(Asked { answer, gone })
+}
+
+/// Makes `cmd` (git, or ssh) ask through the app, if [`enable`] was called.
 pub(crate) fn let_ask(cmd: &mut Command) {
     let Some(b) = BROKER.get() else { return };
     cmd.env("GIT_ASKPASS", &b.helper)
@@ -136,13 +253,12 @@ pub(crate) fn let_ask(cmd: &mut Command) {
         .env(TOKEN_ENV, &b.token);
 }
 
-fn serve(listener: TcpListener, token: String, prompts: async_channel::Sender<Prompt>) {
-    let ids = std::sync::Arc::new(AtomicU64::new(1));
+fn serve(listener: TcpListener, token: String) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
-        let (token, prompts, ids) = (token.clone(), prompts.clone(), ids.clone());
+        let token = token.clone();
         std::thread::spawn(move || {
-            if let Err(e) = handle(conn, &token, &prompts, &ids) {
+            if let Err(e) = handle(conn, &token) {
                 tracing::debug!(error = %e, "askpass connection failed");
             }
         });
@@ -155,6 +271,9 @@ struct Request {
     prompt: String,
     /// `SSH_ASKPASS_PROMPT`, when ssh set it.
     hint: Option<String>,
+    /// The process that started the helper: what asks.
+    #[serde(default)]
+    asker: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,7 +283,9 @@ struct Reply {
 
 /// One question: hands it to the front end, waits for the answer and sends
 /// it back. Connections without the token get nothing.
-fn handle(conn: TcpStream, token: &str, prompts: &async_channel::Sender<Prompt>, ids: &AtomicU64) -> io::Result<()> {
+fn handle(conn: TcpStream, token: &str) -> io::Result<()> {
+    let Some(b) = BROKER.get() else { return Ok(()) };
+    let prompts = &b.prompts;
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut line = String::new();
     BufReader::new((&conn).take(MAX_REQUEST)).read_line(&mut line)?;
@@ -178,19 +299,91 @@ fn handle(conn: TcpStream, token: &str, prompts: &async_channel::Sender<Prompt>,
     let answer = if prompts.receiver_count() == 0 {
         // No front end shows questions (it quit).
         None
+    } else if let Some(given) = reused_answer(&req.prompt, kind, req.asker) {
+        tracing::info!("answered as the same question was a moment ago");
+        Some(given)
     } else {
         let (reply, answered) = async_channel::bounded(1);
-        let id = ids.fetch_add(1, Ordering::Relaxed);
-        match prompts.send_blocking(Prompt { id, text: req.prompt, kind, reply }) {
-            // Every copy of the prompt dropped unanswered ends the wait too.
-            Ok(()) => answered.recv_blocking().ok().flatten(),
+        let gone = Arc::new(AtomicBool::new(false));
+        let id = b.ids.fetch_add(1, Ordering::Relaxed);
+        let text = req.prompt.clone();
+        let prompt = Prompt { id, text: req.prompt, kind, asker: req.asker, origin: None, reply, gone: gone.clone() };
+        let answer = match prompts.send_blocking(prompt) {
+            Ok(()) => wait_for_answer(&conn, &answered, &gone),
             Err(_) => None,
+        };
+        if let Some(answer) = &answer {
+            keep_answer(&text, kind, req.asker, answer);
         }
+        answer
     };
     tracing::info!(answered = answer.is_some(), "askpass done");
     let mut out = serde_json::to_vec(&Reply { answer })?;
     out.push(b'\n');
     (&conn).write_all(&out)
+}
+
+/// Waits for a question's answer, or until the helper that asked it is
+/// gone (it ends with what started it): the question is withdrawn then.
+/// Every copy of the prompt dropped unanswered ends the wait too.
+fn wait_for_answer(
+    conn: &TcpStream,
+    answered: &async_channel::Receiver<Option<String>>,
+    gone: &AtomicBool,
+) -> Option<String> {
+    let _ = conn.set_nonblocking(true);
+    let answer = loop {
+        match answered.try_recv() {
+            Ok(answer) => break answer,
+            Err(async_channel::TryRecvError::Closed) => break None,
+            Err(async_channel::TryRecvError::Empty) => {}
+        }
+        // The helper says nothing more: an end of its connection is its end.
+        let mut byte = [0u8; 1];
+        match conn.peek(&mut byte) {
+            Ok(0) => {
+                gone.store(true, Ordering::Release);
+                break None;
+            }
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted => {
+                gone.store(true, Ordering::Release);
+                break None;
+            }
+            _ => {}
+        }
+        std::thread::sleep(ASKER_POLL);
+    };
+    let _ = conn.set_nonblocking(false);
+    answer
+}
+
+/// Ends this helper when what started it is gone (ssh was stopped, say), so
+/// its question doesn't wait for an answer that goes nowhere.
+fn end_with_parent() {
+    #[cfg(unix)]
+    {
+        let parent = std::os::unix::process::parent_id();
+        let _ = std::thread::Builder::new().name("parent-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(ASKER_POLL);
+                if std::os::unix::process::parent_id() != parent {
+                    std::process::exit(1);
+                }
+            }
+        });
+    }
+}
+
+/// The process that started this one, as [`Prompt::asker`].
+fn parent_pid() -> u32 {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::parent_id()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
 /// When git or ssh started this process to ask something (see [`enable`]):
@@ -207,6 +400,7 @@ pub fn run_helper() -> Option<i32> {
     if hint.as_deref() == Some("none") {
         return Some(0);
     }
+    end_with_parent();
     Some(match ask(&addr, &token, &prompt, hint) {
         Ok(Some(answer)) => {
             let mut out = io::stdout().lock();
@@ -228,7 +422,8 @@ pub fn run_helper() -> Option<i32> {
 fn ask(addr: &str, token: &str, prompt: &str, hint: Option<String>) -> io::Result<Option<String>> {
     let addr: SocketAddr = addr.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad address"))?;
     let conn = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
-    let mut req = serde_json::to_vec(&Request { token: token.to_owned(), prompt: prompt.to_owned(), hint })?;
+    let request = Request { token: token.to_owned(), prompt: prompt.to_owned(), hint, asker: parent_pid() };
+    let mut req = serde_json::to_vec(&request)?;
     req.push(b'\n');
     (&conn).write_all(&req)?;
     // The person may take a while to answer: no timeout.
@@ -265,8 +460,16 @@ mod tests {
         (BROKER.get().unwrap(), rx)
     }
 
+    /// The tests share the broker, and a question goes to whichever of them
+    /// waits for one: those that take questions run one at a time.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn questions_reach_the_front_end_and_answers_come_back() {
+        let _alone = alone();
         let (b, prompts) = broker();
         let (addr, token) = (b.addr.to_string(), b.token.clone());
         let asking = {
@@ -289,6 +492,85 @@ mod tests {
         let asking = std::thread::spawn(move || ask(&addr, &token, "Username for 'https://x': ", None));
         drop(prompts.recv_blocking().unwrap());
         assert_eq!(asking.join().unwrap().unwrap(), None);
+    }
+
+    #[test]
+    fn a_question_whose_asker_is_gone_is_withdrawn() {
+        let _alone = alone();
+        let (b, prompts) = broker();
+        // A helper that asks, and ends before it is answered.
+        let conn = TcpStream::connect(b.addr).unwrap();
+        let text = "Enter passphrase for key 'gone': ";
+        let request = Request { token: b.token.clone(), prompt: text.into(), hint: None, asker: 4242 };
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        (&conn).write_all(&line).unwrap();
+        let p = loop {
+            let p = prompts.recv_blocking().unwrap();
+            if p.text == text {
+                break p;
+            }
+        };
+        assert_eq!((p.asker, p.origin.as_deref(), p.withdrawn()), (4242, None, false));
+        drop(conn);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !p.withdrawn() {
+            assert!(std::time::Instant::now() < until, "still up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_question_asked_on_a_host_is_shown_here() {
+        let _alone = alone();
+        let (_, prompts) = broker();
+        let text = "Password for 'https://me@host.example': ";
+        let asked = ask_here(text.into(), PromptKind::Secret, 7, "droplet").expect("questions are shown");
+        let p = loop {
+            let p = prompts.recv_blocking().unwrap();
+            if p.text == text {
+                break p;
+            }
+        };
+        assert_eq!((p.origin.as_deref(), p.asker), (Some("droplet"), 7));
+        p.answer("secret".into());
+        assert_eq!(asked.answer.recv_blocking().unwrap().as_deref(), Some("secret"));
+        assert!(enabled());
+    }
+
+    #[test]
+    fn a_secret_is_asked_for_once_while_answers_are_reused() {
+        let _alone = alone();
+        let (b, prompts) = broker();
+        let text = "Enter passphrase for key 'shared': ";
+        let ask_as = |asker: u32| {
+            let (addr, token) = (b.addr, b.token.clone());
+            std::thread::spawn(move || {
+                let conn = TcpStream::connect(addr).unwrap();
+                let request = Request { token, prompt: text.into(), hint: None, asker };
+                let mut line = serde_json::to_vec(&request).unwrap();
+                line.push(b'\n');
+                (&conn).write_all(&line).unwrap();
+                let mut reply = String::new();
+                BufReader::new(&conn).read_line(&mut reply).unwrap();
+                serde_json::from_str::<Reply>(&reply).unwrap().answer
+            })
+        };
+        let reuse = reuse_answers();
+        let first = ask_as(11);
+        prompts.recv_blocking().unwrap().answer("open sesame".into());
+        assert_eq!(first.join().unwrap().as_deref(), Some("open sesame"));
+        // Another process gets it unasked; one that asks again didn't get in with it.
+        assert_eq!(ask_as(12).join().unwrap().as_deref(), Some("open sesame"));
+        let again = ask_as(12);
+        prompts.recv_blocking().unwrap().answer("the right one".into());
+        assert_eq!(again.join().unwrap().as_deref(), Some("the right one"));
+        assert_eq!(ask_as(13).join().unwrap().as_deref(), Some("the right one"));
+        // Forgotten once nothing reuses them.
+        drop(reuse);
+        let later = ask_as(14);
+        prompts.recv_blocking().unwrap().cancel();
+        assert_eq!(later.join().unwrap(), None);
     }
 
     #[test]

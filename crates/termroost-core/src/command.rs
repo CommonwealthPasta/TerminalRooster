@@ -18,6 +18,9 @@ pub enum Command {
         name: String,
         working_dir: PathBuf,
         shell: Option<String>,
+        /// The SSH host its folder is on (see [`crate::Project::host`]).
+        #[serde(default)]
+        host: Option<String>,
     },
     RenameProject {
         project: ProjectId,
@@ -286,4 +289,9 @@ pub enum Event {
     /// The Neovim in a terminal listed a name's usages for the right panel,
     /// in the file it was started with (see [`crate::lsp::usages`]).
     UsagesListed(PaneId),
+    /// The connection to a remote host changed (see [`crate::RemoteHost::status`]).
+    Remote {
+        host: String,
+        status: crate::remote::RemoteStatus,
+    },
 }

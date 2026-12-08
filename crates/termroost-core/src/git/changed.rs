@@ -6,11 +6,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use super::diff::FileStatus;
 use super::{Repo, StatusEntry, Uncommitted, git, status_entries};
+use crate::remote::wire::GitOp;
 
 /// How a file (or a new folder) differs from the last commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub status: FileStatus,
     /// It is a change the user ignored and nothing else (see
@@ -19,9 +22,12 @@ pub struct Change {
 }
 
 /// What is not committed in a working tree (see [`Repo::changed`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changed {
     count: Uncommitted,
+    /// Its paths are kept in small letters, as the computer the working
+    /// tree is on takes names that differ in case for one file (see [`key`]).
+    folds_case: bool,
     /// Each changed file, or new folder, by its full path (as [`key`] has it).
     files: HashMap<PathBuf, Change>,
     /// How many changes wait to be committed under each folder, by its full
@@ -30,10 +36,11 @@ pub struct Changed {
 }
 
 /// A path as the changes are kept by. Windows takes names that differ in
-/// case for one file, and git may know a file by another case than its
-/// folder shows (after it was renamed to the same name in another case).
-fn key(path: &Path) -> Cow<'_, Path> {
-    if cfg!(windows) { Cow::Owned(PathBuf::from(path.to_string_lossy().to_lowercase())) } else { Cow::Borrowed(path) }
+/// case for one file (`folds_case`), and git may know a file by another
+/// case than its folder shows (after it was renamed to the same name in
+/// another case).
+fn key(path: &Path, folds_case: bool) -> Cow<'_, Path> {
+    if folds_case { Cow::Owned(PathBuf::from(path.to_string_lossy().to_lowercase())) } else { Cow::Borrowed(path) }
 }
 
 impl Changed {
@@ -41,12 +48,14 @@ impl Changed {
     /// from there as git writes it: `src/main.rs`, and `docs/` for a new
     /// folder.
     pub fn of<'a>(worktree: &Path, changes: impl IntoIterator<Item = (&'a str, Change)>) -> Changed {
-        let mut changed = Changed::default();
-        let top = key(worktree);
+        // As this computer takes names: the one the working tree is on.
+        let folds_case = cfg!(windows);
+        let mut changed = Changed { folds_case, ..Changed::default() };
+        let top = key(worktree, folds_case);
         let mut new_folders = false;
         for (path, change) in changes {
             new_folders |= path.ends_with('/');
-            let path = key(&worktree.join(path.trim_end_matches('/'))).into_owned();
+            let path = key(&worktree.join(path.trim_end_matches('/')), folds_case).into_owned();
             changed.count.changes += 1;
             if change.ignored {
                 changed.count.ignored += 1;
@@ -84,14 +93,14 @@ impl Changed {
     /// How the file at `path` changed, if it did. A new folder is one change
     /// too, which stands for all that is in it: git names none of it.
     pub fn at(&self, path: &Path) -> Option<Change> {
-        self.files.get(key(path).as_ref()).copied()
+        self.files.get(key(path, self.folds_case).as_ref()).copied()
     }
 
     /// How many changes wait to be committed in the folder at `dir`, however
     /// deep: those the user ignored are not among them, and files that were
     /// deleted are. Nothing for a new folder, which is one change itself.
     pub fn within(&self, dir: &Path) -> usize {
-        self.folders.get(key(dir).as_ref()).copied().unwrap_or(0)
+        self.folders.get(key(dir, self.folds_case).as_ref()).copied().unwrap_or(0)
     }
 }
 
@@ -117,6 +126,9 @@ impl Repo {
     /// [`Repo::changes`] counts it, and which of it the user ignored. Like
     /// it, it never takes the index lock.
     pub fn changed(&self) -> Result<Changed, String> {
+        if let Some(out) = self.on_host(GitOp::Changed, Err) {
+            return out;
+        }
         let out = git(&self.worktree, &["--no-optional-locks", "status", "--porcelain", "-z"])?;
         let entries = status_entries(&out);
         let ignored = self.ignored_among(&entries);

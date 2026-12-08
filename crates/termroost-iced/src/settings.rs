@@ -810,7 +810,8 @@ impl App {
 
         let on = self.prefs.mcp_server;
         let switch = ui::switch(on).on_toggle(|on| Message::Mcp(McpMsg::Enable(on)));
-        let help = "Lets coding agents list sessions, close them, and remove worktrees with their sessions.";
+        let help =
+            "Lets coding agents list sessions, close them, remove worktrees with their sessions, and show you files.";
         let mut col = column![
             row![container(about("MCP server", Some(help.to_owned()))).width(Length::Fill), switch]
                 .spacing(24)

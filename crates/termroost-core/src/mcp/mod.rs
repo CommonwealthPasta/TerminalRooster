@@ -1,6 +1,7 @@
 //! An MCP (Model Context Protocol) server, through which coding agents act
-//! on Terminal Rooster: list its sessions, close them, and remove a git
-//! worktree together with its sessions (see [`Tool`]).
+//! on Terminal Rooster: list its sessions, close them, remove a git
+//! worktree together with its sessions, and show the user a file in its
+//! editor (see [`Tool`]).
 //!
 //! It comes in two halves:
 //!
@@ -15,6 +16,12 @@
 //! `<data dir>/mcp.json`, readable by its user only like the rest of the
 //! data directory. Without that file the MCP server is off (or the app is
 //! not running), and tool calls say so.
+//!
+//! An agent on a remote host starts the same server there (the host's
+//! helper, as `mcp`). The helper serving the connection listens for it as
+//! the app does here, in the folder [`DIR_ENV`] names in that host's
+//! terminals, and passes each call over the connection to the app (see
+//! [`deliver`]), which hears which host it came from ([`Call::host`]).
 
 mod stdio;
 pub mod tools;
@@ -34,6 +41,31 @@ pub use tools::{BranchChoice, Tool};
 
 /// Longer requests and answers are taken for garbage.
 const MAX_LINE: u64 = 1 << 20;
+/// Set in a remote host's terminals: the folder whose `mcp.json` says how
+/// to reach the helper that passes calls on to the app, in place of the
+/// app's own data directory.
+pub const DIR_ENV: &str = "TERMINALROOSTER_MCP_DIR";
+
+/// Where the app's listener hands calls to the front end, for calls that
+/// come from remote hosts (see [`deliver`]).
+static FRONT_END: std::sync::Mutex<Option<async_channel::Sender<Call>>> = std::sync::Mutex::new(None);
+
+fn front_end() -> std::sync::MutexGuard<'static, Option<async_channel::Sender<Call>>> {
+    FRONT_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Makes a call that an agent on remote host `host` made, in this app, and
+/// waits for the answer. Says so when the MCP server is off here.
+pub(crate) fn deliver(tool: Tool, ancestors: Vec<u32>, host: &str) -> ToolResult {
+    let Some(calls) = front_end().clone() else { return ToolResult::error(OFF) };
+    tracing::info!(?tool, host, "an agent on a host calls");
+    let (reply, answered) = async_channel::bounded(1);
+    let call = Call { tool, ancestors, host: Some(host.to_owned()), reply };
+    match calls.send_blocking(call) {
+        Ok(()) => answered.recv_blocking().unwrap_or_else(|_| ToolResult::error("Terminal Rooster did not do it.")),
+        Err(_) => ToolResult::error(OFF),
+    }
+}
 /// Says it can't reach the app.
 const OFF: &str = "Terminal Rooster isn't running, or its MCP server is off. It is turned on in Terminal Rooster's \
                    Settings, under Integrations.";
@@ -91,6 +123,9 @@ pub struct Call {
     /// agent, and the shell the agent was started from. A terminal whose
     /// shell is among them is the agent's.
     pub ancestors: Vec<u32>,
+    /// The remote host the agent runs on, whose processes `ancestors` are
+    /// and whose files its paths name; `None`: this computer.
+    pub host: Option<String>,
     reply: async_channel::Sender<ToolResult>,
 }
 
@@ -99,7 +134,13 @@ impl Call {
     /// answer arrives.
     pub fn new(tool: Tool, ancestors: Vec<u32>) -> (Call, async_channel::Receiver<ToolResult>) {
         let (reply, answered) = async_channel::bounded(1);
-        (Call { tool, ancestors, reply }, answered)
+        (Call { tool, ancestors, host: None, reply }, answered)
+    }
+
+    /// [`Call::new`], as made by an agent on remote host `host`.
+    pub fn from_host(tool: Tool, ancestors: Vec<u32>, host: &str) -> (Call, async_channel::Receiver<ToolResult>) {
+        let (call, answered) = Call::new(tool, ancestors);
+        (Call { host: Some(host.to_owned()), ..call }, answered)
     }
 
     pub fn answer(&self, result: ToolResult) {
@@ -128,6 +169,7 @@ impl Listener {
         // From here on, dropping it takes the file away again.
         let listener = Listener { addr, info_file, stop: stop.clone() };
         let (tx, rx) = async_channel::unbounded();
+        *front_end() = Some(tx.clone());
         std::thread::Builder::new().name("mcp".into()).spawn(move || serve(socket, &token, &tx, &stop))?;
         tracing::info!(%addr, "MCP server on");
         Ok((listener, rx))
@@ -137,6 +179,7 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        *front_end() = None;
         // Wakes the thread waiting for a connection, which then ends.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
         if read_info(&self.info_file).is_some_and(|info| info.pid == std::process::id()) {

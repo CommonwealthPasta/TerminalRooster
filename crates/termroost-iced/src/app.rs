@@ -13,7 +13,7 @@ use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim};
 use termroost_core::{
     Activity, AgentEvent, AgentKind, Alert, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId,
-    TabId, TaskId, dictation, git,
+    RemoteStatus, TabId, TaskId, dictation, git,
 };
 
 use crate::all_tasks::{AllTasks, AllTasksMsg};
@@ -31,7 +31,7 @@ use crate::keymap::{Action, Combo, Keymap, Scope};
 use crate::languages::{InstallMode, LangMsg, Languages};
 use crate::layout_conv;
 use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
-use crate::mcp::{McpMsg, McpServer};
+use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
 use crate::notify::{self, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -264,6 +264,10 @@ pub enum Dialog {
         name: String,
         dir: String,
         shell: String,
+        /// The SSH host the project is on; empty: this computer.
+        host: String,
+        /// The host is being asked whether the folder is there.
+        checking: bool,
         error: Option<String>,
     },
     ConfirmDeleteProject(ProjectId),
@@ -515,6 +519,8 @@ pub enum Message {
     Shortcut(Action),
 
     SelectProject(ProjectId),
+    /// Try now to connect to a remote host that couldn't be reached.
+    ConnectHost(String),
     SelectTab(TabId),
     NewTab,
     /// Move or group projects (dragged, or moved with the keyboard): a
@@ -594,6 +600,9 @@ pub enum Message {
     DialogName(String),
     DialogDir(String),
     DialogShell(String),
+    DialogHost(String),
+    /// The project dialog's host said where its folder is, or why not.
+    ProjectChecked(Result<PathBuf, String>),
     DialogResume(String),
     DialogArgs(String),
     DialogKeepRunning(bool),
@@ -687,9 +696,9 @@ pub enum Message {
     GitStatus {
         /// Where each session directory of the selected project stands in
         /// git (`None`: not in a repository).
-        statuses: Vec<(PathBuf, Option<git::Status>)>,
+        statuses: Vec<(Place, Option<git::Status>)>,
         /// The directories of all sessions that no longer exist.
-        gone: Vec<PathBuf>,
+        gone: Vec<Place>,
     },
     /// Where the work in some working trees stands was read: what is not
     /// committed there, and the commits in no main branch.
@@ -760,8 +769,12 @@ pub struct App {
     /// The item of the Git tab's log whose menu is open.
     pub(crate) log_menu: Option<LogMenu>,
     /// The line (from 1) a file not read yet (or its editor not started
-    /// yet) goes to once it is.
+    /// yet) goes to once it is, and one in the built-in editor once it is
+    /// on screen.
     pub(crate) go_to: HashMap<DocId, u32>,
+    /// What each file took the place of on screen as it was opened to be
+    /// read (`None`: the terminals), to show again if it can't be read.
+    pub(crate) shown_before: HashMap<DocId, Option<DocId>>,
     /// The usages a Neovim of each session last listed for the right panel.
     pub(crate) usages: HashMap<TabId, Listed>,
     /// How many files for usages were given to Neovims (see `usages`).
@@ -793,11 +806,11 @@ pub struct App {
     /// Information worth a banner that is not an error.
     pub(crate) notice: Option<String>,
     /// Git status of session directories, read in the background.
-    pub(crate) git: HashMap<PathBuf, Option<git::Status>>,
+    pub(crate) git: HashMap<Place, Option<git::Status>>,
     /// A periodic git read is running.
     git_polling: bool,
     /// Session folders deleted outside the app (see `gone_folders`).
-    pub(crate) gone: HashSet<PathBuf>,
+    pub(crate) gone: HashSet<Place>,
     /// Worktrees git is removing in the background, and ones it failed to.
     pub(crate) removals: Vec<Removal>,
     /// Branches git is deleting in the background.
@@ -827,6 +840,9 @@ pub struct App {
     pub(crate) settings: Option<SettingsState>,
     /// Shells installed on this machine, for the shell pickers.
     pub(crate) shells: Vec<ShellOption>,
+    /// SSH hosts to offer in the project dialog: those of `~/.ssh/config`
+    /// and of the projects.
+    pub(crate) ssh_hosts: Vec<String>,
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
     pub(crate) languages: Languages,
@@ -863,6 +879,8 @@ pub struct App {
     pub(crate) mcp_exe: Option<PathBuf>,
     /// How many times the MCP server was started.
     pub(crate) mcp_runs: u64,
+    /// The files agents asked to open that are still being read.
+    pub(crate) mcp_opening: Vec<McpOpening>,
     closing: bool,
 }
 
@@ -952,6 +970,7 @@ impl App {
             line_menu: None,
             log_menu: None,
             go_to: HashMap::new(),
+            shown_before: HashMap::new(),
             usages: HashMap::new(),
             usages_files: 0,
             nvim_setup_now: false,
@@ -983,6 +1002,7 @@ impl App {
             themes_dirty: false,
             settings: None,
             shells: Vec::new(),
+            ssh_hosts: Vec::new(),
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
             languages: Languages::default(),
@@ -1004,6 +1024,7 @@ impl App {
             mcp_error: None,
             mcp_exe: None,
             mcp_runs: 0,
+            mcp_opening: Vec::new(),
             closing: false,
         };
         notify::init(app.core.data_dir());
@@ -1165,6 +1186,8 @@ impl App {
             || self.open_files_dirty
             || self.notes.unsaved()
             || !self.toasts.is_empty()
+            // A question is taken down when what asked it is gone.
+            || self.asks.open()
         {
             subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick));
         }
@@ -1213,7 +1236,13 @@ impl App {
 
     /// Git status of a tab's working directory, from the last background read.
     pub(crate) fn git_of(&self, tab: &termroost_core::Tab) -> Option<&git::Status> {
-        self.git.get(&self.core.state().tab_working_dir(tab))?.as_ref()
+        self.git.get(&self.tab_place(tab))?.as_ref()
+    }
+
+    /// A tab's working directory, with the host it is on.
+    pub(crate) fn tab_place(&self, tab: &termroost_core::Tab) -> Place {
+        let s = self.core.state();
+        (s.project(tab.project).and_then(|p| p.host.clone()), s.tab_working_dir(tab))
     }
 
     /// The sessions whose git is followed: the selected project's, then the
@@ -1227,27 +1256,39 @@ impl App {
     }
 
     /// Reads the git status of the sessions followed (see `followed_tabs`) on
-    /// a thread (directories may be on a slow network drive), and looks
-    /// whether the folders of all sessions still exist.
+    /// a thread (directories may be on a slow network drive, or another
+    /// computer), and looks whether the folders of all sessions still exist.
+    /// A remote host is only asked while connected: what it said last stays.
     pub(crate) fn read_git(&self) -> Task<Message> {
         let s = self.core.state();
-        let sorted = |mut dirs: Vec<PathBuf>| {
+        let sorted = |mut dirs: Vec<Place>| {
             dirs.sort();
             dirs.dedup();
             dirs
         };
-        let dirs = sorted(self.followed_tabs().map(|t| s.tab_working_dir(t)).collect());
-        let all = sorted(s.tabs.iter().map(|t| s.tab_working_dir(t)).collect());
+        let connected =
+            |place: &Place| place.0.as_deref().is_none_or(|h| self.core.remote_status(h) == RemoteStatus::Connected);
+        let dirs = sorted(self.followed_tabs().map(|t| self.tab_place(t)).filter(connected).collect());
+        let all = sorted(s.tabs.iter().map(|t| self.tab_place(t)).collect());
+        let machines: HashMap<Option<String>, termroost_core::Machine> =
+            all.iter().map(|(host, _)| (host.clone(), self.core.machine(host.as_deref()))).collect();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let statuses = dirs
                 .into_iter()
-                .map(|d| {
-                    let status = git::Status::of(&d);
-                    (d, status)
+                .map(|place| {
+                    let status = machines.get(&place.0).and_then(|m| m.git_status(&place.1));
+                    (place, status)
                 })
                 .collect();
-            let gone = all.into_iter().filter(|d| !d.is_dir()).collect();
+            // Each computer's at once; one that can't be asked now has none gone.
+            let mut gone = Vec::new();
+            for (host, machine) in &machines {
+                let dirs: Vec<PathBuf> = all.iter().filter(|(h, _)| h == host).map(|(_, d)| d.clone()).collect();
+                if let Some(are) = machine.are_dirs(&dirs) {
+                    gone.extend(dirs.into_iter().zip(are).filter(|(_, is)| !is).map(|(d, _)| (host.clone(), d)));
+                }
+            }
             let _ = tx.send_blocking((statuses, gone));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_default() }, |(statuses, gone)| Message::GitStatus {
@@ -1339,6 +1380,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         let revived = self.revive_shown();
+        self.tell_opened();
         // Whatever closed a terminal or a session, or started removing a
         // worktree, takes along what was about it.
         self.drop_orphaned_dictation();
@@ -1411,7 +1453,7 @@ impl App {
             | Message::TaskEditAction(_)
             | Message::Standings(_)
             | Message::Files(
-                FilesMsg::Listed(_) | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
+                FilesMsg::Listed { .. } | FilesMsg::Changed(_) | FilesMsg::NewFileName(_) | FilesMsg::RenameName(_),
             ) => true,
             Message::Editor(msg) => !msg.loggable(),
             Message::Notes(msg) => !msg.loggable(),
@@ -1448,6 +1490,18 @@ impl App {
                         };
                     }
                     Event::ClipboardStore(text) => return iced::clipboard::write(text),
+                    Event::Remote { host, status } => {
+                        let copying = format!("Copying Terminal Rooster's helper to {host}…");
+                        match status {
+                            RemoteStatus::Copying => self.notice = Some(copying),
+                            _ if self.notice.as_ref() == Some(&copying) => self.notice = None,
+                            _ => {}
+                        }
+                        if status == RemoteStatus::Connected {
+                            // What the host's sessions stand at in git, now that it can be asked.
+                            return self.read_git();
+                        }
+                    }
                     Event::UsagesListed(pane) => return self.usages_listed(pane),
                     // It goes on by itself when its sub-agents report back.
                     Event::Alert { alert: Alert::Agent { event: AgentEvent::WaitingOnSubagents, .. }, .. }
@@ -1462,6 +1516,7 @@ impl App {
             Message::Tick => {
                 self.flush_pending();
                 self.toasts.retain(|t| t.shown.elapsed() < notify::TOAST_LIFETIME);
+                return self.drop_withdrawn_asks();
             }
             Message::WindowFocus(id, focused) => {
                 self.window_id = Some(id);
@@ -1563,7 +1618,9 @@ impl App {
                     // Terminals under helpers go on running.
                     let s = self.core.state();
                     let stops = |t: &RunningTerminal| {
-                        self.core.host_command().is_none() || !s.pane(t.pane).is_some_and(|p| p.keep_running)
+                        let remote = self.core.terminal(t.pane).is_some_and(|h| h.remote().is_some());
+                        (self.core.host_command().is_none() && !remote)
+                            || !s.pane(t.pane).is_some_and(|p| p.keep_running)
                     };
                     self.running_terminals().into_iter().filter(stops).chain(self.running_editors(|_| true)).collect()
                 } else {
@@ -1710,6 +1767,7 @@ impl App {
             Message::Key(_) => {}
             Message::Shortcut(sc) => return self.shortcut(sc),
 
+            Message::ConnectHost(host) => self.core.connect(&host),
             Message::SelectProject(p) => {
                 self.rename = None;
                 self.dispatch(Command::SelectProject(p));
@@ -1775,11 +1833,14 @@ impl App {
             }
 
             Message::NewProject => {
+                self.ssh_hosts = self.known_ssh_hosts();
                 self.dialog = Some(Dialog::Project {
                     editing: None,
                     name: String::new(),
                     dir: String::new(),
                     shell: String::new(),
+                    host: String::new(),
+                    checking: false,
                     error: None,
                 });
                 return operation::focus(DIALOG_FIRST_INPUT);
@@ -1791,6 +1852,8 @@ impl App {
                         name: p.name.clone(),
                         dir: p.working_dir.display().to_string(),
                         shell: p.shell.clone().unwrap_or_default(),
+                        host: p.host.clone().unwrap_or_default(),
+                        checking: false,
                         error: None,
                     });
                     return operation::focus(DIALOG_FIRST_INPUT);
@@ -1832,6 +1895,7 @@ impl App {
                 let cwd = s
                     .selected_project
                     .and_then(|p| s.project(p))
+                    .filter(|p| p.host.is_none())
                     .map(|p| p.working_dir.clone())
                     .filter(|d| d.is_dir())
                     .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
@@ -2101,6 +2165,28 @@ impl App {
                     *shell = v;
                 }
             }
+            Message::DialogHost(v) => {
+                if let Some(Dialog::Project { host, editing: None, error, .. }) = &mut self.dialog {
+                    *host = v;
+                    *error = None;
+                }
+            }
+            Message::ProjectChecked(result) => {
+                // Unless the dialog was closed meanwhile.
+                if let Some(Dialog::Project { checking, error, .. }) = &mut self.dialog
+                    && std::mem::take(checking)
+                {
+                    match result {
+                        Ok(path) => {
+                            let Some(Dialog::Project { editing, name, shell, host, .. }) = self.dialog.take() else {
+                                return Task::none();
+                            };
+                            return self.save_project(editing, name, path, shell, Some(host));
+                        }
+                        Err(e) => *error = Some(e),
+                    }
+                }
+            }
             Message::DialogResume(v) => {
                 if let Some(Dialog::Pane { resume, .. }) = &mut self.dialog {
                     *resume = v;
@@ -2133,6 +2219,9 @@ impl App {
                 );
             }
             Message::DirPicked(path) => {
+                if matches!(&self.dialog, Some(Dialog::Project { host, .. }) if !host.trim().is_empty()) {
+                    return Task::none();
+                }
                 if let (Some(path), Some(Dialog::Project { dir, name, .. })) = (path, &mut self.dialog) {
                     *dir = path.display().to_string();
                     fill_name_from_dir(name, dir);
@@ -2499,36 +2588,87 @@ impl App {
         Task::none()
     }
 
+    /// Creates the project of the project dialog, or saves the one edited.
+    /// `host`: the SSH host it is on (empty or `None`: this computer).
+    fn save_project(
+        &mut self,
+        editing: Option<ProjectId>,
+        name: String,
+        path: PathBuf,
+        shell: String,
+        host: Option<String>,
+    ) -> Task<Message> {
+        let shell = Some(shell).filter(|s| !s.trim().is_empty());
+        let host = host.filter(|h| !h.trim().is_empty());
+        match editing {
+            None => {
+                self.dispatch(Command::CreateProject { name, working_dir: path, shell, host });
+                self.after_select()
+            }
+            Some(project) => {
+                self.dispatch(Command::RenameProject { project, name });
+                self.dispatch(Command::SetProjectDir { project, working_dir: path });
+                self.dispatch(Command::SetProjectShell { project, shell });
+                Task::none()
+            }
+        }
+    }
+
+    /// The hosts of `~/.ssh/config`, then those of projects that aren't there.
+    fn known_ssh_hosts(&self) -> Vec<String> {
+        let mut hosts = termroost_core::remote::ssh_config_hosts();
+        for p in &self.core.state().projects {
+            if let Some(h) = &p.host
+                && !hosts.contains(h)
+            {
+                hosts.push(h.clone());
+            }
+        }
+        hosts
+    }
+
     fn submit_dialog(&mut self) -> Task<Message> {
         let Some(dialog) = self.dialog.take() else { return Task::none() };
         match dialog {
-            Dialog::Project { editing, name, dir, shell, .. } => {
+            Dialog::Project { editing, name, dir, shell, host, checking, .. } => {
+                let host = host.trim().to_owned();
+                if checking {
+                    self.dialog = Some(Dialog::Project { editing, name, dir, shell, host, checking, error: None });
+                    return Task::none();
+                }
                 let path = expand_home(dir.trim());
                 let problem = if name.trim().is_empty() {
-                    Some("Give the project a name.")
-                } else if dir.trim().is_empty() {
-                    Some("Choose a working directory.")
-                } else if !path.is_dir() {
-                    Some("That directory does not exist.")
+                    Some("Give the project a name.".to_owned())
+                } else if dir.trim().is_empty() && host.is_empty() {
+                    Some("Choose a working directory.".to_owned())
+                } else if let Err(e) = (!host.is_empty()).then(|| termroost_core::remote::check_host(&host)).transpose()
+                {
+                    Some(e)
+                } else if host.is_empty() && !path.is_dir() {
+                    Some("That directory does not exist.".to_owned())
                 } else {
                     None
                 };
                 if let Some(problem) = problem {
-                    self.dialog = Some(Dialog::Project { editing, name, dir, shell, error: Some(problem.into()) });
+                    self.dialog =
+                        Some(Dialog::Project { editing, name, dir, shell, host, checking, error: Some(problem) });
                     return Task::none();
                 }
-                let shell = Some(shell).filter(|s| !s.trim().is_empty());
-                match editing {
-                    None => {
-                        self.dispatch(Command::CreateProject { name, working_dir: path, shell });
-                        return self.after_select();
-                    }
-                    Some(project) => {
-                        self.dispatch(Command::RenameProject { project, name });
-                        self.dispatch(Command::SetProjectDir { project, working_dir: path });
-                        self.dispatch(Command::SetProjectShell { project, shell });
-                    }
+                if host.is_empty() {
+                    return self.save_project(editing, name, path, shell, None);
                 }
+                // The host says whether the folder is there (`~` is its home there).
+                let machine = self.core.machine(Some(&host));
+                let asked = PathBuf::from(dir.trim());
+                self.dialog = Some(Dialog::Project { editing, name, dir, shell, host, checking: true, error: None });
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(machine.resolve_dir(&asked));
+                });
+                return Task::perform(
+                    async move { rx.recv().await.unwrap_or_else(|_| Err("checking stopped".into())) },
+                    Message::ProjectChecked,
+                );
             }
             Dialog::ConfirmDeleteProject(project) => {
                 let kept = self.kept_for(&[project]);
@@ -3163,6 +3303,10 @@ pub(crate) fn expand_home(p: &str) -> PathBuf {
     }
     PathBuf::from(p)
 }
+
+/// A folder, with the SSH host it is on (`None`: this computer): the same
+/// path is a different folder on another computer.
+pub(crate) type Place = (Option<String>, PathBuf);
 
 /// Suggests the folder name as project name while the name is still empty.
 fn fill_name_from_dir(name: &mut String, dir: &str) {

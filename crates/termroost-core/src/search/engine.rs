@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
 /// The most matches a search lists: more are seldom read, and each takes
 /// memory.
@@ -43,7 +44,7 @@ const SKIPPED: [&str; 3] = [".git", ".svn", ".hg"];
 const BOM: char = '\u{feff}';
 
 /// What is searched for, and in which files.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
     pub text: String,
     /// `text` is a regular expression, not the text itself.
@@ -249,7 +250,7 @@ pub(super) fn line_around(text: &str, at: usize) -> (usize, &str) {
 }
 
 /// One match in a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     /// Where it is in the file's text, in bytes.
     pub range: Range<usize>,
@@ -315,14 +316,14 @@ const COLUMNS_SHOWN: usize = 70;
 const COLUMNS_BEFORE: usize = 30;
 
 /// The lines of a file around a match.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
     /// The number of the first line, from 0.
     pub first: usize,
     pub lines: Vec<ContextLine>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextLine {
     /// The line, from as far in as the others, and cut short if it is long.
     pub text: String,
@@ -398,7 +399,7 @@ pub fn read_context(
 }
 
 /// The matches in one file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileHits {
     pub path: PathBuf,
     pub hits: Vec<Hit>,
@@ -408,7 +409,7 @@ pub struct FileHits {
 }
 
 /// How a search ended.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     /// How many files were searched.
     pub files: usize,
@@ -417,7 +418,7 @@ pub struct Summary {
 }
 
 /// News of a search.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     /// More files with matches, in the order they are listed in.
     Found(Vec<FileHits>),

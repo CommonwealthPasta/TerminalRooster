@@ -5,10 +5,10 @@
 ```sh
 cargo run --release -p termroost-tui
 # or
-terminalrooster-tui [FOLDER]
+terminalrooster-tui [FOLDER | HOST:FOLDER]
 ```
 
-Passing a folder opens its project (creating one if needed). On first launch with no projects, it offers the current directory.
+Passing a folder opens its project (creating one if needed). On first launch with no projects, it offers the current directory. A folder of another computer is typed as `scp` takes it, `droplet:~/app`, there and in **p** (Tab completes its folder names once connected): see [Projects on other computers](remote.md).
 
 ## Navigation and keys
 

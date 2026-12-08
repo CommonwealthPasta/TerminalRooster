@@ -17,11 +17,14 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
+use serde::{Deserialize, Serialize};
+
 use super::ignored::set_aside;
 use super::{Repo, command, git, let_ask, spawn_error};
+use crate::remote::wire::{Bytes, GitOp};
 
 /// How a file changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileStatus {
     Modified,
     Added,
@@ -51,7 +54,7 @@ impl FileStatus {
 }
 
 /// One file's changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiff {
     /// Where the file is after the change (before it, when deleted),
     /// relative to the top of the working tree, with `/` between folders.
@@ -133,7 +136,7 @@ impl FileDiff {
 }
 
 /// A run of changed lines and the unchanged lines around them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hunk {
     pub old_start: u32,
     pub old_lines: u32,
@@ -170,7 +173,7 @@ impl Hunk {
 
 /// The files of a repository as some version has them, which line numbers
 /// count in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Version {
     /// As a commit (by id) has them.
     Commit(String),
@@ -208,7 +211,7 @@ fn follow(hunks: &[Hunk], line: u32) -> u32 {
     u32::try_from((i64::from(line) + shift).max(1)).unwrap_or(line)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineKind {
     Context,
     Added,
@@ -216,7 +219,7 @@ pub enum LineKind {
 }
 
 /// A line of a hunk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
     pub kind: LineKind,
     /// The line without its `+`, `-` or space and its line break (a `\r`
@@ -231,7 +234,7 @@ pub struct DiffLine {
 }
 
 /// Someone and when, as a commit records them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub name: String,
     pub email: String,
@@ -240,7 +243,7 @@ pub struct Signature {
 }
 
 /// A commit and what it changed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitDetails {
     pub id: String,
     /// The commits it was made on: none for the first commit, two or more
@@ -254,7 +257,7 @@ pub struct CommitDetails {
 }
 
 /// What is not committed yet in a working tree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingChanges {
     /// Staged: the index against HEAD.
     pub staged: Vec<FileDiff>,
@@ -300,6 +303,9 @@ impl Repo {
     /// The commit `id` (anything `git show` takes), its message and what it
     /// changed. A merge shows what it changed against its first parent.
     pub fn commit_details(&self, id: &str) -> Result<CommitDetails, String> {
+        if let Some(out) = self.on_host(GitOp::CommitDetails(id.to_owned()), Err) {
+            return out;
+        }
         let format = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%B%x00";
         let mut args = vec!["-c", "core.quotePath=false", "-c", "log.showSignature=false", "show"];
         args.extend(DIFF_ARGS);
@@ -319,6 +325,9 @@ impl Repo {
 
     /// What is not committed yet: staged, not staged, and untracked.
     pub fn working_changes(&self) -> Result<WorkingChanges, String> {
+        if let Some(out) = self.on_host(GitOp::WorkingChanges, Err) {
+            return out;
+        }
         let diff = |extra: &[&str]| {
             let mut args = vec!["-c", "core.quotePath=false", "diff"];
             args.extend(DIFF_ARGS);
@@ -360,6 +369,12 @@ impl Repo {
     /// since move it up or down. A line changed since goes to what took its
     /// place.
     pub fn line_now(&self, version: &Version, path: &str, line: u32) -> Result<u32, String> {
+        if *version != Version::WorkTree
+            && let Some(out) =
+                self.on_host(GitOp::LineNow { version: version.clone(), path: path.to_owned(), line }, Err)
+        {
+            return out;
+        }
         let since = match version {
             Version::WorkTree => return Ok(line),
             Version::Index => None,
@@ -381,6 +396,10 @@ impl Repo {
     /// tree's side of a change is often only hashed) and those bigger than
     /// `max_bytes` are left out. Two runs of git, however many there are.
     pub fn blobs(&self, ids: &[&str], max_bytes: u64) -> Result<HashMap<String, Vec<u8>>, String> {
+        let op = GitOp::Blobs { ids: ids.iter().map(|id| (*id).to_owned()).collect(), max_bytes };
+        if let Some(out) = self.on_host::<Result<HashMap<String, Bytes>, String>>(op, Err) {
+            return out.map(|blobs| blobs.into_iter().map(|(id, bytes)| (id, bytes.0)).collect());
+        }
         let mut blobs = HashMap::new();
         // Ids only: `cat-file` would take `HEAD:path` and the like too.
         let ids: Vec<&str> =
@@ -426,12 +445,20 @@ impl Repo {
     /// Stages these files whole, as they are in the working tree: changed,
     /// new, deleted, or with a conflict resolved.
     pub fn stage_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        if self.machine.is_remote() {
+            let paths = paths.into_iter().map(str::to_owned).collect();
+            return self.on_host(GitOp::StagePaths(paths), Err).expect("remote");
+        }
         with_pathspecs(&self.worktree, &["add", "-A"], paths)
     }
 
     /// Takes these files out of what is staged, leaving the working tree as
     /// it is. (Both paths of a rename, to unstage it.)
     pub fn unstage_paths<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        if self.machine.is_remote() {
+            let paths = paths.into_iter().map(str::to_owned).collect();
+            return self.on_host(GitOp::UnstagePaths(paths), Err).expect("remote");
+        }
         if self.head_commit_id().is_none() {
             // Nothing to go back to: what is staged is simply dropped.
             return with_pathspecs(&self.worktree, &["rm", "--cached", "-r", "-q", "--ignore-unmatch"], paths);
@@ -442,12 +469,22 @@ impl Repo {
     /// Stages one hunk of `file`, a file of the unstaged changes; with
     /// `lines`, only those lines of it (indexes into the hunk's lines).
     pub fn stage_hunk(&self, file: &FileDiff, hunk: usize, lines: Option<&BTreeSet<usize>>) -> Result<(), String> {
+        if let Some(out) =
+            self.on_host(GitOp::StageHunk { file: Box::new(file.clone()), hunk, lines: lines.cloned() }, Err)
+        {
+            return out;
+        }
         self.apply_hunk(file, hunk, lines, false)
     }
 
     /// Unstages one hunk of `file`, a file of the staged changes; with
     /// `lines`, only those lines of it.
     pub fn unstage_hunk(&self, file: &FileDiff, hunk: usize, lines: Option<&BTreeSet<usize>>) -> Result<(), String> {
+        if let Some(out) =
+            self.on_host(GitOp::UnstageHunk { file: Box::new(file.clone()), hunk, lines: lines.cloned() }, Err)
+        {
+            return out;
+        }
         self.apply_hunk(file, hunk, lines, true)
     }
 
@@ -472,6 +509,11 @@ impl Repo {
     /// only those lines of it. Returns the patch taken out, which
     /// [`Repo::unrevert`] puts back.
     pub fn revert_hunk(&self, file: &FileDiff, hunk: usize, lines: Option<&BTreeSet<usize>>) -> Result<String, String> {
+        if let Some(out) =
+            self.on_host(GitOp::RevertHunk { file: Box::new(file.clone()), hunk, lines: lines.cloned() }, Err)
+        {
+            return out;
+        }
         // The working tree is the new side of the hunk, as the index is of
         // a staged one: the same patch, applied in reverse there.
         let patch = patch_of(file, hunk, lines, true, "reverted")?;
@@ -483,6 +525,9 @@ impl Repo {
     /// Puts back in the working tree what [`Repo::revert_hunk`] took out,
     /// if the lines around it are still as they were.
     pub fn unrevert(&self, patch: &str) -> Result<(), String> {
+        if let Some(out) = self.on_host(GitOp::Unrevert(patch.to_owned()), Err) {
+            return out;
+        }
         let args = ["apply", "--recount", "--whitespace=nowarn", "-"];
         git_with_input(&self.worktree, &args, patch.as_bytes()).map(drop)
     }
@@ -491,6 +536,9 @@ impl Repo {
     /// commit instead (with what is staged added to it). Returns what
     /// happened, in a sentence.
     pub fn commit(&self, message: &str, amend: bool) -> Result<String, String> {
+        if let Some(out) = self.on_host(GitOp::Commit { message: message.to_owned(), amend }, Err) {
+            return out;
+        }
         if message.trim().is_empty() {
             return Err("Write a message for the commit first.".into());
         }
@@ -507,6 +555,9 @@ impl Repo {
 
     /// The whole message of the last commit, for amending it.
     pub fn last_message(&self) -> Result<String, String> {
+        if let Some(out) = self.on_host(GitOp::LastMessage, Err) {
+            return out;
+        }
         git(&self.worktree, &["log", "-1", "--format=%B"]).map(|m| m.trim_end().to_owned())
     }
 

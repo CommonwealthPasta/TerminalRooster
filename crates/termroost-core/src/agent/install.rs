@@ -34,6 +34,9 @@ pub struct InstallShell {
 }
 
 impl InstallShell {
+    /// A POSIX shell on a system that isn't Windows: a remote host's.
+    pub const POSIX: InstallShell = InstallShell { syntax: Syntax::Posix, windows: false };
+
     /// The shell `shell` starts, if agents can be installed from it. Not from
     /// WSL or MSYS2, whose programs come from a PATH of their own that
     /// Terminal Rooster can't look in, nor from shells whose language it

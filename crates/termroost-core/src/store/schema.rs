@@ -91,6 +91,8 @@ const MIGRATIONS: &[&str] = &[
     // 7: archived projects. NULL for the others; older versions, which don't
     // know of it, list archived projects like the others.
     "ALTER TABLE projects ADD COLUMN archived_at INTEGER;",
+    // 8: projects on remote hosts. NULL for those on this computer.
+    "ALTER TABLE projects ADD COLUMN host TEXT;",
 ];
 
 /// Gives notes of no project to the selected project, else the first. They

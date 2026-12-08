@@ -88,6 +88,10 @@ pub struct GitRun {
 /// The log of a working tree, as last read (see `App::git_logs`).
 #[derive(Clone, Debug, Default)]
 pub struct GitLog {
+    /// The host the working tree is on (`None`: this computer). Logs are
+    /// kept by folder, and the same path is another folder on another
+    /// computer: one read there is not this one's.
+    pub host: Option<String>,
     /// `None` until read.
     pub commits: Option<Result<Vec<Commit>, String>>,
     /// [`Repo::ref_stamp`] when `commits` were read.
@@ -110,6 +114,8 @@ pub struct GitLog {
 #[derive(Clone, Debug)]
 pub struct LogRead {
     pub worktree: PathBuf,
+    /// The host the working tree is on.
+    pub host: Option<String>,
     pub all: bool,
     pub stamp: u64,
     /// `None` when the refs have not moved since the log kept was read.
@@ -193,7 +199,12 @@ impl App {
 
     /// The log of the session on screen, as last read.
     pub(crate) fn git_log(&self) -> Option<&GitLog> {
-        self.git_logs.get(&self.active_repo()?.worktree)
+        self.log_of(self.active_repo()?)
+    }
+
+    /// The log of `repo`, as last read.
+    pub(crate) fn log_of(&self, repo: &Repo) -> Option<&GitLog> {
+        self.git_logs.get(&repo.worktree).filter(|log| log.host.as_deref() == repo.machine.host())
     }
 
     /// Checks the log the Git tab shows: reads it when it was never read or
@@ -253,7 +264,7 @@ impl App {
             return Task::none();
         }
         let all = self.prefs.log_all_branches;
-        let known = self.git_logs.get(&repo.worktree).and_then(|l| l.stamp);
+        let known = self.log_of(&repo).and_then(|l| l.stamp);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // The stamp first: a commit landing in between is caught next time.
@@ -280,8 +291,9 @@ impl App {
                 .and_then(|s| s.map_err(|e| tracing::warn!(error = %e, "reading the stash failed")).ok())
                 .unwrap_or_default();
             let elsewhere = repo.branches_elsewhere();
+            let host = repo.machine.host().map(str::to_owned);
             let worktree = repo.worktree;
-            let read = LogRead { worktree, all, stamp, commits, tracking, detached, stashes, elsewhere };
+            let read = LogRead { worktree, host, all, stamp, commits, tracking, detached, stashes, elsewhere };
             let _ = tx.send_blocking(read);
         });
         Task::perform(async move { rx.recv().await.ok() }, |read| match read {
@@ -300,8 +312,13 @@ impl App {
         if read.all != self.prefs.log_all_branches {
             return Task::batch([next, self.refresh_log()]);
         }
-        let on_screen = self.active_repo().is_some_and(|r| r.worktree == read.worktree);
+        let on_screen =
+            self.active_repo().is_some_and(|r| r.worktree == read.worktree && r.machine.host() == read.host.as_deref());
         let log = self.git_logs.entry(read.worktree.clone()).or_default();
+        // The same folder of another computer was kept there: not this one's.
+        if log.host != read.host {
+            *log = GitLog { host: read.host.clone(), ..GitLog::default() };
+        }
         log.elsewhere = read.elsewhere;
         match read.commits {
             None => {}

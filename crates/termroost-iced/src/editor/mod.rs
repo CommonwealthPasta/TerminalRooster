@@ -31,7 +31,7 @@ use iced::widget::operation;
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use serde::{Deserialize, Serialize};
 use termroost_core::git::{Committed, LineChange};
-use termroost_core::{GridSize, PaneId, TabId, TerminalHandle, lsp};
+use termroost_core::{GridSize, PaneId, RemoteStatus, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
@@ -136,6 +136,20 @@ impl OpenFile {
     /// after a restart.
     pub fn is_file(&self) -> bool {
         !matches!(self.kind, DocKind::Commit(_) | DocKind::Changes(_))
+    }
+
+    /// Whether it goes to a line it is sent to (see `App::go_to_line`):
+    /// text does, in the built-in editor, Neovim or Vim.
+    pub fn goes_to_lines(&self) -> bool {
+        match &self.kind {
+            DocKind::Text(_) | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => true,
+            // Read as its name says: as a picture, or as text.
+            DocKind::Loading => picture::kind_of(&self.path).is_none(),
+            DocKind::Terminal { name, .. } => external::is_vim(name),
+            DocKind::Picture(_) | DocKind::Restored(OpenAs::Picture) | DocKind::Commit(_) | DocKind::Changes(_) => {
+                false
+            }
+        }
     }
 }
 
@@ -490,14 +504,21 @@ impl App {
     pub(crate) const OPEN_FILES_KEY: &str = saved::KEY;
 
     /// A file brought back from before a restart is read, or its terminal
-    /// editor started, once it is shown. Called after every update, so no way
-    /// of showing a file misses it.
+    /// editor started, once it is shown; and one sent to a line while it was
+    /// off screen goes there. Called after every update, so no way of showing
+    /// a file misses it.
     pub(crate) fn revive_shown(&mut self) -> Task<Message> {
         let Some(tab) = self.active_tab_id() else { return Task::none() };
-        let Some(&OpenFile { id, ref path, kind: DocKind::Restored(how) }) = self.shown_doc() else {
-            return Task::none();
+        let Some(doc) = self.shown_doc() else { return Task::none() };
+        let id = doc.id;
+        let how = match doc.kind {
+            DocKind::Restored(how) => how,
+            DocKind::Text(_) => {
+                return self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
+            }
+            _ => return Task::none(),
         };
-        let path = path.clone();
+        let path = doc.path.clone();
         if how != OpenAs::Terminal {
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = DocKind::Loading;
@@ -513,7 +534,7 @@ impl App {
                 wanted
             }
             None => {
-                self.close_doc(id);
+                self.close_unstarted(id);
                 Task::none()
             }
         };
@@ -522,6 +543,17 @@ impl App {
 
     pub(crate) fn doc(&self, id: DocId) -> Option<(TabId, &OpenFile)> {
         self.editors.iter().find_map(|(tab, f)| Some((*tab, f.open.iter().find(|d| d.id == id)?)))
+    }
+
+    /// The computer an open file is on: its session's.
+    /// Whether `machine` can be asked now: this computer, or a host that is
+    /// connected (one that isn't is not connected to for a look).
+    pub(crate) fn machine_up(&self, machine: &termroost_core::Machine) -> bool {
+        machine.host().is_none_or(|h| self.core.remote_status(h) == RemoteStatus::Connected)
+    }
+
+    pub(crate) fn doc_machine(&self, id: DocId) -> termroost_core::Machine {
+        self.doc(id).map(|(tab, _)| self.core.tab_machine(tab)).unwrap_or_default()
     }
 
     fn doc_mut(&mut self, id: DocId) -> Option<&mut OpenFile> {
@@ -620,6 +652,8 @@ impl App {
         let mut ended = Vec::new();
         for doc in self.editors.remove(&tab).map(|f| f.open).unwrap_or_default() {
             self.lsp.forget(doc.id);
+            self.go_to.remove(&doc.id);
+            self.shown_before.remove(&doc.id);
             match doc.kind {
                 DocKind::Terminal { handle, usages, .. } => {
                     ended.extend(handle.shell_pid());
@@ -682,43 +716,88 @@ impl App {
             self.error = Some("Files open in place of a session's terminals: start a session first.".into());
             return Task::none();
         };
+        match self.open_file_in(tab, path, line) {
+            // The keyboard goes to it: now, or once it is read.
+            (Some(_), opened) => Task::batch([self.focus_active(), opened]),
+            (None, opened) => opened,
+        }
+    }
+
+    /// Opens a file as [`App::open_file_at`] does, in session `tab`, which
+    /// need not be the visible one: the file is then shown once the session
+    /// is. The keyboard stays where it is. Returns the open file too, or
+    /// `None` when its editor didn't start (the banner says why).
+    pub(crate) fn open_file_in(
+        &mut self,
+        tab: TabId,
+        path: PathBuf,
+        line: Option<u32>,
+    ) -> (Option<DocId>, Task<Message>) {
         self.open_files_dirty = true;
         let files = self.editors.entry(tab).or_default();
         if let Some(doc) = files.open.iter().find(|d| d.path == path) {
             let id = doc.id;
             files.shown = Some(id);
             let go = line.map_or_else(Task::none, |line| self.go_to_line(id, line));
-            return Task::batch([self.focus_active(), go]);
+            return (Some(id), go);
         }
         let id = self.new_doc_id();
         // Pictures open in the viewer, whichever editor files open in.
         let picture = picture::kind_of(&path).is_some();
         if self.prefs.file_editor == FileEditor::Terminal && !picture {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return Task::none() };
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return (None, Task::none()) };
             let files = self.editors.entry(tab).or_default();
             files.open.push(OpenFile { id, path, kind });
             files.shown = Some(id);
-            return Task::batch([self.focus_active(), wanted]);
+            return (Some(id), wanted);
         }
         let files = self.editors.entry(tab).or_default();
+        let before = files.shown.replace(id);
         files.open.push(OpenFile { id, path: path.clone(), kind: DocKind::Loading });
-        files.shown = Some(id);
+        self.shown_before.insert(id, before);
         if picture {
-            return self.read_picture(id, path);
+            return (Some(id), self.read_picture(id, path));
         }
         if let Some(line) = line {
             self.go_to.insert(id, line);
         }
-        self.read_doc(id, path)
+        (Some(id), self.read_doc(id, path))
+    }
+
+    /// Whether an open file is the one on screen, in place of the visible
+    /// session's terminals. Settings take the sessions' place.
+    fn on_screen(&self, id: DocId) -> bool {
+        self.settings.is_none() && self.session_files().is_some_and(|files| files.shown == Some(id))
+    }
+
+    /// Moves the keyboard to an open file if it is the one on screen. A
+    /// file of another session leaves the keyboard where the user has it.
+    fn focus_shown(&self, id: DocId) -> Task<Message> {
+        if self.on_screen(id) { self.focus_active() } else { Task::none() }
+    }
+
+    /// Closes a file whose editor didn't start. The banner says why, and so
+    /// does the answer to an agent that asked for the file.
+    fn close_unstarted(&mut self, id: DocId) {
+        self.close_doc(id);
+        let why = self.error.clone().unwrap_or_default();
+        self.tell_unopened(id, &why);
     }
 
     /// Moves an open file to `line` (from 1): its cursor in the built-in
     /// editor, Neovim and Vim by typing into them. A file not read yet goes
-    /// there once it is.
+    /// there once it is, and one in the built-in editor once it is on
+    /// screen: it is led to the line as it lays its text out (see
+    /// [`GoStep`]).
     fn go_to_line(&mut self, id: DocId, line: u32) -> Task<Message> {
         let Some((_, doc)) = self.doc(id) else { return Task::none() };
         match &doc.kind {
+            DocKind::Text(_) if !self.on_screen(id) => {
+                self.go_to.insert(id, line);
+            }
             DocKind::Text(_) => {
+                // A line it waited to go to is not where it is sent now.
+                self.go_to.remove(&id);
                 let line = (line as usize).saturating_sub(1);
                 return Task::done(Message::Editor(EditorMsg::GoTo(id, line, GoStep::Past)));
             }
@@ -737,9 +816,10 @@ impl App {
 
     /// Reads a file for the built-in editor, on a thread.
     fn read_doc(&self, id: DocId, path: PathBuf) -> Task<Message> {
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(disk::read(&path));
+            let _ = tx.send_blocking(disk::read(&machine, &path));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
             Message::Editor(EditorMsg::Loaded(id, r))
@@ -758,9 +838,10 @@ impl App {
         path: PathBuf,
         done: fn(DocId, Result<FilePicture, String>) -> EditorMsg,
     ) -> Task<Message> {
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(picture::read(&path));
+            let _ = tx.send_blocking(picture::read(&machine, &path));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
             Message::Editor(done(id, r))
@@ -779,13 +860,20 @@ impl App {
     fn open_as_text(&mut self, id: DocId) -> Task<Message> {
         let Some((tab, doc)) = self.doc(id) else { return Task::none() };
         let path = doc.path.clone();
+        let unread = matches!(doc.kind, DocKind::Loading);
         self.open_files_dirty = true;
         if self.prefs.file_editor == FileEditor::Terminal {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else { return Task::none() };
+            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else {
+                // A picture that could not be drawn has nothing left to show.
+                if unread {
+                    self.close_unstarted(id);
+                }
+                return Task::none();
+            };
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = kind;
             }
-            return Task::batch([self.focus_active(), wanted]);
+            return Task::batch([self.focus_shown(id), wanted]);
         }
         if let Some(doc) = self.doc_mut(id) {
             doc.kind = DocKind::Loading;
@@ -818,7 +906,9 @@ impl App {
     fn launch_editor(&mut self, tab: TabId, path: &Path, line: Option<u32>) -> Option<(DocKind, Task<Message>)> {
         let s = self.core.state();
         let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
-        let use_setup = self.nvim_setup_on();
+        let machine = self.core.tab_machine(tab);
+        // The setup is written on this computer, for the Neovim here.
+        let use_setup = self.nvim_setup_on() && !machine.is_remote();
         self.nvim_setup_now = use_setup;
         let settings = self.nvim_settings();
         let mut with_setup = false;
@@ -837,11 +927,16 @@ impl App {
                 }
             }
         };
-        let mut launch = match external::launch_here(&self.prefs.editor_command, path, &root, setup) {
-            Ok(l) => match line {
+        let launch = match machine.host() {
+            // On the host, over SSH of its own: the editor there, in the folder there.
+            Some(host) => Ok(external::launch_over_ssh(host, path, &root, line)),
+            None => external::launch_here(&self.prefs.editor_command, path, &root, setup).map(|l| match line {
                 Some(line) => l.at_line(line),
                 None => l,
-            },
+            }),
+        };
+        let mut launch = match launch {
+            Ok(l) => l,
             Err(e) => {
                 self.error = Some(format!("Can't open {} in an editor: {e}.", self.file_label(Some(tab), path)));
                 return None;
@@ -854,7 +949,13 @@ impl App {
         if let Some(file) = &usages {
             launch.env.push((lsp::usages::FILE_ENV.to_owned(), file.display().to_string()));
         }
-        match self.core.open_program_terminal(&root, launch.command, launch.env, GridSize::default()) {
+        // A remote session's folder isn't here: ssh starts in this one's home.
+        let here = if machine.is_remote() {
+            directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default()
+        } else {
+            root
+        };
+        match self.core.open_program_terminal(&here, launch.command, launch.env, GridSize::default()) {
             Ok(handle) => {
                 let wanted = self.languages_wanted(&languages);
                 let kind = DocKind::Terminal { handle, name: launch.name, started: Instant::now(), languages, usages };
@@ -871,9 +972,10 @@ impl App {
     fn reload_doc(&mut self, id: DocId) -> Task<Message> {
         let Some((_, doc)) = self.doc(id) else { return Task::none() };
         let path = doc.path.clone();
+        let machine = self.doc_machine(id);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(disk::read(&path));
+            let _ = tx.send_blocking(disk::read(&machine, &path));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
             Message::Editor(EditorMsg::Reloaded(id, r))
@@ -891,13 +993,16 @@ impl App {
         if self.disk_polling {
             return Task::none();
         }
-        let files: Vec<(DocId, PathBuf, Stamp)> = self
+        let files: Vec<(DocId, termroost_core::Machine, PathBuf, Stamp)> = self
             .editors
-            .values()
-            .flat_map(|f| &f.open)
-            .filter_map(|d| match &d.kind {
-                DocKind::Text(t) if !t.saving => Some((d.id, d.path.clone(), t.disk)),
-                DocKind::Picture(p) => Some((d.id, d.path.clone(), p.file.stamp)),
+            .iter()
+            .map(|(tab, f)| (self.core.tab_machine(*tab), f))
+            // A host that isn't connected isn't asked (nor connected to) for this.
+            .filter(|(machine, _)| self.machine_up(machine))
+            .flat_map(|(machine, f)| f.open.iter().map(move |d| (machine.clone(), d)))
+            .filter_map(|(machine, d)| match &d.kind {
+                DocKind::Text(t) if !t.saving => Some((d.id, machine, d.path.clone(), t.disk)),
+                DocKind::Picture(p) => Some((d.id, machine, d.path.clone(), p.file.stamp)),
                 _ => None,
             })
             .collect();
@@ -907,8 +1012,8 @@ impl App {
         self.disk_polling = true;
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let checked = files.into_iter().map(|(id, path, known)| {
-                let now = disk::check(&path, &known);
+            let checked = files.into_iter().map(|(id, machine, path, known)| {
+                let now = disk::check(&machine, &path, &known);
                 (id, known, now)
             });
             let _ = tx.send_blocking(checked.collect());
@@ -925,13 +1030,15 @@ impl App {
     }
 
     /// Closes a file; its session shows the file next to it, else its terminals.
-    /// A terminal editor is ended.
+    /// One never read (it could not be) gives the screen back to what it
+    /// took it from. A terminal editor is ended.
     fn close_doc(&mut self, id: DocId) {
         self.open_files_dirty = true;
         if self.strip_menu == Some(MenuOf::Doc(id)) {
             self.strip_menu = None;
         }
         self.go_to.remove(&id);
+        let before = self.shown_before.remove(&id);
         if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
             self.line_menu = None;
         }
@@ -941,10 +1048,14 @@ impl App {
         let mut closed = None;
         for files in self.editors.values_mut() {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
-            closed = Some(files.open.remove(i));
+            let doc = files.open.remove(i);
             if files.shown == Some(id) {
-                files.shown = files.open.get(i).or_else(|| files.open.last()).map(|d| d.id);
+                files.shown = match before.filter(|_| matches!(doc.kind, DocKind::Loading)) {
+                    Some(before) => before.filter(|shown| files.open.iter().any(|d| d.id == *shown)),
+                    None => files.open.get(i).or_else(|| files.open.last()).map(|d| d.id),
+                };
             }
+            closed = Some(doc);
             break;
         }
         self.lsp.forget(id);
@@ -1002,6 +1113,7 @@ impl App {
     /// Unless `force`, a file that changed on disk is not written over, and
     /// one without changes is not written at all.
     pub(crate) fn save_doc(&mut self, id: DocId, then_close: bool, force: bool) -> Task<Message> {
+        let machine = self.doc_machine(id);
         let Some(OpenFile { path, kind: DocKind::Text(doc), .. }) = self.doc_mut(id) else { return Task::none() };
         doc.close_after_save |= then_close;
         if doc.saving {
@@ -1021,7 +1133,7 @@ impl App {
         let path = path.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(disk::write(&path, &bytes, Some(&known), force));
+            let _ = tx.send_blocking(disk::write(&machine, &path, &bytes, Some(&known), force));
         });
         Task::perform(
             async move { rx.recv().await.unwrap_or_else(|_| Err(SaveError::Io("writing it stopped".into()))) },
@@ -1107,16 +1219,24 @@ impl App {
                         problems: problems::Problems::default(),
                     }));
                 }
+                self.shown_before.remove(&id);
                 let go = self.go_to.remove(&id).map_or_else(Task::none, |line| self.go_to_line(id, line));
-                Task::batch([self.focus_active(), go, self.read_base(id), self.lsp_open(id)])
+                // A file an agent asked for leaves the keyboard where the
+                // user has it: they may be typing.
+                let focus = if self.agent_asked_for(id) { Task::none() } else { self.focus_shown(id) };
+                Task::batch([focus, go, self.read_base(id), self.lsp_open(id)])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
                 self.close_doc(id);
                 if let Some(name) = name {
-                    self.error = Some(format!("Can't open {name}: {e}."));
+                    let why = format!("Can't open {name}: {e}.");
+                    // An agent may have asked for it.
+                    self.tell_unopened(id, &why);
+                    self.error = Some(why);
                 }
-                self.focus_active()
+                if refocus { self.focus_active() } else { Task::none() }
             }
             EditorMsg::Action(id, action) => {
                 // Whatever floats over the text is about where the cursor was,
@@ -1311,6 +1431,7 @@ impl App {
                 self.focus_active()
             }
             EditorMsg::PictureLoaded(id, Ok(file)) => {
+                self.shown_before.remove(&id);
                 if let Some(doc) = self.doc_mut(id).filter(|d| matches!(d.kind, DocKind::Loading)) {
                     doc.kind = DocKind::Picture(Box::new(PictureDoc { file, zoom: Zoom::default(), deleted: false }));
                     // Kept as a picture across a restart, even if it was kept while being read.
@@ -1326,9 +1447,12 @@ impl App {
                     self.error = Some(format!("Can't show {name} as a picture: {e}."));
                     return self.open_as_text(id);
                 }
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
                 self.close_doc(id);
-                self.error = Some(format!("Can't open {name}: {e}."));
-                self.focus_active()
+                let why = format!("Can't open {name}: {e}.");
+                self.tell_unopened(id, &why);
+                self.error = Some(why);
+                if refocus { self.focus_active() } else { Task::none() }
             }
             EditorMsg::PictureReloaded(id, result) => {
                 match (self.picture_mut(id), result) {
@@ -1481,7 +1605,7 @@ mod tests {
         let mut core = termroost_core::Core::open(config).unwrap();
         let waits = if cfg!(windows) { "cmd /c more" } else { "sh -c \"exec cat\"" };
         core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
-        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None };
+        let created = Command::CreateProject { name: "p".into(), working_dir: root.into(), shell: None, host: None };
         let Ok(Outcome::Project(_)) = core.dispatch(created) else { panic!("no project") };
         App::new(core, None).0
     }
@@ -1490,7 +1614,7 @@ mod tests {
     pub(crate) fn open(app: &mut App, path: &Path) -> DocId {
         let _ = app.open_file(path.to_path_buf());
         let id = app.session_files().unwrap().shown.unwrap();
-        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(path))));
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, path))));
         id
     }
 
@@ -1508,7 +1632,8 @@ mod tests {
             let path = root.join(file);
             let _ = app.open_file(path.clone());
             let id = app.session_files().unwrap().shown.unwrap();
-            let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&path))));
+            let _ =
+                app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, &path))));
             id
         };
         let (_a, b, notes) = (open("src/a.rs"), open("src/b.rs"), open("notes.md"));

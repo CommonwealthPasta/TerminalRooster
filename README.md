@@ -15,7 +15,8 @@ A project-based terminal manager for running coding agents (Claude Code, Codex, 
 - **Smart notifications:** Alerts you when an agent finishes, needs input, or a command fails in an unfocused terminal; a bell keeps the ones you missed.
 - **Built-in side panel:** Browse, search, and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, and manage Git (log, staging, commits, branches, and worktrees).
 - **Dictation:** Speak into any terminal, to an agent or a shell; Whisper turns it into text on your own computer.
-- **Agents can drive it:** An optional MCP server lets agents list and close sessions, and remove a worktree they merged along with its sessions.
+- **Agents can drive it:** An optional MCP server lets agents list and close sessions, remove a worktree they merged along with its sessions, and open a file at a line to show you where something is.
+- **Projects on other computers:** A project can live on a server you reach with SSH. Its terminals, agents, files, search, and Git run there, and its terminals keep running when the connection drops.
 - **Themes:** Built-in light and dark themes that follow your OS, plus a live custom theme editor.
 - **Terminal UI:** Run `terminalrooster-tui` inside an existing terminal or over SSH against the same projects and sessions.
 
@@ -39,8 +40,9 @@ See [Installing and running](docs/installing.md) for build prerequisites, Bash o
 - [Installing and running](docs/installing.md) — building, installers, Bash on Windows, data, and logs
 - [Features](docs/features.md) — projects, sessions, files, editors, tasks, notes, dictation, and Git
 - [Restoring](docs/restoring.md) — restart recovery, persistent terminals, and exact agent resume
+- [Projects on other computers](docs/remote.md) — projects on SSH hosts: terminals, agents, files, and Git there
 - [Notifications](docs/notifications.md) — alerts, agent detection, and shell integration
-- [Agents (MCP)](docs/mcp.md) — the optional MCP server: listing and closing sessions, removing worktrees
+- [Agents (MCP)](docs/mcp.md) — the optional MCP server: listing and closing sessions, removing worktrees, showing files
 - [Themes](docs/themes.md) — light/dark modes, terminal palettes, and custom themes
 - [Keyboard shortcuts](docs/shortcuts.md) — default bindings and customization
 - [In a terminal](docs/terminal-ui.md) — using `terminalrooster-tui`

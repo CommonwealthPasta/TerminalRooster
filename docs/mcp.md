@@ -1,6 +1,6 @@
 # Agents (MCP)
 
-Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it.
+Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at.
 
 The server is **off by default**. While it is off, agents can't reach the app.
 
@@ -22,12 +22,25 @@ The server is **off by default**. While it is off, agents can't reach the app.
 | `list_sessions` | Lists the sessions: id, title, project, folder, the agents running in them, and whether the folder was deleted. The session the calling agent runs in is marked `"yours": true`. |
 | `close_session` | Closes a session by id. Its terminals stop, along with the programs and agents running in them. |
 | `remove_worktree` | Removes a linked git worktree the way **Worktrees → Remove** does (see [Worktrees](features.md#worktrees)). |
+| `open_file` | Shows you a file, at a line if the agent gives one, in the editor files open in (see [Files](features.md#files)). |
 
 `remove_worktree` takes the worktree's top folder as an absolute `path`. It closes every session working in that folder and waits for their processes to exit. Then git deletes the folder in the background. The tool answers once git is done.
 
 - **Branch:** `branch` is `delete_if_merged` (the default), `delete`, or `keep`. Branches marked **Main** or **Keep** are never deleted.
 - **Refusals:** It refuses the repository's main working tree. It refuses a worktree with uncommitted changes, unless `discard_changes` is `true`. It also refuses while programs outside Terminal Rooster's terminals are working in the folder; they are named so they can be stopped.
 - **Your own session:** If the agent's own session is in the worktree, the agent stops along with that session, before the answer can reach it. A banner in Terminal Rooster says what the agent removed and which sessions closed.
+
+`open_file` takes the file as an absolute `path` and, optionally, a `line` counted from 1. It opens the file the way a click in the **Files** tab does: in the built-in editor, or in Neovim or Vim, whichever **Settings → Editor → Edit files with** is set to, and pictures in the image viewer. The file is not changed.
+
+- **Where:** The file opens in the session the agent runs in, in place of its terminals; click **Terminals** in the tab strip to go back to the agent. If that session is not the one on screen, you are left where you are, and the file is showing when you select the session. An agent that doesn't run in one of Terminal Rooster's terminals opens the file in the session on screen.
+- **Keyboard:** The file does not take the keyboard, so what you are typing as it opens doesn't land in it. Click in the file to edit it.
+- **Line:** The built-in editor, Neovim, and Vim go to the line, also when the file is open already. A custom editor command opens the file at its top, and pictures have no lines; the agent is told when the line was not gone to.
+- **Same file, one tab:** A file in the session's folder is the same open file as when you click it in **Files**, also when the agent reaches the folder through a link or writes the path another way.
+- **Refusals:** It refuses a path with no file at it, and a folder. A file the editor can't show (binary, not UTF-8, or over 5 MB in the built-in editor) is not opened, the agent is told why, and the session shows what it showed before.
+
+## Agents on another computer
+
+Agents in the terminals of a [project on another computer](remote.md#agents-and-the-mcp-server) reach the same tools. They are added to the agent there, with a script Terminal Rooster keeps on that computer (`~/.terminalrooster/terminalrooster-mcp`), and their calls come over the project's SSH connection. `list_sessions` gives a `host` for sessions on other computers. The paths such an agent gives are its own computer's.
 
 ## How it works
 

@@ -171,7 +171,8 @@ impl App {
             let line = text(note).size(13).width(Length::Fill);
             return container(ui::note(Tone::Neutral, line)).padding([6, 0]).into();
         }
-        match self.lsp.hub.missing(&doc.path) {
+        // What is installed here serves the files here, not a host's.
+        match self.lsp.hub.missing(&doc.path).filter(|_| !self.doc_machine(doc.id).is_remote()) {
             Some(package) => self.language_banner(&[package]),
             None => space::vertical().height(0).into(),
         }
