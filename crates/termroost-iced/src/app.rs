@@ -1459,7 +1459,8 @@ impl App {
         // worktree, takes along what was about it.
         self.drop_orphaned_dictation();
         self.drop_hidden_task_edit();
-        let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
+        let rename_dropped = self.drop_hidden_recent();
+        let refocus = if self.drop_orphaned_dialog() || rename_dropped { self.focus_active() } else { Task::none() };
         // Whatever took the search dialog's place closed it: it doesn't come
         // back still asking what it asked.
         if !matches!(self.dialog, Some(Dialog::Search)) {

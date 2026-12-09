@@ -13,7 +13,7 @@ use iced::widget::{Column, Row, button, column, container, mouse_area, row, spac
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{PaneId, Project, ProjectId};
 
-use crate::app::{App, Message};
+use crate::app::{App, Message, Rename, RenameTarget};
 use crate::context_menu::context_menu;
 use crate::icons::{Icon, icon};
 use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item, menu};
@@ -149,6 +149,30 @@ impl App {
             return recent.iter().map(|p| p.id).collect();
         }
         self.listed_projects().map(|p| p.id).collect()
+    }
+
+    /// Lets go of what of the section left the screen: a menu whose row is
+    /// gone (another project took its place, a search hid the section)
+    /// would be open again when it is back, and a rename in the list folded
+    /// away would keep the keyboard. Whether a rename was dropped.
+    pub(crate) fn drop_hidden_recent(&mut self) -> bool {
+        let recent = self.recent_projects();
+        let menu_shown = match self.recent_menu {
+            None => true,
+            Some(RecentMenu::Count) => !recent.is_empty(),
+            Some(RecentMenu::Project(p)) => !self.prefs.recent_folded && recent.iter().any(|r| r.id == p),
+        };
+        let list_folded = !recent.is_empty() && self.prefs.all_folded;
+        if !menu_shown {
+            self.recent_menu = None;
+        }
+        let in_list =
+            matches!(self.rename, Some(Rename { target: RenameTarget::Project(_) | RenameTarget::Group(_), .. }));
+        if list_folded && in_list {
+            self.rename = None;
+            return true;
+        }
+        false
     }
 
     /// The project of `pane` becomes the latest of the recent ones; whether
@@ -504,6 +528,34 @@ mod tests {
         let _ = app.update(Message::Recent(RecentMsg::Remove(c)));
         assert!(app.view_recent().is_none());
         assert_eq!(app.walked_projects(), [a, b, c]);
+    }
+
+    #[test]
+    fn what_leaves_the_screen_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        let _ = app.update(Message::Recent(RecentMsg::Count(1)));
+        typed(&mut app, a);
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Project(a)))));
+        typed(&mut app, a);
+        assert_eq!(app.recent_menu, Some(RecentMenu::Project(a)), "its row is still there");
+        typed(&mut app, b);
+        assert_eq!(app.recent_menu, None, "its row went");
+        typed(&mut app, a);
+        assert_eq!(app.recent_menu, None, "and came back without it");
+
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))));
+        typed(&mut app, c);
+        assert_eq!(app.recent_menu, Some(RecentMenu::Count));
+        let _ = app.update(Message::ProjectSearch("zzz".into()));
+        let _ = app.update(Message::ProjectSearch(String::new()));
+        assert_eq!(app.recent_menu, None, "a search hid it");
+
+        let _ = app.update(Message::StartRename(RenameTarget::Project(b)));
+        assert!(app.rename.is_some());
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        assert!(app.rename.is_none(), "its box was folded away");
     }
 
     #[test]
