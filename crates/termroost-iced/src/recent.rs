@@ -253,7 +253,9 @@ impl App {
     /// leaves them, so that the heading under them, and some of its list,
     /// stay on screen in a small window.
     fn recent_room(&self) -> f32 {
-        let Some(window) = self.prefs.window else { return f32::INFINITY };
+        // Its size is not known until it was resized once: moving it first
+        // keeps its place but no size.
+        let Some(window) = self.prefs.window.filter(|w| w.height > 0.0) else { return f32::INFINITY };
         let list = if self.prefs.all_folded { 0.0 } else { LIST_ROOM };
         (window.height - AROUND - list).max(LEAST_ROOM)
     }
@@ -577,6 +579,17 @@ mod tests {
         assert!(app.rename.is_some());
         let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
         assert!(app.rename.is_none(), "its box was folded away");
+    }
+
+    #[test]
+    fn a_window_of_unknown_size_leaves_the_rows_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with(dir.path(), &["a", "b"]);
+        // Moved before it was ever resized.
+        let _ = app.update(Message::WindowMoved(iced::Point::new(10.0, 10.0)));
+        assert_eq!(app.recent_room(), f32::INFINITY);
+        let _ = app.update(Message::WindowResized(iced::Size::new(1200.0, 700.0)));
+        assert_eq!(app.recent_room(), 700.0 - AROUND - LIST_ROOM);
     }
 
     #[test]
