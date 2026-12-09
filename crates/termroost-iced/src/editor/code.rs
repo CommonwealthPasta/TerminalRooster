@@ -54,6 +54,9 @@ const MARK: f32 = 1.5;
 /// it as many rows as there are lines to go, and a long line is several
 /// rows, so it can come up short.
 const SCROLL_TRIES: usize = 24;
+/// How long a frame may take to color the lines the miniature of the file
+/// shows below the view; the rest are colored in the frames after.
+const READ_AHEAD: Duration = Duration::from_millis(6);
 
 /// The text of a file being edited.
 pub struct Content(RefCell<RawEditor>);
@@ -507,6 +510,27 @@ impl<Message: Clone> CodeEditor<'_, Message> {
         }
     }
 
+    /// Colors the lines the miniature of the file shows past those in view,
+    /// for as long as a frame may take. Says whether it got as far as it
+    /// goes; with no miniature there is nothing to do.
+    fn color_miniature(&self, state: &State, bounds: Rectangle) -> bool {
+        let Some(mini) = self.miniature(bounds, state.numbers) else { return true };
+        let mut editor = self.content.0.borrow_mut();
+        // The text in view isn't laid out (the editor has no height): it
+        // can't be colored, nor drawn.
+        let buffer = editor.buffer();
+        if buffer.lines.get(buffer.scroll().line).is_none_or(|line| line.layout_opt().is_none()) {
+            return true;
+        }
+        // The editor colors the lines down to the last one in view, as it
+        // will when it is drawn; reading on goes from there.
+        let mut highlighter = state.highlighter.borrow_mut();
+        editor.highlight(self.font, highlighter.deref_mut(), |highlight| highlight.format());
+        let buffer = editor.buffer();
+        let text = |line: usize| buffer.lines.get(line).map(|line| line.text());
+        highlighter.read_ahead(mini.wanted(), text, Instant::now() + READ_AHEAD)
+    }
+
     /// A press of the mouse button at `cursor`, if that is on the miniature
     /// of the file: the view goes to the part pressed, and on with the
     /// pointer while the button is held.
@@ -717,6 +741,8 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             state.highlighter.borrow_mut().update(&self.highlighter_settings);
             state.highlighter_settings = self.highlighter_settings.clone();
         }
+        // How lines look is kept for the miniature of the file.
+        state.highlighter.borrow_mut().keep_looks(self.minimap);
         let digit = <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
             content: "0",
             bounds: Size::INFINITE,
@@ -755,13 +781,22 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        let is_redraw = matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)));
+        // Just before each frame is drawn (behind a dialog too): the lines
+        // the miniature of the file shows are colored, as far as there is
+        // time for; the next frame goes on with the rest.
+        if is_redraw {
+            let state = tree.state.downcast_ref::<State>();
+            if !self.color_miniature(state, layout.bounds()) {
+                shell.request_redraw();
+            }
+        }
         let Some(on_edit) = self.on_edit.as_ref() else {
             return;
         };
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
         let text_bounds = self.text_bounds(bounds, state.numbers);
-        let is_redraw = matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)));
 
         match event {
             Event::Window(iced::window::Event::Unfocused) => {
@@ -998,9 +1033,10 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         self.draw_marks(renderer, theme, text_bounds, state.digit);
         if let Some(mini) = self.miniature(bounds, state.numbers) {
             let editor = self.content.0.borrow();
+            let highlighter = state.highlighter.borrow();
             let mut tiles = state.mini_tiles.borrow_mut();
             let held = state.mini_drag.is_some();
-            mini.draw(renderer, theme, style.value, editor.buffer(), &mut tiles, self.changes, held);
+            mini.draw(renderer, theme, style.value, editor.buffer(), &highlighter, &mut tiles, self.changes, held);
         }
 
         let translation = text_bounds.position() - Point::ORIGIN;

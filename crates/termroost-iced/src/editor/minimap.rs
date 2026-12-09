@@ -1,8 +1,8 @@
 //! The file in miniature, in a strip at the right edge of the file editor.
 //!
-//! Each character is drawn a pixel wide in the editor's font, the lines
-//! changed since the last commit are marked beside them, and the part in
-//! view is shaded. A file with more lines than fit
+//! Each character is drawn a pixel wide in the editor's font, in the color
+//! its code has, the lines changed since the last commit are marked beside
+//! them, and the part in view is shaded. A file with more lines than fit
 //! moves through the strip as it is scrolled. So that all of a long file
 //! can be seen at once all the same, a lane at the strip's right edge
 //! stands for the whole file whatever its length: the same marks, and a
@@ -25,6 +25,7 @@ use iced::{Color, Point, Rectangle, Theme};
 use termroost_core::git::LineChange;
 use unicode_width::UnicodeWidthChar as _;
 
+use super::highlight::{DocHighlighter, Piece};
 use crate::theme::{self, Tone};
 
 /// How wide the strip is.
@@ -161,6 +162,12 @@ impl Minimap {
         shown.start / TILE..shown.end.div_ceil(TILE)
     }
 
+    /// How far down the file the lines in the strip's pictures go: as far
+    /// as their look is needed.
+    pub(super) fn wanted(&self) -> usize {
+        (self.tiles().end * TILE).min(self.lines)
+    }
+
     /// The shade over the lines in view.
     fn slider(&self) -> Rectangle {
         let body = self.body();
@@ -217,10 +224,10 @@ impl Minimap {
         Some((fraction * self.max_top() as f32).round() as usize)
     }
 
-    /// Draws the strip: the text of `buffer` in the color `ink`, in
-    /// pictures kept in `tiles`; the lines that `changes` say differ from
-    /// the last commit; and where the view is, stronger while the strip is
-    /// `held`.
+    /// Draws the strip: the text of `buffer` in the colors `highlighter`
+    /// read for it (`ink` where it read none), in pictures kept in
+    /// `tiles`; the lines that `changes` say differ from the last commit;
+    /// and where the view is, stronger while the strip is `held`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &self,
@@ -228,6 +235,7 @@ impl Minimap {
         theme: &Theme,
         ink: Color,
         buffer: &cosmic_text::Buffer,
+        highlighter: &DocHighlighter,
         tiles: &mut Tiles,
         changes: &[(usize, LineChange)],
         held: bool,
@@ -252,7 +260,7 @@ impl Minimap {
             tiles.0.retain(|tile, _| self.tiles().contains(tile));
             for tile in self.tiles() {
                 let range = tile * TILE..((tile + 1) * TILE).min(buffer.lines.len());
-                let lines = || range.clone().map(|line| buffer.lines[line].text());
+                let lines = || range.clone().map(|line| (buffer.lines[line].text(), highlighter.look(line)));
                 let print = tile_print(lines(), ink, tab);
                 let picture = match tiles.0.get(&tile) {
                     Some((drawn, picture)) if *drawn == print => picture.clone(),
@@ -330,36 +338,48 @@ fn tone(change: LineChange) -> Tone {
 #[derive(Default)]
 pub(super) struct Tiles(HashMap<usize, (u64, image::Handle)>);
 
+/// A line of text and how it looks, if that is known.
+type Line<'a> = (&'a str, Option<&'a [Piece]>);
+
 /// The characters of a line that are drawn, as far as the strip is wide:
-/// the column each starts in, and how many it takes. A tab goes on to the
-/// next stop, `tab` columns apart; a wide character (in Chinese, an emoji)
-/// takes two, and an accent put on the one before it none.
-fn characters(text: &str, tab: usize) -> impl Iterator<Item = (usize, usize, char)> + '_ {
-    let mut column = 0;
-    text.chars()
-        .map_while(move |c| {
+/// the column each starts in, how many it takes, and its color. A tab goes
+/// on to the next stop, `tab` columns apart; a wide character (in Chinese,
+/// an emoji) takes two, and an accent put on the one before it none.
+/// `look` says how the line looks; where it says nothing, the color is `ink`.
+fn characters<'a>(
+    text: &'a str,
+    look: &'a [Piece],
+    ink: [u8; 4],
+    tab: usize,
+) -> impl Iterator<Item = (usize, usize, char, [u8; 4])> + 'a {
+    let (mut column, mut piece) = (0, 0);
+    text.char_indices()
+        .map_while(move |(at, c)| {
             let here = column;
             if here >= COLUMNS {
                 return None;
             }
             let width = if c == '\t' { tab - column % tab } else { c.width().unwrap_or(0) };
             column += width;
-            Some((here, width, c))
+            while look.get(piece).is_some_and(|p| at >= p.end as usize) {
+                piece += 1;
+            }
+            Some((here, width, c, look.get(piece).and_then(|p| p.color).unwrap_or(ink)))
         })
-        .filter(|&(_, width, c)| width > 0 && !c.is_whitespace())
+        .filter(|&(_, width, c, _)| width > 0 && !c.is_whitespace())
 }
 
-/// A picture of `lines`, one under another, in the color `ink`.
-fn paint<'a>(lines: impl Iterator<Item = &'a str>, ink: [u8; 4], tab: usize) -> Vec<u8> {
+/// A picture of `lines`, one under another: each character in its color.
+fn paint<'a>(lines: impl Iterator<Item = Line<'a>>, ink: [u8; 4], tab: usize) -> Vec<u8> {
     let glyphs = glyphs();
-    let [r, g, b, a] = ink;
     // Where nothing is drawn: the text's color, but wholly see-through, so
     // that smoothing the picture doesn't darken the characters' edges.
-    let mut pixels = [r, g, b, 0].repeat(TILE_W * TILE_H);
-    for (row, text) in lines.take(TILE).enumerate() {
-        for (start, width, c) in characters(text, tab) {
+    let mut pixels = [ink[0], ink[1], ink[2], 0].repeat(TILE_W * TILE_H);
+    for (row, (text, look)) in lines.take(TILE).enumerate() {
+        for (start, width, c, [r, g, b, a]) in characters(text, look.unwrap_or_default(), ink, tab) {
             let mask = glyphs.of(c);
             for column in (start..start + width).take_while(|&column| column < COLUMNS) {
+                // The whole of its place takes its color, the space under it too.
                 for y in 0..CELL_H {
                     let at = ((row * CELL_H + y) * TILE_W + column * CELL_W) * 4;
                     for x in 0..CELL_W {
@@ -377,11 +397,11 @@ fn paint<'a>(lines: impl Iterator<Item = &'a str>, ink: [u8; 4], tab: usize) -> 
 /// What a picture of `lines` in `ink` shows: when this changes, the picture
 /// is drawn again. Only what is drawn counts, so typing past the strip's
 /// width draws nothing again.
-fn tile_print<'a>(lines: impl Iterator<Item = &'a str>, ink: [u8; 4], tab: usize) -> u64 {
+fn tile_print<'a>(lines: impl Iterator<Item = Line<'a>>, ink: [u8; 4], tab: usize) -> u64 {
     let mut hasher = DefaultHasher::new();
     ink.hash(&mut hasher);
-    for text in lines {
-        for drawn in characters(text, tab) {
+    for (text, look) in lines {
+        for drawn in characters(text, look.unwrap_or_default(), ink, tab) {
             drawn.hash(&mut hasher);
         }
         // Where the next line starts.
@@ -517,6 +537,7 @@ mod tests {
     use super::*;
 
     const INK: [u8; 4] = [200, 200, 200, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
     /// Tab stops as far apart as the editor has them unless told otherwise.
     const TAB: usize = 8;
 
@@ -532,7 +553,7 @@ mod tests {
     }
 
     fn columns_of(text: &str) -> Vec<(usize, char)> {
-        characters(text, TAB).map(|(column, _, c)| (column, c)).collect()
+        characters(text, &[], INK, TAB).map(|(column, _, c, _)| (column, c)).collect()
     }
 
     #[test]
@@ -542,7 +563,7 @@ mod tests {
         assert_eq!(columns_of("a b"), [(0, 'a'), (2, 'b')], "spaces apart");
         assert_eq!(columns_of("\tx\t\ty"), [(8, 'x'), (24, 'y')], "tabs go to the next stop");
         assert_eq!(columns_of(" \tx"), [(8, 'x')]);
-        let four: Vec<usize> = characters("\tx", 4).map(|(column, ..)| column).collect();
+        let four: Vec<usize> = characters("\tx", &[], INK, 4).map(|(column, ..)| column).collect();
         assert_eq!(four, [4], "as far apart as the editor has them");
         assert_eq!(columns_of("é→x"), [(0, 'é'), (1, '→'), (2, 'x')], "a column a character");
         assert_eq!(columns_of("中x"), [(0, '中'), (2, 'x')], "a wide one takes two");
@@ -550,6 +571,22 @@ mod tests {
         let long = "x".repeat(500);
         assert_eq!(columns_of(&long).len(), COLUMNS, "no further than the strip is wide");
         assert_eq!(columns_of(&format!("{}x", " ".repeat(COLUMNS))), []);
+    }
+
+    #[test]
+    fn characters_take_the_color_of_their_piece() {
+        // `let x` with the keyword red and the rest the text's own color.
+        let look = [Piece { end: 3, color: Some(RED) }, Piece { end: 5, color: None }];
+        let colors: Vec<_> = characters("let x = 1", &look, INK, TAB).map(|(_, _, c, color)| (c, color)).collect();
+        assert_eq!(
+            colors,
+            [('l', RED), ('e', RED), ('t', RED), ('x', INK), ('=', INK), ('1', INK)],
+            "past the last piece: ink"
+        );
+        // Pieces end on byte counts, past characters of several bytes.
+        let look = [Piece { end: 2, color: Some(RED) }, Piece { end: 3, color: None }];
+        let colors: Vec<_> = characters("éa", &look, INK, TAB).map(|(.., color)| color).collect();
+        assert_eq!(colors, [RED, INK]);
     }
 
     /// How much of the texel at `x`, `y` of a picture is drawn, and in what.
@@ -567,9 +604,11 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_has_each_character_where_it_goes() {
+    fn a_picture_has_each_character_where_it_goes_in_its_color() {
         with_fonts();
-        let pixels = paint(["fn main", "", "  x.y"].into_iter(), INK, TAB);
+        let look: &[Piece] = &[Piece { end: 2, color: Some(RED) }];
+        let lines: [Line; 3] = [("fn main", Some(look)), ("", None), ("  x.y", None)];
+        let pixels = paint(lines.into_iter(), INK, TAB);
         assert_eq!(pixels.len(), TILE_W * TILE_H * 4);
         // Something is drawn for each character, nothing for spaces.
         for (row, column) in [(0, 0), (0, 1), (0, 3), (0, 6), (2, 2), (2, 3), (2, 4)] {
@@ -580,7 +619,8 @@ mod tests {
         }
         // A dot is drawn lighter than a letter.
         assert!(ink_in(&pixels, 2, 3) < ink_in(&pixels, 2, 2));
-        // In the text's color, as is what is see-through.
+        // `fn` is red, `main` the text's color, as is what is see-through.
+        assert_eq!(texel(&pixels, 0, 3)[..3], RED[..3]);
         assert_eq!(texel(&pixels, 3 * CELL_W, 3)[..3], INK[..3]);
         assert_eq!(texel(&pixels, TILE_W - 1, TILE_H - 1), [200, 200, 200, 0]);
         // The bottom of each row is the space between lines.
@@ -593,11 +633,11 @@ mod tests {
         // In the last line of a picture, so that drawing past the edge
         // would go past the end of the picture.
         let edge = format!("{}中", "x".repeat(COLUMNS - 1));
-        let lines = std::iter::repeat_n("", TILE - 1).chain([edge.as_str()]);
+        let lines = std::iter::repeat_n("", TILE - 1).chain([edge.as_str()]).map(|text| (text, None));
         let pixels = paint(lines, INK, TAB);
         assert!(ink_in(&pixels, TILE - 1, COLUMNS - 1) > 0);
         // Wide, two columns of it are drawn.
-        let pixels = paint(["中"].into_iter(), INK, TAB);
+        let pixels = paint(["中"].into_iter().map(|text| (text, None)), INK, TAB);
         assert!(ink_in(&pixels, 0, 0) > 0 && ink_in(&pixels, 0, 1) > 0 && ink_in(&pixels, 0, 2) == 0);
     }
 
@@ -618,21 +658,23 @@ mod tests {
 
     #[test]
     fn what_a_picture_shows_tells_when_to_draw_it_again() {
-        let print = |lines: &[&str], ink| tile_print(lines.iter().copied(), ink, TAB);
-        let base = print(&["a", "b"], INK);
-        assert_eq!(base, print(&["a", "b"], INK));
-        assert_ne!(base, print(&["a", "c"], INK), "the text changed");
-        assert_ne!(base, print(&["a", "b", ""], INK), "a line was added");
-        assert_ne!(base, print(&["ab"], INK), "a line was joined to the one before");
-        assert_ne!(base, print(&["a", "b"], [255, 0, 0, 255]), "another color of text");
+        let look: &[Piece] = &[Piece { end: 1, color: Some(RED) }];
+        let print = |lines: &[Line], ink| tile_print(lines.iter().copied(), ink, TAB);
+        let base = print(&[("a", Some(look)), ("b", None)], INK);
+        assert_eq!(base, print(&[("a", Some(look)), ("b", None)], INK));
+        assert_ne!(base, print(&[("a", Some(look)), ("c", None)], INK), "the text changed");
+        assert_ne!(base, print(&[("a", None), ("b", None)], INK), "the colors aren't known yet");
+        assert_ne!(base, print(&[("a", Some(look)), ("b", None), ("", None)], INK), "a line was added");
+        assert_ne!(base, print(&[("ab", Some(look))], INK), "a line was joined to the one before");
+        assert_ne!(base, print(&[("a", Some(look)), ("b", None)], RED), "another color of text");
         assert_ne!(
-            tile_print(["\tb"].into_iter(), INK, 8),
-            tile_print(["\tb"].into_iter(), INK, 4),
+            tile_print([("\tb", None)].into_iter(), INK, 8),
+            tile_print([("\tb", None)].into_iter(), INK, 4),
             "tab stops further apart"
         );
         // Typed past the strip's width: nothing it shows changed.
         let long = "x".repeat(COLUMNS + 10);
-        assert_eq!(print(&[&long], INK), print(&[&format!("{long}typed")], INK));
+        assert_eq!(print(&[(&long, None)], INK), print(&[(&format!("{long}typed"), None)], INK));
     }
 
     #[test]
@@ -705,10 +747,11 @@ mod tests {
     #[test]
     fn the_pictures_drawn_are_those_of_the_lines_shown() {
         // All of a short file: in the first picture.
-        assert_eq!(strip(60, 10).tiles(), 0..1);
-        // Lines 450 to 549 of a long one: in pictures 7 and 8.
+        assert_eq!((strip(60, 10).tiles(), strip(60, 10).wanted()), (0..1, 60));
+        // Lines 450 to 549 of a long one: in pictures 7 and 8, to line 575.
         let mini = strip(1000, 490);
-        assert_eq!((mini.shown(), mini.tiles()), (450..550, 7..9));
+        assert_eq!((mini.shown(), mini.tiles(), mini.wanted()), (450..550, 7..9, 576));
+        assert_eq!(strip(1000, 980).wanted(), 1000, "no further than the file goes");
     }
 
     #[test]
