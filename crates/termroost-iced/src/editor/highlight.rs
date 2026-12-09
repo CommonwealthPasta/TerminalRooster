@@ -54,8 +54,13 @@ impl Highlighter {
         }
     }
 
-    /// The text changed at `line`: reading goes on from before it.
+    /// The text changed at `line`: reading goes on from before it. A line
+    /// not read yet changes nothing. (iced's highlighter jumps ahead to it,
+    /// and lines between would never be read.)
     pub fn change_line(&mut self, line: usize) {
+        if line >= self.current_line {
+            return;
+        }
         let snapshot = line / LINES_PER_SNAPSHOT;
         if snapshot <= self.caches.len() {
             self.caches.truncate(snapshot);
@@ -615,6 +620,19 @@ mod tests {
         h.highlight_line("// a").for_each(drop);
         let code: Vec<Highlight> = h.highlight_line("let x = 1;").map(|(_, x)| x).collect();
         assert!(code.iter().any(|x| x.color != comment.color), "{code:?}");
+    }
+
+    #[test]
+    fn a_change_past_the_lines_read_changes_nothing() {
+        let mut h = Highlighter::new(CodeTheme::Ocean, "rs");
+        h.highlight_line("/* a").for_each(drop);
+        h.highlight_line("b").for_each(drop);
+        h.change_line(60);
+        assert_eq!(h.current_line(), 2, "no lines skipped");
+        h.change_line(2);
+        assert_eq!(h.current_line(), 2);
+        h.change_line(1);
+        assert_eq!(h.current_line(), 0);
     }
 
     #[test]
