@@ -553,6 +553,29 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_project_forgets_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        typed(&mut app, c);
+        typed(&mut app, b);
+        typed(&mut app, a);
+        // A new project can have its id after a restart.
+        let _ = app.update(Message::AskDeleteProject(b));
+        let _ = app.update(Message::Enter);
+        assert!(app.core.state().project(b).is_none());
+        assert_eq!(app.prefs.recent_projects, [a, c]);
+
+        // From the archive too.
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(groups::Row::Project(c))));
+        let _ = app.update(Message::Archive(ArchiveMsg::Open));
+        let _ = app.update(Message::Archive(ArchiveMsg::AskDelete(groups::Row::Project(c))));
+        let _ = app.update(Message::Enter);
+        assert!(app.core.state().archived(c).is_none());
+        assert_eq!(app.prefs.recent_projects, [a]);
+    }
+
+    #[test]
     fn the_section_is_kept_with_the_preferences() {
         let prefs = Prefs {
             show_recent: true,
