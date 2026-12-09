@@ -383,13 +383,15 @@ impl App {
         let items = items.push(add_item(Message::NewProject, "New project"));
         let list = ui::scroll(items).height(Length::Fill);
         // Over it the recent projects, while there are some; it can then be
-        // folded away under its heading, which the section ends with.
-        let list: Element<'_, Message> = match self.view_recent() {
-            None => list.into(),
-            Some(recent) if self.prefs.all_folded => column![recent, space::vertical()].into(),
-            Some(recent) => column![recent, list].into(),
+        // folded away under its heading, which the section ends with. It
+        // stays in its place when the section comes and goes, and keeps
+        // where it was scrolled to and a rename's box.
+        let (recent, list): (Element<'_, Message>, Element<'_, Message>) = match self.view_recent() {
+            None => (space().into(), list.into()),
+            Some(recent) if self.prefs.all_folded => (recent, space::vertical().into()),
+            Some(recent) => (recent, list.into()),
         };
-        container(column![header, self.project_search_box(), list, self.all_tasks_button()])
+        container(column![header, self.project_search_box(), recent, list, self.all_tasks_button()])
             .width(190)
             .height(Length::Fill)
             .style(theme::side_column)
