@@ -3252,9 +3252,11 @@ impl App {
             }
             Action::MoveProjectUp | Action::MoveProjectDown => {
                 if let Some(project) = s.selected_project {
-                    // One place up or down in the list as shown, while searching.
+                    // One place up or down among the projects shown: those
+                    // found, while searching, and the recent ones while the
+                    // others are folded (past those in between).
                     let all = groups::entries(&s.projects);
-                    let shown = groups::entries(self.listed_projects());
+                    let shown = groups::entries(self.walked());
                     if let Some(cmd) = groups::step(&all, &shown, project, action == Action::MoveProjectDown) {
                         return self.update(Message::ArrangeProjects(cmd));
                     }

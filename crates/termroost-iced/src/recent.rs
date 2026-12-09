@@ -140,15 +140,20 @@ impl App {
         shown.into_iter().filter_map(|p| s.project(p)).collect()
     }
 
-    /// The projects the next and previous project shortcuts go through:
-    /// those the list shows. That is the recent ones alone while the others
-    /// are folded away.
-    pub(crate) fn walked_projects(&self) -> Vec<ProjectId> {
+    /// The projects the shortcuts that go to the next project, or move one,
+    /// go through: those the list shows, in its order. That is the recent
+    /// ones alone while the others are folded away.
+    pub(crate) fn walked(&self) -> Vec<&Project> {
         let recent = self.recent_projects();
         if !recent.is_empty() && self.prefs.all_folded && !self.prefs.recent_folded {
-            return recent.iter().map(|p| p.id).collect();
+            return recent;
         }
-        self.listed_projects().map(|p| p.id).collect()
+        self.listed_projects().collect()
+    }
+
+    /// The ids of the projects `walked` gives.
+    pub(crate) fn walked_projects(&self) -> Vec<ProjectId> {
+        self.walked().iter().map(|p| p.id).collect()
     }
 
     /// Lets go of what of the section left the screen: a menu whose row is
@@ -332,6 +337,7 @@ mod tests {
     use crate::app::Prefs;
     use crate::archive::ArchiveMsg;
     use crate::groups;
+    use crate::keymap::Action;
 
     fn ids(n: &[i64]) -> Vec<ProjectId> {
         n.iter().map(|n| ProjectId(*n)).collect()
@@ -528,6 +534,21 @@ mod tests {
         let _ = app.update(Message::Recent(RecentMsg::Remove(c)));
         assert!(app.view_recent().is_none());
         assert_eq!(app.walked_projects(), [a, b, c]);
+    }
+
+    #[test]
+    fn a_project_moves_past_those_folded_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        typed(&mut app, a);
+        typed(&mut app, c);
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        let _ = app.update(Message::SelectProject(c));
+        let _ = app.update(Message::Shortcut(Action::MoveProjectUp));
+        let listed: Vec<ProjectId> = app.core.state().projects.iter().map(|p| p.id).collect();
+        assert_eq!(listed, [c, a, b]);
+        assert_eq!(recent(&app), [c, a], "a move that shows");
     }
 
     #[test]
