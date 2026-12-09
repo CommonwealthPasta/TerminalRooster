@@ -4,6 +4,10 @@
 //! order they have in the list: what is recent decides which projects are
 //! there, not where, so rows only come and go. Under it is the whole list,
 //! which can be folded away.
+//!
+//! It shows once turned on (Settings → Appearance): with few projects there
+//! is nothing to find in a long list. What is used is kept all the same, so
+//! the section has its projects as soon as it is turned on.
 
 use iced::widget::{Column, Row, button, column, container, mouse_area, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
@@ -43,6 +47,8 @@ pub enum RecentMsg {
     Typed(PaneId),
     /// Fold a section, or unfold it.
     Fold(Section),
+    /// The setting was switched.
+    Show(bool),
     /// Show this many projects.
     Count(usize),
     /// Take a project out, until it is typed into or heard from again.
@@ -121,11 +127,11 @@ fn count_menu<'a>(now: usize) -> Element<'a, Message> {
 
 impl App {
     /// The projects of the Recent section, in the list's order. None while
-    /// the section doesn't show: nothing is recent yet, there is one project
-    /// only, or the list shows what a search found.
+    /// the section doesn't show: it is turned off, nothing is recent yet,
+    /// there is one project only, or the list shows what a search found.
     pub(crate) fn recent_projects(&self) -> Vec<&Project> {
         let s = self.core.state();
-        if self.searching_projects() || s.projects.len() < 2 {
+        if !self.prefs.show_recent || self.searching_projects() || s.projects.len() < 2 {
             return Vec::new();
         }
         let listed: Vec<ProjectId> = s.projects.iter().map(|p| p.id).collect();
@@ -175,6 +181,11 @@ impl App {
         match msg {
             RecentMsg::Typed(pane) => {
                 self.put_first(pane);
+            }
+            RecentMsg::Show(on) => {
+                self.recent_menu = None;
+                self.prefs.show_recent = on;
+                self.mark_prefs();
             }
             RecentMsg::Fold(section) => {
                 let folded = match section {
@@ -325,7 +336,7 @@ mod tests {
     }
 
     /// An app with projects named `names`, in `dir`, whose shells wait at
-    /// their prompt.
+    /// their prompt; the section is turned on.
     fn app_with(dir: &std::path::Path, names: &[&str]) -> (App, Vec<ProjectId>) {
         let agents = dir.join("agent-homes");
         let config = Config {
@@ -350,7 +361,19 @@ mod tests {
                 p
             })
             .collect();
-        (App::new(core, None).0, projects)
+        let mut app = App::new(core, None).0;
+        let _ = app.update(Message::Recent(RecentMsg::Show(true)));
+        (app, projects)
+    }
+
+    /// What the simulator draws with: the app's fonts.
+    fn simulated() -> iced::Settings {
+        iced::Settings {
+            default_font: theme::UI,
+            default_text_size: theme::TEXT.into(),
+            fonts: theme::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect(),
+            ..Default::default()
+        }
     }
 
     /// A terminal of `project`.
@@ -404,19 +427,12 @@ mod tests {
 
     #[test]
     fn keys_typed_into_a_terminal_tell_the_app_once() {
-        use std::borrow::Cow;
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _) = app_with(dir.path(), &["a", "b"]);
         // The project on screen: its terminal has started.
         let project = app.core.state().selected_project.unwrap();
         let pane = pane_of(&app, project);
-        let settings = iced::Settings {
-            default_font: theme::UI,
-            default_text_size: theme::TEXT.into(),
-            fonts: theme::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect(),
-            ..Default::default()
-        };
-        let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(1200.0, 700.0), app.view());
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 700.0), app.view());
         // The terminal is in the middle of the window; a click gives it
         // the keyboard.
         ui.point_at(iced::Point::new(640.0, 400.0));
@@ -429,6 +445,34 @@ mod tests {
             let _ = app.update(message);
         }
         assert_eq!(app.prefs.recent_projects, [project]);
+    }
+
+    #[test]
+    fn the_section_shows_once_turned_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        let _ = app.update(Message::Recent(RecentMsg::Show(false)));
+        typed(&mut app, c);
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        assert!(recent(&app).is_empty() && app.view_recent().is_none(), "turned off");
+        assert_eq!(app.walked_projects(), [a, b, c], "the whole list, though it was folded");
+
+        // What was used meanwhile is there as soon as it is turned on.
+        let _ = app.update(Message::Recent(RecentMsg::Show(true)));
+        assert!(app.prefs.show_recent);
+        assert_eq!(recent(&app), [c]);
+        assert_eq!(app.walked_projects(), [c]);
+    }
+
+    #[test]
+    fn the_setting_is_with_the_appearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with(dir.path(), &["a", "b"]);
+        // Settings as they open, without looking for what is installed.
+        app.settings = Some(crate::app::SettingsState::default());
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 3200.0), app.view());
+        assert!(ui.find("Show recent projects").is_ok());
     }
 
     #[test]
@@ -510,13 +554,21 @@ mod tests {
 
     #[test]
     fn the_section_is_kept_with_the_preferences() {
-        let prefs = Prefs { recent_projects: ids(&[3, 1]), recent_count: 7, all_folded: true, ..Prefs::default() };
+        let prefs = Prefs {
+            show_recent: true,
+            recent_projects: ids(&[3, 1]),
+            recent_count: 7,
+            all_folded: true,
+            ..Prefs::default()
+        };
         let saved = serde_json::to_string(&prefs).unwrap();
         let read: Prefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(read.recent_projects, ids(&[3, 1]));
-        assert!(read.recent_count == 7 && read.all_folded && !read.recent_folded);
-        // Preferences saved before there was a section.
+        assert!(read.show_recent && read.recent_count == 7 && read.all_folded && !read.recent_folded);
+        // Preferences saved before there was a section: it is off, as it
+        // comes.
         let old: Prefs = serde_json::from_str("{}").unwrap();
-        assert!(old.recent_projects.is_empty() && old.recent_count == DEFAULT_COUNT && !old.all_folded);
+        assert!(!old.show_recent && old.recent_projects.is_empty());
+        assert!(old.recent_count == DEFAULT_COUNT && !old.all_folded);
     }
 }

@@ -10,7 +10,7 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
   - `Enter` opens the top match and restores the full list.
   - `Esc` clears the search and returns focus to the terminal; **✕** clears the search only.
   - Next/previous and reorder actions operate within the filtered results while searching.
-- **Recent:** The projects you last typed into, or that last sent an alert, are listed again over the others, one line each, in the order they have in the list. Looking at a project doesn't make it recent.
+- **Recent:** Turn on **Settings → Appearance → Show recent projects** to list the projects you last typed into, or that last sent an alert, again over the others, one line each, in the order they have in the list. Looking at a project doesn't make it recent. What you use is noted while it is off too, so the section is filled as soon as you turn it on.
   - The heading's **⋯** menu sets how many show: 3, 5 (the default), 7, or 10.
   - Right-click one and choose **Remove from Recent** to take it out until you type into it again; the one used before it takes its place.
   - Click **Recent** or **All projects** to fold that part. With **All projects** folded, only the recent ones show, and next/previous project steps through those; the heading stands in for the rest (the selection, what runs, alerts). A search still looks through every project.

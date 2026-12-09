@@ -153,6 +153,9 @@ pub struct Prefs {
     /// The bar over the terminals says how busy the session's computer is
     /// (see `meter`).
     pub show_meter: bool,
+    /// The projects list shows the recent projects over the others (see
+    /// `recent`).
+    pub show_recent: bool,
     /// The projects typed into or heard from, the latest first (see
     /// `recent`).
     pub recent_projects: Vec<ProjectId>,
@@ -206,6 +209,7 @@ impl Default for Prefs {
             dictation_enter: true,
             mcp_server: false,
             show_meter: false,
+            show_recent: false,
             recent_projects: Vec::new(),
             recent_count: recent::DEFAULT_COUNT,
             recent_folded: false,
