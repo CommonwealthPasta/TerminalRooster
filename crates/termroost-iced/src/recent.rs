@@ -4,12 +4,16 @@
 //! order they have in the list: what is recent decides which projects are
 //! there, not where, so rows only come and go. Under it is the whole list,
 //! which can be folded away.
+//!
+//! It shows once turned on (Settings → Appearance): with few projects there
+//! is nothing to find in a long list. What is used is kept all the same, so
+//! the section has its projects as soon as it is turned on.
 
 use iced::widget::{Column, Row, button, column, container, mouse_area, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{PaneId, Project, ProjectId};
 
-use crate::app::{App, Message};
+use crate::app::{App, Message, Rename, RenameTarget};
 use crate::context_menu::context_menu;
 use crate::icons::{Icon, icon};
 use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item, menu};
@@ -43,6 +47,8 @@ pub enum RecentMsg {
     Typed(PaneId),
     /// Fold a section, or unfold it.
     Fold(Section),
+    /// The setting was switched.
+    Show(bool),
     /// Show this many projects.
     Count(usize),
     /// Take a project out, until it is typed into or heard from again.
@@ -121,11 +127,11 @@ fn count_menu<'a>(now: usize) -> Element<'a, Message> {
 
 impl App {
     /// The projects of the Recent section, in the list's order. None while
-    /// the section doesn't show: nothing is recent yet, there is one project
-    /// only, or the list shows what a search found.
+    /// the section doesn't show: it is turned off, nothing is recent yet,
+    /// there is one project only, or the list shows what a search found.
     pub(crate) fn recent_projects(&self) -> Vec<&Project> {
         let s = self.core.state();
-        if self.searching_projects() || s.projects.len() < 2 {
+        if !self.prefs.show_recent || self.searching_projects() || s.projects.len() < 2 {
             return Vec::new();
         }
         let listed: Vec<ProjectId> = s.projects.iter().map(|p| p.id).collect();
@@ -134,15 +140,44 @@ impl App {
         shown.into_iter().filter_map(|p| s.project(p)).collect()
     }
 
-    /// The projects the next and previous project shortcuts go through:
-    /// those the list shows. That is the recent ones alone while the others
-    /// are folded away.
-    pub(crate) fn walked_projects(&self) -> Vec<ProjectId> {
+    /// The projects the shortcuts that go to the next project, or move one,
+    /// go through: those the list shows, in its order. That is the recent
+    /// ones alone while the others are folded away.
+    pub(crate) fn walked(&self) -> Vec<&Project> {
         let recent = self.recent_projects();
         if !recent.is_empty() && self.prefs.all_folded && !self.prefs.recent_folded {
-            return recent.iter().map(|p| p.id).collect();
+            return recent;
         }
-        self.listed_projects().map(|p| p.id).collect()
+        self.listed_projects().collect()
+    }
+
+    /// The ids of the projects `walked` gives.
+    pub(crate) fn walked_projects(&self) -> Vec<ProjectId> {
+        self.walked().iter().map(|p| p.id).collect()
+    }
+
+    /// Lets go of what of the section left the screen: a menu whose row is
+    /// gone (another project took its place, a search hid the section)
+    /// would be open again when it is back, and a rename in the list folded
+    /// away would keep the keyboard. Whether a rename was dropped.
+    pub(crate) fn drop_hidden_recent(&mut self) -> bool {
+        let recent = self.recent_projects();
+        let menu_shown = match self.recent_menu {
+            None => true,
+            Some(RecentMenu::Count) => !recent.is_empty(),
+            Some(RecentMenu::Project(p)) => !self.prefs.recent_folded && recent.iter().any(|r| r.id == p),
+        };
+        let list_folded = !recent.is_empty() && self.prefs.all_folded;
+        if !menu_shown {
+            self.recent_menu = None;
+        }
+        let in_list =
+            matches!(self.rename, Some(Rename { target: RenameTarget::Project(_) | RenameTarget::Group(_), .. }));
+        if list_folded && in_list {
+            self.rename = None;
+            return true;
+        }
+        false
     }
 
     /// The project of `pane` becomes the latest of the recent ones; whether
@@ -175,6 +210,11 @@ impl App {
         match msg {
             RecentMsg::Typed(pane) => {
                 self.put_first(pane);
+            }
+            RecentMsg::Show(on) => {
+                self.recent_menu = None;
+                self.prefs.show_recent = on;
+                self.mark_prefs();
             }
             RecentMsg::Fold(section) => {
                 let folded = match section {
@@ -213,7 +253,9 @@ impl App {
     /// leaves them, so that the heading under them, and some of its list,
     /// stay on screen in a small window.
     fn recent_room(&self) -> f32 {
-        let Some(window) = self.prefs.window else { return f32::INFINITY };
+        // Its size is not known until it was resized once: moving it first
+        // keeps its place but no size.
+        let Some(window) = self.prefs.window.filter(|w| w.height > 0.0) else { return f32::INFINITY };
         let list = if self.prefs.all_folded { 0.0 } else { LIST_ROOM };
         (window.height - AROUND - list).max(LEAST_ROOM)
     }
@@ -297,6 +339,7 @@ mod tests {
     use crate::app::Prefs;
     use crate::archive::ArchiveMsg;
     use crate::groups;
+    use crate::keymap::Action;
 
     fn ids(n: &[i64]) -> Vec<ProjectId> {
         n.iter().map(|n| ProjectId(*n)).collect()
@@ -325,7 +368,7 @@ mod tests {
     }
 
     /// An app with projects named `names`, in `dir`, whose shells wait at
-    /// their prompt.
+    /// their prompt; the section is turned on.
     fn app_with(dir: &std::path::Path, names: &[&str]) -> (App, Vec<ProjectId>) {
         let agents = dir.join("agent-homes");
         let config = Config {
@@ -350,7 +393,19 @@ mod tests {
                 p
             })
             .collect();
-        (App::new(core, None).0, projects)
+        let mut app = App::new(core, None).0;
+        let _ = app.update(Message::Recent(RecentMsg::Show(true)));
+        (app, projects)
+    }
+
+    /// What the simulator draws with: the app's fonts.
+    fn simulated() -> iced::Settings {
+        iced::Settings {
+            default_font: theme::UI,
+            default_text_size: theme::TEXT.into(),
+            fonts: theme::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect(),
+            ..Default::default()
+        }
     }
 
     /// A terminal of `project`.
@@ -404,19 +459,12 @@ mod tests {
 
     #[test]
     fn keys_typed_into_a_terminal_tell_the_app_once() {
-        use std::borrow::Cow;
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _) = app_with(dir.path(), &["a", "b"]);
         // The project on screen: its terminal has started.
         let project = app.core.state().selected_project.unwrap();
         let pane = pane_of(&app, project);
-        let settings = iced::Settings {
-            default_font: theme::UI,
-            default_text_size: theme::TEXT.into(),
-            fonts: theme::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect(),
-            ..Default::default()
-        };
-        let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(1200.0, 700.0), app.view());
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 700.0), app.view());
         // The terminal is in the middle of the window; a click gives it
         // the keyboard.
         ui.point_at(iced::Point::new(640.0, 400.0));
@@ -429,6 +477,34 @@ mod tests {
             let _ = app.update(message);
         }
         assert_eq!(app.prefs.recent_projects, [project]);
+    }
+
+    #[test]
+    fn the_section_shows_once_turned_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        let _ = app.update(Message::Recent(RecentMsg::Show(false)));
+        typed(&mut app, c);
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        assert!(recent(&app).is_empty() && app.view_recent().is_none(), "turned off");
+        assert_eq!(app.walked_projects(), [a, b, c], "the whole list, though it was folded");
+
+        // What was used meanwhile is there as soon as it is turned on.
+        let _ = app.update(Message::Recent(RecentMsg::Show(true)));
+        assert!(app.prefs.show_recent);
+        assert_eq!(recent(&app), [c]);
+        assert_eq!(app.walked_projects(), [c]);
+    }
+
+    #[test]
+    fn the_setting_is_with_the_appearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with(dir.path(), &["a", "b"]);
+        // Settings as they open, without looking for what is installed.
+        app.settings = Some(crate::app::SettingsState::default());
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 3200.0), app.view());
+        assert!(ui.find("Show recent projects").is_ok());
     }
 
     #[test]
@@ -460,6 +536,60 @@ mod tests {
         let _ = app.update(Message::Recent(RecentMsg::Remove(c)));
         assert!(app.view_recent().is_none());
         assert_eq!(app.walked_projects(), [a, b, c]);
+    }
+
+    #[test]
+    fn a_project_moves_past_those_folded_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        typed(&mut app, a);
+        typed(&mut app, c);
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        let _ = app.update(Message::SelectProject(c));
+        let _ = app.update(Message::Shortcut(Action::MoveProjectUp));
+        let listed: Vec<ProjectId> = app.core.state().projects.iter().map(|p| p.id).collect();
+        assert_eq!(listed, [c, a, b]);
+        assert_eq!(recent(&app), [c, a], "a move that shows");
+    }
+
+    #[test]
+    fn what_leaves_the_screen_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        let _ = app.update(Message::Recent(RecentMsg::Count(1)));
+        typed(&mut app, a);
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Project(a)))));
+        typed(&mut app, a);
+        assert_eq!(app.recent_menu, Some(RecentMenu::Project(a)), "its row is still there");
+        typed(&mut app, b);
+        assert_eq!(app.recent_menu, None, "its row went");
+        typed(&mut app, a);
+        assert_eq!(app.recent_menu, None, "and came back without it");
+
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))));
+        typed(&mut app, c);
+        assert_eq!(app.recent_menu, Some(RecentMenu::Count));
+        let _ = app.update(Message::ProjectSearch("zzz".into()));
+        let _ = app.update(Message::ProjectSearch(String::new()));
+        assert_eq!(app.recent_menu, None, "a search hid it");
+
+        let _ = app.update(Message::StartRename(RenameTarget::Project(b)));
+        assert!(app.rename.is_some());
+        let _ = app.update(Message::Recent(RecentMsg::Fold(Section::All)));
+        assert!(app.rename.is_none(), "its box was folded away");
+    }
+
+    #[test]
+    fn a_window_of_unknown_size_leaves_the_rows_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with(dir.path(), &["a", "b"]);
+        // Moved before it was ever resized.
+        let _ = app.update(Message::WindowMoved(iced::Point::new(10.0, 10.0)));
+        assert_eq!(app.recent_room(), f32::INFINITY);
+        let _ = app.update(Message::WindowResized(iced::Size::new(1200.0, 700.0)));
+        assert_eq!(app.recent_room(), 700.0 - AROUND - LIST_ROOM);
     }
 
     #[test]
@@ -509,14 +639,45 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_project_forgets_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        let [a, b, c] = projects[..] else { unreachable!() };
+        typed(&mut app, c);
+        typed(&mut app, b);
+        typed(&mut app, a);
+        // A new project can have its id after a restart.
+        let _ = app.update(Message::AskDeleteProject(b));
+        let _ = app.update(Message::Enter);
+        assert!(app.core.state().project(b).is_none());
+        assert_eq!(app.prefs.recent_projects, [a, c]);
+
+        // From the archive too.
+        let _ = app.update(Message::Archive(ArchiveMsg::Archive(groups::Row::Project(c))));
+        let _ = app.update(Message::Archive(ArchiveMsg::Open));
+        let _ = app.update(Message::Archive(ArchiveMsg::AskDelete(groups::Row::Project(c))));
+        let _ = app.update(Message::Enter);
+        assert!(app.core.state().archived(c).is_none());
+        assert_eq!(app.prefs.recent_projects, [a]);
+    }
+
+    #[test]
     fn the_section_is_kept_with_the_preferences() {
-        let prefs = Prefs { recent_projects: ids(&[3, 1]), recent_count: 7, all_folded: true, ..Prefs::default() };
+        let prefs = Prefs {
+            show_recent: true,
+            recent_projects: ids(&[3, 1]),
+            recent_count: 7,
+            all_folded: true,
+            ..Prefs::default()
+        };
         let saved = serde_json::to_string(&prefs).unwrap();
         let read: Prefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(read.recent_projects, ids(&[3, 1]));
-        assert!(read.recent_count == 7 && read.all_folded && !read.recent_folded);
-        // Preferences saved before there was a section.
+        assert!(read.show_recent && read.recent_count == 7 && read.all_folded && !read.recent_folded);
+        // Preferences saved before there was a section: it is off, as it
+        // comes.
         let old: Prefs = serde_json::from_str("{}").unwrap();
-        assert!(old.recent_projects.is_empty() && old.recent_count == DEFAULT_COUNT && !old.all_folded);
+        assert!(!old.show_recent && old.recent_projects.is_empty());
+        assert!(old.recent_count == DEFAULT_COUNT && !old.all_folded);
     }
 }

@@ -179,13 +179,17 @@ impl App {
         self.busy.retain(|p, _| s.pane(*p).is_some());
     }
 
-    /// Forgets the preferences kept for deleted projects.
+    /// Forgets the preferences kept for deleted projects: after a restart a
+    /// new project can have the id one of them had.
     pub(crate) fn forget_prefs_of(&mut self, projects: &[ProjectId]) {
         let mut changed = false;
         for p in projects {
             changed |= self.prefs.worktree_base.remove(p).is_some();
             changed |= self.prefs.shown_notes.remove(p).is_some();
         }
+        let recent = self.prefs.recent_projects.len();
+        self.prefs.recent_projects.retain(|p| !projects.contains(p));
+        changed |= self.prefs.recent_projects.len() != recent;
         if changed {
             self.mark_prefs();
         }

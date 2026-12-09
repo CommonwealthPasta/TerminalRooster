@@ -27,6 +27,7 @@ use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
 use crate::meter::MeterMsg;
 use crate::notify::{Category, Level};
+use crate::recent::RecentMsg;
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::themes::{ANSI_NAMES, ColorField, Hex, ThemeDef};
@@ -207,7 +208,7 @@ impl App {
         let sections = [
             (
                 "Appearance",
-                "interface theme system light dark terminal colors cpu memory use meter",
+                "interface theme system light dark terminal colors cpu memory use meter recent projects",
                 self.appearance_section(st),
             ),
             ("Terminal", "font size default shell bash powershell", self.terminal_section(st)),
@@ -342,6 +343,11 @@ impl App {
                 "Show CPU and memory use",
                 Some("Above the terminals, for the computer the session is on.".to_owned()),
                 ui::switch(self.prefs.show_meter).on_toggle(|on| Message::Meter(MeterMsg::Show(on))),
+            ),
+            setting(
+                "Show recent projects",
+                Some("Over the projects list: the ones last typed into or heard from.".to_owned()),
+                ui::switch(self.prefs.show_recent).on_toggle(|on| Message::Recent(RecentMsg::Show(on))),
             ),
         ])
     }

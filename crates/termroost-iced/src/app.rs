@@ -157,6 +157,9 @@ pub struct Prefs {
     /// The bar over the terminals says how busy the session's computer is
     /// (see `meter`).
     pub show_meter: bool,
+    /// The projects list shows the recent projects over the others (see
+    /// `recent`).
+    pub show_recent: bool,
     /// The projects typed into or heard from, the latest first (see
     /// `recent`).
     pub recent_projects: Vec<ProjectId>,
@@ -211,6 +214,7 @@ impl Default for Prefs {
             dictation_enter: true,
             mcp_server: false,
             show_meter: false,
+            show_recent: false,
             recent_projects: Vec::new(),
             recent_count: recent::DEFAULT_COUNT,
             recent_folded: false,
@@ -1448,7 +1452,8 @@ impl App {
         // worktree, takes along what was about it.
         self.drop_orphaned_dictation();
         self.drop_hidden_task_edit();
-        let refocus = if self.drop_orphaned_dialog() { self.focus_active() } else { Task::none() };
+        let rename_dropped = self.drop_hidden_recent();
+        let refocus = if self.drop_orphaned_dialog() || rename_dropped { self.focus_active() } else { Task::none() };
         // Whatever took the search dialog's place closed it: it doesn't come
         // back still asking what it asked.
         if !matches!(self.dialog, Some(Dialog::Search)) {
@@ -3335,9 +3340,11 @@ impl App {
             }
             Action::MoveProjectUp | Action::MoveProjectDown => {
                 if let Some(project) = s.selected_project {
-                    // One place up or down in the list as shown, while searching.
+                    // One place up or down among the projects shown: those
+                    // found, while searching, and the recent ones while the
+                    // others are folded (past those in between).
                     let all = groups::entries(&s.projects);
-                    let shown = groups::entries(self.listed_projects());
+                    let shown = groups::entries(self.walked());
                     if let Some(cmd) = groups::step(&all, &shown, project, action == Action::MoveProjectDown) {
                         return self.update(Message::ArrangeProjects(cmd));
                     }
