@@ -38,6 +38,9 @@ tracing-appender = "0.2"
 # The languages and themes code is colored with; the version iced's own
 # highlighter is built with, so they are compiled once.
 two-face = { version = "0.4", default-features = false, features = ["syntect-default-fancy"] }
+# How many columns a character takes in the editor's minimap; the version
+# other dependencies already bring.
+unicode-width = "0.2"
 
 # Desktop notifications: Windows toasts (with a click handler), and D-Bus elsewhere.
 [target.'cfg(windows)'.dependencies]

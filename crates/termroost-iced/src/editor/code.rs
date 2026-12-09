@@ -362,6 +362,8 @@ struct State {
     pointed: Option<Vector>,
     /// The miniature of the file is held with the mouse button down.
     mini_drag: Option<minimap::Drag>,
+    /// The pictures of its text.
+    mini_tiles: RefCell<minimap::Tiles>,
 }
 
 #[derive(Debug, Clone)]
@@ -690,6 +692,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             digit: 0.0,
             pointed: None,
             mini_drag: None,
+            mini_tiles: RefCell::default(),
         })
     }
 
@@ -995,7 +998,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         self.draw_marks(renderer, theme, text_bounds, state.digit);
         if let Some(mini) = self.miniature(bounds, state.numbers) {
             let editor = self.content.0.borrow();
-            mini.draw(renderer, theme, style.value, editor.buffer(), self.changes, state.mini_drag.is_some());
+            let mut tiles = state.mini_tiles.borrow_mut();
+            let held = state.mini_drag.is_some();
+            mini.draw(renderer, theme, style.value, editor.buffer(), &mut tiles, self.changes, held);
         }
 
         let translation = text_bounds.position() - Point::ORIGIN;
