@@ -27,7 +27,7 @@ use crate::icons::{Icon, icon};
 use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
 use crate::meter::MeterMsg;
 use crate::notify::{Category, Level};
-use crate::recent::RecentMsg;
+use crate::recent::{self, RecentMsg};
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::themes::{ANSI_NAMES, ColorField, Hex, ThemeDef};
@@ -331,7 +331,7 @@ impl App {
         if let Some(t) = st.editing.as_deref().and_then(|n| self.themes.find(n)) {
             themes = themes.push(self.theme_editor(st, t));
         }
-        settings_card(vec![
+        let mut rows = vec![
             setting(
                 "Match the system's light/dark setting",
                 Some(note),
@@ -349,7 +349,11 @@ impl App {
                 Some("Over the projects list: the ones last typed into or heard from.".to_owned()),
                 ui::switch(self.prefs.show_recent).on_toggle(|on| Message::Recent(RecentMsg::Show(on))),
             ),
-        ])
+        ];
+        if self.prefs.show_recent {
+            rows.push(setting("Recent projects to show", None, recent::count_slider(self.prefs.recent_count)));
+        }
+        settings_card(rows)
     }
 
     /// Terminal colors can follow the interface theme or come from any theme,

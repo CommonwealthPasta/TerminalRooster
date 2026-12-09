@@ -9,7 +9,7 @@
 //! is nothing to find in a long list. What is used is kept all the same, so
 //! the section has its projects as soon as it is turned on.
 
-use iced::widget::{Column, Row, button, column, container, mouse_area, row, space, text};
+use iced::widget::{Column, Row, button, column, container, mouse_area, row, slider, space, text};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{PaneId, Project, ProjectId};
 
@@ -20,10 +20,12 @@ use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, 
 use crate::theme::{self, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button};
 
-/// How many projects the section can show: the choices of its menu.
+/// The choices of the heading's menu of how many projects show.
 pub const COUNTS: [usize; 4] = [3, 5, 7, 10];
 /// How many it shows until the user picks.
 pub const DEFAULT_COUNT: usize = 5;
+/// The most it can show: where the setting's slider ends.
+pub const MAX_COUNT: u8 = 20;
 
 /// Width of the menu of how many to show.
 const COUNT_MENU_WIDTH: f32 = 110.0;
@@ -109,10 +111,30 @@ fn beside_line<'a>(size: f32, button: Option<Element<'a, Message>>) -> Element<'
     }
 }
 
+/// The setting of how many projects the section shows: a slider, and the
+/// number it is at.
+pub(crate) fn count_slider<'a>(now: usize) -> Element<'a, Message> {
+    let now = u8::try_from(now).unwrap_or(MAX_COUNT).clamp(1, MAX_COUNT);
+    row![
+        slider(1..=MAX_COUNT, now, |count| Message::Recent(RecentMsg::Count(count.into())))
+            .width(220)
+            .style(theme::slider_track),
+        text(now.to_string()).size(theme::TEXT).font(theme::MONO).width(24),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// The menu of how many projects the section shows, the number it shows now
-/// checked.
+/// checked: among the choices also when the slider set another.
 fn count_menu<'a>(now: usize) -> Element<'a, Message> {
-    let items = COUNTS.into_iter().map(|count| {
+    let mut counts = COUNTS.to_vec();
+    if !counts.contains(&now) {
+        counts.push(now);
+        counts.sort_unstable();
+    }
+    let items = counts.into_iter().map(|count| {
         let check = text(if count == now { "✓" } else { "" }).size(13);
         let label = row![text(format!("Show {count}")).size(13).width(Length::Fill), check].align_y(Alignment::Center);
         button(label)
@@ -227,7 +249,7 @@ impl App {
             }
             RecentMsg::Count(count) => {
                 self.recent_menu = None;
-                self.prefs.recent_count = count;
+                self.prefs.recent_count = count.clamp(1, MAX_COUNT.into());
                 self.mark_prefs();
             }
             RecentMsg::Remove(project) => {
@@ -505,6 +527,44 @@ mod tests {
         app.settings = Some(crate::app::SettingsState::default());
         let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 3200.0), app.view());
         assert!(ui.find("Show recent projects").is_ok());
+        drop(ui);
+
+        // How many, while it is on: the slider is left of its number.
+        let _ = app.update(Message::Recent(RecentMsg::Count(17)));
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 3200.0), app.view());
+        assert!(ui.find("Recent projects to show").is_ok());
+        let number = ui.find("17").unwrap().bounds();
+        ui.point_at(iced::Point::new(number.x - 12.0 - 218.0, number.center_y()));
+        let _ = ui.simulate(iced_test::simulator::click());
+        let messages: Vec<Message> = ui.into_messages().collect();
+        assert!(messages.iter().any(|m| matches!(m, Message::Recent(RecentMsg::Count(1)))), "{messages:?}");
+
+        let _ = app.update(Message::Recent(RecentMsg::Show(false)));
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(1200.0, 3200.0), app.view());
+        assert!(ui.find("Show recent projects").is_ok());
+        assert!(ui.find("Recent projects to show").is_err(), "nothing to count while it is off");
+    }
+
+    #[test]
+    fn the_count_goes_from_one_to_the_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["a", "b", "c"]);
+        for p in &projects {
+            typed(&mut app, *p);
+        }
+        let mut count = |n| {
+            let _ = app.update(Message::Recent(RecentMsg::Count(n)));
+            app.prefs.recent_count
+        };
+        assert_eq!(count(0), 1);
+        assert_eq!(count(99), usize::from(MAX_COUNT));
+        assert_eq!(count(12), 12);
+        assert_eq!(recent(&app), projects, "more than there are: all of them");
+
+        // The heading's menu has the slider's number among its own.
+        let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))));
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(190.0, 620.0), app.view_projects());
+        assert!(ui.find("Show 12").is_ok() && ui.find("Show 10").is_ok());
     }
 
     #[test]
