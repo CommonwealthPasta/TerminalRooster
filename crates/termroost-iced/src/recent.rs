@@ -9,14 +9,16 @@
 //! is nothing to find in a long list. What is used is kept all the same, so
 //! the section has its projects as soon as it is turned on.
 
-use iced::widget::{Column, Row, button, column, container, mouse_area, row, slider, space, text};
+use iced::widget::{Column, Row, button, column, container, hover, mouse_area, row, slider, space, text};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{PaneId, Project, ProjectId};
 
 use crate::app::{App, Message, Rename, RenameTarget};
 use crate::context_menu::context_menu;
 use crate::icons::{Icon, icon};
-use crate::sidebar::{ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item, menu};
+use crate::sidebar::{
+    ACTIONS_WIDTH, COLUMN_PADDING, ITEM_PADDING, LIST_SPACING, NAME_SIZE, list_item, menu, place_path,
+};
 use crate::theme::{self, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button};
 
@@ -294,6 +296,13 @@ impl App {
             .on_right_press(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Project(p.id)))));
         // The marks line up with the list's, which leaves room for buttons.
         let item = list_item(body, beside_line(NAME_SIZE, None), selected, false);
+        // The folder can be copied from that room, while the pointer is over
+        // the row: there it hides neither the name nor the marks.
+        let dir = place_path(&self.core.project_machine(p.id), &p.working_dir);
+        let copy = container(icon_button(Icon::Copy, Message::CopyText(dir), "Copy path"))
+            .center_x(ACTIONS_WIDTH)
+            .center_y(Length::Fill);
+        let item = hover(item, container(copy).align_right(Length::Fill));
         let menu = (self.recent_menu == Some(RecentMenu::Project(p.id)))
             .then(|| menu([("Remove from Recent", Message::Recent(RecentMsg::Remove(p.id)))]));
         context_menu(item, menu, Message::Recent(RecentMsg::Menu(None))).at_pointer().into()
@@ -565,6 +574,23 @@ mod tests {
         let _ = app.update(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Count))));
         let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(190.0, 620.0), app.view_projects());
         assert!(ui.find("Show 12").is_ok() && ui.find("Show 10").is_ok());
+    }
+
+    #[test]
+    fn a_recent_project_s_folder_can_be_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["first-one", "b"]);
+        typed(&mut app, projects[0]);
+        let mut ui = iced_test::Simulator::with_size(simulated(), iced::Size::new(190.0, 620.0), app.view_projects());
+        // Its row in the section, over its row in the list.
+        let name = ui.find("first-one").unwrap().bounds();
+        // The button is in the room at the row's right end.
+        ui.point_at(iced::Point::new(190.0 - COLUMN_PADDING - ACTIONS_WIDTH / 2.0, name.center_y()));
+        let _ = ui.simulate(iced_test::simulator::click());
+        let messages: Vec<Message> = ui.into_messages().collect();
+        let dir = place_path(&app.core.project_machine(projects[0]), dir.path());
+        assert!(messages.iter().any(|m| matches!(m, Message::CopyText(t) if *t == dir)), "{messages:?}");
+        assert!(!messages.iter().any(|m| matches!(m, Message::SelectProject(_))), "the row isn't clicked");
     }
 
     #[test]
