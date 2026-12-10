@@ -9,15 +9,19 @@
 //! one editor shows every file in turn: switching between two `.rs` files
 //! would keep the first one's state. So the settings name the file too.
 //!
-//! The editor colors the lines down to the last one in view. Its highlighter
-//! keeps how each looks, for the file in miniature beside the text, and reads
-//! on past them for the lines the miniature shows further down.
+//! Reading code to color it is slow (Rust: some 70 µs a line), and it goes
+//! from the top: a line's colors depend on the lines above it. So the
+//! editor's highlighter reads a little each frame, before the editor colors
+//! the lines in view from what it kept, and the lines scrolled past are read
+//! in the frames after instead of holding up the one they were passed in.
+//! The file in miniature beside the text is drawn from the same.
 
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::advanced::text;
 use iced::advanced::text::highlighter::Format;
@@ -100,11 +104,6 @@ impl Highlighter {
     /// The line read next.
     pub fn current_line(&self) -> usize {
         self.current_line
-    }
-
-    /// Where reading has got to: before the line read next.
-    fn place(&self) -> &Place {
-        self.caches.last().expect("the first line's state is kept")
     }
 }
 
@@ -198,27 +197,58 @@ pub(crate) fn mark(theme: CodeTheme, scopes: &str) -> Option<Color> {
     style.background.filter(|mark| Some(*mark) != rules.settings.background).or(style.foreground).map(code_theme::color)
 }
 
-/// How a piece of a line is drawn in miniature: where it ends, in bytes,
-/// and in which color (none: the text's own).
+/// A piece of a line and how it looks: where it ends, in bytes, its color
+/// (none: the text's own), and whether it is bold or italic. The minimap
+/// draws only the color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Piece {
     pub end: u32,
     pub color: Option<[u8; 4]>,
+    pub bold: bool,
+    pub italic: bool,
 }
 
-/// How a line looks in miniature, from the pieces read of it: pieces next
-/// to each other of one color are one.
-fn look_of(pieces: impl Iterator<Item = (Range<usize>, Highlight)>) -> Box<[Piece]> {
+impl Piece {
+    fn highlight(self) -> Highlight {
+        let color = self.color.map(|[r, g, b, a]| Color::from_rgba8(r, g, b, f32::from(a) / 255.0));
+        Highlight { color, bold: self.bold, italic: self.italic }
+    }
+}
+
+/// How a line looks: its pieces in order, pieces next to each other that
+/// look the same as one; and a print of its text, which tells whether it is
+/// still the line they are of.
+#[derive(Clone, Debug, PartialEq)]
+struct Look {
+    print: u64,
+    pieces: Box<[Piece]>,
+}
+
+fn look_of(line: &str, pieces: impl Iterator<Item = (Range<usize>, Highlight)>) -> Look {
     let mut look: Vec<Piece> = Vec::new();
     for (range, highlight) in pieces {
-        let end = u32::try_from(range.end).unwrap_or(u32::MAX);
-        let color = highlight.color.map(Color::into_rgba8);
+        let piece = Piece {
+            end: u32::try_from(range.end).unwrap_or(u32::MAX),
+            color: highlight.color.map(Color::into_rgba8),
+            bold: highlight.bold,
+            italic: highlight.italic,
+        };
         match look.last_mut() {
-            Some(last) if last.color == color => last.end = end,
-            _ => look.push(Piece { end, color }),
+            Some(last) if Piece { end: last.end, ..piece } == *last => last.end = piece.end,
+            _ => look.push(piece),
         }
     }
-    look.into_boxed_slice()
+    Look { print: fingerprint(line), pieces: look.into_boxed_slice() }
+}
+
+/// The pieces of a look, as the editor colors a line with them.
+fn spans(pieces: &[Piece]) -> impl Iterator<Item = (Range<usize>, Highlight)> + '_ {
+    let mut start = 0;
+    pieces.iter().map(move |piece| {
+        let range = start..piece.end as usize;
+        start = range.end;
+        (range, piece.highlight())
+    })
 }
 
 /// What tells a line's text from another's, near enough.
@@ -228,128 +258,195 @@ fn fingerprint(line: &str) -> u64 {
     hasher.finish()
 }
 
-/// A line longer than this, in bytes, isn't read ahead of the editor: one
-/// line of minified code or data can take longer than a frame. It and the
-/// lines after it are colored once the editor gets to them.
+/// A line longer than this, in bytes, is read only once it is in view (or
+/// above it): one line of minified code or data can take longer than a
+/// frame.
 const LONGEST_AHEAD: usize = 4096;
+/// After an edit, how long the lines in view may take to be read again,
+/// before those not got to show as they looked before it: when there are
+/// no more than [`EDIT_LINES`] to read down to the end of the view, as
+/// when typing in it. An edit far above the view (a rename across the
+/// file, formatting) is read at the usual pace.
+const EDIT_BUDGET: Duration = Duration::from_millis(25);
+const EDIT_LINES: usize = 300;
+/// The lines in view are guessed at (see [`Guess`]) when they are this
+/// many lines past those read.
+const GUESS_GAP: usize = 200;
+/// How far above the lines in view a guess starts reading.
+const GUESS_BACK: usize = 40;
 
-/// The file editor's highlighter, started over for each file. Asked to, it
-/// keeps how each line it read looks, and reads on ahead of the editor.
+/// The file editor's highlighter, started over for each file.
+///
+/// It reads the file's lines in order, as far at a time as it is given
+/// (see [`DocHighlighter::prepare`]), and keeps how each looks: the editor
+/// colors its text from what it kept, so scrolling never waits for the lines
+/// it passes to be read. Lines in view it hasn't got to yet keep the colors
+/// they had before an edit made them be read again, or else take those of a
+/// guess, or are plain, until it gets there.
 pub struct DocHighlighter {
     reader: Highlighter,
-    /// Whether to keep how lines look.
-    keep: bool,
-    /// How the lines read look, from the first: as many as were read.
-    read: Vec<Box<[Piece]>>,
-    /// Lines past those, read ahead.
-    ahead: Option<Ahead>,
-    /// The text changed since lines were read ahead: they may not hold.
+    /// How each line read looks, from the first: the reader is past them.
+    read: Vec<Look>,
+    /// The first line whose colors in the editor's text may not be its own
+    /// yet: those above it have theirs.
+    colored: usize,
+    /// The lines in view, as the editor last said.
+    view: Range<usize>,
+    /// The line the editor colors next: it goes a line at a time from
+    /// [`text::Highlighter::current_line`] on.
+    at: Cell<usize>,
+    /// Lines in view far past those read, read as though the file began a
+    /// little above them.
+    guess: Option<Guess>,
+    /// How lines past those read looked before an edit made them be read
+    /// again, from the line given on.
+    before: Option<(usize, Vec<Look>)>,
+    /// The text changed since the editor last prepared.
     edited: bool,
 }
 
-/// Lines read past those the editor had read.
-struct Ahead {
-    /// The first one: the line the editor reads next.
+/// Lines read from a little above the lines in view, as though the file
+/// began there, as a text editor does that colors a long file from where it
+/// is shown (Vim's "sync"): right unless something opened far above them
+/// (a long comment, a string) runs on into them.
+struct Guess {
     from: usize,
-    /// Where reading was there.
-    start: Place,
-    /// Where it has got to.
     place: Place,
-    /// Each line read: a fingerprint of its text, and how it looks.
-    lines: Vec<(u64, Box<[Piece]>)>,
+    looks: Vec<Look>,
 }
 
 impl DocHighlighter {
     fn of(settings: &Settings) -> DocHighlighter {
         DocHighlighter {
             reader: Highlighter::new(settings.theme, &settings.token),
-            keep: false,
             read: Vec::new(),
-            ahead: None,
+            colored: 0,
+            view: 0..0,
+            at: Cell::new(0),
+            guess: None,
+            before: None,
             edited: false,
         }
     }
 
-    /// Keeps how lines look, or no longer does: only the file's minimap
-    /// needs it. Once on, the lines already read are read again, to keep
-    /// how they look too.
-    pub fn keep_looks(&mut self, keep: bool) {
-        if keep != self.keep {
-            self.keep = keep;
-            self.read = Vec::new();
-            self.ahead = None;
-            if keep {
-                self.reader.change_line(0);
-            }
-        }
-    }
-
-    /// How line `line` looks, its pieces in order: `None` if it wasn't read.
+    /// How line `line` looks, its pieces in order: `None` if it wasn't read
+    /// (nor guessed at, nor read before an edit).
     pub fn look(&self, line: usize) -> Option<&[Piece]> {
-        let ahead = || {
-            let ahead = self.ahead.as_ref()?;
-            ahead.lines.get(line.checked_sub(ahead.from)?).map(|(_, look)| look)
+        let before = || {
+            let (from, looks) = self.before.as_ref()?;
+            looks.get(line.checked_sub(*from)?)
         };
-        self.read.get(line).or_else(ahead).map(|look| &**look)
+        let guess = || {
+            let guess = self.guess.as_ref()?;
+            guess.looks.get(line.checked_sub(guess.from)?)
+        };
+        self.read.get(line).or_else(before).or_else(guess).map(|look| &*look.pieces)
     }
 
-    /// Reads on past the lines the editor read, up to line `until` (not
-    /// included), each line's text as `text` gives it, and no longer than
-    /// until `deadline`. Says whether it got as far as it goes: there, to
-    /// the end of the text, or to a line too long to read ahead.
-    pub fn read_ahead<'t>(&mut self, until: usize, text: impl Fn(usize) -> Option<&'t str>, deadline: Instant) -> bool {
-        if !self.keep {
-            return true;
+    /// Before the editor colors the lines in `view`: reads on, down to line
+    /// `until` (not included), each line's text as `text` gives it, until
+    /// `deadline` at most; first, the lines in view far past those read are
+    /// guessed at. After an edit the lines in view may take longer. Says
+    /// whether it got as far as it goes: the next frames read on if not.
+    pub fn prepare<'t>(
+        &mut self,
+        view: Range<usize>,
+        until: usize,
+        text: impl Fn(usize) -> Option<&'t str>,
+        deadline: Instant,
+    ) -> bool {
+        self.view = view.clone();
+        let mut done = true;
+        if self.read.len() + GUESS_GAP < view.start {
+            done &= self.guess_at(view.clone(), &text, deadline);
         }
-        let next = self.read.len();
-        if std::mem::take(&mut self.edited) {
-            // What was read ahead holds if the editor got to where it
-            // starts as before, and its lines are as they were. Typing in
-            // a line keeps the lines below as they looked.
-            let holds = self.ahead.as_ref().is_some_and(|ahead| {
-                ahead.from == next
-                    && ahead.start == *self.reader.place()
-                    && ahead
-                        .lines
-                        .iter()
-                        .enumerate()
-                        .all(|(i, (print, _))| text(next + i).map(fingerprint) == Some(*print))
-            });
-            if !holds {
-                self.ahead = None;
-            }
+        if std::mem::take(&mut self.edited) && view.end.saturating_sub(self.read.len()) <= EDIT_LINES {
+            done &= self.read_on(view.end, &text, deadline.max(Instant::now() + EDIT_BUDGET));
         }
-        // The editor read on into the lines read ahead: those are its now.
-        if let Some(ahead) = &mut self.ahead
-            && ahead.from != next
-        {
-            if ahead.from < next && next <= ahead.from + ahead.lines.len() {
-                ahead.lines.drain(..next - ahead.from);
-                ahead.from = next;
-                ahead.start = self.reader.place().clone();
-            } else {
-                self.ahead = None;
-            }
+        done &= self.read_on(until.max(view.end), &text, deadline);
+        // What was read takes the place of what stood in for it.
+        let read = self.read.len();
+        if self.guess.as_ref().is_some_and(|guess| read >= guess.from + guess.looks.len()) {
+            self.guess = None;
         }
-        if until <= next {
-            return true;
+        if self.before.as_ref().is_some_and(|(from, looks)| read >= from + looks.len()) {
+            self.before = None;
         }
-        let reader = &self.reader;
-        let ahead = self.ahead.get_or_insert_with(|| Ahead {
-            from: next,
-            start: reader.place().clone(),
-            place: reader.place().clone(),
-            lines: Vec::new(),
-        });
+        done
+    }
+
+    /// Reads on down to line `until`, until `deadline`. Says whether it got
+    /// as far as it goes: there, to the end of the text, or to a line too
+    /// long to read out of view.
+    fn read_on<'t>(&mut self, until: usize, text: &impl Fn(usize) -> Option<&'t str>, deadline: Instant) -> bool {
         loop {
-            let at = ahead.from + ahead.lines.len();
-            let Some(line) = text(at).filter(|line| at < until && line.len() <= LONGEST_AHEAD) else { return true };
-            let look = look_of(read_line(&reader.rules, reader.page, &mut ahead.place, line));
-            ahead.lines.push((fingerprint(line), look));
-            if at + 1 < until && Instant::now() >= deadline {
+            let at = self.read.len();
+            let Some(line) = text(at).filter(|_| at < until) else { return true };
+            if line.len() > LONGEST_AHEAD && at >= self.view.end {
+                return true;
+            }
+            if Instant::now() >= deadline {
                 return false;
             }
+            let look = look_of(line, self.reader.highlight_line(line));
+            self.read.push(look);
         }
+    }
+
+    /// Guesses at the lines in `view`, reading from a little above them, or
+    /// on from where the last guess got to if that reaches them. Says
+    /// whether it got to the end of the view.
+    fn guess_at<'t>(
+        &mut self,
+        view: Range<usize>,
+        text: &impl Fn(usize) -> Option<&'t str>,
+        deadline: Instant,
+    ) -> bool {
+        let start = view.start.saturating_sub(GUESS_BACK);
+        let goes_on =
+            self.guess.as_ref().is_some_and(|guess| guess.from <= start && start <= guess.from + guess.looks.len());
+        if !goes_on {
+            let place = (parsing::ParseState::new(self.reader.syntax), parsing::ScopeStack::new());
+            self.guess = Some(Guess { from: start, place, looks: Vec::new() });
+        }
+        let Some(guess) = self.guess.as_mut() else { return true };
+        // What scrolled out far above isn't kept.
+        if start > guess.from + 4 * GUESS_BACK {
+            guess.looks.drain(..start - guess.from);
+            guess.from = start;
+        }
+        loop {
+            let at = guess.from + guess.looks.len();
+            let Some(line) = text(at).filter(|_| at < view.end) else { return true };
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let look = look_of(line, read_line(&self.reader.rules, self.reader.page, &mut guess.place, line));
+            guess.looks.push(look);
+        }
+    }
+
+    /// The line the editor is to color from: the first whose colors may not
+    /// be its own, unless that is above the lines in view and what is read
+    /// doesn't reach them yet. Those between are colored once it does.
+    fn colors_from(&self) -> usize {
+        if self.read.len() >= self.view.start { self.colored } else { self.colored.max(self.view.start) }
+    }
+
+    /// How line `at` looks while it isn't read: as it looked before an edit
+    /// (also a line or two from where it was, lines having come or gone
+    /// above it), or as guessed, if it has the text it had then.
+    fn stand_in(&self, at: usize, line: &str) -> Option<&Look> {
+        let print = fingerprint(line);
+        let before = self.before.as_ref().and_then(|(from, looks)| {
+            let i = at.checked_sub(*from)?;
+            [0, -1, 1, -2, 2].into_iter().find_map(|d| looks.get(i.checked_add_signed(d)?).filter(|l| l.print == print))
+        });
+        let guess = || {
+            let guess = self.guess.as_ref()?;
+            guess.looks.get(at.checked_sub(guess.from)?).filter(|l| l.print == print)
+        };
+        before.or_else(guess)
     }
 }
 
@@ -620,28 +717,58 @@ impl text::Highlighter for DocHighlighter {
 
     fn update(&mut self, settings: &Settings) {
         // Starts over, also for another file of the same language.
-        let keep = self.keep;
         *self = DocHighlighter::of(settings);
-        self.keep = keep;
     }
 
+    /// The text changed from `line` on: the lines from before it are read
+    /// again. Until they are, those in view keep the colors they had.
     fn change_line(&mut self, line: usize) {
-        self.reader.change_line(line);
-        self.read.truncate(self.reader.current_line());
         self.edited = true;
+        self.colored = self.colored.min(line);
+        // A guess the change is in is guessed again (one below it doesn't
+        // read what is above it); until then, the lines it had stand in for
+        // themselves, as after any edit.
+        if let Some(guess) = self.guess.take_if(|guess| (guess.from..guess.from + guess.looks.len()).contains(&line))
+            && self.before.is_none()
+        {
+            self.before = Some((guess.from, guess.looks));
+        }
+        if line >= self.read.len() {
+            return;
+        }
+        self.reader.change_line(line);
+        let from = self.reader.current_line();
+        let mut looked = self.read.split_off(from);
+        // What an earlier edit kept, past what has been read again since.
+        if let Some((kept_from, kept)) = self.before.take() {
+            let past = from + looked.len();
+            if kept_from <= past {
+                looked.extend(kept.into_iter().skip(past - kept_from));
+            }
+        }
+        self.before = Some((from, looked));
     }
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        if !self.keep {
-            return Box::new(self.reader.highlight_line(line));
+        let at = self.at.get();
+        self.at.set(at + 1);
+        if let Some(look) = self.read.get(at) {
+            if at == self.colored {
+                self.colored += 1;
+            }
+            return Box::new(spans(&look.pieces));
         }
-        let pieces: Vec<(Range<usize>, Highlight)> = self.reader.highlight_line(line).collect();
-        self.read.push(look_of(pieces.iter().cloned()));
-        Box::new(pieces.into_iter())
+        match self.stand_in(at, line) {
+            Some(look) => Box::new(spans(&look.pieces)),
+            None => Box::new(std::iter::empty()),
+        }
     }
 
+    /// Where the editor colors from, which it asks just before it does.
     fn current_line(&self) -> usize {
-        self.reader.current_line()
+        let from = self.colors_from();
+        self.at.set(from);
+        from
     }
 }
 
@@ -823,148 +950,173 @@ mod tests {
 
     use iced::advanced::text::Highlighter as _;
 
-    /// A file's highlighter, as the editor makes it with the minimap on.
     fn doc_highlighter() -> DocHighlighter {
-        let mut h = DocHighlighter::new(&Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean));
-        h.keep_looks(true);
-        h
-    }
-
-    /// How each of `lines` looks to `h`, as far as it read them.
-    fn looks(h: &DocHighlighter, lines: usize) -> Vec<Option<Vec<Piece>>> {
-        (0..lines).map(|line| h.look(line).map(<[Piece]>::to_vec)).collect()
-    }
-
-    /// The editor reads `lines` from `from` on, as it colors them.
-    fn editor_reads(h: &mut DocHighlighter, from: usize, lines: &[&str]) {
-        for line in &lines[from..] {
-            h.highlight_line(line).for_each(drop);
-        }
+        DocHighlighter::new(&Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean))
     }
 
     fn far() -> Instant {
         Instant::now() + std::time::Duration::from_secs(60)
     }
 
+    fn reads(lines: &[&'static str]) -> impl Fn(usize) -> Option<&'static str> {
+        let lines = lines.to_vec();
+        move |line| lines.get(line).copied()
+    }
+
+    /// How the editor colors `lines` in `view`, as iced's editor does: from
+    /// where the highlighter says, a line at a time, down to the last one
+    /// in view. The colors of each line it colors, by line.
+    fn editor_colors(h: &mut DocHighlighter, lines: &[&str], view: Range<usize>) -> Vec<(usize, Vec<Highlight>)> {
+        let from = h.current_line();
+        (from..view.end.min(lines.len()))
+            .map(|line| (line, h.highlight_line(lines[line]).map(|(_, x)| x).collect()))
+            .collect()
+    }
+
+    /// The colors of `lines` read in one go, from the first.
+    fn exact(lines: &[&str]) -> Vec<Vec<Highlight>> {
+        let mut h = Highlighter::new(CodeTheme::Ocean, "rs");
+        lines
+            .iter()
+            .map(|line| look_of(line, h.highlight_line(line)).pieces.iter().map(|p| p.highlight()).collect())
+            .collect()
+    }
+
     const CODE: [&str; 5] = ["/* a", "b", "*/", "let x = 1;", "// done"];
 
     #[test]
-    fn the_lines_read_are_kept() {
+    fn the_editor_colors_from_what_was_read() {
         let mut h = doc_highlighter();
-        editor_reads(&mut h, 0, &CODE[..3]);
-        let seen = looks(&h, 4);
-        assert!(seen[..3].iter().all(Option::is_some) && seen[3].is_none(), "{seen:?}");
+        assert!(h.prepare(0..3, 5, reads(&CODE), far()));
+        assert_eq!(h.read.len(), 5, "down to where it was asked");
+        let colored = editor_colors(&mut h, &CODE, 0..3);
+        let whole = exact(&CODE);
+        assert_eq!(colored, (0..3).map(|line| (line, whole[line].clone())).collect::<Vec<_>>());
+        assert_eq!(h.current_line(), 3, "those are colored");
         // The comment and the code after it look different.
-        editor_reads(&mut h, 3, &CODE[..4]);
-        let comment = h.look(1).unwrap()[0].color;
-        assert!(h.look(3).unwrap().iter().any(|piece| piece.color != comment));
-        // A change: from before it, the lines are read again.
+        assert_ne!(whole[1], whole[3]);
+        assert!(h.look(4).is_some(), "the minimap has the lines read past the view");
+    }
+
+    #[test]
+    fn reading_stops_when_its_time_is_up_and_goes_on_later() {
+        let mut h = doc_highlighter();
+        assert!(!h.prepare(0..5, 5, reads(&CODE), Instant::now()));
+        assert!(h.read.is_empty());
+        // Not read: plain, and still to be colored.
+        assert!(editor_colors(&mut h, &CODE, 0..5).iter().all(|(_, colors)| colors.is_empty()));
+        assert_eq!(h.current_line(), 0);
+        assert!(h.prepare(0..5, 5, reads(&CODE), far()));
+        assert_eq!(editor_colors(&mut h, &CODE, 0..5).len(), 5);
+        assert_eq!(h.current_line(), 5);
+    }
+
+    #[test]
+    fn an_edit_keeps_the_colors_lines_had_until_they_are_read_again() {
+        let mut h = doc_highlighter();
+        assert!(h.prepare(0..5, 5, reads(&CODE), far()));
+        let _ = editor_colors(&mut h, &CODE, 0..5);
+        let whole = exact(&CODE);
+        // Typed in the second line; then a line came in above the third.
+        let typed = ["/* a", "bc", "new", "*/", "let x = 1;", "// done"];
         h.change_line(1);
-        assert_eq!(looks(&h, 1), [None]);
-        editor_reads(&mut h, 0, &CODE[..4]);
-        assert_eq!(h.look(1).unwrap()[0].color, comment);
+        assert_eq!(h.reader.current_line(), 0, "read again from before it");
+        assert!(h.read.is_empty());
+        // Colored before anything is read again: from the line changed, the
+        // lines whose text is as it was look as they did, also those moved
+        // down a line; the new text is plain.
+        let colored = editor_colors(&mut h, &typed, 0..6);
+        assert_eq!(colored[0].0, 1, "from the line changed");
+        let by_line = |line: usize| colored.iter().find(|(at, _)| *at == line).unwrap().1.clone();
+        assert!(by_line(1).is_empty() && by_line(2).is_empty(), "new text");
+        assert_eq!((3..6).map(by_line).collect::<Vec<_>>(), whole[2..]);
+        // Once read again, as they are now.
+        assert!(h.prepare(0..6, 6, reads(&typed), far()));
+        assert!(h.before.is_none(), "what stood in is let go");
+        let colored: Vec<_> = editor_colors(&mut h, &typed, 0..6).into_iter().map(|(_, colors)| colors).collect();
+        assert_eq!(colored, exact(&typed)[1..]);
     }
 
     #[test]
-    fn reading_ahead_goes_on_from_where_the_editor_stopped() {
-        // Read in one go by the editor.
-        let mut whole = doc_highlighter();
-        editor_reads(&mut whole, 0, &CODE);
-        // The editor stops after the first line; the rest is read ahead.
+    fn lines_in_view_far_past_those_read_are_guessed_at_until_read() {
+        // A comment opened at the top runs on far down: the guess, read
+        // from a little above the view, can't know.
+        let mut lines = vec!["/* a"];
+        lines.extend(std::iter::repeat_n("let x = 1;", 1000));
+        let view = 900..950;
         let mut h = doc_highlighter();
-        editor_reads(&mut h, 0, &CODE[..1]);
-        let text = |line: usize| CODE.get(line).copied();
-        assert!(h.read_ahead(10, text, far()), "to the end of the text");
-        assert_eq!(looks(&h, 5), looks(&whole, 5), "the comment opened in the first line goes on");
-        assert_eq!(h.look(5), None);
+        assert!(h.guess_at(view.clone(), &reads(&lines), far()));
+        let guess = h.guess.as_ref().unwrap();
+        assert_eq!((guess.from, guess.from + guess.looks.len()), (900 - GUESS_BACK, 950));
+        h.view = view.clone();
+        assert_eq!(h.current_line(), 900, "the editor colors the view, not from the top");
+        let colored = editor_colors(&mut h, &lines, view.clone());
+        let code = exact(&["let x = 1;"]).remove(0);
+        assert!(colored.iter().all(|(_, colors)| *colors == code), "guessed as code");
+        assert_eq!(h.colored, 0, "only read lines count as colored");
 
-        // The editor reads on into them: they look the same.
-        editor_reads(&mut h, 1, &CODE[..3]);
-        assert!(h.read_ahead(5, text, far()));
-        assert_eq!(looks(&h, 5), looks(&whole, 5));
+        // Read: the comment, as it is.
+        assert!(h.prepare(view.clone(), 950, reads(&lines), far()));
+        assert!(h.guess.is_none());
+        assert_eq!(h.current_line(), 0, "everything above is colored now too");
+        let colored = editor_colors(&mut h, &lines, view);
+        let comment = exact(&lines[..2]).remove(1);
+        assert!(colored[900..].iter().all(|(_, colors)| *colors == comment));
+        assert_ne!(comment, code);
     }
 
     #[test]
-    fn lines_read_ahead_hold_while_reading_gets_to_them_the_same() {
+    fn a_guess_goes_on_as_the_view_moves_down_a_little_and_starts_over_after_a_jump() {
+        let lines: Vec<&str> = std::iter::repeat_n("let x = 1;", 5000).collect();
         let mut h = doc_highlighter();
-        editor_reads(&mut h, 0, &CODE[..2]);
-        let text = |line: usize| CODE.get(line).copied();
-        assert!(h.read_ahead(5, text, far()));
-        let before = looks(&h, 5);
-        // Typed in the first line, which is read again: the comment it
-        // opens is still open, so what was read ahead holds.
-        let typed = ["/* ab", "b", "*/", "let x = 1;", "// done"];
-        h.change_line(0);
-        editor_reads(&mut h, 0, &typed[..2]);
-        assert!(h.ahead.as_ref().is_some_and(|ahead| ahead.from == 2 && ahead.lines.len() == 3));
-        assert!(h.read_ahead(5, |line| typed.get(line).copied(), far()));
-        assert!(h.ahead.as_ref().is_some_and(|ahead| ahead.from == 2 && ahead.lines.len() == 3), "kept");
-        assert_eq!(looks(&h, 5)[1..], before[1..], "the lines below look as they did");
-
-        // Now the first line closes its comment: what follows is code.
-        let closed = ["/* a */", "b", "*/", "let x = 1;", "// done"];
-        h.change_line(0);
-        editor_reads(&mut h, 0, &closed[..2]);
-        assert!(h.read_ahead(5, |line| closed.get(line).copied(), far()));
-        let mut whole = doc_highlighter();
-        editor_reads(&mut whole, 0, &closed);
-        assert_eq!(looks(&h, 5), looks(&whole, 5));
-        assert_ne!(looks(&h, 5), before);
-
-        // A line below changed, read the same way up to it: read again.
-        let below = ["/* a */", "b", "*/", "let y = 2;", "// done"];
-        h.change_line(0);
-        editor_reads(&mut h, 0, &below[..2]);
-        assert!(h.read_ahead(5, |line| below.get(line).copied(), far()));
-        let mut whole = doc_highlighter();
-        editor_reads(&mut whole, 0, &below);
-        assert_eq!(looks(&h, 5), looks(&whole, 5));
+        assert!(h.guess_at(1000..1050, &reads(&lines), far()));
+        assert!(h.guess_at(1030..1080, &reads(&lines), far()));
+        let guess = h.guess.as_ref().unwrap();
+        assert_eq!((guess.from, guess.looks.len()), (1000 - GUESS_BACK, 1080 - 1000 + GUESS_BACK), "went on");
+        assert!(h.guess_at(3000..3050, &reads(&lines), far()));
+        let guess = h.guess.as_ref().unwrap();
+        assert_eq!((guess.from, guess.looks.len()), (3000 - GUESS_BACK, 50 + GUESS_BACK), "started over");
     }
 
     #[test]
-    fn reading_ahead_stops_at_a_line_too_long() {
+    fn an_edit_in_a_guess_has_it_guessed_again_the_lines_standing_in_meanwhile() {
+        let lines: Vec<&str> = std::iter::repeat_n("let x = 1;", 2000).collect();
+        let mut h = doc_highlighter();
+        assert!(h.guess_at(1000..1050, &reads(&lines), far()));
+        // A change above it changes nothing a guess reads.
+        h.change_line(0);
+        assert!(h.guess.is_some() && h.before.is_none());
+        // A change in it: guessed again; its lines stand in meanwhile.
+        h.change_line(1020);
+        assert!(h.guess.is_none());
+        assert!(h.stand_in(1030, "let x = 1;").is_some());
+        assert!(h.stand_in(1020, "let x = 12;").is_none(), "not the line it was");
+        // Far from what is read: an edit there is read at the usual pace.
+        assert!(!h.prepare(1000..1050, 1050, reads(&lines), Instant::now()));
+        assert!(h.read.is_empty());
+        assert!(h.prepare(1000..1050, 1050, reads(&lines), far()));
+        assert!(h.guess.is_none() && h.before.is_none(), "read: neither is needed");
+    }
+
+    #[test]
+    fn a_line_too_long_is_read_only_in_view() {
         let long = format!("let s = \"{}\";", "x".repeat(LONGEST_AHEAD));
         let lines = ["let a = 1;", long.as_str(), "let b = 2;"];
+        let text = |line: usize| lines.get(line).copied();
         let mut h = doc_highlighter();
-        assert!(h.read_ahead(3, |line| lines.get(line).copied(), far()), "as far as it goes");
-        assert_eq!(looks(&h, 3).iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, false]);
-        // The editor reads it when it is in view.
-        editor_reads(&mut h, 0, &lines[..2]);
-        assert!(h.read_ahead(3, |line| lines.get(line).copied(), far()));
-        assert!(looks(&h, 3).iter().all(Option::is_some));
+        assert!(h.prepare(0..1, 3, text, far()), "as far as it goes");
+        assert_eq!(h.read.len(), 1);
+        assert!(h.prepare(0..2, 3, text, far()));
+        assert_eq!(h.read.len(), 3);
     }
 
     #[test]
-    fn looks_are_kept_only_when_asked() {
-        let mut h = DocHighlighter::new(&Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean));
-        editor_reads(&mut h, 0, &CODE[..2]);
-        assert_eq!(looks(&h, 2), [None, None]);
-        assert!(h.read_ahead(5, |line| CODE.get(line).copied(), far()));
-        assert_eq!(looks(&h, 5), [None, None, None, None, None], "nothing read ahead either");
-        // Asked to: the editor reads from the start again.
-        h.keep_looks(true);
-        assert_eq!(h.current_line(), 0);
-        editor_reads(&mut h, 0, &CODE[..2]);
-        assert!(looks(&h, 2).iter().all(Option::is_some));
-        // Another file: still kept.
+    fn another_file_starts_over() {
+        let mut h = doc_highlighter();
+        assert!(h.prepare(0..5, 5, reads(&CODE), far()));
         h.update(&Settings::new(DocId(2), Path::new("b.rs"), CodeTheme::Ocean));
-        editor_reads(&mut h, 0, &CODE[..1]);
-        assert!(h.look(0).is_some());
-        h.keep_looks(false);
-        assert_eq!(h.look(0), None);
-    }
-
-    #[test]
-    fn reading_ahead_stops_when_its_time_is_up() {
-        let mut h = doc_highlighter();
-        let text = |line: usize| CODE.get(line).copied();
-        // Its time is up at once: a line each time.
-        assert!(!h.read_ahead(3, text, Instant::now()));
-        assert_eq!(looks(&h, 3).iter().filter(|look| look.is_some()).count(), 1);
-        assert!(!h.read_ahead(3, text, Instant::now()));
-        assert!(h.read_ahead(3, text, Instant::now()), "the last one");
-        assert!(h.read_ahead(3, text, Instant::now()), "nothing left");
-        assert!(looks(&h, 3).iter().all(Option::is_some));
+        assert!(h.read.is_empty() && h.look(0).is_none());
+        assert_eq!(h.current_line(), 0);
     }
 
     #[test]

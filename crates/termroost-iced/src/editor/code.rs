@@ -22,7 +22,6 @@ use iced::advanced::widget::operation::Focusable;
 use iced::advanced::widget::{self, Tree, Widget, tree};
 use iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, clipboard, input_method, mouse, overlay, renderer};
 use iced::keyboard;
-use iced::theme::Base as _;
 use iced::widget::text_editor::{
     Action, Binding, Cursor, Edit, KeyPress, Line, Motion, Position, Selection, Status, Style,
 };
@@ -61,9 +60,9 @@ const FOUND_NOW: f32 = 0.3;
 /// it as many rows as there are lines to go, and a long line is several
 /// rows, so it can come up short.
 const SCROLL_TRIES: usize = 24;
-/// How long a frame may take to color the lines the miniature of the file
-/// shows below the view; the rest are colored in the frames after.
-const READ_AHEAD: Duration = Duration::from_millis(6);
+/// How long a frame may take to read code for its colors (see
+/// `highlight`): what it doesn't get to is read in the frames after.
+const READ_BUDGET: Duration = Duration::from_millis(5);
 
 /// The text of a file being edited.
 pub struct Content(RefCell<RawEditor>);
@@ -420,7 +419,6 @@ struct State {
     drag_click: Option<mouse::click::Kind>,
     partial_scroll: f32,
     modifiers: keyboard::Modifiers,
-    last_theme: RefCell<Option<String>>,
     highlighter: RefCell<DocHighlighter>,
     highlighter_settings: highlight::Settings,
     /// How wide the line numbers are, as last laid out.
@@ -576,25 +574,28 @@ impl<Message: Clone> CodeEditor<'_, Message> {
         }
     }
 
-    /// Colors the lines the miniature of the file shows past those in view,
-    /// for as long as a frame may take. Says whether it got as far as it
-    /// goes; with no miniature there is nothing to do.
-    fn color_miniature(&self, state: &State, bounds: Rectangle) -> bool {
-        let Some(mini) = self.miniature(bounds, state.numbers) else { return true };
+    /// Colors the lines in view, just before a frame: the highlighter reads
+    /// on for as long as a frame may take, down to the last line the
+    /// miniature of the file shows (without one, a view's worth past those
+    /// in view), and the lines in view are colored from what it has. Says
+    /// whether it got as far as it goes.
+    fn color(&self, state: &State, bounds: Rectangle) -> bool {
+        let wanted = self.miniature(bounds, state.numbers).map(|mini| mini.wanted());
         let mut editor = self.content.0.borrow_mut();
         // The text in view isn't laid out (the editor has no height): it
         // can't be colored, nor drawn.
         let buffer = editor.buffer();
-        if buffer.lines.get(buffer.scroll().line).is_none_or(|line| line.layout_opt().is_none()) {
+        let first = buffer.scroll().line;
+        if buffer.lines.get(first).is_none_or(|line| line.layout_opt().is_none()) {
             return true;
         }
-        // The editor colors the lines down to the last one in view, as it
-        // will when it is drawn; reading on goes from there.
+        let view = first..buffer.layout_runs().last().map_or(first, |run| run.line_i) + 1;
+        let until = wanted.unwrap_or(view.end + view.len());
         let mut highlighter = state.highlighter.borrow_mut();
-        editor.highlight(self.font, highlighter.deref_mut(), |highlight| highlight.format());
-        let buffer = editor.buffer();
         let text = |line: usize| buffer.lines.get(line).map(|line| line.text());
-        highlighter.read_ahead(mini.wanted(), text, Instant::now() + READ_AHEAD)
+        let done = highlighter.prepare(view, until, text, Instant::now() + READ_BUDGET);
+        editor.highlight(self.font, highlighter.deref_mut(), |highlight| highlight.format());
+        done
     }
 
     /// A press of the mouse button at `cursor`, if that is on the miniature
@@ -824,7 +825,6 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             drag_click: None,
             partial_scroll: 0.0,
             modifiers: keyboard::Modifiers::default(),
-            last_theme: RefCell::default(),
             highlighter: RefCell::new(DocHighlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             numbers: 0.0,
@@ -856,8 +856,6 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             state.highlighter.borrow_mut().update(&self.highlighter_settings);
             state.highlighter_settings = self.highlighter_settings.clone();
         }
-        // How lines look is kept for the miniature of the file.
-        state.highlighter.borrow_mut().keep_looks(self.minimap);
         let digit = <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
             content: "0",
             bounds: Size::INFINITE,
@@ -897,12 +895,12 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         _viewport: &Rectangle,
     ) {
         let is_redraw = matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)));
-        // Just before each frame is drawn (behind a dialog too): the lines
-        // the miniature of the file shows are colored, as far as there is
-        // time for; the next frame goes on with the rest.
+        // Just before each frame is drawn (behind a dialog too): the lines in
+        // view are colored, and those the miniature of the file shows, as
+        // far as there is time for; the next frame goes on with the rest.
         if is_redraw {
             let state = tree.state.downcast_ref::<State>();
-            if !self.color_miniature(state, layout.bounds()) {
+            if !self.color(state, layout.bounds()) {
                 shell.request_redraw();
             }
         }
@@ -1131,12 +1129,8 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
         }
         {
             let mut editor = self.content.0.borrow_mut();
-            // Another theme has other colors for code.
-            let theme_name = theme.name();
-            if state.last_theme.borrow().as_deref() != Some(theme_name) {
-                state.highlighter.borrow_mut().change_line(0);
-                let _ = state.last_theme.borrow_mut().replace(theme_name.to_owned());
-            }
+            // Colored just before the frame (see `color`); this only colors
+            // what was read already, should the view have moved since.
             editor.highlight(self.font, state.highlighter.borrow_mut().deref_mut(), |highlight| highlight.format());
             renderer.fill_quad(
                 renderer::Quad { bounds, border: style.border, ..renderer::Quad::default() },
@@ -1516,6 +1510,72 @@ mod tests {
     /// 501 lines, of which 32 fit in a view 600 tall.
     fn long_text() -> Content {
         Content::with_text(&(1..=500).map(|n| format!("line {n}\n")).collect::<String>())
+    }
+
+    /// Frames of an editor of `content`, a Rust file, its state kept in
+    /// `cache` from one call to the next, until `done` says so: says how many
+    /// it took, at most `most`.
+    fn frames(
+        content: &Content,
+        cache: &mut iced_test::runtime::user_interface::Cache,
+        renderer: &mut iced::Renderer,
+        minimap: bool,
+        most: usize,
+        done: impl Fn(&Content) -> bool,
+    ) -> Option<usize> {
+        use iced_test::runtime::user_interface::UserInterface;
+        let settings =
+            highlight::Settings::new(super::super::DocId::of(1), std::path::Path::new("a.rs"), CodeTheme::Ocean);
+        for frame in 0..most {
+            if done(content) {
+                return Some(frame);
+            }
+            let editor = CodeEditor::new(content, settings.clone()).minimap(minimap).on_action(Said::Did);
+            let mut ui = UserInterface::build(editor, Size::new(900.0, 600.0), std::mem::take(cache), renderer);
+            let redraw = Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+            let _ = ui.update(&[redraw], mouse::Cursor::Unavailable, renderer, &mut clipboard::Null, &mut Vec::new());
+            let style = renderer::Style { text_color: iced::Color::WHITE };
+            ui.draw(renderer, &Theme::Dark, &style, mouse::Cursor::Unavailable);
+            *cache = ui.into_cache();
+        }
+        done(content).then_some(most)
+    }
+
+    #[test]
+    fn lines_scrolled_far_down_are_colored_at_once_and_as_they_are_once_read() {
+        use iced::advanced::renderer::Headless as _;
+        // A comment opened at the top runs on far down.
+        let text = format!("/* a\n{}*/\nlet y = 2;\n", "let x = 1;\n".repeat(3000));
+        // The color the start of a line has, if any.
+        let color =
+            |content: &Content, line: usize| content.0.borrow().buffer().lines[line].attrs_list().get_span(0).color_opt;
+        for minimap in [false, true] {
+            let mut content = Content::with_text(&text);
+            let mut renderer = iced_test::futures::futures::executor::block_on(iced::Renderer::new(
+                theme::MONO,
+                14.into(),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+            let mut cache = iced_test::runtime::user_interface::Cache::default();
+            let first = |content: &Content| color(content, 1).is_some();
+            assert!(frames(&content, &mut cache, &mut renderer, minimap, 500, first).is_some(), "the top, read");
+            let comment = color(&content, 1);
+            // Further down than is read at once: the lines in view are
+            // colored a frame or few later, as guessed at (as code).
+            content.perform(Action::Scroll { lines: 2000 });
+            let guessed = |content: &Content| color(content, 2010).is_some();
+            let took = frames(&content, &mut cache, &mut renderer, minimap, 50, guessed);
+            assert!(took.is_some_and(|frames| frames <= 20), "{took:?} frames, minimap {minimap}");
+            assert_ne!(color(&content, 2010), comment, "guessed as code");
+            // Once reading gets there, as they are: in the comment.
+            let read = |content: &Content| color(content, 2010) == comment;
+            assert!(frames(&content, &mut cache, &mut renderer, minimap, 5000, read).is_some(), "minimap {minimap}");
+            // Past the comment, code again.
+            content.perform(Action::Scroll { lines: 1000 });
+            let after = |content: &Content| color(content, 3002).is_some_and(|c| Some(c) != comment);
+            assert!(frames(&content, &mut cache, &mut renderer, minimap, 5000, after).is_some());
+        }
     }
 
     #[test]

@@ -576,7 +576,10 @@ mod tests {
     #[test]
     fn characters_take_the_color_of_their_piece() {
         // `let x` with the keyword red and the rest the text's own color.
-        let look = [Piece { end: 3, color: Some(RED) }, Piece { end: 5, color: None }];
+        let look = [
+            Piece { end: 3, color: Some(RED), bold: false, italic: false },
+            Piece { end: 5, color: None, bold: false, italic: false },
+        ];
         let colors: Vec<_> = characters("let x = 1", &look, INK, TAB).map(|(_, _, c, color)| (c, color)).collect();
         assert_eq!(
             colors,
@@ -584,7 +587,10 @@ mod tests {
             "past the last piece: ink"
         );
         // Pieces end on byte counts, past characters of several bytes.
-        let look = [Piece { end: 2, color: Some(RED) }, Piece { end: 3, color: None }];
+        let look = [
+            Piece { end: 2, color: Some(RED), bold: false, italic: false },
+            Piece { end: 3, color: None, bold: false, italic: false },
+        ];
         let colors: Vec<_> = characters("éa", &look, INK, TAB).map(|(.., color)| color).collect();
         assert_eq!(colors, [RED, INK]);
     }
@@ -606,7 +612,7 @@ mod tests {
     #[test]
     fn a_picture_has_each_character_where_it_goes_in_its_color() {
         with_fonts();
-        let look: &[Piece] = &[Piece { end: 2, color: Some(RED) }];
+        let look: &[Piece] = &[Piece { end: 2, color: Some(RED), bold: false, italic: false }];
         let lines: [Line; 3] = [("fn main", Some(look)), ("", None), ("  x.y", None)];
         let pixels = paint(lines.into_iter(), INK, TAB);
         assert_eq!(pixels.len(), TILE_W * TILE_H * 4);
@@ -658,7 +664,7 @@ mod tests {
 
     #[test]
     fn what_a_picture_shows_tells_when_to_draw_it_again() {
-        let look: &[Piece] = &[Piece { end: 1, color: Some(RED) }];
+        let look: &[Piece] = &[Piece { end: 1, color: Some(RED), bold: false, italic: false }];
         let print = |lines: &[Line], ink| tile_print(lines.iter().copied(), ink, TAB);
         let base = print(&[("a", Some(look)), ("b", None)], INK);
         assert_eq!(base, print(&[("a", Some(look)), ("b", None)], INK));
