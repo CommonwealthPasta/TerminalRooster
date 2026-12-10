@@ -78,6 +78,7 @@ With a language's server installed (see [Language support](#language-support-in-
   - **List below** (the default): under the file. It stays open, also under the files you go to, until you close it.
   - **Popup:** at the cursor. `↑` / `↓` and `Enter`, or a click, go to a usage; `Esc` closes it.
   - **Right panel:** the **Usages** tab of the right panel, grouped by file.
+- **Usages in the file:** click a name, double-click it, or move the cursor onto it, and every place in the file that names the same thing is shaded: the same variable, field, or type, not just the same letters. In `point.x`, clicking `point` shades that variable and clicking `x` shades that field. Where the language server says it is written to (`x = 2`, `x += 1`), it is framed as well. The shading stays while the cursor moves among those places, and goes when you type. A file with no server, or whose server is still starting, shades the same whole word instead.
 - **Show type and docs** (`Ctrl+I`): a card with the symbol's signature and documentation.
 - **Rename** (`F2`): type the new name in the box that opens on the symbol. Open files are changed in the editor (one undo step each, saved when you save); other files are rewritten on disk.
 - **Format file** (`Shift+Alt+F`): formats with the language's formatter (rustfmt, for Rust) as one undo step.

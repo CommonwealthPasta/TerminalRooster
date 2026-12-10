@@ -49,7 +49,7 @@ Neither brings the other's yet: Terminal Rooster on Windows has no helper for a 
 
 ### Not there yet
 
-- **Language servers:** The built-in editor's go to definition, docs, rename, formatting, and problems only work for files on this computer. For a file on another one, asking says so.
+- **Language servers:** The built-in editor's go to definition, docs, rename, formatting, and problems only work for files on this computer. For a file on another one, asking says so, and clicking a name shades the same word rather than the same symbol.
 - **Terminal Rooster's Neovim setup:** Neovim on the other computer runs with the configuration it has there.
 - **Opening outside Terminal Rooster:** A remote file can't be opened in an editor app or shown in your file manager.
 - **A terminal in a window of its own** (Windows).
