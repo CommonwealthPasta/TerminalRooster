@@ -47,6 +47,8 @@ These apply only while a file open in the built-in editor has the keyboard, wher
 | `Ctrl+Z` / `Ctrl+Y`, `Ctrl+Shift+Z` | Undo / redo |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` | Cut / copy / paste |
 | `Ctrl+A` | Select all |
+| `Ctrl+F` | Find in the file |
+| `F3` / `Shift+F3` | Next / previous match (also from the find box) |
 | `Shift+F10`, menu key | Open the menu at the cursor |
 | `F12` | Go to definition |
 | `Shift+F12` | Show usages |
