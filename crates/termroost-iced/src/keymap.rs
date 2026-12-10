@@ -70,6 +70,9 @@ pub enum Action {
     EditorCopy,
     EditorPaste,
     EditorSelectAll,
+    EditorFind,
+    FindNext,
+    FindPrevious,
     EditorMenu,
     GoToDefinition,
     ShowUsages,
@@ -94,7 +97,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 53] = [
+    pub const ALL: [Action; 56] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -137,6 +140,9 @@ impl Action {
         Action::EditorCopy,
         Action::EditorPaste,
         Action::EditorSelectAll,
+        Action::EditorFind,
+        Action::FindNext,
+        Action::FindPrevious,
         Action::EditorMenu,
         Action::GoToDefinition,
         Action::ShowUsages,
@@ -202,6 +208,9 @@ impl Action {
             Action::EditorCopy => ("editor_copy", "Copy", EDITOR, &["Mod+C"]),
             Action::EditorPaste => ("editor_paste", "Paste", EDITOR, &["Mod+V"]),
             Action::EditorSelectAll => ("editor_select_all", "Select all", EDITOR, &["Mod+A"]),
+            Action::EditorFind => ("editor_find", "Find", EDITOR, &["Mod+F"]),
+            Action::FindNext => ("find_next", "Find next", EDITOR, &["F3"]),
+            Action::FindPrevious => ("find_previous", "Find previous", EDITOR, &["Shift+F3"]),
             Action::EditorMenu => ("editor_menu", "Open the menu", EDITOR, &["Shift+F10", "Menu"]),
             Action::GoToDefinition => ("go_to_definition", "Go to definition", EDITOR, &["F12"]),
             Action::ShowUsages => ("show_usages", "Show usages", EDITOR, &["Shift+F12"]),

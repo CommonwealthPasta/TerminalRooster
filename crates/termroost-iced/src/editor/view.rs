@@ -1,6 +1,6 @@
 //! The strip of open files above the terminals, and the file shown.
 
-use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, text, tooltip};
+use iced::widget::{Button, Row, button, center, column, container, mouse_area, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding, Theme};
 use termroost_core::lsp::nvim::{Colors, Plugin};
 use termroost_core::session::nvim_themes;
@@ -135,6 +135,7 @@ impl App {
                     forward: self.lsp.can_go_forward(),
                     pick: self.picking_usage(id),
                 };
+                let (found, found_now) = self.find_shades(id, t);
                 let mut editor =
                     CodeEditor::new(&t.content, highlight::Settings::new(id, &doc.path, self.code_theme()))
                         .id(FILE_EDITOR)
@@ -145,6 +146,7 @@ impl App {
                         .changes(&t.compared.lines)
                         .marks(&t.problems.marks)
                         .occurrences(t.occurrences_now())
+                        .found(found, found_now)
                         .key_binding(move |press| keys::binding(&keymap, id, ways, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
@@ -159,9 +161,11 @@ impl App {
                 }
                 // The banner goes below the text: above it, appearing moves the
                 // editor, which then loses the keyboard (seen with iced 0.14;
-                // cause not found). The text doesn't jump this way either.
+                // cause not found). The text doesn't jump this way either. The
+                // find box floats over the text, on a layer that is always
+                // there, so the editor's place in the tree stays the same.
                 column![
-                    editor,
+                    stack![editor, self.find_layer(id, t)],
                     conflict_banner(id, t.conflict),
                     self.language_note(doc),
                     self.problems_panel(id, t),

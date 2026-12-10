@@ -11,6 +11,7 @@ pub(crate) mod code_theme;
 pub(crate) mod disk;
 mod edits;
 mod external;
+mod find;
 pub(crate) mod highlight;
 pub(crate) mod history;
 mod info;
@@ -41,6 +42,7 @@ use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::git_view::{ChangesDoc, CommitDoc};
 pub use apps::EditorApp;
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
+pub use find::Finder;
 use history::{History, Snapshot};
 pub use language::Lsp;
 pub use menu::{Popup, PopupKind};
@@ -366,6 +368,8 @@ pub enum EditorMsg {
     Run(DocId, crate::keymap::Action),
     /// What the clipboard holds, to go in at a file's cursor.
     Pasted(DocId, Option<String>),
+    /// Something done with the find box over a file's text.
+    Find(find::FindMsg),
     /// Open the dialog of the editor's shortcuts.
     Shortcuts,
     /// Files were read as the last commit has them (`None` outside a
@@ -392,6 +396,7 @@ impl EditorMsg {
                 | EditorMsg::Bases(..)
                 | EditorMsg::Compared(..)
                 | EditorMsg::Pasted(..)
+                | EditorMsg::Find(..)
                 | EditorMsg::Server(..)
                 | EditorMsg::SyncServers
                 | EditorMsg::RenameInput(..)
@@ -1052,6 +1057,7 @@ impl App {
 
     /// The text of a file in the built-in editor changed, in whatever way.
     fn text_changed(&mut self, id: DocId) -> Task<Message> {
+        self.refind(id);
         self.compare(id)
     }
 
@@ -1064,6 +1070,7 @@ impl App {
             self.strip_menu = None;
         }
         self.go_to.remove(&id);
+        self.forget_find(id);
         let before = self.shown_before.remove(&id);
         if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
             self.line_menu = None;
@@ -1567,6 +1574,7 @@ impl App {
             }
             EditorMsg::Run(id, action) => self.run_editor_action(id, action),
             EditorMsg::Pasted(id, text) => self.editor_pasted(id, text),
+            EditorMsg::Find(m) => self.update_find(m),
             EditorMsg::Shortcuts => self.open_editor_shortcuts(),
             EditorMsg::Bases(bases) => {
                 Task::batch(bases.into_iter().map(|(id, base)| self.set_base(id, base)).collect::<Vec<_>>())

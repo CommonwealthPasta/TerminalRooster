@@ -34,7 +34,7 @@ use super::code_theme::Page;
 use super::highlight::{self, DocHighlighter};
 use super::minimap::{self, Minimap};
 use crate::context_menu::MenuOverlay;
-use crate::theme;
+use crate::theme::{self, Tone};
 
 /// Space between the line numbers and the strip of changes.
 const NUMBER_GAP: f32 = 6.0;
@@ -54,6 +54,9 @@ const MARK: f32 = 1.5;
 /// cursor is on, and in the frame of one where it is written to.
 const OCCURRENCE_SHADE: f32 = 0.18;
 const OCCURRENCE_FRAME: f32 = 0.55;
+/// How strong the color of what a search finds is behind the match the
+/// cursor is on, over that of every match.
+const FOUND_NOW: f32 = 0.3;
 /// How often at most the view is moved on to get to a line: each move takes
 /// it as many rows as there are lines to go, and a long line is several
 /// rows, so it can come up short.
@@ -117,6 +120,15 @@ impl Content {
         self.selection().is_some_and(|text| !text.is_empty())
     }
 
+    /// The first and the last line with a row in view, as last laid out;
+    /// none before the text is.
+    pub fn lines_in_view(&self) -> Option<(usize, usize)> {
+        let editor = self.0.borrow();
+        let mut runs = editor.buffer().layout_runs();
+        let first = runs.next()?.line_i;
+        Some((first, runs.last().map_or(first, |run| run.line_i)))
+    }
+
     /// The first line in view.
     #[cfg(test)]
     pub fn top_line(&self) -> usize {
@@ -164,7 +176,8 @@ pub struct Mark {
     pub kind: MarkKind,
 }
 
-/// Part of a line that names what the cursor is on: shaded.
+/// Part of a line that names what the cursor is on, or where what is
+/// looked for is found: shaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Occurrence {
     pub line: usize,
@@ -215,6 +228,8 @@ pub struct CodeEditor<'a, Message> {
     changes: &'a [(usize, LineChange)],
     marks: &'a [Mark],
     occurrences: &'a [Occurrence],
+    found: &'a [Occurrence],
+    found_now: &'a [Occurrence],
     popup: Option<(Element<'a, Message>, PopupAt, Message)>,
     last_status: Option<Status>,
 }
@@ -242,6 +257,8 @@ impl<'a, Message> CodeEditor<'a, Message> {
             changes: &[],
             marks: &[],
             occurrences: &[],
+            found: &[],
+            found_now: &[],
             popup: None,
             last_status: None,
         }
@@ -316,6 +333,14 @@ impl<'a, Message> CodeEditor<'a, Message> {
     /// Where what the cursor is on is named, in the order of the text.
     pub fn occurrences(mut self, occurrences: &'a [Occurrence]) -> Self {
         self.occurrences = occurrences;
+        self
+    }
+
+    /// Where what is looked for is found, in the order of the text, and the
+    /// rows of the match the cursor is on, which stands out.
+    pub fn found(mut self, found: &'a [Occurrence], now: &'a [Occurrence]) -> Self {
+        self.found = found;
+        self.found_now = now;
         self
     }
 
@@ -668,27 +693,49 @@ impl<Message: Clone> CodeEditor<'_, Message> {
 
     /// The places in view that name what the cursor is on, shaded in the
     /// text's own color, so as not to look like a selection; one where it is
-    /// written to framed as well.
-    fn draw_occurrences(&self, renderer: &mut iced::Renderer, ink: iced::Color, text_bounds: Rectangle) {
-        if self.occurrences.is_empty() {
+    /// written to framed as well. Over them, where what is looked for is
+    /// found, in the color a search marks what it finds with; the match the
+    /// cursor is on deeper, and framed.
+    fn draw_shades(&self, renderer: &mut iced::Renderer, theme: &Theme, ink: iced::Color, text_bounds: Rectangle) {
+        let (shade, frame) = (ink.scale_alpha(OCCURRENCE_SHADE), ink.scale_alpha(OCCURRENCE_FRAME));
+        self.draw_rows(renderer, self.occurrences, text_bounds, |o| (shade, o.write.then_some(frame)));
+        let found = theme::found(theme);
+        self.draw_rows(renderer, self.found, text_bounds, |_| (found, None));
+        let now = theme::tone_color(theme, Tone::Warning);
+        self.draw_rows(renderer, self.found_now, text_bounds, |_| (now.scale_alpha(FOUND_NOW), Some(now)));
+    }
+
+    /// Shades the parts of the rows in view that `places` name, each with
+    /// the fill and the frame (if any) `look` gives it.
+    fn draw_rows(
+        &self,
+        renderer: &mut iced::Renderer,
+        places: &[Occurrence],
+        text_bounds: Rectangle,
+        look: impl Fn(&Occurrence) -> (iced::Color, Option<iced::Color>),
+    ) {
+        if places.is_empty() {
             return;
         }
         let editor = self.content.0.borrow();
         for run in editor.buffer().layout_runs() {
-            let at = self.occurrences.partition_point(|o| o.line < run.line_i);
-            for occurrence in self.occurrences[at..].iter().take_while(|o| o.line == run.line_i) {
-                let start = cosmic_text::Cursor::new(run.line_i, occurrence.columns.start);
-                let end = cosmic_text::Cursor::new(run.line_i, occurrence.columns.end);
+            let at = places.partition_point(|o| o.line < run.line_i);
+            for place in places[at..].iter().take_while(|o| o.line == run.line_i) {
+                let start = cosmic_text::Cursor::new(run.line_i, place.columns.start);
+                let end = cosmic_text::Cursor::new(run.line_i, place.columns.end);
                 // The part of it in this row, if any part is.
                 let Some((x, width)) = run.highlight(start, end).filter(|(_, width)| *width > 0.0) else { continue };
                 let shade =
                     Rectangle { x: text_bounds.x + x, y: text_bounds.y + run.line_top, width, height: run.line_height };
                 let Some(bounds) = text_bounds.intersection(&shade) else { continue };
-                let frame = if occurrence.write { 1.0 } else { 0.0 };
-                let border =
-                    iced::Border { width: frame, color: ink.scale_alpha(OCCURRENCE_FRAME), radius: 2.0.into() };
+                let (fill, frame) = look(place);
+                let border = iced::Border {
+                    width: if frame.is_some() { 1.0 } else { 0.0 },
+                    color: frame.unwrap_or(iced::Color::TRANSPARENT),
+                    radius: 2.0.into(),
+                };
                 let quad = renderer::Quad { bounds, border, ..renderer::Quad::default() };
-                renderer.fill_quad(quad, ink.scale_alpha(OCCURRENCE_SHADE));
+                renderer.fill_quad(quad, fill);
             }
         }
     }
@@ -1079,7 +1126,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             renderer.fill_editor(&editor, text_bounds.position(), style.value, text_bounds);
         }
         // Behind the text, as a selection is; under one.
-        self.draw_occurrences(renderer, style.value, text_bounds);
+        self.draw_shades(renderer, theme, style.value, text_bounds);
         self.draw_gutter(renderer, theme, &style, bounds, state.numbers);
         self.draw_marks(renderer, theme, text_bounds, state.digit);
         if let Some(mini) = self.miniature(bounds, state.numbers) {

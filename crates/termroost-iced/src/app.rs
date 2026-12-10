@@ -573,6 +573,8 @@ pub enum Message {
     },
     /// Enter, even when captured (confirms dialogs without text fields).
     Enter,
+    /// Which of Shift, Ctrl, Alt and the logo key are held now.
+    Modifiers(keyboard::Modifiers),
     /// The mouse's back button (or its forward one) was pressed, wherever
     /// the pointer is.
     BackButton {
@@ -839,6 +841,10 @@ pub struct App {
     pub(crate) editor_popup: Option<crate::editor::Popup>,
     /// The language servers of the files in the built-in editor.
     pub(crate) lsp: crate::editor::Lsp,
+    /// The find box of the built-in editor, and what it finds.
+    pub(crate) finder: crate::editor::Finder,
+    /// Which of Shift, Ctrl, Alt and the logo key are held.
+    pub(crate) held: keyboard::Modifiers,
     /// The line of a commit's or the changes' hunks whose menu is open.
     pub(crate) line_menu: Option<LineAt>,
     /// The item of the Git tab's log whose menu is open.
@@ -1057,6 +1063,8 @@ impl App {
             strip_menu: None,
             editor_popup: None,
             lsp: crate::editor::Lsp::default(),
+            finder: crate::editor::Finder::default(),
+            held: keyboard::Modifiers::default(),
             line_menu: None,
             log_menu: None,
             go_to: HashMap::new(),
@@ -1538,6 +1546,7 @@ impl App {
             Message::Core(_)
             | Message::Tick
             | Message::Key(_)
+            | Message::Modifiers(_)
             | Message::AskPassInput(_)
             | Message::TaskEditAction(_)
             | Message::Standings(_)
@@ -1752,6 +1761,10 @@ impl App {
                 if self.close_editor_popup() {
                     return self.focus_active();
                 }
+                // Then the find box over it, and the same for its keyboard.
+                if self.dialog.is_none() && self.close_find() {
+                    return self.focus_active();
+                }
                 if matches!(self.dialog, Some(Dialog::CodexTrust(_))) {
                     return Task::none();
                 }
@@ -1858,6 +1871,10 @@ impl App {
                 {
                     return self.update_search(SearchMsg::Move(step));
                 }
+                // The editor's keys for finding work from its find box too.
+                if let Some(task) = self.find_key(&key, physical_key, modifiers) {
+                    return task;
+                }
                 if let Some(action) = self.keymap.action(&key, physical_key, modifiers)
                     && !action.in_terminal()
                 {
@@ -1865,6 +1882,7 @@ impl App {
                 }
             }
             Message::Key(_) => {}
+            Message::Modifiers(held) => self.held = held,
             Message::BackButton { forward } => return self.back_button(forward),
             Message::Shortcut(sc) => return self.shortcut(sc),
 
@@ -3430,6 +3448,9 @@ impl App {
             | Action::EditorCopy
             | Action::EditorPaste
             | Action::EditorSelectAll
+            | Action::EditorFind
+            | Action::FindNext
+            | Action::FindPrevious
             | Action::EditorMenu
             | Action::GoToDefinition
             | Action::ShowUsages
@@ -3497,6 +3518,7 @@ pub(crate) fn window_event(event: iced::Event, _status: iced::event::Status, id:
             key: keyboard::Key::Named(keyboard::key::Named::Enter),
             ..
         }) => Some(Message::Enter),
+        iced::Event::Keyboard(keyboard::Event::ModifiersChanged(held)) => Some(Message::Modifiers(held)),
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
             Some(Message::BackButton { forward: false })
         }

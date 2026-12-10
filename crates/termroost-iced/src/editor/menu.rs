@@ -90,6 +90,9 @@ impl App {
                 iced::clipboard::read().map(move |text| Message::Editor(EditorMsg::Pasted(id, text)))
             }
             Action::EditorSelectAll => act(self, text_editor::Action::SelectAll),
+            Action::EditorFind => self.open_find(id, true),
+            Action::FindNext => self.find_step(id, false),
+            Action::FindPrevious => self.find_step(id, true),
             Action::GoToDefinition => self.go_to_definition(id),
             Action::ShowUsages => self.show_usages(id),
             Action::GoBack => self.go_back(id, false),
@@ -206,6 +209,7 @@ impl App {
             item("Copy", Action::EditorCopy, selected),
             item("Paste", Action::EditorPaste, true),
             item("Select all", Action::EditorSelectAll, true),
+            item("Find…", Action::EditorFind, true),
             rule(),
             shortcuts,
         ];

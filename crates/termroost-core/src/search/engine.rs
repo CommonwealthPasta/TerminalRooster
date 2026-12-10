@@ -161,6 +161,11 @@ fn why(e: &regex::Error) -> String {
     line.strip_prefix("error: ").unwrap_or(line).to_owned()
 }
 
+/// A regular expression that matches `text` and nothing else.
+pub fn literal(text: &str) -> String {
+    regex::escape(text)
+}
+
 impl Matcher {
     /// Why not, if `query`'s text is a pattern that can't be read.
     pub fn new(query: &Query) -> Result<Matcher, String> {
