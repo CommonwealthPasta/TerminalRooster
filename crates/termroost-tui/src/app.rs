@@ -353,15 +353,20 @@ impl App {
             | Event::CwdChanged { .. }
             | Event::ActivityChanged(_)
             | Event::ShownElsewhere(_)
-            | Event::UsagesListed(_) => {}
+            | Event::UsagesListed(_)
+            | Event::RunChanged(_) => {}
         }
         self.dirty = true;
     }
 
     /// A shell that was ended on purpose (`exit`) closes its terminal, unless
-    /// it is the session's last one; that one waits to be restarted.
+    /// it is the session's last one; that one waits to be restarted. A
+    /// command's terminal stays, to show what it printed.
     fn exited(&mut self, pane: PaneId, code: Option<i32>) {
         let s = self.core.state();
+        if s.pane(pane).is_some_and(|p| p.run.is_some()) {
+            return;
+        }
         let others = s.pane(pane).and_then(|p| s.tab(p.tab)).is_some_and(|t| t.layout.panes().len() > 1);
         let restarted = self.core.terminal(pane).is_some_and(|h| h.is_running());
         if code == Some(0) && others && !restarted {

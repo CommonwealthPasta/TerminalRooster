@@ -240,12 +240,12 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         StoreOp::UpsertPane(p) => {
             let agent = p.agent.as_ref();
             c.execute(
-                "INSERT INTO panes (id, tab_id, resume_command, agent_kind, agent_session, agent_args, cwd, created_at, keep_running)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO panes (id, tab_id, resume_command, agent_kind, agent_session, agent_args, cwd, created_at, keep_running, run)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET tab_id = excluded.tab_id,
                    resume_command = excluded.resume_command, agent_kind = excluded.agent_kind,
                    agent_session = excluded.agent_session, agent_args = excluded.agent_args,
-                   cwd = excluded.cwd, keep_running = excluded.keep_running",
+                   cwd = excluded.cwd, keep_running = excluded.keep_running, run = excluded.run",
                 params![
                     p.id.0,
                     p.tab.0,
@@ -255,7 +255,8 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
                     agent.map(|a| a.args.clone()),
                     p.cwd.as_deref().map(path_str),
                     p.created_at,
-                    p.keep_running
+                    p.keep_running,
+                    p.run.as_ref().map(|r| serde_json::to_string(r).expect("a run serializes"))
                 ],
             )?;
         }
@@ -395,7 +396,8 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
         .collect();
 
     let mut stmt = c.prepare(
-        "SELECT id, tab_id, resume_command, agent_kind, agent_session, agent_args, created_at, cwd, keep_running FROM panes",
+        "SELECT id, tab_id, resume_command, agent_kind, agent_session, agent_args, created_at, cwd, keep_running, run \
+         FROM panes",
     )?;
     state.panes = stmt
         .query_map([], |r| {
@@ -412,6 +414,8 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 agent,
                 cwd: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
                 keep_running: r.get(8)?,
+                // One a later version wrote, that this one can't read, runs a shell.
+                run: r.get::<_, Option<String>>(9)?.and_then(|json| serde_json::from_str(&json).ok()).map(Box::new),
                 created_at: r.get(6)?,
             })
         })?
@@ -514,6 +518,7 @@ mod tests {
             }),
             cwd: Some("/tmp/api/src".into()),
             keep_running: true,
+            run: None,
             created_at: 1,
         };
         let task = Task {

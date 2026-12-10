@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentSession;
 use crate::layout::Layout;
+use crate::run::RunSpec;
 
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident) => {
@@ -116,6 +117,11 @@ pub struct Pane {
     /// keeps running when TerminalRooster quits (see [`crate::host`]).
     #[serde(default)]
     pub keep_running: bool,
+    /// The command the terminal runs instead of a shell, for a session made
+    /// to run one ([`crate::Command::Run`]). It isn't run again on its own
+    /// after a restart.
+    #[serde(default)]
+    pub run: Option<Box<RunSpec>>,
     pub created_at: i64,
 }
 

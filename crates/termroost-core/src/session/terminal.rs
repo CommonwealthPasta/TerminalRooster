@@ -104,6 +104,9 @@ pub(crate) struct SpawnSpec {
     pub shell: ShellCommand,
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
+    /// On Windows the arguments go on the command line as they are, not
+    /// quoted the usual way (cmd reads its own by rules of its own).
+    pub raw_args: bool,
 }
 
 /// Where a running program's input goes.
@@ -561,7 +564,7 @@ impl TerminalHandle {
             drain_on_exit: true,
             env: spec.env.clone(),
             #[cfg(windows)]
-            escape_args: true,
+            escape_args: !spec.raw_args,
             ..Default::default()
         };
         let size = *shared.size.lock().unwrap();
@@ -681,6 +684,41 @@ impl TerminalHandle {
         if let Some(link) = self.0.shared.link.lock().unwrap().take() {
             link.end();
         }
+    }
+
+    /// Ends the program now, its processes with it (on Windows its job's),
+    /// and counts it as ended, with no exit code; `notice` says so below its
+    /// output. For a program of this process (not a helper's).
+    pub(crate) fn end_process(&self, notice: &str) {
+        let run = self.run_id();
+        self.shutdown();
+        if run.is_some() {
+            self.0.shared.mark_exited(run, None);
+            self.print_notice(notice);
+        }
+    }
+
+    /// Counts a terminal that was never started as ended, without telling
+    /// anyone: one whose program isn't started again on its own.
+    pub(crate) fn set_ended(&self) {
+        let mut proc = self.0.shared.proc.lock().unwrap();
+        if *proc == ProcState::NotStarted {
+            *proc = ProcState::Exited(None);
+        }
+    }
+
+    /// The run of the program going on now: each start of one is a new run.
+    pub(crate) fn run_id(&self) -> Option<u64> {
+        match *self.0.shared.proc.lock().unwrap() {
+            ProcState::Running(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    /// Its content is worth saving, though nothing was typed into it: what a
+    /// command printed.
+    pub(crate) fn set_worth_saving(&self) {
+        self.0.shared.typed.store(true, Ordering::Relaxed);
     }
 
     /// Lets go of the shell process: one a helper runs keeps running, one of

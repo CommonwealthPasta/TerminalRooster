@@ -32,6 +32,7 @@ pub mod model;
 pub mod paths;
 pub mod remote;
 mod resources;
+pub mod run;
 pub mod search;
 pub mod session;
 pub mod store;
@@ -55,6 +56,7 @@ pub use layout::{Axis, Layout};
 pub use model::*;
 pub use remote::{Machine, RemoteHost, RemoteStatus};
 pub use resources::Utilization;
+pub use run::{Invocation, RunSpec, RunStatus};
 pub use session::input::{Key, KeyInput, Modifiers, MouseButton, MouseEventKind, MouseInput, NamedKey};
 pub use session::render::{CellStyle, CursorInfo, CursorShape, Palette, RenderCell, RenderContent, Rgb};
 pub use session::{Activity, GridSize, SelectionKind, TerminalHandle};
@@ -162,6 +164,8 @@ pub struct Core {
     integration: Option<PathBuf>,
     /// The remote hosts projects are on, connected as needed.
     remotes: Arc<Remotes>,
+    /// What the terminals that run commands are doing.
+    runs: run::Runs,
     _lock: InstanceLock,
 }
 
@@ -257,6 +261,7 @@ impl Core {
             renamed,
             integration,
             remotes,
+            runs: run::Runs::default(),
             _lock: lock,
         };
         core.refresh_remote_terminals();
@@ -392,6 +397,12 @@ impl Core {
     /// The terminal of a pane, if it has been started in this run.
     pub fn terminal(&self, pane: PaneId) -> Option<TerminalHandle> {
         self.bg.sessions.lock().unwrap().get(&pane).cloned()
+    }
+
+    /// What the command a pane runs is doing, besides running: `None` for a
+    /// pane that runs none, or hasn't run it since Terminal Rooster started.
+    pub fn run_status(&self, pane: PaneId) -> Option<RunStatus> {
+        self.runs.get(pane).map(|l| l.status())
     }
 
     /// Process ids of the running shells of all terminals.
@@ -657,7 +668,7 @@ impl Core {
                 ops.push(StoreOp::UpsertProject(project.clone()));
                 self.state.projects.push(project);
                 self.state.sort();
-                self.create_tab(id, None, None, ops)?;
+                self.create_tab(id, None, None, None, ops)?;
                 Ok(Outcome::Project(id))
             }
             C::RenameProject { project, name } => {
@@ -808,7 +819,7 @@ impl Core {
 
             C::CreateTab { project, title, working_dir } => {
                 self.state.project(project).ok_or(Error::NotFound("project"))?;
-                let tab = self.create_tab(project, title, working_dir, ops)?;
+                let tab = self.create_tab(project, title, working_dir, None, ops)?;
                 Ok(Outcome::Tab(tab))
             }
             C::RenameTab { tab, title } => {
@@ -848,10 +859,13 @@ impl Core {
                 idle.extend(
                     running.iter().filter(|(_, h)| h.remote().is_some() && h.activity().is_idle()).map(|(p, _)| *p),
                 );
+                // A command runs where it was made to, whatever it looks like.
                 let stay: HashSet<PaneId> = running
                     .iter()
                     .map(|(p, _)| *p)
-                    .filter(|p| !idle.contains(p) || self.state.pane(*p).is_some_and(|p| p.agent.is_some()))
+                    .filter(|p| {
+                        !idle.contains(p) || self.state.pane(*p).is_some_and(|p| p.agent.is_some() || p.run.is_some())
+                    })
                     .collect();
                 // The others forget where their old shell was.
                 for pane in panes.iter().filter(|p| !stay.contains(p)) {
@@ -941,6 +955,7 @@ impl Core {
                     agent: None,
                     cwd: None,
                     keep_running: false,
+                    run: None,
                     created_at: model::now(),
                 };
                 ops.push(StoreOp::UpsertPane(record.clone()));
@@ -1020,6 +1035,11 @@ impl Core {
                 if p.keep_running == on {
                     return Ok(Outcome::None);
                 }
+                if on && p.run.is_some() {
+                    return Err(Error::Invalid(
+                        "a terminal that runs a command stops when Terminal Rooster quits".into(),
+                    ));
+                }
                 p.keep_running = on;
                 ops.push(StoreOp::UpsertPane(p.clone()));
                 tracing::info!(%pane, on, "keep running changed");
@@ -1044,6 +1064,14 @@ impl Core {
                 } else if !on && self.remote_of(pane).is_none() {
                     // Its session isn't open: the helper from an earlier run.
                     self.end_helper(pane);
+                }
+                Ok(Outcome::None)
+            }
+            C::Run { project, from, spec } => self.run(project, from, spec, ops),
+            C::StopRun(pane) => {
+                self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
+                if let Some(live) = self.runs.get(pane) {
+                    live.stop();
                 }
                 Ok(Outcome::None)
             }
@@ -1196,6 +1224,54 @@ impl Core {
         }
     }
 
+    /// [`Command::Run`].
+    fn run(
+        &mut self,
+        project: ProjectId,
+        from: Option<TabId>,
+        spec: Box<RunSpec>,
+        ops: &mut Vec<StoreOp>,
+    ) -> Result<Outcome> {
+        let p = self.state.project(project).ok_or(Error::NotFound("project"))?;
+        if p.host.is_some() {
+            return Err(Error::Invalid("commands run only in projects on this computer, for now".into()));
+        }
+        self.check_tab_in_project(from, project)?;
+        if spec.name.trim().is_empty() {
+            return Err(Error::Invalid("a command needs a name".into()));
+        }
+        if !spec.cwd.is_dir() {
+            return Err(Error::Invalid(format!("{} doesn't exist", spec.cwd.display())));
+        }
+        let folder = match from.and_then(|t| self.state.tab(t)) {
+            Some(tab) => self.state.tab_working_dir(tab),
+            None => p.working_dir.clone(),
+        };
+        // Its session in that folder, if it has one.
+        let s = &self.state;
+        let existing = s
+            .tabs_of(project)
+            .filter(|t| s.tab_working_dir(t) == folder)
+            .flat_map(|t| t.layout.panes())
+            .find(|pane| s.pane(*pane).and_then(|p| p.run.as_ref()).is_some_and(|r| r.key == spec.key));
+        let Some(pane) = existing else {
+            tracing::info!(%project, key = %spec.key, "running a command in a new session");
+            let name = spec.name.clone();
+            let tab = self.create_tab(project, Some(name), Some(folder), Some(spec), ops)?;
+            return Ok(Outcome::Tab(tab));
+        };
+        tracing::info!(%project, %pane, key = %spec.key, "running a command again");
+        let record = self.state.panes.get_mut(&pane).expect("found");
+        let tab = record.tab;
+        record.run = Some(spec);
+        ops.push(StoreOp::UpsertPane(record.clone()));
+        self.apply(Command::SelectTab(tab), ops)?;
+        // Selecting it showed it, not started it: a restored one waits to be run.
+        let handle = self.ensure_session(pane, GridSize::default());
+        self.start_process(pane, &handle, false, Some("─── restarted ───"));
+        Ok(Outcome::Tab(tab))
+    }
+
     fn check_tab_in_project(&self, tab: Option<TabId>, project: ProjectId) -> Result<()> {
         match tab {
             Some(t) if self.state.tab(t).map(|t| t.project) != Some(project) => {
@@ -1205,11 +1281,14 @@ impl Core {
         }
     }
 
+    /// A new tab, selected and started, with one terminal, which runs `run`
+    /// if given (else a shell).
     fn create_tab(
         &mut self,
         project: ProjectId,
         title: Option<String>,
         working_dir: Option<PathBuf>,
+        run: Option<Box<RunSpec>>,
         ops: &mut Vec<StoreOp>,
     ) -> Result<TabId> {
         let project_dir = &self.state.project(project).ok_or(Error::NotFound("project"))?.working_dir;
@@ -1240,6 +1319,7 @@ impl Core {
             agent: None,
             cwd: None,
             keep_running: false,
+            run,
             created_at: model::now(),
         };
         ops.push(StoreOp::UpsertTab(tab.clone()));
@@ -1444,12 +1524,22 @@ impl Core {
         // A coding agent shows its conversation again when it resumes, so its
         // terminal starts clean instead of under a copy of its old screen.
         let had_agent = self.state.pane(pane).is_some_and(|p| p.agent.is_some());
+        // What a command printed is worth showing, one line as much as more.
+        let runs = self.state.pane(pane).is_some_and(|p| p.run.is_some());
         if restored
             && !had_agent
             && let Some((data, _)) = self.store.load_scrollback(pane)
-            && !session::just_a_prompt(&data)
+            && (runs || !session::just_a_prompt(&data))
         {
             handle.replay(&session::without_restore_banners(&data));
+        }
+        // A command isn't run again on its own (it may build and install
+        // something): what it printed shows, and it waits to be run.
+        if restored && runs {
+            handle.set_worth_saving();
+            handle.set_ended();
+            self.bg.sessions.lock().unwrap().insert(pane, handle.clone());
+            return handle;
         }
         handle.set_agent(self.state.pane(pane).and_then(|p| p.agent.as_ref()).map(|a| a.kind));
         if let Some(host) = self.remote_of(pane) {
@@ -1692,6 +1782,15 @@ impl Core {
         let tab = self.state.tab(record.tab)?;
         let project = self.state.project(tab.project)?;
         let mut shell = self.pane_shell(pane)?;
+        if let Some(spec) = &record.run {
+            let launch = run::launch(&spec.invocation, &shell);
+            let mut env = base_env();
+            env.insert(resources::PANE_ENV.to_owned(), pane.to_string());
+            env.insert(resources::INSTANCE_ENV.to_owned(), self.instance.clone());
+            env.insert("TERMINALROOSTER_PROJECT".to_owned(), project.name.clone());
+            env.extend(spec.env.iter().cloned());
+            return Some(SpawnSpec { shell: launch.command, cwd: spec.cwd.clone(), env, raw_args: launch.raw_args });
+        }
         // Where the shell last was, unless that directory is gone.
         let cwd = record.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| self.state.tab_working_dir(tab));
         let mut env = base_env();
@@ -1703,7 +1802,7 @@ impl Core {
         {
             session::integration::apply(&mut shell, &mut env, dir, pane);
         }
-        Some(SpawnSpec { shell, cwd, env })
+        Some(SpawnSpec { shell, cwd, env, raw_args: false })
     }
 
     /// Opens a terminal that belongs to no project: it is not saved, not
@@ -1716,6 +1815,7 @@ impl Core {
             shell: session::shell::resolve(None, self.state.settings.default_shell.as_deref()),
             cwd: cwd.to_path_buf(),
             env: base_env(),
+            raw_args: false,
         };
         match handle.spawn(&spec) {
             Ok(()) => {
@@ -1745,7 +1845,7 @@ impl Core {
         let mut all = base_env();
         all.extend(env);
         tracing::info!(pane = %handle.pane(), program = %command.program, cwd = %cwd.display(), "starting program");
-        handle.spawn(&SpawnSpec { shell: command, cwd: cwd.to_path_buf(), env: all })?;
+        handle.spawn(&SpawnSpec { shell: command, cwd: cwd.to_path_buf(), env: all, raw_args: false })?;
         self.scratch.insert(handle.pane(), handle.clone());
         Ok(handle)
     }
@@ -1784,12 +1884,33 @@ impl Core {
             self.attach_remote(pane, handle, host, OpenMode::New, resume);
             return;
         }
+        let run = self.state.pane(pane).and_then(|p| p.run.clone());
+        if let Some(run) = &run
+            && !run.cwd.is_dir()
+        {
+            // Not somewhere else: the command was made for its folder.
+            handle.print_notice(&format!("─── {} doesn't exist ───", run.cwd.display()));
+            return;
+        }
         let Some(spec) = self.process_spec(pane, handle) else { return };
         if let Some(notice) = notice {
             // The program it replaces stops first: what it still sent would
             // land below the notice, or over it.
             handle.shutdown();
             handle.print_notice(notice);
+        }
+        if let Some(run) = run {
+            self.runs.start(&run, handle, self.bg.events.clone());
+            tracing::info!(%pane, key = %run.key, program = %spec.shell.program, cwd = %spec.cwd.display(), "running a command");
+            handle.set_worth_saving();
+            if let Err(e) = handle.spawn(&spec) {
+                tracing::error!(%pane, program = %spec.shell.program, error = %e, "failed to run a command");
+                handle.print_notice(&format!("failed to start {}: {e}", spec.shell.program));
+            }
+            if let Some(live) = self.runs.get(pane) {
+                live.started(handle.run_id());
+            }
+            return;
         }
         let line = if resume { self.resume_line(pane) } else { None };
         if let Some(new) = self.new_host(pane, &spec, handle, line.clone()) {
@@ -1840,6 +1961,7 @@ impl Core {
     }
 
     fn stop_session(&mut self, pane: PaneId) {
+        self.runs.remove(pane);
         let handle = self.bg.sessions.lock().unwrap().remove(&pane);
         if let Some(h) = &handle {
             h.shutdown();
@@ -2125,6 +2247,7 @@ fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
                 agent: None,
                 cwd: None,
                 keep_running: false,
+                run: None,
                 created_at: model::now(),
             };
             state.panes.insert(id, pane.clone());

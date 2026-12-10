@@ -9,6 +9,7 @@ use crate::alert::Alert;
 use crate::detect::ObservedAgent;
 use crate::layout::{Axis, Layout};
 use crate::model::{GroupId, NoteId, PaneId, ProjectId, TabId, TaskId};
+use crate::run::RunSpec;
 
 /// A state change requested by the front end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +159,20 @@ pub enum Command {
     ClearAgent(PaneId),
     /// Starts a new shell in an exited (or running) pane, keeping its scrollback.
     RestartPane(PaneId),
+    /// Runs a command in a session of its own, in the project's shell, and
+    /// selects that session ([`Outcome::Tab`]). The session it was started
+    /// from (`from`) gives the folder the session works in (its worktree,
+    /// say). If the project has a session of the same command (its
+    /// [`RunSpec::key`]) in that folder, it runs there again, ending what
+    /// ran before. Only for projects on this computer.
+    Run {
+        project: ProjectId,
+        from: Option<TabId>,
+        spec: Box<RunSpec>,
+    },
+    /// Stops the command a pane runs: gently first, then by ending its
+    /// processes (see [`crate::run`]). Asked again while it ends, at once.
+    StopRun(PaneId),
     /// Whether the pane's terminal keeps running when TerminalRooster quits.
     /// A running program can't move in or out of a helper, so the terminal
     /// starts again (an agent resumes its conversation).
@@ -289,6 +304,8 @@ pub enum Event {
     /// The Neovim in a terminal listed a name's usages for the right panel,
     /// in the file it was started with (see [`crate::lsp::usages`]).
     UsagesListed(PaneId),
+    /// A command's run was asked to stop (see [`crate::Core::run_status`]).
+    RunChanged(PaneId),
     /// The connection to a remote host changed (see [`crate::RemoteHost::status`]).
     Remote {
         host: String,

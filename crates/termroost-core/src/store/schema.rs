@@ -93,6 +93,9 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE projects ADD COLUMN archived_at INTEGER;",
     // 8: projects on remote hosts. NULL for those on this computer.
     "ALTER TABLE projects ADD COLUMN host TEXT;",
+    // 9: terminals that run a command (JSON of `run::RunSpec`). NULL for the
+    // others; older versions start a shell in them.
+    "ALTER TABLE panes ADD COLUMN run TEXT;",
 ];
 
 /// Gives notes of no project to the selected project, else the first. They
