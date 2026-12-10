@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 # Dictation: speech to text in terminals.
 termroost-core = { workspace = true, features = ["dictation"] }
-iced.workspace = true
+iced = { workspace = true, features = ["selector"] }
 rfd.workspace = true
 serde.workspace = true
 async-channel.workspace = true

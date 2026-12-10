@@ -156,7 +156,8 @@ With the [MCP server](mcp.md) on, an agent can add a task to a project's list to
 The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for each project: it shows the selected project's notes.
 
 - Click **+** to add a note (or simply type/paste into the empty view to create the first one).
-- Double-click a tab to rename it, click **✕** to close it, or use **Close all** (asks first; closes only this project's notes).
+- Notes appear as stacked cards that grow with their text. Click a card’s text to edit it, or double-click its title to rename it.
+- Click **✕** on a card to close it, or use **Close all** to close this project's notes after confirming.
 - Notes persist across restarts until closed, and support undo/redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`).
 - Deleting a project deletes its notes; archiving it keeps them.
 - `Ctrl+Shift+M` shows the same notes in a large popup over everything else; press it again, `Esc` or click outside to close it.

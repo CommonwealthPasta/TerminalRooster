@@ -6,9 +6,12 @@ use std::collections::HashMap;
 
 use iced::keyboard::Key;
 use iced::keyboard::key::Named;
-use iced::widget::text_editor::{Action, Binding, KeyPress, Status};
-use iced::widget::{column, container, mouse_area, operation, row, space, text, text_editor, tooltip};
-use iced::{Alignment, Element, Length, Task, mouse};
+use iced::widget::text_editor::{Action, Binding, KeyPress, Motion, Status};
+use iced::widget::{
+    Id, column, container, keyed_column, mouse_area, operation, responsive, row, selector, space, text, text_editor,
+    tooltip,
+};
+use iced::{Alignment, Element, Length, Padding, Rectangle, Size, Task, mouse};
 use termroost_core::{Command, Note, NoteId, Outcome, ProjectId};
 
 use crate::app::{App, Dialog, Message, RENAME_INPUT, RenameTarget};
@@ -20,8 +23,16 @@ use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD};
 use crate::ui::{self, icon_button, tip};
 
-/// Widget id of the note editor, for focusing it.
-pub const NOTE_EDITOR: &str = "note-editor";
+const NOTES_LIST: &str = "notes-list";
+const SELECTED_CARD: &str = "selected-note-card";
+const EDITOR_PADDING: Padding = Padding { top: 4.0, bottom: 4.0, left: 6.0, right: 6.0 };
+
+fn editor_id(note: Option<NoteId>) -> Id {
+    match note {
+        Some(id) => format!("note-editor-{id}").into(),
+        None => "note-draft".into(),
+    }
+}
 
 /// A note's text as it is being edited.
 #[derive(Default)]
@@ -39,6 +50,74 @@ impl NoteDoc {
         content.perform(Action::Move(text_editor::Motion::DocumentEnd));
         NoteDoc { content, ..NoteDoc::default() }
     }
+
+    /// Top of the active cursor row, relative to the text. Most notes need
+    /// no shaping here, even when they extend beyond the viewport.
+    fn caret_y(&self, editor: Rectangle, font_size: f32) -> f32 {
+        use iced::advanced::graphics::text::Editor as RawEditor;
+        use iced::advanced::text::{Editor as _, highlighter::PlainText};
+        use text_editor::{Cursor, Selection};
+
+        let at = self.content.cursor().position;
+        let line_height = text::LineHeight::default();
+        let line = line_height.to_absolute(font_size.into()).0;
+        let height = editor.height - EDITOR_PADDING.y();
+        if (height / line).round() as usize == self.content.line_count() {
+            return at.line as f32 * line;
+        }
+        if at.line + 1 == self.content.line_count()
+            && self.content.line(at.line).is_some_and(|l| l.text.len() == at.column)
+        {
+            return (height - line).max(0.0);
+        }
+        // Iced exposes a byte position, but not its wrapped row. Shape through
+        // the whole cursor line (a word after the caret can affect wrapping).
+        let prefix = self.content.lines().take(at.line + 1).map(|l| l.text.into_owned()).collect::<Vec<_>>().join("\n");
+        let mut probe = RawEditor::with_text(&prefix);
+        probe.update(
+            Size::new(editor.width - EDITOR_PADDING.x(), f32::INFINITY),
+            MONO,
+            font_size.into(),
+            line_height,
+            text::Wrapping::WordOrGlyph,
+            &mut PlainText,
+        );
+        probe.move_to(Cursor { position: at, selection: None });
+        let Selection::Caret(point) = probe.selection() else { unreachable!("the probe has no selection") };
+        point.y
+    }
+}
+
+/// Query the laid-out editor and its scrollable together. A fully visible
+/// editor needs no adjustment. Manual scrolling never requests this operation.
+fn follow_caret(note: Option<NoteId>) -> Task<Message> {
+    let Some(note) = note else { return Task::none() };
+    let editor_id = editor_id(Some(note));
+    let list_id = Id::new(NOTES_LIST);
+    let mut list = None;
+    selector::find(move |candidate: selector::Candidate<'_>| {
+        match candidate {
+            selector::Candidate::Scrollable { id: Some(id), bounds, translation, .. } if *id == list_id => {
+                list = Some((bounds, translation));
+            }
+            selector::Candidate::Focusable { id: Some(id), bounds, visible_bounds, state }
+                if *id == editor_id && state.is_focused() =>
+            {
+                if !visible_bounds.is_some_and(|b| b.height >= bounds.height) {
+                    let (viewport, translation) = list?;
+                    return Some(NotesMsg::RevealCaret {
+                        note,
+                        editor: bounds - translation,
+                        viewport,
+                        offset: translation.y,
+                    });
+                }
+            }
+            _ => {}
+        }
+        None
+    })
+    .and_then(|msg| Task::done(Message::Notes(msg)))
 }
 
 impl std::fmt::Debug for NoteDoc {
@@ -115,6 +194,18 @@ pub enum NotesMsg {
     /// Something done in the editor of a note (`None`: the empty page):
     /// typing, moving, selecting, scrolling.
     Action(Option<NoteId>, Action),
+    /// Page motion in visual rows of the current list, upward when negative.
+    Page {
+        note: Option<NoteId>,
+        rows: i32,
+        select: bool,
+    },
+    RevealCaret {
+        note: NoteId,
+        editor: Rectangle,
+        viewport: Rectangle,
+        offset: f32,
+    },
     Undo(Option<NoteId>),
     Redo(Option<NoteId>),
 }
@@ -122,12 +213,12 @@ pub enum NotesMsg {
 impl NotesMsg {
     /// Whether the message may be logged: actions carry what the user types or pastes.
     pub fn loggable(&self) -> bool {
-        !matches!(self, NotesMsg::Action(..))
+        !matches!(self, NotesMsg::Action(..) | NotesMsg::RevealCaret { .. })
     }
 }
 
 impl App {
-    /// The note in the editor: the one picked last in the selected project,
+    /// The note to focus: the one picked last in the selected project,
     /// else its first.
     pub(crate) fn shown_note(&self) -> Option<NoteId> {
         let s = self.core.state();
@@ -147,19 +238,43 @@ impl App {
         }
     }
 
+    /// Restore the keyboard and reveal the current editor when opening a list
+    /// of cards or changing the selection with a header control.
+    pub(crate) fn focus_note(&self) -> Task<Message> {
+        let note = self.shown_note();
+        let focus = operation::focus(editor_id(note));
+        let reveal = selector::find(Id::new(SELECTED_CARD)).then(move |target| {
+            let Some(card) = target else { return Task::none() };
+            if card.visible_bounds().is_some_and(|visible| visible.height >= card.bounds().height) {
+                return Task::none();
+            }
+            selector::find(Id::new(NOTES_LIST)).then(move |target| {
+                let Some(selector::Target::Scrollable { bounds, content_bounds, .. }) = target else {
+                    return Task::none();
+                };
+                if card.bounds().height > bounds.height {
+                    return follow_caret(note);
+                }
+                let y = card.bounds().y - content_bounds.y;
+                operation::scroll_to(NOTES_LIST, operation::AbsoluteOffset { x: None, y: Some(y) })
+            })
+        });
+        focus.chain(reveal)
+    }
+
     pub(crate) fn update_notes(&mut self, msg: NotesMsg) -> Task<Message> {
         match msg {
             NotesMsg::Show(id) => {
                 if self.rename.as_ref().is_some_and(|r| r.target != RenameTarget::Note(id)) {
                     self.rename = None;
                 }
-                // The second press of a double click starts renaming it,
-                // which needs the keyboard.
+                // On the second press, leave focus to the double-click rename.
                 if self.shown_note() == Some(id) {
                     return Task::none();
                 }
                 let Some(project) = self.core.state().note(id).map(|n| n.project) else { return Task::none() };
                 self.show_note(project, Some(id));
+                return operation::focus(editor_id(Some(id)));
             }
             NotesMsg::New => {
                 let Some(project) = self.core.state().selected_project else { return Task::none() };
@@ -208,6 +323,31 @@ impl App {
                 self.dialog = Some(Dialog::Notes);
             }
             NotesMsg::Action(note, action) => return self.note_action(note, action),
+            NotesMsg::Page { note, rows, select } => {
+                if let Some(doc) = self.notes.doc_mut(note) {
+                    doc.history.close_step();
+                    let motion = if rows < 0 { Motion::Up } else { Motion::Down };
+                    for _ in 0..rows.unsigned_abs() {
+                        doc.content.perform(if select { Action::Select(motion) } else { Action::Move(motion) });
+                    }
+                }
+                return follow_caret(note);
+            }
+            NotesMsg::RevealCaret { note, editor, viewport, offset } => {
+                if self.shown_note() != Some(note) {
+                    return Task::none();
+                }
+                let line = text::LineHeight::default().to_absolute(self.prefs.font_size.into()).0;
+                let top = editor.y + EDITOR_PADDING.top + self.notes.docs[&note].caret_y(editor, self.prefs.font_size);
+                let shift = (top - viewport.y).min(0.0) + (top + line - viewport.y - viewport.height).max(0.0);
+                if shift != 0.0 {
+                    return operation::scroll_to(
+                        NOTES_LIST,
+                        operation::AbsoluteOffset { x: None, y: Some(offset + shift) },
+                    );
+                }
+                return Task::none();
+            }
             NotesMsg::Undo(note) | NotesMsg::Redo(note) => {
                 let undo = matches!(msg, NotesMsg::Undo(_));
                 if let Some(doc) = self.notes.doc_mut(note) {
@@ -216,12 +356,13 @@ impl App {
                     if let Some(target) = target {
                         target.restore(&mut doc.content);
                         doc.unsaved = note.is_some();
+                        return follow_caret(note);
                     }
                 }
                 return Task::none();
             }
         }
-        operation::focus(NOTE_EDITOR)
+        self.focus_note()
     }
 
     /// Typing on the empty page makes it a note.
@@ -236,14 +377,20 @@ impl App {
                 let draft = std::mem::take(&mut self.notes.draft);
                 self.notes.docs.insert(id, draft);
                 self.show_note(project, Some(id));
-                // Its tab appears above the editor, which then loses the
-                // keyboard (iced 0.14; see `editor::view`).
-                task = operation::focus(NOTE_EDITOR);
+                // The new card replaces the draft widget.
+                task = operation::focus(editor_id(Some(id)));
+                Some(id)
+            }
+            (Some(id), Action::Click(_) | Action::SelectWord | Action::SelectLine) => {
+                let Some(project) = self.core.state().note(id).map(|n| n.project) else { return task };
+                self.show_note(project, Some(id));
+                self.rename = None;
                 Some(id)
             }
             _ => note,
         };
         let Some(doc) = self.notes.doc_mut(note) else { return task };
+        let follow = matches!(action, Action::Edit(_) | Action::Move(_) | Action::Select(_) | Action::SelectAll);
         match &action {
             Action::Edit(edit) => {
                 doc.history.before_edit(history::Kind::of(edit), &doc.content, 0);
@@ -257,7 +404,7 @@ impl App {
                 doc.content.perform(action);
             }
         }
-        task
+        if follow { task.chain(follow_caret(note)) } else { task }
     }
 
     /// The Notes tab of the right panel.
@@ -287,8 +434,7 @@ impl App {
         modal(parts, (width - 96.0).clamp(360.0, 860.0), true)
     }
 
-    /// The notes of `project`: a header, a tab per note, and the shown
-    /// note's text, `height` high. With `takes_keys`, typing goes into it.
+    /// The project's notes share a scrollable stack beneath the controls.
     fn notes_page(&self, project: ProjectId, height: Length, takes_keys: bool) -> Element<'_, Message> {
         let s = self.core.state();
         let shown = self.shown_note();
@@ -311,28 +457,69 @@ impl App {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        let tabs = row(s.notes_of(project).map(|n| self.note_tab(n, shown == Some(n.id)))).spacing(4).wrap();
+        let list = responsive(move |size| {
+            let line = text::LineHeight::default().to_absolute(self.prefs.font_size.into()).0;
+            let rows = (size.height / line).floor().max(1.0) as i32;
+            let cards: Element<'_, Message> = if n == 0 {
+                let draft = self.note_editor(None, &self.notes.draft, takes_keys, rows);
+                container(draft).padding(8).style(theme::card).into()
+            } else {
+                keyed_column(s.notes_of(project).map(|note| {
+                    let id = Some(note.id);
+                    let header = self.note_header(note, shown == id);
+                    let editor = self.note_editor(id, &self.notes.docs[&note.id], takes_keys, rows);
+                    let mut card = container(column![header, editor].spacing(2)).padding(8).style(theme::card);
+                    if shown == id {
+                        card = card.id(SELECTED_CARD);
+                    }
+                    (id, card.into())
+                }))
+                .spacing(8)
+                .into()
+            };
+            ui::scroll(container(cards).padding(Padding::new(2.0).right(12))).id(NOTES_LIST).height(Length::Fill).into()
+        })
+        .height(height);
+        column![header, list].spacing(8).into()
+    }
 
-        let doc = shown.and_then(|id| self.notes.docs.get(&id)).unwrap_or(&self.notes.draft);
+    fn note_editor<'a>(
+        &'a self,
+        id: Option<NoteId>,
+        doc: &'a NoteDoc,
+        takes_keys: bool,
+        rows: i32,
+    ) -> Element<'a, Message> {
         let keymap = self.keymap.clone();
         let mut editor = text_editor(&doc.content)
-            .id(NOTE_EDITOR)
+            .id(editor_id(id))
             .placeholder("Type or paste…")
             .font(MONO)
             .size(self.prefs.font_size)
-            .padding(8)
+            .padding(EDITOR_PADDING)
             .wrapping(text::Wrapping::WordOrGlyph)
-            .height(height)
-            .key_binding(move |press| binding(&keymap, shown, press))
-            .style(theme::note_editor);
+            .height(Length::Shrink)
+            .key_binding(move |press| binding(&keymap, id, press))
+            .style(theme::selectable_text);
         if takes_keys {
-            editor = editor.on_action(move |a| Message::Notes(NotesMsg::Action(shown, a)));
+            editor = editor.on_action(move |action| {
+                // The editor grows without a height limit. A page is the number
+                // of wrapped rows in the viewport, including when extending a selection.
+                let (rows, select) = match action {
+                    Action::Move(Motion::PageUp) => (-rows, false),
+                    Action::Move(Motion::PageDown) => (rows, false),
+                    Action::Select(Motion::PageUp) => (-rows, true),
+                    Action::Select(Motion::PageDown) => (rows, true),
+                    other => return Message::Notes(NotesMsg::Action(id, other)),
+                };
+                Message::Notes(NotesMsg::Page { note: id, rows, select })
+            });
         }
-        column![header, tabs, editor].spacing(8).into()
+        editor.into()
     }
 
-    /// A note's tab: its name (a double click renames it) and ✕.
-    fn note_tab<'a>(&'a self, note: &'a Note, selected: bool) -> Element<'a, Message> {
+    /// The card title (double click to rename) and its close button.
+    fn note_header<'a>(&'a self, note: &'a Note, selected: bool) -> Element<'a, Message> {
         let id = note.id;
         let close = icon_button(Icon::Close, Message::Notes(NotesMsg::Close(id)), "Close");
         if let Some(r) = self.rename.as_ref().filter(|r| r.target == RenameTarget::Note(id)) {
@@ -342,13 +529,11 @@ impl App {
                 .on_submit(Message::RenameCommit)
                 .size(theme::TEXT_SM)
                 .padding([2, 8])
-                .width(150);
+                .width(Length::Fill);
             return row![input, close].align_y(Alignment::Center).into();
         }
         let font = if selected { SEMIBOLD } else { theme::UI };
-        let name = container(text(&note.title).size(theme::TEXT_SM).font(font).wrapping(text::Wrapping::None))
-            .padding([3, 10])
-            .style(theme::note_tab(selected));
+        let name = container(text(&note.title).size(theme::TEXT_SM).font(font)).width(Length::Fill).padding([2, 6]);
         let name = mouse_area(name)
             .on_press(Message::Notes(NotesMsg::Show(id)))
             .on_double_click(Message::StartRename(RenameTarget::Note(id)))
@@ -392,6 +577,9 @@ fn binding(keymap: &Keymap, note: Option<NoteId>, press: KeyPress) -> Option<Bin
         _ => Binding::from_key_press(press),
     }
 }
+
+#[cfg(test)]
+mod workflow_tests;
 
 #[cfg(test)]
 mod tests {
@@ -459,7 +647,7 @@ mod tests {
 
     /// An app on a database of its own, with one project selected whose
     /// terminal runs a program that only waits.
-    fn app_with_a_project(dir: &std::path::Path) -> (App, ProjectId) {
+    pub(super) fn app_with_a_project(dir: &std::path::Path) -> (App, ProjectId) {
         let agents = dir.join("agent-homes");
         let config = termroost_core::Config {
             data_dir: Some(dir.join("data")),
@@ -477,6 +665,68 @@ mod tests {
         let created = Command::CreateProject { name: "p".into(), working_dir: dir.into(), shell: None, host: None };
         let Ok(Outcome::Project(project)) = core.dispatch(created) else { panic!("no project") };
         (App::new(core, None).0, project)
+    }
+
+    #[test]
+    fn cards_fit_their_text_and_share_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with_a_project(dir.path());
+        let _ = app.update(Message::ShowPanel(crate::side_panel::SideTab::Notes));
+        let screen = iced::Size::new(1200.0, 720.0);
+        let settings = iced::Settings {
+            default_font: theme::UI,
+            default_text_size: theme::TEXT.into(),
+            fonts: theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect(),
+            ..Default::default()
+        };
+        let mut ui = iced_test::Simulator::with_size(settings.clone(), screen, app.view());
+        ui.click(editor_id(None)).unwrap();
+        let _ = ui.typewrite("a");
+        for message in ui.into_messages() {
+            let _ = app.update(message);
+        }
+        let first = app.shown_note().unwrap();
+        let _ = app.update(Message::Notes(NotesMsg::New));
+        let second = app.shown_note().unwrap();
+        let mut ui = iced_test::Simulator::with_size(settings.clone(), screen, app.view());
+        let a = ui.find(editor_id(Some(first))).unwrap().visible_bounds().unwrap();
+        let b = ui.click(editor_id(Some(second))).unwrap().visible_bounds().unwrap();
+        assert!(a.height < 80.0 && b.height < 80.0 && a.y + a.height < b.y);
+        let _ = ui.typewrite("second");
+        ui.click(editor_id(Some(first))).unwrap();
+        let long = " wrapped words".repeat(32);
+        let _ = ui.typewrite(&long);
+        for message in ui.into_messages() {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.shown_note(), Some(first));
+        assert!(app.notes.docs[&first].content.text().contains(&long));
+        assert_eq!(app.notes.docs[&second].content.text(), "second");
+
+        let mut ui = iced_test::Simulator::with_size(settings.clone(), screen, app.view());
+        let wrapped = ui.find(editor_id(Some(first))).unwrap().bounds();
+        let next = ui.find(editor_id(Some(second))).unwrap().bounds();
+        assert!(wrapped.height > a.height * 3.0 && next.y > wrapped.y + wrapped.height);
+        drop(ui);
+
+        // A wheel over the body of a note scrolls the stack even when the
+        // window is too short to show the next card.
+        let mut ui =
+            iced_test::Simulator::with_size(settings.clone(), iced::Size::new(screen.width, 320.0), app.view());
+        assert!(ui.find(editor_id(Some(second))).unwrap().visible_bounds().is_none());
+        let body = ui.find(editor_id(Some(first))).unwrap().visible_bounds().unwrap();
+        ui.point_at(body.center());
+        let _ = ui.simulate([iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -20.0 },
+        })]);
+        ui.click(editor_id(Some(second))).unwrap();
+        drop(ui);
+
+        let _ = app.update(Message::Shortcut(keymap::Action::NotesPopup));
+        let mut ui = iced_test::Simulator::with_size(settings, screen, app.view());
+        let wider = ui.find(editor_id(Some(first))).unwrap().visible_bounds().unwrap();
+        assert!(wider.width > wrapped.width && wider.height < wrapped.height);
+        assert!(ui.find(editor_id(Some(second))).unwrap().visible_bounds().is_some());
     }
 
     #[test]

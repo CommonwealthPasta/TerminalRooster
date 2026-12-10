@@ -34,7 +34,7 @@ use crate::layout_conv;
 use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
 use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
-use crate::notes::{NOTE_EDITOR, Notes, NotesMsg};
+use crate::notes::{Notes, NotesMsg};
 use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::recent::{self, RecentMenu, RecentMsg};
 use crate::remotes::{RemotesForm, RemotesMsg};
@@ -140,7 +140,7 @@ pub struct Prefs {
     pub usages: termroost_core::lsp::usages::View,
     /// Whether to ask before installing a language's support.
     pub install_languages: InstallMode,
-    /// The note the Notes tab shows, for each project.
+    /// The note to focus when opening each project's Notes panel.
     pub shown_notes: BTreeMap<ProjectId, NoteId>,
     /// The branch each project's new worktrees last started from.
     pub worktree_base: BTreeMap<ProjectId, String>,
@@ -1429,7 +1429,7 @@ impl App {
     /// for a note, else to the terminal.
     fn after_rename(&self, target: RenameTarget) -> Task<Message> {
         match target {
-            RenameTarget::Note(_) => operation::focus(NOTE_EDITOR),
+            RenameTarget::Note(_) => self.focus_note(),
             _ => self.focus_active(),
         }
     }
@@ -2400,14 +2400,14 @@ impl App {
                     // Not closing the notes after all: back to the popup.
                     Some(Dialog::CloseAllNotes { popup: true, .. }) => {
                         self.dialog = Some(Dialog::Notes);
-                        return operation::focus(NOTE_EDITOR);
+                        return self.focus_note();
                     }
                     // Not deleting after all: back to the archive.
                     Some(Dialog::ConfirmDeleteArchived(_)) => {
                         self.reopen_archive();
                         return Task::none();
                     }
-                    // A tab being renamed goes with the popup.
+                    // A note being renamed goes with the popup.
                     Some(Dialog::Notes)
                         if self.rename.as_ref().is_some_and(|r| matches!(r.target, RenameTarget::Note(_))) =>
                     {
@@ -2567,7 +2567,7 @@ impl App {
                     SideTab::Files => Task::batch([self.refresh_files(), self.focus_active()]),
                     SideTab::Usages => self.focus_active(),
                     // Opened to type or paste into.
-                    SideTab::Notes => operation::focus(NOTE_EDITOR),
+                    SideTab::Notes => self.focus_note(),
                 };
             }
             Message::ClosePanel => {
