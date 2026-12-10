@@ -161,6 +161,26 @@ The right panel's **Notes** tab (`Ctrl+Shift+J`) is a persistent scratchpad for 
 - Deleting a project deletes its notes; archiving it keeps them.
 - `Ctrl+Shift+M` shows the same notes in a large popup over everything else; press it again, `Esc` or click outside to close it.
 
+## Running commands
+
+The right panel's **Run** tab (`Ctrl+Shift+R`) lists the commands of the session on screen, and runs each in a session of its own. That session shows a ▶ icon and how the run stands: **Running**, **Done**, **Exited N**, or **Stopped**. You see the command's output as it comes, and you can type into it.
+
+- **Commands:** Click **+** to add a command to the project: a name, a command line in the project's shell's language, and optionally a folder below the session's folder. Use the **⋯** menu to edit or delete it.
+- **launch.json:** The configurations in the session folder's `.vscode/launch.json` are listed too, read again when you switch back to Terminal Rooster or click ↻. They run as VS Code's *Run Without Debugging* would, for these types:
+  - Dart and Flutter (`dart`): `flutter run`, or `dart run`, with `program`, `args`, `toolArgs`, `cwd`, `env`, `flutterMode`, `deviceId`, and `vmAdditionalArgs`.
+  - Node.js (`node`, `pwa-node`, `node-terminal`)
+  - Python (`debugpy`, `python`): it uses the folder's `.venv` or `venv` unless `python` names an interpreter.
+  - Go (`go`)
+  - Programs built beforehand (`cppvsdbg`, `cppdbg`, `lldb`, `codelldb`, and `coreclr`)
+
+  A configuration that can't run says why, for example one that attaches, needs a `preLaunchTask`, or uses `${file}`. `${input:…}` choices from `inputs` (`pickString` and `promptString`) show at the top of the tab, as does the **Device** a Flutter app runs on, listed by `flutter devices`. Choices are kept per project.
+- **Run** again in the same folder, and the command runs in its session again; whatever ran there before stops.
+- **Stop** (in the tab, or in the terminal's bar) asks the command to end: Flutter gets `q`, which also stops the app on the device, and other commands get `Ctrl+C`. A command still running a few seconds later is ended, with everything it started. Click **Stop** again to end it at once. Once it has ended, click **Run again** or press `Enter` in its terminal.
+- **Hot reload:** While a Flutter app runs in debug mode, saving a `.dart` file of the project, from any editor, hot reloads it. The session and the tab say **Reloading…** while it reloads, and **Reload failed** when the code doesn't compile. Reloads you ask for in the terminal (`r`, `R`) show too.
+- A command that fails sends a [notification](notifications.md) with its name; one you stopped doesn't.
+- After a restart, a command's session shows what it printed, and nothing runs until you run it again.
+- Commands run only in projects on this computer, for now.
+
 ## Dictation
 
 Speak instead of typing, into any terminal, whatever runs in it: a shell, Claude Code, Codex, Grok, Antigravity, or an editor.

@@ -3,7 +3,7 @@
 Terminal Rooster alerts you when something needs attention in an unfocused terminal:
 
 - **Coding agents:** Claude Code, Codex, Grok, or Antigravity finishes a turn, requests approval, or asks a question.
-- **Failed commands:** A command or shell exits with a non-zero status.
+- **Failed commands:** A command or shell exits with a non-zero status, or a [command run in a session of its own](features.md#running-commands) fails (not when you stop it).
 
 ## Alert levels
 

@@ -13,7 +13,7 @@ A project-based terminal manager for running coding agents (Claude Code, Codex, 
 - **Projects and sessions:** Organize split terminals into named sessions under each project folder.
 - **Crash and restart recovery:** Restores scrollback, working directories, and exact agent conversations. Individual terminals can also keep running after you quit.
 - **Smart notifications:** Alerts you when an agent finishes, needs input, or a command fails in an unfocused terminal; a bell keeps the ones you missed.
-- **Built-in side panel:** Browse, search, and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, and manage Git (log, staging, commits, branches, and worktrees).
+- **Built-in side panel:** Browse, search, and edit files (built-in editor, image viewer, or Neovim with LSPs), track tasks, keep notes, run commands and VS Code launch configurations (Flutter hot reloads on save), and manage Git (log, staging, commits, branches, and worktrees).
 - **Dictation:** Speak into any terminal, to an agent or a shell; Whisper turns it into text on your own computer.
 - **Agents can drive it:** An optional MCP server lets agents list and close sessions, remove a worktree they merged along with its sessions, open a file at a line to show you where something is, and add tasks to a project's list.
 - **Projects on other computers:** A project can live on a server you reach with SSH. Its terminals, agents, files, search, and Git run there, and its terminals keep running when the connection drops.
@@ -38,7 +38,7 @@ See [Installing and running](docs/installing.md) for build prerequisites, Bash o
 ## Documentation
 
 - [Installing and running](docs/installing.md) — building, installers, Bash on Windows, data, and logs
-- [Features](docs/features.md) — projects, sessions, files, editors, tasks, notes, dictation, and Git
+- [Features](docs/features.md) — projects, sessions, files, editors, tasks, notes, running commands, dictation, and Git
 - [Restoring](docs/restoring.md) — restart recovery, persistent terminals, and exact agent resume
 - [Projects on other computers](docs/remote.md) — projects on SSH hosts: terminals, agents, files, and Git there
 - [Notifications](docs/notifications.md) — alerts, agent detection, and shell integration

@@ -31,6 +31,7 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Shift+K` | Toggle Tasks panel |
 | `Ctrl+Shift+F` | Toggle Files panel |
 | `Ctrl+Shift+J` | Toggle Notes panel |
+| `Ctrl+Shift+R` | Toggle Run panel |
 | `Ctrl+Shift+M` | Show / hide the notes popup |
 | `Ctrl+Shift+S` | Search in files (again to close) |
 | `Ctrl+Shift+H` | Replace in files |
