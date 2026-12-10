@@ -8,6 +8,14 @@ cargo run -p termroost-core --example seed -- /some/dir  # populate demo data (c
 cargo run -p termroost-core --example remote -- host:~/app   # connects to an SSH host as the app does, and says what happens
 ```
 
+**Scrolling in the built-in editor:** a benchmark scrolls a 30,000-line Rust file (the app's own sources, over and over) at several speeds and times each stage of a frame, as the app runs them: the wheel, the update, the view, layout, coloring, drawing, and putting the frame on screen (offscreen, read back, which a window doesn't do). It runs only when asked, and only a release build tells anything:
+
+```sh
+TR_SCROLL_BENCH=wgpu TR_SCROLL_PRESENT=1 cargo test --release -p termroost-iced --bin terminalrooster -- editor::scroll_bench --nocapture
+```
+
+`TR_SCROLL_BENCH=tiny-skia` draws in software instead (no graphics card; leave out `TR_SCROLL_PRESENT`, which is then the software drawing); `TR_SCROLL_CASES` picks among `rs-mini` (minimap on), `rs`, `txt` and `small`; `TR_SCROLL_OUT=<file>` also writes the table there.
+
 ## Architecture
 
 The Cargo workspace contains four application crates (plus `xtask` for setup and packaging):

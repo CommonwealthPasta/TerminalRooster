@@ -23,6 +23,8 @@ mod occurrences;
 pub(crate) mod picture;
 mod problems;
 mod saved;
+#[cfg(test)]
+mod scroll_bench;
 mod text;
 mod usages;
 mod view;
