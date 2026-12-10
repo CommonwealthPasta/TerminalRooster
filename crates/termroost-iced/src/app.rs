@@ -74,6 +74,8 @@ pub struct Prefs {
     pub panel_open: bool,
     /// What the right panel shows.
     pub side_tab: SideTab,
+    /// It shows the Run tab, which is stored as another (see `SideTab::Run`).
+    pub side_run: bool,
     pub show_done: bool,
     pub tasks_this_tab_only: bool,
     /// The dialog of every project's tasks shows the finished ones too.
@@ -177,6 +179,7 @@ impl Default for Prefs {
             font_size: theme::DEFAULT_FONT_SIZE,
             panel_open: true,
             side_tab: SideTab::Tasks,
+            side_run: false,
             show_done: true,
             tasks_this_tab_only: false,
             all_tasks_show_done: false,
@@ -233,7 +236,11 @@ pub struct WindowGeom {
 
 impl Prefs {
     pub fn load(core: &Core) -> Prefs {
-        core.state().gui_value(PREFS_KEY).map(Prefs::read).unwrap_or_default()
+        let mut prefs: Prefs = core.state().gui_value(PREFS_KEY).map(Prefs::read).unwrap_or_default();
+        if prefs.side_run {
+            prefs.side_tab = SideTab::Run;
+        }
+        prefs
     }
 
     /// The preferences saved as `saved`. One this build can't read (a
@@ -418,6 +425,8 @@ pub enum Dialog {
     DictationModel {
         pane: PaneId,
     },
+    /// Adding a command for the Run tab, or changing one.
+    Command(Box<crate::runs::CommandForm>),
 }
 
 /// State of the settings page while it is open.
@@ -688,7 +697,7 @@ pub enum Message {
     Files(FilesMsg),
     Editor(EditorMsg),
     Notes(NotesMsg),
-    /// The sessions that run commands.
+    /// The Run tab, and the sessions that run commands.
     Runs(crate::runs::RunsMsg),
     Dictation(DictationMsg),
     /// Edit files in the built-in editor or in a terminal editor (settings).
@@ -856,6 +865,8 @@ pub struct App {
     pub(crate) disk_polling: bool,
     /// The text of the notes, being edited.
     pub(crate) notes: Notes,
+    /// What the Run tab read.
+    pub(crate) runs: crate::runs::Runs,
     /// Dictation into a terminal, while it listens or writes down, or its
     /// last note.
     pub(crate) dictating: Option<Dictating>,
@@ -1054,6 +1065,7 @@ impl App {
             open_files_dirty: false,
             disk_polling: false,
             notes,
+            runs: Default::default(),
             dictating: None,
             dictation_runs: 0,
             microphones: None,
@@ -1469,6 +1481,8 @@ impl App {
             self.recent_menu = None;
         }
         self.sync_attention();
+        // The Run tab lists what the folder on screen has to run.
+        self.follow_run_place();
         let task = Task::batch([task, revived, refocus]);
         // Lets go of the folders when the Files tab is hidden, and watches
         // another session's when it comes on screen.
@@ -1529,6 +1543,7 @@ impl App {
             ) => true,
             Message::Editor(msg) => !msg.loggable(),
             Message::Notes(msg) => !msg.loggable(),
+            Message::Runs(msg) => !msg.loggable(),
             Message::Dictation(msg) => !msg.loggable(),
             Message::GitView(msg) => !msg.loggable(),
             Message::AllTasks(msg) => !msg.loggable(),
@@ -1602,6 +1617,8 @@ impl App {
                     let changes = self.poll_changes();
                     // In case the system lost track of a change (its queue can overflow).
                     let files = self.refresh_files();
+                    // launch.json may have changed meanwhile.
+                    self.read_launch_json(true);
                     return Task::batch([self.update(Message::Editor(EditorMsg::DiskPoll)), changes, files]);
                 }
                 // An open list reads what comes in: not while the user is elsewhere.
@@ -1717,6 +1734,7 @@ impl App {
                     || self.close_inbox()
                     || self.list_menu.take().is_some()
                     || self.recent_menu.take().is_some()
+                    || self.runs.menu.take().is_some()
                     || self.close_files_menu()
                     || self.close_strip_menu()
                     || self.close_line_menu()
@@ -2532,8 +2550,11 @@ impl App {
             Message::ShowPanel(tab) => {
                 self.prefs.panel_open = true;
                 self.prefs.side_tab = tab;
+                self.prefs.side_run = tab == SideTab::Run;
                 self.mark_prefs();
                 return match tab {
+                    // What is there to run is read as it shows (see `update`).
+                    SideTab::Run => self.focus_active(),
                     SideTab::Tasks => operation::focus(TASK_INPUT),
                     // Looking at the log or the files doesn't take the
                     // keyboard from the terminal.
@@ -2820,6 +2841,7 @@ impl App {
                 self.dispatch(Command::SetResumeCommand { pane, command: Some(resume) });
                 self.dispatch(Command::SetKeepRunning { pane, on: keep });
             }
+            Dialog::Command(form) => return self.submit_command(form),
             Dialog::InstallAgent { pane, kind, args, .. } => {
                 self.dispatch(Command::InstallAgent { pane, kind, args });
                 self.dispatch(Command::FocusPane(pane));
@@ -3375,6 +3397,7 @@ impl App {
             Action::ToggleTasks => return self.update(Message::TogglePanel(SideTab::Tasks)),
             Action::ToggleFiles => return self.update(Message::TogglePanel(SideTab::Files)),
             Action::ToggleNotes => return self.update(Message::TogglePanel(SideTab::Notes)),
+            Action::ToggleRun => return self.update(Message::TogglePanel(SideTab::Run)),
             Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
             Action::SearchFiles => return self.update_search(SearchMsg::Open { replace: false }),
             Action::ReplaceInFiles => return self.update_search(SearchMsg::Open { replace: true }),

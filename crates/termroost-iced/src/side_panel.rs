@@ -1,6 +1,6 @@
 //! The right panel: the project's tasks, the git log of the session on
-//! screen, the files of the session's folder, the notes, or the usages an
-//! editor listed.
+//! screen, the files of the session's folder, the notes, the usages an
+//! editor listed, or the commands to run.
 
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
@@ -29,10 +29,15 @@ pub enum SideTab {
     // after a restart anyway.
     #[serde(rename(serialize = "Tasks"))]
     Usages,
+    // Stored as "Tasks" too, for the same reason; `Prefs::side_run` says it
+    // was this one.
+    #[serde(rename(serialize = "Tasks"))]
+    Run,
 }
 
 impl SideTab {
-    pub const ALL: [SideTab; 5] = [SideTab::Tasks, SideTab::Git, SideTab::Files, SideTab::Notes, SideTab::Usages];
+    pub const ALL: [SideTab; 6] =
+        [SideTab::Tasks, SideTab::Git, SideTab::Files, SideTab::Run, SideTab::Notes, SideTab::Usages];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -41,6 +46,7 @@ impl SideTab {
             SideTab::Files => "Files",
             SideTab::Notes => "Notes",
             SideTab::Usages => "Usages",
+            SideTab::Run => "Run",
         }
     }
 
@@ -49,6 +55,7 @@ impl SideTab {
         match self {
             SideTab::Tasks => Some(Action::ToggleTasks),
             SideTab::Git | SideTab::Usages => None,
+            SideTab::Run => Some(Action::ToggleRun),
             SideTab::Files => Some(Action::ToggleFiles),
             SideTab::Notes => Some(Action::ToggleNotes),
         }
@@ -62,7 +69,7 @@ impl App {
         match tab {
             SideTab::Git => self.in_repo(),
             SideTab::Usages => self.usages_in_panel(),
-            SideTab::Tasks | SideTab::Files | SideTab::Notes => true,
+            SideTab::Tasks | SideTab::Files | SideTab::Notes | SideTab::Run => true,
         }
     }
 
@@ -92,6 +99,7 @@ impl App {
             SideTab::Files => self.view_files(),
             SideTab::Notes => self.view_notes(),
             SideTab::Usages => self.view_usages(),
+            SideTab::Run => self.view_runs(),
         };
         container(column![header, body].spacing(12).padding([10, 12]))
             .width(300)

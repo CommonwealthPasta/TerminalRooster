@@ -42,6 +42,7 @@ pub enum Action {
     ToggleTasks,
     ToggleFiles,
     ToggleNotes,
+    ToggleRun,
     NotesPopup,
     SearchFiles,
     ReplaceInFiles,
@@ -93,7 +94,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 52] = [
+    pub const ALL: [Action; 53] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -108,6 +109,7 @@ impl Action {
         Action::ToggleTasks,
         Action::ToggleFiles,
         Action::ToggleNotes,
+        Action::ToggleRun,
         Action::NotesPopup,
         Action::SearchFiles,
         Action::ReplaceInFiles,
@@ -172,6 +174,7 @@ impl Action {
             Action::ToggleTasks => ("toggle_tasks", "Show / hide tasks", GENERAL, &["Ctrl+Shift+K"]),
             Action::ToggleFiles => ("toggle_files", "Show / hide files", GENERAL, &["Ctrl+Shift+F"]),
             Action::ToggleNotes => ("toggle_notes", "Show / hide notes", GENERAL, &["Ctrl+Shift+J"]),
+            Action::ToggleRun => ("toggle_run", "Show / hide commands to run", GENERAL, &["Ctrl+Shift+R"]),
             Action::NotesPopup => ("notes_popup", "Show / hide notes popup", GENERAL, &["Ctrl+Shift+M"]),
             Action::SearchFiles => ("search_files", "Search in files", GENERAL, &["Ctrl+Shift+S"]),
             Action::ReplaceInFiles => ("replace_in_files", "Replace in files", GENERAL, &["Ctrl+Shift+H"]),

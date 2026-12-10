@@ -180,6 +180,10 @@ impl App {
             0 => String::new(),
             n => format!(", {n} note(s)"),
         };
+        let notes = match projects.iter().map(|p| s.commands_of(*p).count()).sum() {
+            0 => notes,
+            n => format!("{notes}, {n} command(s)"),
+        };
         let dirs = if projects.len() == 1 { "The directory on disk is" } else { "The directories on disk are" };
         format!(
             "This closes {terms} terminal(s) in {} session(s) and deletes {tasks} task(s){notes} and all saved \
@@ -467,6 +471,7 @@ impl App {
             }
             Dialog::Notes => return self.view_notes_popup(),
             Dialog::AllTasks => self.view_all_tasks(),
+            Dialog::Command(form) => self.view_command_dialog(form),
             Dialog::Search => return self.view_search(),
             Dialog::EditorShortcuts => self.view_editor_shortcuts(),
             Dialog::ConfirmRevert(q) => self.view_confirm_revert(q),
