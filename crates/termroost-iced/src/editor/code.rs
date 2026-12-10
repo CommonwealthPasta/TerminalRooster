@@ -51,8 +51,9 @@ const MIN_DIGITS: usize = 3;
 /// How thick a mark under text is.
 const MARK: f32 = 1.5;
 /// How strong the text's color is behind a place that names what the
-/// cursor is on.
+/// cursor is on, and in the frame of one where it is written to.
 const OCCURRENCE_SHADE: f32 = 0.18;
+const OCCURRENCE_FRAME: f32 = 0.55;
 /// How often at most the view is moved on to get to a line: each move takes
 /// it as many rows as there are lines to go, and a long line is several
 /// rows, so it can come up short.
@@ -169,6 +170,8 @@ pub struct Occurrence {
     pub line: usize,
     /// In bytes.
     pub columns: Range<usize>,
+    /// It is written to there (given a new value): framed as well.
+    pub write: bool,
 }
 
 /// Where the editor was right-clicked.
@@ -664,7 +667,8 @@ impl<Message: Clone> CodeEditor<'_, Message> {
     }
 
     /// The places in view that name what the cursor is on, shaded in the
-    /// text's own color, so as not to look like a selection.
+    /// text's own color, so as not to look like a selection; one where it is
+    /// written to framed as well.
     fn draw_occurrences(&self, renderer: &mut iced::Renderer, ink: iced::Color, text_bounds: Rectangle) {
         if self.occurrences.is_empty() {
             return;
@@ -680,7 +684,9 @@ impl<Message: Clone> CodeEditor<'_, Message> {
                 let shade =
                     Rectangle { x: text_bounds.x + x, y: text_bounds.y + run.line_top, width, height: run.line_height };
                 let Some(bounds) = text_bounds.intersection(&shade) else { continue };
-                let border = iced::Border { radius: 2.0.into(), ..iced::Border::default() };
+                let frame = if occurrence.write { 1.0 } else { 0.0 };
+                let border =
+                    iced::Border { width: frame, color: ink.scale_alpha(OCCURRENCE_FRAME), radius: 2.0.into() };
                 let quad = renderer::Quad { bounds, border, ..renderer::Quad::default() };
                 renderer.fill_quad(quad, ink.scale_alpha(OCCURRENCE_SHADE));
             }

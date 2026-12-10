@@ -1,14 +1,23 @@
 //! What the cursor is on, shaded wherever else its file names it. Once the
 //! cursor rests in a name (it was clicked, double-clicked, moved there with
-//! the keys, or gone to), the same word is shaded wherever it stands as a
-//! whole word.
+//! the keys, or gone to), the file's language server is asked where the file
+//! names the same thing: the same variable, field or type, not the same
+//! letters. A file no server answers for has the same word shaded instead.
+
+use std::time::{Duration, Instant};
 
 use iced::widget::text_editor::Position;
+use termroost_core::lsp::client::Occurrence as Found;
 
 use super::code::{Content, Occurrence};
 use super::language::word_at;
 use super::{DocId, TextDoc};
 use crate::app::App;
+
+/// How long an answer is waited for before the cursor's next name is asked
+/// about anyway: one question at a time otherwise, however fast the cursor
+/// moves along names.
+const WAIT: Duration = Duration::from_secs(1);
 
 /// The places a file names what its cursor is on.
 #[derive(Debug)]
@@ -34,6 +43,29 @@ impl TextDoc {
     }
 }
 
+/// The question to a language server under way.
+#[derive(Debug, Default)]
+pub(super) struct Asking {
+    /// When it was asked; none once it is answered.
+    since: Option<Instant>,
+    /// The cursor of this file moved on meanwhile: where it is then is asked
+    /// about once the answer comes.
+    again: Option<DocId>,
+}
+
+impl Asking {
+    fn busy(&self) -> bool {
+        self.since.is_some_and(|since| since.elapsed() < WAIT)
+    }
+
+    /// File `id` closed.
+    pub(super) fn forget(&mut self, id: DocId) {
+        if self.again == Some(id) {
+            self.again = None;
+        }
+    }
+}
+
 /// The name the cursor of `content` is in or just after: where it starts,
 /// and what it is. None while more than that name is selected (a drag, a
 /// line); a name selected as a whole by a double-click counts.
@@ -55,16 +87,35 @@ fn same_words(content: &Content, name: &str) -> Vec<Occurrence> {
             let end = start + name.len();
             let alone = !text[..start].ends_with(is_word) && !text[end..].starts_with(is_word);
             if alone {
-                found.push(Occurrence { line, columns: start..end });
+                found.push(Occurrence { line, columns: start..end, write: false });
             }
         }
     }
     found
 }
 
+/// What a server found, a row of a line each, in the order of the text.
+fn by_line(found: &[Found], content: &Content) -> Vec<Occurrence> {
+    let mut shown = Vec::new();
+    for place in found {
+        let ((first, from), (last, to)) = (place.start, place.end);
+        // Over several lines, as no name is: each line's part.
+        for line in first..=last {
+            let start = if line == first { from } else { 0 };
+            let end = if line == last { to } else { content.line(line).map_or(0, |l| l.text.len()) };
+            if end > start {
+                shown.push(Occurrence { line, columns: start..end, write: place.write });
+            }
+        }
+    }
+    shown.sort_by_key(|o| (o.line, o.columns.start));
+    shown
+}
+
 impl App {
-    /// The cursor of file `id` moved, or what is selected changed: the name
-    /// the cursor is on now is shaded wherever the file has that word.
+    /// The cursor of file `id` moved, or what is selected changed: what the
+    /// cursor is on now is shaded wherever the file names it, once its
+    /// language server says where that is.
     pub(super) fn follow_cursor(&mut self, id: DocId) {
         let Some(doc) = self.text_mut(id) else { return };
         let Some((word, name)) = named_at_cursor(&doc.content) else {
@@ -80,12 +131,41 @@ impl App {
             return;
         }
         doc.occurrences = None;
-        // The same word, wherever it stands. Not a number.
+        if self.doc(id).is_some_and(|(_, file)| self.lsp_ready(&file.path)) {
+            if self.lsp.occurrences.busy() {
+                self.lsp.occurrences.again = Some(id);
+                return;
+            }
+            if self.ask_occurrences(id, word, version) {
+                self.lsp.occurrences.since = Some(Instant::now());
+                return;
+            }
+        }
+        // No server to ask: the same word, wherever it stands. Not a number.
         if name.starts_with(|c: char| c.is_numeric()) {
             return;
         }
+        let Some(doc) = self.text_mut(id) else { return };
         let shown = same_words(&doc.content, &name);
         doc.occurrences = Some(Occurrences { version, word, shown });
+    }
+
+    /// A server said where file `id` names what was at `word` when its text
+    /// was at `version` (`None`: it couldn't say). Shown if the cursor is
+    /// still on that name, in that text.
+    pub(super) fn occurrences_answered(&mut self, id: DocId, word: Position, version: u64, found: Option<Vec<Found>>) {
+        self.lsp.occurrences.since = None;
+        if let Some(found) = found
+            && let Some(doc) = self.text_mut(id)
+            && doc.version == version
+            && named_at_cursor(&doc.content).is_some_and(|(at, _)| at == word)
+        {
+            let shown = by_line(&found, &doc.content);
+            doc.occurrences = Some(Occurrences { version, word, shown });
+        }
+        if let Some(again) = self.lsp.occurrences.again.take() {
+            self.follow_cursor(again);
+        }
     }
 }
 
@@ -160,5 +240,53 @@ mod tests {
         assert_eq!(shaded(&mut app, id), []);
         act(&mut app, id, Action::Move(Motion::Left));
         assert_eq!(shaded(&mut app, id), [(0, 0, 6)], "`psoint` is one of a kind");
+    }
+
+    #[test]
+    fn a_servers_answer_shows_while_the_cursor_is_on_the_name_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        std::fs::write(&a, "let total = 1;\nprint(total);\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let id = open(&mut app, &a);
+        app.text_mut(id).unwrap().content.set_cursor(at(1, 8));
+        let version = app.text_mut(id).unwrap().version;
+        let found = vec![
+            Found { start: (0, 4), end: (0, 9), write: true },
+            Found { start: (1, 6), end: (1, 11), write: false },
+        ];
+        app.occurrences_answered(id, at(1, 6), version, Some(found.clone()));
+        assert_eq!(shaded(&mut app, id), [(0, 4, 9), (1, 6, 11)]);
+        assert!(app.text_mut(id).unwrap().occurrences_now()[0].write);
+
+        // Moving to the other place it names keeps them; to another name
+        // looks again (here: the same word, as no server answers).
+        click(&mut app, id, at(0, 5));
+        assert_eq!(shaded(&mut app, id), [(0, 4, 9), (1, 6, 11)]);
+        assert!(app.text_mut(id).unwrap().occurrences_now()[0].write, "still the server's");
+        click(&mut app, id, at(1, 2));
+        assert_eq!(shaded(&mut app, id), [(1, 0, 5)]);
+
+        // An answer about a name the cursor has left, about an earlier text,
+        // or none at all, shows nothing.
+        app.occurrences_answered(id, at(1, 6), version, Some(found.clone()));
+        assert_eq!(shaded(&mut app, id), [(1, 0, 5)]);
+        app.text_mut(id).unwrap().content.set_cursor(at(1, 8));
+        app.occurrences_answered(id, at(1, 6), version, None);
+        assert_eq!(shaded(&mut app, id), [(1, 0, 5)]);
+        act(&mut app, id, Action::Edit(Edit::Insert('x')));
+        app.occurrences_answered(id, at(1, 6), version, Some(found));
+        assert_eq!(shaded(&mut app, id), []);
+    }
+
+    #[test]
+    fn what_a_server_finds_over_lines_is_shaded_line_by_line() {
+        let content = Content::with_text("ab\ncdef\ngh");
+        let found =
+            [Found { start: (0, 1), end: (2, 1), write: false }, Found { start: (1, 1), end: (1, 1), write: true }];
+        let rows: Vec<_> = by_line(&found, &content).into_iter().map(|o| (o.line, o.columns)).collect();
+        assert_eq!(rows, [(0, 1..2), (1, 0..4), (2, 0..1)]);
     }
 }

@@ -3,7 +3,8 @@
 //! changes, and is asked where something is defined. What it answers moves
 //! the cursor there, in whatever file that is, and the places left this way
 //! can be gone back to. It is also asked what refers to something (see
-//! `usages`).
+//! `usages`), and where else a file names what its cursor is on (see
+//! `occurrences`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use termroost_core::lsp::client::{
 use super::code::{Content, PopupAt};
 use super::menu::{Popup, PopupKind, RENAME_INPUT};
 use super::text::Indent;
-use super::{DocId, DocKind, EditorMsg, OpenFile, TextDoc};
+use super::{DocId, DocKind, EditorMsg, OpenFile, TextDoc, occurrences};
 use crate::app::{App, Message};
 use crate::keymap::Action;
 use crate::theme;
@@ -39,6 +40,9 @@ enum Waiting {
     /// What refers to what is at this place, the `asked`th time that is
     /// asked, of the text at this version.
     Usages { at: Position, asked: u64, version: u64 },
+    /// Where else the file names what the name starting at `word` names, in
+    /// the text at this version.
+    Occurrences { word: Position, version: u64 },
     /// What is at this place: its type, its documentation.
     Info(Position),
     /// Whether what is at this place can be renamed.
@@ -80,6 +84,8 @@ pub struct Lsp {
     pub problems_open: bool,
     /// How often usages were asked for: those last asked for are shown.
     pub(super) usages_asked: u64,
+    /// Where else a file names what its cursor is on, being asked.
+    pub(super) occurrences: occurrences::Asking,
 }
 
 impl Default for Lsp {
@@ -94,6 +100,7 @@ impl Default for Lsp {
             note: None,
             problems_open: false,
             usages_asked: 0,
+            occurrences: occurrences::Asking::default(),
         }
     }
 }
@@ -117,6 +124,7 @@ impl Lsp {
     pub(super) fn forget(&mut self, id: DocId) {
         self.columns.remove(&id);
         self.asked.retain(|_, asked| asked.doc != id);
+        self.occurrences.forget(id);
         if self.note.as_ref().is_some_and(|(doc, _)| *doc == id) {
             self.note = None;
         }
@@ -270,6 +278,23 @@ impl App {
         Task::none()
     }
 
+    /// Asks where else file `id` names what the name starting at `word`
+    /// does (see `occurrences`), as its text is at `version`. Unlike what is
+    /// asked for, nothing is said when it can't be asked: returns whether
+    /// it was.
+    pub(super) fn ask_occurrences(&mut self, id: DocId, word: Position, version: u64) -> bool {
+        self.lsp_sync_doc(id);
+        let Some((_, doc)) = self.doc(id) else { return false };
+        let path = doc.path.clone();
+        match self.lsp.hub.request(&path, Request::Occurrences((word.line, word.column))) {
+            Ok(asked) => {
+                self.lsp.asked.insert(asked, Asked { doc: id, what: Waiting::Occurrences { word, version } });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Asks what is at the cursor of a file; a card over the text says,
     /// when the answer comes.
     pub(super) fn show_info(&mut self, id: DocId) -> Task<Message> {
@@ -375,6 +400,15 @@ impl App {
     /// A server answered what it was asked about a file.
     fn lsp_answered(&mut self, asked: Asked, answer: Result<Answer, String>) -> Task<Message> {
         let id = asked.doc;
+        // Asked as the cursor moves, not by the user: a failure isn't said.
+        if let Waiting::Occurrences { word, version } = asked.what {
+            let found = match answer {
+                Ok(Answer::Occurrences(found)) => Some(found),
+                _ => None,
+            };
+            self.occurrences_answered(id, word, version, found);
+            return Task::none();
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(why) => {
