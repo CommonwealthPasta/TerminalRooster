@@ -1,6 +1,6 @@
 //! Commands run in sessions of their own, with real shells and PTYs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use termroost_core::session::shell::{self, join_command_line};
@@ -131,6 +131,7 @@ fn spec(key: &str, invocation: Invocation, cwd: &Path) -> Box<RunSpec> {
         cwd: cwd.into(),
         env: vec![("TR_RUN_TEST".into(), "from-env".into())],
         stop_input: None,
+        reload: None,
     })
 }
 
@@ -297,4 +298,98 @@ fn restored_commands_show_what_they_printed_and_wait_to_be_run() {
     assert_eq!(wait_for_exit(&mut core, pane), Some(3));
     wait_for_count(&mut core, pane, "run-42", 2);
     assert!(core.dispatch(Command::SetKeepRunning { pane, on: true }).is_err(), "it stops on quitting");
+}
+
+/// A program that reloads on `r` the way Flutter does, saying so.
+fn reloader(shell: &str) -> Invocation {
+    Invocation::Line(match shell {
+        "powershell" => "Write-Output 'Flutter run key commands.'; \
+                         while ($true) { $k = [Console]::ReadKey($true).KeyChar; \
+                           if ($k -eq 'q') { break }; \
+                           if ($k -eq 'r') { Write-Output 'Performing hot reload...'; Start-Sleep -Milliseconds 300; \
+                             Write-Output 'Reloaded 1 of 2 libraries in 300ms.' } }"
+            .into(),
+        _ => "echo 'Flutter run key commands.'; \
+              while IFS= read -rsn1 k; do [ \"$k\" = q ] && break; \
+                if [ \"$k\" = r ]; then echo 'Performing hot reload...'; sleep 0.3; \
+                  echo 'Reloaded 1 of 2 libraries in 300ms.'; fi; done"
+            .into(),
+    })
+}
+
+fn reload_spec(dir: &Path, shell: &str) -> Box<RunSpec> {
+    let mut spec = spec("app", reloader(shell), dir);
+    spec.stop_input = Some("q".into());
+    spec.reload = Some(Reload {
+        extensions: vec!["dart".into()],
+        skip: vec!["build".into()],
+        input: "r".into(),
+        ready: Some("Flutter run key commands.".into()),
+        started: vec!["Performing hot reload".into()],
+        done: vec!["Reloaded ".into()],
+        failed: vec!["Try again after fixing".into()],
+    });
+    spec
+}
+
+fn reload_state(core: &Core, pane: PaneId) -> Option<ReloadState> {
+    core.run_status(pane).and_then(|s| s.reload)
+}
+
+fn touch(path: &PathBuf) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("// {:?}\n", Instant::now())).unwrap();
+}
+
+#[test]
+fn commands_reload_when_their_files_change() {
+    let Some(shell) = shells().into_iter().find(|s| s.name == if cfg!(windows) { "powershell" } else { "bash" }) else {
+        eprintln!("no shell to test with; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let main = app.join("lib").join("main.dart");
+    touch(&main);
+    let mut core = open(dir.path());
+    let p = project(&mut core, dir.path(), &shell);
+    let (_, pane) = run(&mut core, p, reload_spec(&app, shell.name));
+    wait_for(&mut core, Duration::from_secs(20), |c, _| reload_state(c, pane) == Some(ReloadState::Ready));
+
+    touch(&main);
+    let mut seen = Vec::new();
+    wait_for(&mut core, Duration::from_secs(10), |c, ev| {
+        if let Some(Event::RunChanged(p)) = ev
+            && *p == pane
+        {
+            seen.push(reload_state(c, pane));
+        }
+        seen.ends_with(&[Some(ReloadState::Reloading), Some(ReloadState::Ready)])
+    });
+    wait_for_count(&mut core, pane, "Reloaded 1 of 2", 1);
+
+    // Files elsewhere, or of other kinds, don't count; a burst counts once.
+    touch(&app.join("build").join("gen.dart"));
+    touch(&app.join(".dart_tool").join("x.dart"));
+    touch(&app.join("lib").join("notes.txt"));
+    pass(&mut core, Duration::from_millis(1500));
+    assert_eq!(screen_text(&core, pane).matches("Reloaded 1 of 2").count(), 1);
+    for _ in 0..3 {
+        touch(&main);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wait_for_count(&mut core, pane, "Reloaded 1 of 2", 2);
+    pass(&mut core, Duration::from_millis(1500));
+    assert_eq!(screen_text(&core, pane).matches("Reloaded 1 of 2").count(), 2);
+
+    // One asked for in the terminal shows too.
+    core.terminal(pane).unwrap().write("r");
+    wait_for(&mut core, Duration::from_secs(10), |c, _| reload_state(c, pane) == Some(ReloadState::Reloading));
+    wait_for(&mut core, Duration::from_secs(10), |c, _| reload_state(c, pane) == Some(ReloadState::Ready));
+
+    core.dispatch(Command::StopRun(pane)).unwrap();
+    assert_eq!(wait_for_exit(&mut core, pane), Some(0));
+    assert_eq!(reload_state(&core, pane), None, "no reloading once it ended");
+    touch(&main);
+    pass(&mut core, Duration::from_millis(1000));
 }

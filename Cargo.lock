@@ -4611,6 +4611,7 @@ dependencies = [
  "cpal",
  "directories",
  "ignore",
+ "notify",
  "pkg-config",
  "polling",
  "regex",

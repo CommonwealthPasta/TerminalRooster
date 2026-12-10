@@ -109,6 +109,9 @@ pub(crate) struct SpawnSpec {
     pub raw_args: bool,
 }
 
+/// Sees what the program prints, as it comes (see [`TerminalHandle::set_output_hook`]).
+pub(crate) type OutputHook = Box<dyn FnMut(&[u8]) + Send>;
+
 /// Where a running program's input goes.
 enum Link {
     /// A PTY of this process, read by alacritty's event loop.
@@ -240,6 +243,9 @@ pub(crate) struct Shared {
     /// What a remote terminal types should its helper there be gone when
     /// the connection comes back (the host restarted): as after a restart.
     resume: Mutex<Resume>,
+    /// Sees the program's output (a command's run looks for what it says).
+    /// Called on the PTY thread: it must not take the term lock.
+    output_hook: Mutex<Option<OutputHook>>,
 }
 
 impl Shared {
@@ -269,6 +275,13 @@ impl Shared {
         }
         tracing::debug!(pane = %self.pane, ?alert, "alert");
         self.send(Event::Alert { pane: self.pane, alert });
+    }
+
+    /// Output of the program, as the PTY tap read it.
+    pub(crate) fn on_output(&self, bytes: &[u8]) {
+        if let Some(hook) = self.output_hook.lock().unwrap().as_mut() {
+            hook(bytes);
+        }
     }
 
     /// A sequence found in the output by the PTY tap. Runs while the PTY
@@ -516,6 +529,7 @@ impl TerminalHandle {
             ptys,
             remote: std::sync::OnceLock::new(),
             resume: Mutex::new(Resume::default()),
+            output_hook: Mutex::new(None),
         });
         let config = term::Config { scrolling_history: scrollback_lines, ..Default::default() };
         let term = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
@@ -713,6 +727,12 @@ impl TerminalHandle {
             ProcState::Running(run) => Some(run),
             _ => None,
         }
+    }
+
+    /// Has `hook` see what the program prints from now on, in place of the
+    /// one before (`None`: none).
+    pub(crate) fn set_output_hook(&self, hook: Option<OutputHook>) {
+        *self.0.shared.output_hook.lock().unwrap() = hook;
     }
 
     /// Its content is worth saving, though nothing was typed into it: what a

@@ -28,6 +28,9 @@ ignore = "0.4"
 base64 = "0.22"
 # Searching a folder's files (run where the folder is).
 regex = "1"
+# A command that reloads (Flutter's hot reload) hears when its files change;
+# the version the GUI's Files tab uses.
+notify = "9.0"
 # Checks downloads against the hash their release publishes.
 sha2 = "0.11"
 # Dictation: the microphone, and Whisper (whisper.cpp, which needs CMake and

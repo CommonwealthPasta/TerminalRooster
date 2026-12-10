@@ -1,12 +1,14 @@
 //! Commands run in a session of their own ([`crate::Command::Run`]).
 //!
 //! Whatever a command came from, it is a [`RunSpec`]: what to run, where,
-//! and how to stop it gently. The session's terminal runs it with the
+//! how to stop it gently, and, for a program that reloads code it is asked
+//! to (Flutter's `r`), when to ask. The session's terminal runs it with the
 //! project's shell, which ends when the command does, so how it ended is
 //! known exactly ([`crate::Event::ProcessExited`]). Nothing here knows
 //! Flutter or any other program: the sources of commands describe them.
 
 mod live;
+mod output;
 
 use std::path::PathBuf;
 
@@ -15,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::agent::install::{InstallShell, Syntax};
 use crate::session::shell::ShellCommand;
 
-pub use live::RunStatus;
 pub(crate) use live::Runs;
+pub use live::{ReloadState, RunStatus};
 
 /// A command to run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +37,8 @@ pub struct RunSpec {
     /// Typed to end it gently, before Ctrl+C is (Flutter quits on `q`).
     #[serde(default)]
     pub stop_input: Option<String>,
+    #[serde(default)]
+    pub reload: Option<Reload>,
 }
 
 /// What a [`RunSpec`] runs.
@@ -59,6 +63,32 @@ impl Invocation {
             }
         }
     }
+}
+
+/// Asking a running program to load the code again when its files change,
+/// as Flutter does on `r` (its hot reload).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reload {
+    /// Files with these extensions count (`dart`), below the run's folder.
+    pub extensions: Vec<String>,
+    /// Folders whose files don't count, by name (`build`). Hidden ones
+    /// (`.dart_tool`) never do.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// Typed to reload.
+    pub input: String,
+    /// The program reads what is typed once this is in its output; changes
+    /// before then are in what it starts with anyway.
+    pub ready: Option<String>,
+    /// Output that says a reload began, also one asked for in the terminal.
+    #[serde(default)]
+    pub started: Vec<String>,
+    /// Output that says a reload is done.
+    #[serde(default)]
+    pub done: Vec<String>,
+    /// Output that says it failed.
+    #[serde(default)]
+    pub failed: Vec<String>,
 }
 
 /// How a terminal starts a [`RunSpec`].

@@ -214,6 +214,7 @@ impl Read for TapPty {
             {
                 self.exit.last_output = Some(Instant::now());
             }
+            self.shared.on_output(&buf[..n]);
             self.scanner.feed(&buf[..n], &mut self.signals);
             for signal in self.signals.drain(..) {
                 self.shared.on_signal(signal);

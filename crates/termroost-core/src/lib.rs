@@ -56,7 +56,7 @@ pub use layout::{Axis, Layout};
 pub use model::*;
 pub use remote::{Machine, RemoteHost, RemoteStatus};
 pub use resources::Utilization;
-pub use run::{Invocation, RunSpec, RunStatus};
+pub use run::{Invocation, Reload, ReloadState, RunSpec, RunStatus};
 pub use session::input::{Key, KeyInput, Modifiers, MouseButton, MouseEventKind, MouseInput, NamedKey};
 pub use session::render::{CellStyle, CursorInfo, CursorShape, Palette, RenderCell, RenderContent, Rgb};
 pub use session::{Activity, GridSize, SelectionKind, TerminalHandle};
@@ -415,6 +415,7 @@ impl Core {
     pub fn apply_event(&mut self, event: &Event) {
         match event {
             Event::AgentObserved { pane, agent } => self.record_agent(*pane, agent.as_ref()),
+            Event::ProcessExited { pane, .. } => self.runs.ended(*pane),
             Event::CwdChanged { pane, dir } => {
                 if let Some(p) = self.state.panes.get_mut(pane)
                     && p.cwd.as_ref() != Some(dir)

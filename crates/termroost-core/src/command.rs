@@ -304,7 +304,8 @@ pub enum Event {
     /// The Neovim in a terminal listed a name's usages for the right panel,
     /// in the file it was started with (see [`crate::lsp::usages`]).
     UsagesListed(PaneId),
-    /// A command's run was asked to stop (see [`crate::Core::run_status`]).
+    /// A command's run started or stopped reloading, or was asked to stop
+    /// (see [`crate::Core::run_status`]).
     RunChanged(PaneId),
     /// The connection to a remote host changed (see [`crate::RemoteHost::status`]).
     Remote {
