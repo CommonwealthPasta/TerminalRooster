@@ -194,6 +194,7 @@ impl App {
                 Message::RestartPane(pane),
             )
             .on_typed(self.last_typed.clone(), Message::Recent(RecentMsg::Typed(pane)))
+            .runs_command(s.pane(pane).is_some_and(|p| p.run.is_some()))
             .into(),
             None => center(text("Starting…").style(ui::muted)).into(),
         };
@@ -231,6 +232,12 @@ impl App {
             let badge = row![icon, label].spacing(4).align_y(Alignment::Center);
             title_row = title_row.push(container(badge).padding([1, 7]).style(theme::badge(Tone::Neutral)).clip(true));
         }
+        // A command's reloading, as it goes.
+        if let Some(state) = self.run_state(pane)
+            && matches!(state, crate::runs::RunState::Reloading | crate::runs::RunState::ReloadFailed)
+        {
+            title_row = title_row.push(ui::badge(state.label(), state.tone()));
+        }
         if keeps_running {
             let mark = text("∞").size(13).style(ui::muted);
             title_row =
@@ -242,32 +249,40 @@ impl App {
         let remote = handle.as_ref().is_some_and(|h| h.remote().is_some());
         let pop_out = (keeps_running && !elsewhere && !remote && crate::host_exe::WINDOWS_OF_THEIR_OWN)
             .then(|| icon_button(Icon::Open, Message::OpenInWindow(pane), "Open in its own window"));
-        let full = row![
-            pick_list(&AgentKind::ALL[..], None::<AgentKind>, move |k| Message::StartAgent(pane, k))
+        // A terminal that runs a command stops it or runs it again instead.
+        let first: Element<'_, Message> = match self.run_control(pane) {
+            Some(control) => control,
+            None => pick_list(&AgentKind::ALL[..], None::<AgentKind>, move |k| Message::StartAgent(pane, k))
                 .placeholder("Start agent")
                 .text_size(12)
                 .padding([2, 8])
                 .style(theme::dropdown)
-                .menu_style(theme::dropdown_menu),
-        ]
-        .push(pop_out)
-        .push(icon_button(Icon::Mic, Message::Dictation(DictationMsg::Toggle(pane)), k.tip("Dictate", Action::Dictate)))
-        .push(icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings & resume command"))
-        .extend([
-            icon_button(
-                Icon::SplitRight,
-                Message::Split(pane, Axis::Vertical),
-                k.tip("Split right", Action::SplitRight),
-            ),
-            icon_button(
-                Icon::SplitDown,
-                Message::Split(pane, Axis::Horizontal),
-                k.tip("Split down", Action::SplitDown),
-            ),
-            icon_button(Icon::Close, Message::ClosePane(pane), k.tip("Close terminal", Action::CloseTerminal)),
-        ])
-        .spacing(CONTROL_SPACING)
-        .align_y(Alignment::Center);
+                .menu_style(theme::dropdown_menu)
+                .into(),
+        };
+        let full = row![first]
+            .push(pop_out)
+            .push(icon_button(
+                Icon::Mic,
+                Message::Dictation(DictationMsg::Toggle(pane)),
+                k.tip("Dictate", Action::Dictate),
+            ))
+            .push(icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings & resume command"))
+            .extend([
+                icon_button(
+                    Icon::SplitRight,
+                    Message::Split(pane, Axis::Vertical),
+                    k.tip("Split right", Action::SplitRight),
+                ),
+                icon_button(
+                    Icon::SplitDown,
+                    Message::Split(pane, Axis::Horizontal),
+                    k.tip("Split down", Action::SplitDown),
+                ),
+                icon_button(Icon::Close, Message::ClosePane(pane), k.tip("Close terminal", Action::CloseTerminal)),
+            ])
+            .spacing(CONTROL_SPACING)
+            .align_y(Alignment::Center);
         // Narrow panes get only the essentials. Keep `COMPACT_CONTROLS_WIDTH` in step.
         let compact = row![
             icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings, agents & resume command"),

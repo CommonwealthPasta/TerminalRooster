@@ -35,10 +35,13 @@ pub enum Icon {
     Modified,
     /// A commit on its line of history.
     Commit,
+    /// Running a command.
+    Run,
+    Stop,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 25] = [
+const SOURCES: [&[u8]; 27] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -64,6 +67,8 @@ const SOURCES: [&[u8]; 25] = [
     include_bytes!("../icons/ui/refresh.svg"),
     include_bytes!("../icons/ui/modified.svg"),
     include_bytes!("../icons/ui/commit.svg"),
+    include_bytes!("../icons/ui/run.svg"),
+    include_bytes!("../icons/ui/stop.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized

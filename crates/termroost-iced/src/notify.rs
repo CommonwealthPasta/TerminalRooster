@@ -131,6 +131,12 @@ impl Notice {
         }
     }
 
+    /// A command run in a session of its own (`headline`: "… failed") ended
+    /// with `code`.
+    pub fn run_failed(headline: String, code: i32) -> Notice {
+        Notice { category: Category::Error, headline, detail: Some(format!("Exit status {code}")), at: Instant::now() }
+    }
+
     /// The terminal's shell itself exited with an error.
     pub fn shell_exited(code: i32) -> Notice {
         Notice {

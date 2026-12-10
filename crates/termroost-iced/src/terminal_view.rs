@@ -41,6 +41,8 @@ pub struct TerminalView<M> {
     on_restart: M,
     /// What to send when the user's typing moves to this terminal.
     typed: Option<(LastTyped, M)>,
+    /// It runs a command, not a shell: once it ended, Enter runs it again.
+    runs_command: bool,
 }
 
 impl<M: Clone> TerminalView<M> {
@@ -54,7 +56,13 @@ impl<M: Clone> TerminalView<M> {
         on_restart: M,
     ) -> Self {
         let id = widget_id(handle.pane());
-        Self { handle, keymap, focus, id, active, font_size, on_focus, on_restart, typed: None }
+        Self { handle, keymap, focus, id, active, font_size, on_focus, on_restart, typed: None, runs_command: false }
+    }
+
+    /// Says it runs a command (`yes`), which Enter runs again once it ended.
+    pub fn runs_command(mut self, yes: bool) -> Self {
+        self.runs_command = yes;
+        self
     }
 
     /// Sends `msg` when the user types or pastes into this terminal after
@@ -472,9 +480,12 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
         });
 
         if let Some(code) = exited {
-            let msg = match code {
-                Some(code) => format!("process exited with code {code} · press Enter to restart"),
-                None => "process exited · press Enter to restart".to_owned(),
+            let msg = match (code, self.runs_command) {
+                (Some(0), true) => "done · press Enter to run it again".to_owned(),
+                (Some(code), true) => format!("exited with code {code} · press Enter to run it again"),
+                (None, true) => "stopped · press Enter to run it again".to_owned(),
+                (Some(code), false) => format!("process exited with code {code} · press Enter to restart"),
+                (None, false) => "process exited · press Enter to restart".to_owned(),
             };
             let h = m.cell_h + 8.0;
             let bar = Rectangle { x: bounds.x, y: bounds.y + bounds.height - h, width: bounds.width, height: h };

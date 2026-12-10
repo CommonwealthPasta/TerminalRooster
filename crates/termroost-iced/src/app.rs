@@ -688,6 +688,8 @@ pub enum Message {
     Files(FilesMsg),
     Editor(EditorMsg),
     Notes(NotesMsg),
+    /// The sessions that run commands.
+    Runs(crate::runs::RunsMsg),
     Dictation(DictationMsg),
     /// Edit files in the built-in editor or in a terminal editor (settings).
     FileEditor(FileEditor),
@@ -1577,8 +1579,13 @@ impl App {
                     Event::Alert { alert: Alert::Agent { event: AgentEvent::WaitingOnSubagents, .. }, .. }
                         if !self.prefs.notify_subagent_waits => {}
                     Event::Alert { pane, alert } => return self.on_notice(pane, Notice::from_alert(&alert)),
+                    // A command's run says it failed, by the command's name.
                     Event::ProcessExited { pane, code: Some(code) } if code != 0 => {
-                        return self.on_notice(pane, Notice::shell_exited(code));
+                        return match self.run_failed(pane, code) {
+                            Some(Some(headline)) => self.on_notice(pane, Notice::run_failed(headline, code)),
+                            Some(None) => Task::none(),
+                            None => self.on_notice(pane, Notice::shell_exited(code)),
+                        };
                     }
                     _ => {}
                 }
@@ -2545,6 +2552,7 @@ impl App {
             Message::Files(msg) => return self.update_files(msg),
             Message::Editor(msg) => return self.update_editor(msg),
             Message::Notes(msg) => return self.update_notes(msg),
+            Message::Runs(msg) => return self.update_runs(msg),
             Message::Dictation(msg) => return self.update_dictation(msg),
             Message::FileEditor(editor) => {
                 self.prefs.file_editor = editor;

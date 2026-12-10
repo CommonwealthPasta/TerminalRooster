@@ -601,7 +601,15 @@ impl App {
         let panes = tab.layout.panes();
         let agents: Vec<&str> =
             panes.iter().filter_map(|p| s.pane(*p)?.agent.as_ref()).map(|a| a.kind.label()).collect();
+        // A session that runs a command says how its run stands.
+        let run = panes.iter().find_map(|p| self.run_state(*p));
         let mut subtitle = format!("{} terminal{}", panes.len(), if panes.len() == 1 { "" } else { "s" });
+        if let Some(state) = run {
+            subtitle = match panes.len() {
+                1 => state.label(),
+                _ => format!("{} · {subtitle}", state.label()),
+            };
+        }
         if !agents.is_empty() {
             subtitle.push_str(" · ");
             subtitle.push_str(&agents.join(", "));
@@ -621,8 +629,13 @@ impl App {
                 kinds.push(kind);
             }
         }
-        // A session without an agent is plain terminals: TerminalRooster's own icon.
-        if kinds.is_empty() {
+        // A session without an agent is plain terminals: TerminalRooster's own
+        // icon; or it runs a command.
+        if let Some(state) = run.filter(|_| kinds.is_empty()) {
+            let tone = state.tone();
+            let mark = crate::icons::icon(Icon::Run, NAME_SIZE, move |t| theme::tone_color(t, tone));
+            marks = marks.push(tip(mark, "Runs a command", tooltip::Position::Bottom));
+        } else if kinds.is_empty() {
             marks = marks.push(tip(terminal_icon(NAME_SIZE), "Terminal", tooltip::Position::Bottom));
         }
         for kind in kinds {
