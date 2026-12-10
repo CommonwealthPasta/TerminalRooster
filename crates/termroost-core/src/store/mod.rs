@@ -40,6 +40,8 @@ pub enum StoreOp {
     DeleteTask(TaskId),
     UpsertNote(Note),
     DeleteNote(NoteId),
+    UpsertCommand(RunCommand),
+    DeleteCommand(RunCommandId),
     SelectedProject(Option<ProjectId>),
     Settings(Settings),
     Gui(String, String),
@@ -297,6 +299,26 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         StoreOp::DeleteNote(id) => {
             c.execute("DELETE FROM notes WHERE id = ?1", [id.0])?;
         }
+        StoreOp::UpsertCommand(r) => {
+            c.execute(
+                "INSERT INTO run_commands (id, project_id, name, line, folder, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, name = excluded.name,
+                   line = excluded.line, folder = excluded.folder, sort_order = excluded.sort_order",
+                params![
+                    r.id.0,
+                    r.project.0,
+                    r.name,
+                    r.line,
+                    r.folder.as_deref().map(path_str),
+                    r.sort_order,
+                    r.created_at
+                ],
+            )?;
+        }
+        StoreOp::DeleteCommand(id) => {
+            c.execute("DELETE FROM run_commands WHERE id = ?1", [id.0])?;
+        }
         StoreOp::SelectedProject(p) => match p {
             Some(p) => set_kv(c, KV_SELECTED_PROJECT, &p.0.to_string())?,
             None => {
@@ -454,6 +476,21 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 text: r.get(3)?,
                 sort_order: r.get(4)?,
                 created_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut stmt = c.prepare("SELECT id, project_id, name, line, folder, sort_order, created_at FROM run_commands")?;
+    state.commands = stmt
+        .query_map([], |r| {
+            Ok(RunCommand {
+                id: RunCommandId(r.get(0)?),
+                project: ProjectId(r.get(1)?),
+                name: r.get(2)?,
+                line: r.get(3)?,
+                folder: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                sort_order: r.get(5)?,
+                created_at: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

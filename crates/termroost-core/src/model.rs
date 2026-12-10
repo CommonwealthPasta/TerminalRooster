@@ -51,6 +51,10 @@ id_type!(
     /// Identifier of a [`Note`].
     NoteId
 );
+id_type!(
+    /// Identifier of a [`RunCommand`].
+    RunCommandId
+);
 
 /// A project: a named working directory that owns tabs and tasks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,6 +155,22 @@ pub struct Note {
     pub created_at: i64,
 }
 
+/// A command a project keeps, to run in a session of its own (see
+/// [`crate::Command::Run`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunCommand {
+    pub id: RunCommandId,
+    pub project: ProjectId,
+    pub name: String,
+    /// A command line in the language of the project's shell.
+    pub line: String,
+    /// Where it runs, below the folder of the session it is run from (its
+    /// worktree, say); `None`: that folder.
+    pub folder: Option<PathBuf>,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
 impl std::fmt::Debug for Note {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Not the text: logs must not show what people paste (passwords, keys).
@@ -177,6 +197,7 @@ pub struct ArchivedProject {
     pub panes: Vec<Pane>,
     pub tasks: Vec<Task>,
     pub notes: Vec<Note>,
+    pub commands: Vec<RunCommand>,
 }
 
 /// Global settings stored in the database.
@@ -219,6 +240,8 @@ pub struct AppState {
     pub tasks: Vec<Task>,
     /// Sorted by project, then `sort_order`.
     pub notes: Vec<Note>,
+    /// Sorted by project, then `sort_order`.
+    pub commands: Vec<RunCommand>,
     pub selected_project: Option<ProjectId>,
     pub settings: Settings,
     /// Opaque key/value storage for front ends (window geometry, panel widths...).
@@ -273,8 +296,10 @@ impl AppState {
         self.tasks = kept;
         let (notes, kept) = std::mem::take(&mut self.notes).into_iter().partition(|n| n.project == id);
         self.notes = kept;
+        let (commands, kept) = std::mem::take(&mut self.commands).into_iter().partition(|c| c.project == id);
+        self.commands = kept;
         // First: the last archived of those archived in the same second.
-        self.archived.insert(0, ArchivedProject { project, archived_at, tabs, panes, tasks, notes });
+        self.archived.insert(0, ArchivedProject { project, archived_at, tabs, panes, tasks, notes, commands });
         self.sort();
         true
     }
@@ -289,6 +314,7 @@ impl AppState {
         self.panes.extend(a.panes.into_iter().map(|p| (p.id, p)));
         self.tasks.extend(a.tasks);
         self.notes.extend(a.notes);
+        self.commands.extend(a.commands);
         self.sort();
         Some(a.archived_at)
     }
@@ -321,6 +347,14 @@ impl AppState {
         self.notes.iter_mut().find(|n| n.id == id)
     }
 
+    pub fn command(&self, id: RunCommandId) -> Option<&RunCommand> {
+        self.commands.iter().find(|c| c.id == id)
+    }
+
+    pub(crate) fn command_mut(&mut self, id: RunCommandId) -> Option<&mut RunCommand> {
+        self.commands.iter_mut().find(|c| c.id == id)
+    }
+
     /// Tabs of a project in display order.
     pub fn tabs_of(&self, project: ProjectId) -> impl Iterator<Item = &Tab> {
         self.tabs.iter().filter(move |t| t.project == project)
@@ -334,6 +368,11 @@ impl AppState {
     /// Notes of a project in display order.
     pub fn notes_of(&self, project: ProjectId) -> impl Iterator<Item = &Note> {
         self.notes.iter().filter(move |n| n.project == project)
+    }
+
+    /// The commands a project keeps, in display order.
+    pub fn commands_of(&self, project: ProjectId) -> impl Iterator<Item = &RunCommand> {
+        self.commands.iter().filter(move |c| c.project == project)
     }
 
     /// Number of unfinished tasks linked to a tab.
@@ -378,12 +417,14 @@ impl AppState {
         self.tabs.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));
         self.tasks.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));
         self.notes.sort_by_key(|n| (rank(&n.project), n.sort_order, n.id));
+        self.commands.sort_by_key(|c| (rank(&c.project), c.sort_order, c.id));
         // Stable: those archived in the same second stay as they are.
         self.archived.sort_by_key(|a| std::cmp::Reverse(a.archived_at));
         for a in &mut self.archived {
             a.tabs.sort_by_key(|t| (t.sort_order, t.id));
             a.tasks.sort_by_key(|t| (t.sort_order, t.id));
             a.notes.sort_by_key(|n| (n.sort_order, n.id));
+            a.commands.sort_by_key(|c| (c.sort_order, c.id));
         }
     }
 }

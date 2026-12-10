@@ -1203,6 +1203,46 @@ impl Core {
                 Ok(Outcome::None)
             }
 
+            C::CreateCommand { project, name, line, folder } => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                let (name, line, folder) = command_fields(&name, &line, folder)?;
+                let id = RunCommandId(self.alloc());
+                let sort_order = self.state.commands_of(project).map(|c| c.sort_order + 1).max().unwrap_or(0);
+                let command = RunCommand { id, project, name, line, folder, sort_order, created_at: model::now() };
+                ops.push(StoreOp::UpsertCommand(command.clone()));
+                self.state.commands.push(command);
+                self.state.sort();
+                Ok(Outcome::Command(id))
+            }
+            C::EditCommand { command, name, line, folder } => {
+                let (name, line, folder) = command_fields(&name, &line, folder)?;
+                let c = self.state.command_mut(command).ok_or(Error::NotFound("command"))?;
+                (c.name, c.line, c.folder) = (name, line, folder);
+                ops.push(StoreOp::UpsertCommand(c.clone()));
+                Ok(Outcome::None)
+            }
+            C::MoveCommand { command, to_index } => {
+                let project = self.state.command(command).ok_or(Error::NotFound("command"))?.project;
+                let mut ids: Vec<RunCommandId> = self.state.commands_of(project).map(|c| c.id).collect();
+                reorder(&mut ids, command, to_index).ok_or(Error::NotFound("command"))?;
+                for (i, id) in ids.iter().enumerate() {
+                    let c = self.state.command_mut(*id).expect("exists");
+                    c.sort_order = i as i64;
+                    ops.push(StoreOp::UpsertCommand(c.clone()));
+                }
+                self.state.sort();
+                Ok(Outcome::None)
+            }
+            C::DeleteCommand(command) => {
+                let before = self.state.commands.len();
+                self.state.commands.retain(|c| c.id != command);
+                if self.state.commands.len() == before {
+                    return Err(Error::NotFound("command"));
+                }
+                ops.push(StoreOp::DeleteCommand(command));
+                Ok(Outcome::None)
+            }
+
             C::SetDefaultShell(shell) => {
                 self.state.settings.default_shell = shell.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 ops.push(StoreOp::Settings(self.state.settings.clone()));
@@ -1433,6 +1473,7 @@ impl Core {
         self.state.tabs.retain(|t| t.project != project);
         self.state.tasks.retain(|t| t.project != project);
         self.state.notes.retain(|n| n.project != project);
+        self.state.commands.retain(|c| c.project != project);
         self.state.projects.retain(|p| p.id != project);
         ops.push(StoreOp::DeleteProject(project));
     }
@@ -2136,6 +2177,24 @@ fn type_later(handle: &TerminalHandle, line: String) {
     });
 }
 
+/// A command's name, line and folder as kept: trimmed, the folder relative
+/// and inside the session's (`None` for the session's own).
+fn command_fields(name: &str, line: &str, folder: Option<PathBuf>) -> Result<(String, String, Option<PathBuf>)> {
+    let name = non_empty(name, "command name")?;
+    let line = non_empty(line, "command line")?;
+    let folder = folder
+        .map(|f| PathBuf::from(f.to_string_lossy().trim()))
+        .filter(|f| !f.as_os_str().is_empty() && f != std::path::Path::new("."));
+    if let Some(f) = &folder
+        && (f.has_root()
+            || f.is_absolute()
+            || f.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)))
+    {
+        return Err(Error::Invalid(format!("{} isn't a folder inside the session's", f.display())));
+    }
+    Ok((name, line, folder))
+}
+
 fn non_empty(s: &str, what: &str) -> Result<String> {
     let s = s.trim();
     if s.is_empty() { Err(Error::Invalid(format!("{what} cannot be empty"))) } else { Ok(s.to_owned()) }
@@ -2192,12 +2251,14 @@ fn max_id(s: &AppState) -> i64 {
     let pa = s.panes.keys().map(|x| x.0);
     let ta = s.tasks.iter().map(|x| x.id.0);
     let n = s.notes.iter().map(|x| x.id.0);
+    let c = s.commands.iter().map(|x| x.id.0);
     let a = s.archived.iter().flat_map(|a| {
         let ids = a.tabs.iter().map(|x| x.id.0).chain(a.panes.iter().map(|x| x.id.0));
         let ids = ids.chain(a.tasks.iter().map(|x| x.id.0)).chain(a.notes.iter().map(|x| x.id.0));
+        let ids = ids.chain(a.commands.iter().map(|x| x.id.0));
         std::iter::once(a.project.id.0).chain(ids)
     });
-    p.chain(g).chain(t).chain(pa).chain(ta).chain(n).chain(a).max().unwrap_or(0)
+    p.chain(g).chain(t).chain(pa).chain(ta).chain(n).chain(c).chain(a).max().unwrap_or(0)
 }
 
 /// "Note N", with the lowest N none of `notes` is named.

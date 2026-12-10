@@ -8,7 +8,7 @@ use crate::agent::AgentKind;
 use crate::alert::Alert;
 use crate::detect::ObservedAgent;
 use crate::layout::{Axis, Layout};
-use crate::model::{GroupId, NoteId, PaneId, ProjectId, TabId, TaskId};
+use crate::model::{GroupId, NoteId, PaneId, ProjectId, RunCommandId, TabId, TaskId};
 use crate::run::RunSpec;
 
 /// A state change requested by the front end.
@@ -225,6 +225,27 @@ pub enum Command {
     /// Closes every note of a project.
     CloseAllNotes(ProjectId),
 
+    /// Adds a command after the project's others ([`Outcome::Command`]).
+    /// `folder`: where it runs, below the folder of the session it is run
+    /// from; it can't lead out of it.
+    CreateCommand {
+        project: ProjectId,
+        name: String,
+        line: String,
+        folder: Option<PathBuf>,
+    },
+    EditCommand {
+        command: RunCommandId,
+        name: String,
+        line: String,
+        folder: Option<PathBuf>,
+    },
+    MoveCommand {
+        command: RunCommandId,
+        to_index: usize,
+    },
+    DeleteCommand(RunCommandId),
+
     SetDefaultShell(Option<String>),
     /// Turns the bash and PowerShell integration that reports failed commands
     /// on or off, for shells started from now on.
@@ -247,6 +268,7 @@ pub enum Outcome {
     Pane(PaneId),
     Task(TaskId),
     Note(NoteId),
+    Command(RunCommandId),
     /// A tab was relocated; this many of its terminals were busy and stayed
     /// in the old directory.
     Relocated {

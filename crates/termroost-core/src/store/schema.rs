@@ -96,6 +96,19 @@ const MIGRATIONS: &[&str] = &[
     // 9: terminals that run a command (JSON of `run::RunSpec`). NULL for the
     // others; older versions start a shell in them.
     "ALTER TABLE panes ADD COLUMN run TEXT;",
+    // 10: the commands projects keep
+    r#"
+    CREATE TABLE run_commands (
+        id         INTEGER PRIMARY KEY,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        line       TEXT NOT NULL,
+        folder     TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX run_commands_project ON run_commands(project_id);
+    "#,
 ];
 
 /// Gives notes of no project to the selected project, else the first. They

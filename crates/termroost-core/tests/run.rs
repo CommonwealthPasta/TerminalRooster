@@ -393,3 +393,63 @@ fn commands_reload_when_their_files_change() {
     touch(&main);
     pass(&mut core, Duration::from_millis(1000));
 }
+
+#[test]
+fn projects_keep_their_own_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, build, test) = {
+        let mut core = open(dir.path());
+        let shell = Shell { name: "any", line: "sh".into() };
+        let p = project(&mut core, dir.path(), &shell);
+        let create = |core: &mut Core, name: &str, line: &str, folder: Option<&str>| {
+            let folder = folder.map(PathBuf::from);
+            match core.dispatch(Command::CreateCommand { project: p, name: name.into(), line: line.into(), folder }) {
+                Ok(Outcome::Command(id)) => Ok(id),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => Err(e),
+            }
+        };
+        let build = create(&mut core, " Build ", " flutter build apk ", None).unwrap();
+        let test = create(&mut core, "Test", "cargo test", Some("crates/core")).unwrap();
+        assert!(create(&mut core, "", "x", None).is_err(), "a name");
+        assert!(create(&mut core, "x", "  ", None).is_err(), "a line");
+        for outside in ["..", "../other", "/etc", "a/../../b"] {
+            assert!(create(&mut core, "x", "x", Some(outside)).is_err(), "{outside} leads out of the folder");
+        }
+        let names = |core: &Core| core.state().commands_of(p).map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&core), ["Build", "Test"]);
+        let c = core.state().command(build).unwrap();
+        assert_eq!((c.line.as_str(), c.folder.as_ref()), ("flutter build apk", None));
+        core.dispatch(Command::MoveCommand { command: test, to_index: 0 }).unwrap();
+        assert_eq!(names(&core), ["Test", "Build"]);
+        core.dispatch(Command::EditCommand {
+            command: test,
+            name: "Tests".into(),
+            line: "cargo test --workspace".into(),
+            folder: Some(".".into()),
+        })
+        .unwrap();
+        let c = core.state().command(test).unwrap();
+        assert_eq!((c.name.as_str(), c.folder.as_ref()), ("Tests", None), "`.` is the session's folder");
+        (p, build, test)
+    };
+
+    // They are kept, archived with their project and back with it.
+    let mut core = open(dir.path());
+    let names = |core: &Core| core.state().commands_of(p).map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&core), ["Tests", "Build"]);
+    assert_eq!(core.state().command(test).unwrap().line, "cargo test --workspace");
+    core.dispatch(Command::ArchiveProject(p)).unwrap();
+    assert!(core.state().commands.is_empty());
+    assert_eq!(core.state().archived(p).unwrap().commands.len(), 2);
+    core.dispatch(Command::RestoreProject(p)).unwrap();
+    assert_eq!(names(&core), ["Tests", "Build"]);
+    core.dispatch(Command::DeleteCommand(build)).unwrap();
+    assert!(core.dispatch(Command::DeleteCommand(build)).is_err());
+    assert_eq!(names(&core), ["Tests"]);
+    core.dispatch(Command::DeleteProject(p)).unwrap();
+    assert!(core.state().commands.is_empty());
+    drop(core);
+    let core = open(dir.path());
+    assert!(core.state().commands.is_empty(), "gone with their project");
+}
