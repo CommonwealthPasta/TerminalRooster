@@ -171,6 +171,9 @@ pub struct Prefs {
     pub recent_folded: bool,
     /// So does the list of every project, under it.
     pub all_folded: bool,
+    /// What was chosen for commands to run with (the device a Flutter app
+    /// runs on), per project and choice.
+    pub run_choices: crate::runs::Choices,
 }
 
 impl Default for Prefs {
@@ -222,6 +225,7 @@ impl Default for Prefs {
             recent_count: recent::DEFAULT_COUNT,
             recent_folded: false,
             all_folded: false,
+            run_choices: BTreeMap::new(),
         }
     }
 }
@@ -865,7 +869,7 @@ pub struct App {
     pub(crate) disk_polling: bool,
     /// The text of the notes, being edited.
     pub(crate) notes: Notes,
-    /// What the Run tab read.
+    /// What the Run tab read and listed.
     pub(crate) runs: crate::runs::Runs,
     /// Dictation into a terminal, while it listens or writes down, or its
     /// last note.
@@ -1482,8 +1486,8 @@ impl App {
         }
         self.sync_attention();
         // The Run tab lists what the folder on screen has to run.
-        self.follow_run_place();
-        let task = Task::batch([task, revived, refocus]);
+        let listed = self.follow_run_place();
+        let task = Task::batch([task, revived, refocus, listed]);
         // Lets go of the folders when the Files tab is hidden, and watches
         // another session's when it comes on screen.
         self.watch_files();
@@ -1619,7 +1623,8 @@ impl App {
                     let files = self.refresh_files();
                     // launch.json may have changed meanwhile.
                     self.read_launch_json(true);
-                    return Task::batch([self.update(Message::Editor(EditorMsg::DiskPoll)), changes, files]);
+                    let listed = self.list_choices(false);
+                    return Task::batch([self.update(Message::Editor(EditorMsg::DiskPoll)), changes, files, listed]);
                 }
                 // An open list reads what comes in: not while the user is elsewhere.
                 self.close_inbox();

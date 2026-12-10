@@ -4,12 +4,12 @@
 //! `termroost_core::run`), which looks like one in the sessions list and in
 //! its terminal's bar.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use iced::widget::{Column, column, container, row, space, text};
+use iced::widget::{Column, column, container, pick_list, row, space, text, tooltip};
 use iced::{Alignment, Element, Length, Task};
-use termroost_core::run::{self, Runnable, Source};
+use termroost_core::run::{self, ChoiceOption, Options, Runnable, Source};
 use termroost_core::{Command, Outcome, PaneId, ProjectId, ReloadState, RunCommandId, RunSpec, TabId};
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message};
@@ -18,17 +18,27 @@ use crate::dialogs::DialogParts;
 use crate::icons::{Icon, icon};
 use crate::sidebar::{menu, muted_text};
 use crate::theme::{self, TEXT, Tone};
-use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button};
+use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 
-/// What the Run tab has read.
+/// What the Run tab has read and listed.
 #[derive(Default)]
 pub struct Runs {
     /// Each folder's launch.json, as last read: `None` when it has none.
     launch: HashMap<PathBuf, Option<Result<Vec<Runnable>, String>>>,
+    /// What was listed to choose from, by project and choice.
+    listed: HashMap<(ProjectId, String), Listing>,
     /// The own command whose menu is open.
     pub menu: Option<RunCommandId>,
     /// The project and folder the Run tab showed last; `None` while hidden.
     place: Option<(ProjectId, PathBuf)>,
+}
+
+/// What a choice's lister found.
+#[derive(Clone, Debug)]
+enum Listing {
+    Reading,
+    Found(Vec<ChoiceOption>),
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +48,11 @@ pub enum RunsMsg {
     /// Run the command with this key (see [`RunSpec::key`]).
     Run(String),
     Stop(PaneId),
+    /// A choice was made: its key, and the value.
+    Pick(String, String),
+    /// List what a choice offers again.
+    List(String),
+    Listed(ProjectId, String, Result<Vec<ChoiceOption>, String>),
     /// Open the menu of an own command (`None`: close it).
     Menu(Option<RunCommandId>),
     Add,
@@ -52,7 +67,7 @@ impl RunsMsg {
     /// Whether the message can be logged: not the text of a command, which
     /// may hold a password.
     pub fn loggable(&self) -> bool {
-        !matches!(self, RunsMsg::DialogLine(_))
+        !matches!(self, RunsMsg::DialogLine(_) | RunsMsg::Pick(..))
     }
 }
 
@@ -148,15 +163,21 @@ impl App {
         })
     }
 
+    /// What a choice of the project's was set to.
+    fn picked(&self, project: ProjectId, key: &str) -> Option<&String> {
+        self.prefs.run_choices.get(&project)?.get(key)
+    }
+
     /// Reads what the Run tab lists when it comes on screen, or another
     /// project or folder does under it.
-    pub(crate) fn follow_run_place(&mut self) {
+    pub(crate) fn follow_run_place(&mut self) -> Task<Message> {
         let place = self.run_tab_shown().then(|| self.run_place()).flatten().map(|(p, _, f)| (p, f));
         if place == self.runs.place {
-            return;
+            return Task::none();
         }
         self.runs.place = place;
         self.read_launch_json(false);
+        self.list_choices(false)
     }
 
     /// Reads the launch.json of the folder commands run from, if it wasn't
@@ -189,10 +210,32 @@ impl App {
 
     pub(crate) fn update_runs(&mut self, msg: RunsMsg) -> Task<Message> {
         match msg {
-            RunsMsg::Refresh => self.read_launch_json(true),
+            RunsMsg::Refresh => {
+                self.read_launch_json(true);
+                return self.list_choices(true);
+            }
             RunsMsg::Run(key) => return self.run_command(&key),
             RunsMsg::Stop(pane) => {
                 self.dispatch(Command::StopRun(pane));
+            }
+            RunsMsg::Pick(key, value) => {
+                if let Some(project) = self.core.state().selected_project {
+                    self.prefs.run_choices.entry(project).or_default().insert(key, value);
+                    self.mark_prefs();
+                }
+            }
+            RunsMsg::List(key) => {
+                if let Some(project) = self.core.state().selected_project {
+                    self.runs.listed.remove(&(project, key));
+                }
+                return self.list_choices(false);
+            }
+            RunsMsg::Listed(project, key, found) => {
+                let listing = match found {
+                    Ok(options) => Listing::Found(options),
+                    Err(e) => Listing::Failed(e),
+                };
+                self.runs.listed.insert((project, key), listing);
             }
             RunsMsg::Menu(menu) => {
                 // The ⋯ button that opened it closes it.
@@ -264,7 +307,7 @@ impl App {
             return Task::none();
         };
         let spec = match &runnable.plan {
-            Ok(plan) => plan.resolve(|_| None),
+            Ok(plan) => plan.resolve(|k| self.picked(project, k).cloned()),
             Err(why) => Err(why.clone()),
         };
         let spec = match spec {
@@ -281,6 +324,44 @@ impl App {
         Task::none()
     }
 
+    /// Lists what the choices of the commands shown offer, those not listed
+    /// yet (or all, `again`), each on a thread.
+    pub(crate) fn list_choices(&mut self, again: bool) -> Task<Message> {
+        if !self.run_tab_shown() {
+            return Task::none();
+        }
+        let Some((project, _, folder)) = self.run_place() else { return Task::none() };
+        let mut tasks = Vec::new();
+        let mut seen = Vec::new();
+        for runnable in self.runnables(project, &folder) {
+            let Ok(plan) = &runnable.plan else { continue };
+            for choice in &plan.choices {
+                let Options::Listed(lister) = &choice.options else { continue };
+                let at = (project, choice.key.clone());
+                if seen.contains(&choice.key)
+                    || (!again && self.runs.listed.contains_key(&at))
+                    || matches!(self.runs.listed.get(&at), Some(Listing::Reading))
+                {
+                    continue;
+                }
+                seen.push(choice.key.clone());
+                self.runs.listed.insert(at, Listing::Reading);
+                let (lister, shell, cwd, key) =
+                    (lister.clone(), self.core.project_shell(project), plan.spec.cwd.clone(), choice.key.clone());
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let cwd = if cwd.is_dir() { cwd } else { std::env::temp_dir() };
+                    let _ = tx.send_blocking(run::list(&lister, &shell, &cwd));
+                });
+                tasks.push(Task::perform(
+                    async move { rx.recv().await.unwrap_or_else(|_| Err("listing stopped".into())) },
+                    move |found| Message::Runs(RunsMsg::Listed(project, key.clone(), found)),
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
     /// The Run tab of the right panel.
     pub(crate) fn view_runs(&self) -> Element<'_, Message> {
         let s = self.core.state();
@@ -290,6 +371,17 @@ impl App {
         }
         let runnables = self.runnables(project, &folder);
         let mut list = Column::new().spacing(14);
+
+        // What has to be chosen, once for all the commands that need it.
+        let mut choices: Vec<run::Choice> = Vec::new();
+        for c in runnables.iter().filter_map(|r| r.plan.as_ref().ok()).flat_map(|p| &p.choices) {
+            if !choices.iter().any(|x| x.key == c.key) {
+                choices.push(c.clone());
+            }
+        }
+        if !choices.is_empty() {
+            list = list.push(column(choices.into_iter().map(|c| self.choice_row(project, c))).spacing(6));
+        }
 
         let own: Vec<Runnable> = runnables.into_iter().filter(|r| matches!(r.source, Source::Own(_))).collect();
         let add = icon_button(Icon::Plus, Message::Runs(RunsMsg::Add), "New command");
@@ -323,6 +415,60 @@ impl App {
             .spacing(6)
             .align_y(Alignment::Center);
         column![header, ui::scroll(list).height(Length::Fill)].spacing(10).into()
+    }
+
+    /// A choice's row: its name, and what to pick from (or type).
+    fn choice_row<'a>(&'a self, project: ProjectId, choice: run::Choice) -> Element<'a, Message> {
+        let key = choice.key.clone();
+        let picked = self.picked(project, &key).cloned();
+        let label = muted_text(choice.label.clone()).width(56);
+        let pick = |options: Vec<ChoiceOption>| -> Element<'a, Message> {
+            let shown = picked.clone().or_else(|| choice.default.clone()).map(|v| {
+                options.iter().find(|o| o.value == v).cloned().unwrap_or(ChoiceOption { label: v.clone(), value: v })
+            });
+            let key = key.clone();
+            pick_list(options.into_iter().map(Picked).collect::<Vec<_>>(), shown.map(Picked), move |p| {
+                Message::Runs(RunsMsg::Pick(key.clone(), p.0.value))
+            })
+            .placeholder("Choose…")
+            .text_size(12)
+            .padding([3, 8])
+            .width(Length::Fill)
+            .style(theme::dropdown)
+            .menu_style(theme::dropdown_menu)
+            .into()
+        };
+        let control: Element<'a, Message> = match &choice.options {
+            Options::Fixed(options) => pick(options.clone()),
+            Options::Prompt => {
+                let k = key.clone();
+                ui::input(choice.default.as_deref().unwrap_or(""), picked.as_deref().unwrap_or(""))
+                    .on_input(move |v| Message::Runs(RunsMsg::Pick(k.clone(), v)))
+                    .size(12)
+                    .padding([3, 8])
+                    .into()
+            }
+            Options::Listed(_) => {
+                let again = icon_button(Icon::Refresh, Message::Runs(RunsMsg::List(key.clone())), "Look again");
+                let listing = self.runs.listed.get(&(project, key.clone()));
+                let control: Element<'a, Message> = match listing {
+                    Some(Listing::Found(options)) => pick(options.clone()),
+                    Some(Listing::Failed(e)) => tip(
+                        text("Can't list")
+                            .size(12)
+                            .style(|t: &iced::Theme| text::Style { color: Some(theme::tone_color(t, Tone::Danger)) }),
+                        e.clone(),
+                        tooltip::Position::Bottom,
+                    ),
+                    Some(Listing::Reading) | None => muted_text("Looking…").into(),
+                };
+                return row![label, container(control).width(Length::Fill), again]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into();
+            }
+        };
+        row![label, control].spacing(6).align_y(Alignment::Center).into()
     }
 
     /// A command's row: run, its name and line, how its run stands, stop.
@@ -434,6 +580,19 @@ fn run_key(r: &Runnable) -> Option<&str> {
     r.plan.as_ref().ok().map(|p| p.spec.key.as_str())
 }
 
+/// A choice's option in a dropdown, shown by its label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Picked(ChoiceOption);
+
+impl std::fmt::Display for Picked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.label)
+    }
+}
+
+/// Per project, what was chosen for each choice (see `Prefs::run_choices`).
+pub type Choices = BTreeMap<ProjectId, BTreeMap<String, String>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,9 +686,11 @@ mod tests {
     }
 
     #[test]
-    fn the_run_tab_comes_back() {
+    fn choices_are_kept_per_project_and_the_run_tab_comes_back() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, _) = app_with_a_project(dir.path());
+        let (mut app, project) = app_with_a_project(dir.path());
+        let _ = app.update(Message::Runs(RunsMsg::Pick("flutter.device".into(), "R5C".into())));
+        assert_eq!(app.picked(project, "flutter.device").map(String::as_str), Some("R5C"));
         let _ = app.update(Message::ShowPanel(SideTab::Run));
         let saved = serde_json::to_string(&app.prefs).unwrap();
         let mut prefs: crate::app::Prefs = serde_json::from_str(&saved).unwrap();
@@ -538,6 +699,7 @@ mod tests {
             prefs.side_tab = SideTab::Run;
         }
         assert_eq!(prefs.side_tab, SideTab::Run);
+        assert_eq!(prefs.run_choices[&project]["flutter.device"], "R5C");
         let _ = app.update(Message::ShowPanel(SideTab::Notes));
         assert!(!app.prefs.side_run);
     }
