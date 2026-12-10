@@ -1812,6 +1812,13 @@ impl Core {
         agent::install::InstallShell::of_windows_host(&program)
     }
 
+    /// The shell a project's terminals start, which runs its commands too
+    /// (see [`run::list`]).
+    pub fn project_shell(&self, project: ProjectId) -> session::shell::ShellCommand {
+        let named = self.state.project(project).and_then(|p| p.shell.as_deref());
+        session::shell::resolve(named, self.state.settings.default_shell.as_deref())
+    }
+
     /// The shell `pane`'s terminal starts.
     fn pane_shell(&self, pane: PaneId) -> Option<session::shell::ShellCommand> {
         let tab = self.state.tab(self.state.pane(pane)?.tab)?;

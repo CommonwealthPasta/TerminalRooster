@@ -7,8 +7,11 @@
 //! known exactly ([`crate::Event::ProcessExited`]). Nothing here knows
 //! Flutter or any other program: the sources of commands describe them.
 
+mod jsonc;
 mod live;
 mod output;
+pub mod plan;
+pub mod vscode;
 
 use std::path::PathBuf;
 
@@ -19,6 +22,7 @@ use crate::session::shell::ShellCommand;
 
 pub(crate) use live::Runs;
 pub use live::{ReloadState, RunStatus};
+pub use plan::{Choice, ChoiceOption, Fill, Lister, Options, Plan, Runnable, Source, list, own};
 
 /// A command to run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
