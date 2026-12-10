@@ -68,9 +68,25 @@ const READ_AHEAD: Duration = Duration::from_millis(6);
 /// The text of a file being edited.
 pub struct Content(RefCell<RawEditor>);
 
+/// How large the text of a file is laid out before it is shown.
+const UNSHOWN: Size = Size::new(1.0, 1.0);
+
 impl Content {
     pub fn with_text(text: &str) -> Content {
-        Content(RefCell::new(RawEditor::with_text(text)))
+        let mut editor = RawEditor::with_text(text);
+        // A height before anything else. A new editor has none, and laid
+        // out without one its whole text is shaped (some 15 µs a line): the
+        // first layout gives it its font size before its height. In its
+        // font and its wrapping, and the size it has, nothing else changes.
+        editor.update(
+            UNSHOWN,
+            theme::MONO,
+            Pixels(1.0),
+            LineHeight::Absolute(Pixels(1.0)),
+            Wrapping::WordOrGlyph,
+            &mut text::highlighter::PlainText,
+        );
+        Content(RefCell::new(editor))
     }
 
     pub fn perform(&mut self, action: Action) {
@@ -124,6 +140,9 @@ impl Content {
     /// none before the text is.
     pub fn lines_in_view(&self) -> Option<(usize, usize)> {
         let editor = self.0.borrow();
+        if editor.bounds() == UNSHOWN {
+            return None;
+        }
         let mut runs = editor.buffer().layout_runs();
         let first = runs.next()?.line_i;
         Some((first, runs.last().map_or(first, |run| run.line_i)))
