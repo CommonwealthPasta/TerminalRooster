@@ -186,6 +186,23 @@ fn places_are_counted_as_the_server_counts() {
     assert_eq!(events, [Event::Answered { id: asked, answer: Ok(Answer::References(places)) }]);
     assert_eq!(answer(Kind::References, &Value::Null, Encoding::Utf16, None), Answer::References(vec![]));
 
+    // Where else the file names it: in bytes, down the file, each place
+    // once, and whether it is written to there.
+    assert_eq!(hub.request(&p.file, Request::Occurrences((0, 4))), Err(Refused::Unsupported("rust-analyzer")));
+    hub.servers[0].capabilities["documentHighlightProvider"] = json!(true);
+    let asked = hub.request(&p.file, Request::Occurrences((0, 10))).unwrap();
+    let params = sent(&to, "textDocument/documentHighlight");
+    assert_eq!(params["position"], json!({ "line": 0, "character": 9 }));
+    assert_eq!(params["textDocument"]["uri"], uri::from_path(&p.file));
+    let named = |from: u32, to: u32, kind: u32| json!({ "range": range((0, from), (0, to)), "kind": kind });
+    let listed = json!([named(8, 13, 2), named(4, 5, 3), { "range": range((0, 8), (0, 13)) }, { "kind": 2 }]);
+    let events = hub.handle(from(id, json!({ "jsonrpc": "2.0", "id": 6, "result": listed })));
+    let found = vec![
+        Occurrence { start: (0, 4), end: (0, 6), write: true },
+        Occurrence { start: (0, 9), end: (0, 15), write: false },
+    ];
+    assert_eq!(events, [Event::Answered { id: asked, answer: Ok(Answer::Occurrences(found)) }]);
+
     // What it can't do isn't asked; what it fails at says why.
     assert_eq!(
         hub.request(&p.file, Request::Format { tab_size: 4, spaces: true }),
@@ -194,7 +211,7 @@ fn places_are_counted_as_the_server_counts() {
     assert_eq!(hub.request(&p.file, Request::PrepareRename((0, 4))), Err(Refused::Unsupported("rust-analyzer")));
     let asked = hub.request(&p.file, Request::Hover((0, 4))).unwrap();
     sent(&to, "textDocument/hover");
-    let failed = json!({ "jsonrpc": "2.0", "id": 6, "error": { "code": -32603, "message": "no such thing" } });
+    let failed = json!({ "jsonrpc": "2.0", "id": 7, "error": { "code": -32603, "message": "no such thing" } });
     assert_eq!(hub.handle(from(id, failed)), [Event::Answered { id: asked, answer: Err("no such thing".into()) }]);
     nothing_sent(&to);
 }
@@ -263,6 +280,17 @@ fn answers_are_read_in_each_of_their_forms() {
 
     let formatted = answer(Kind::Format, &json!([edit(0, "x")]), Encoding::Utf16, None);
     assert!(matches!(formatted, Answer::Format(edits, Encoding::Utf16) if edits.len() == 1));
+
+    // Where else a file names something: counted in its text, which a file
+    // closed meanwhile no longer has.
+    let named = json!([{ "range": range((0, 3), (0, 7)) }, { "range": range((0, 3), (0, 99)), "kind": 3 }]);
+    let found = vec![
+        Occurrence { start: (0, 3), end: (0, 8), write: false },
+        Occurrence { start: (0, 3), end: (0, 13), write: true },
+    ];
+    assert_eq!(answer(Kind::Occurrences, &named, Encoding::Utf16, Some(&doc)), Answer::Occurrences(found));
+    assert_eq!(answer(Kind::Occurrences, &named, Encoding::Utf16, None), Answer::Occurrences(vec![]));
+    assert_eq!(answer(Kind::Occurrences, &Value::Null, Encoding::Utf16, Some(&doc)), Answer::Occurrences(vec![]));
 }
 
 #[test]
@@ -532,6 +560,21 @@ fn rust_analyzer_answers() {
     assert_eq!(listed.symbol, "double");
     assert_eq!(listed.usages[1].around_name(), ("let four = ", "double", "(2);"));
 
+    // Where else the file names `n`, from where it is used.
+    let here = ask_until(&mut hub, &p.file, Request::Occurrences((1, 4)), "where n is", |answer| match answer {
+        Answer::Occurrences(places) if places.len() > 1 => Some(places),
+        _ => None,
+    });
+    let at: Vec<_> = here.iter().map(|o| (o.start, o.end)).collect();
+    assert_eq!(at, [((0, 10), (0, 11)), ((1, 4), (1, 5))], "{here:?}");
+    // And `four`, in the string it is printed in too.
+    let four = ask_until(&mut hub, &p.file, Request::Occurrences((5, 8)), "where four is", |answer| match answer {
+        Answer::Occurrences(places) if places.len() > 1 => Some(places),
+        _ => None,
+    });
+    let at: Vec<_> = four.iter().map(|o| (o.start, o.end)).collect();
+    assert_eq!(at, [((5, 8), (5, 12)), ((6, 15), (6, 19))], "{four:?}");
+
     // Renamed: where it is defined and where it is called.
     let can = Request::PrepareRename((5, 17));
     let at = ask_until(&mut hub, &p.file, can, "whether double can be renamed", |answer| match answer {
@@ -567,5 +610,16 @@ fn rust_analyzer_answers() {
     });
     let formatted = apply_edits(crowded, &edits, encoding);
     assert_eq!(formatted, "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n");
+
+    // Where a variable is written to: given a new value, and (to
+    // rust-analyzer) declared `mut` with one, unlike `four` above.
+    let assigned = "fn main() {\n    let mut x = 1;\n    x += 1;\n    x = 2;\n    println!(\"{x}\");\n}\n";
+    hub.change(&p.file, assigned.into());
+    let x = ask_until(&mut hub, &p.file, Request::Occurrences((2, 4)), "where x is", |answer| match answer {
+        Answer::Occurrences(places) if places.len() > 3 => Some(places),
+        _ => None,
+    });
+    let at: Vec<_> = x.iter().map(|o| (o.start.0, o.write)).collect();
+    assert_eq!(at, [(1, true), (2, true), (3, true), (4, false)], "{x:?}");
     hub.shutdown();
 }

@@ -1,8 +1,9 @@
 //! A client for language servers, for an editor of Terminal Rooster's own:
 //! it starts the servers Terminal Rooster installed (see [`super`]), keeps
 //! them told of the files open and their text, asks them where something is
-//! defined, what refers to it, what it is, how to rename it and how to format
-//! a file, and takes the problems they find.
+//! defined, what refers to it (in all files, or where else its own file names
+//! it), what it is, how to rename it and how to format a file, and takes the
+//! problems they find.
 //!
 //! A [`Hub`] holds every server that runs, one for each project (see
 //! [`setup`]). It lives on the thread of whoever uses it and never waits:
@@ -70,6 +71,8 @@ pub enum Request {
     /// What refers to what is at a place: its usages, where it is declared
     /// among them.
     References(At),
+    /// Where else in the same file what is at a place is named.
+    Occurrences(At),
     /// What is at a place: its type, its documentation.
     Hover(At),
     /// Whether what is at a place can be renamed, and what it is called.
@@ -86,6 +89,7 @@ pub enum Request {
 pub enum Kind {
     Definition,
     References,
+    Occurrences,
     Hover,
     PrepareRename,
     Rename,
@@ -97,6 +101,7 @@ impl Request {
         match self {
             Request::Definition(_) => Kind::Definition,
             Request::References(_) => Kind::References,
+            Request::Occurrences(_) => Kind::Occurrences,
             Request::Hover(_) => Kind::Hover,
             Request::PrepareRename(_) => Kind::PrepareRename,
             Request::Rename(..) => Kind::Rename,
@@ -123,6 +128,15 @@ pub struct RenameAt {
     pub name: String,
 }
 
+/// A place in an open file where something is named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Occurrence {
+    pub start: At,
+    pub end: At,
+    /// It is written to there, as its server sees it: given a new value.
+    pub write: bool,
+}
+
 /// The changes to one file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEdits {
@@ -147,6 +161,8 @@ pub enum Answer {
     Definition(Vec<Location>),
     /// File by file, down each file; each place once.
     References(Vec<Location>),
+    /// Down the file; each place once.
+    Occurrences(Vec<Occurrence>),
     /// As Markdown; `None` when there is nothing to say.
     Hover(Option<String>),
     /// `None`: nothing there can be renamed.
@@ -484,6 +500,11 @@ impl Hub {
                     "position": place(*at),
                     "context": { "includeDeclaration": true },
                 }),
+            ),
+            Request::Occurrences(at) => (
+                "textDocument/documentHighlight",
+                "documentHighlightProvider",
+                json!({ "textDocument": file, "position": place(*at) }),
             ),
             Request::Hover(at) => {
                 ("textDocument/hover", "hoverProvider", json!({ "textDocument": file, "position": place(*at) }))
@@ -864,6 +885,7 @@ fn capabilities() -> Value {
             "synchronization": { "didSave": true },
             "definition": { "linkSupport": true },
             "references": {},
+            "documentHighlight": {},
             "hover": { "contentFormat": ["markdown", "plaintext"] },
             "rename": { "prepareSupport": true },
             "formatting": {},
@@ -931,16 +953,19 @@ fn lines_of(text: &str) -> Vec<&str> {
     text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect()
 }
 
+/// The line and byte of `lines` that a server's place is at.
+fn byte_at(lines: &[&str], pos: Pos, encoding: Encoding) -> At {
+    let line = (pos.line as usize).min(lines.len().saturating_sub(1));
+    // A place past the last line is the end of it.
+    let character = if pos.line as usize >= lines.len() { u32::MAX } else { pos.character };
+    (line, encoding.column(lines.get(line).copied().unwrap_or_default(), character))
+}
+
 /// All a server finds in a file, in the order of the text, with columns in
 /// bytes.
 fn found_in(doc: &Doc, encoding: Encoding) -> Vec<Diagnostic> {
     let lines = lines_of(&doc.text);
-    let at = |pos: Pos| -> At {
-        let line = (pos.line as usize).min(lines.len().saturating_sub(1));
-        // A place past the last line is the end of it.
-        let character = if pos.line as usize >= lines.len() { u32::MAX } else { pos.character };
-        (line, encoding.column(lines.get(line).copied().unwrap_or_default(), character))
-    };
+    let at = |pos: Pos| byte_at(&lines, pos, encoding);
     let mut all: Vec<Diagnostic> = doc
         .found
         .values()
@@ -1012,6 +1037,28 @@ fn answer(kind: Kind, result: &Value, encoding: Encoding, doc: Option<&Doc>) -> 
             places.sort_by_cached_key(|place| (uri::key(&place.path), place.range.start, place.range.end));
             places.dedup_by(|a, b| uri::key(&a.path) == uri::key(&b.path) && a.range == b.range);
             Answer::References(places)
+        }
+        Kind::Occurrences => {
+            // Closed meanwhile: there is nowhere to show them.
+            let Some(doc) = doc else { return Answer::Occurrences(Vec::new()) };
+            let lines = lines_of(&doc.text);
+            let one = |value: &Value| {
+                let range = Range::of(value.get("range")?)?;
+                // Its kinds: 1 just text, 2 read, 3 written.
+                let write = value.get("kind").and_then(Value::as_u64) == Some(3);
+                let (start, end) = (byte_at(&lines, range.start, encoding), byte_at(&lines, range.end, encoding));
+                Some(Occurrence { start, end, write })
+            };
+            let mut places: Vec<Occurrence> =
+                result.as_array().map(|list| list.iter().filter_map(one).collect()).unwrap_or_default();
+            places.sort_by_key(|place| (place.start, place.end));
+            // A place listed twice is written to if either says so.
+            places.dedup_by(|later, kept| {
+                let same = (later.start, later.end) == (kept.start, kept.end);
+                kept.write |= same && later.write;
+                same
+            });
+            Answer::Occurrences(places)
         }
         Kind::Hover => {
             let contents = result.get("contents").unwrap_or(&Value::Null);
