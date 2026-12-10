@@ -50,6 +50,9 @@ const REMOVED: Size = Size::new(9.0, 2.0);
 const MIN_DIGITS: usize = 3;
 /// How thick a mark under text is.
 const MARK: f32 = 1.5;
+/// How strong the text's color is behind a place that names what the
+/// cursor is on.
+const OCCURRENCE_SHADE: f32 = 0.18;
 /// How often at most the view is moved on to get to a line: each move takes
 /// it as many rows as there are lines to go, and a long line is several
 /// rows, so it can come up short.
@@ -160,6 +163,14 @@ pub struct Mark {
     pub kind: MarkKind,
 }
 
+/// Part of a line that names what the cursor is on: shaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Occurrence {
+    pub line: usize,
+    /// In bytes.
+    pub columns: Range<usize>,
+}
+
 /// Where the editor was right-clicked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pointed {
@@ -200,6 +211,7 @@ pub struct CodeEditor<'a, Message> {
     minimap: bool,
     changes: &'a [(usize, LineChange)],
     marks: &'a [Mark],
+    occurrences: &'a [Occurrence],
     popup: Option<(Element<'a, Message>, PopupAt, Message)>,
     last_status: Option<Status>,
 }
@@ -226,6 +238,7 @@ impl<'a, Message> CodeEditor<'a, Message> {
             minimap: false,
             changes: &[],
             marks: &[],
+            occurrences: &[],
             popup: None,
             last_status: None,
         }
@@ -294,6 +307,12 @@ impl<'a, Message> CodeEditor<'a, Message> {
     /// Marks under text, in the order of their lines.
     pub fn marks(mut self, marks: &'a [Mark]) -> Self {
         self.marks = marks;
+        self
+    }
+
+    /// Where what the cursor is on is named, in the order of the text.
+    pub fn occurrences(mut self, occurrences: &'a [Occurrence]) -> Self {
+        self.occurrences = occurrences;
         self
     }
 
@@ -640,6 +659,30 @@ impl<Message: Clone> CodeEditor<'_, Message> {
                     }
                     LineChange::RemovedAbove | LineChange::RemovedBelow => {}
                 }
+            }
+        }
+    }
+
+    /// The places in view that name what the cursor is on, shaded in the
+    /// text's own color, so as not to look like a selection.
+    fn draw_occurrences(&self, renderer: &mut iced::Renderer, ink: iced::Color, text_bounds: Rectangle) {
+        if self.occurrences.is_empty() {
+            return;
+        }
+        let editor = self.content.0.borrow();
+        for run in editor.buffer().layout_runs() {
+            let at = self.occurrences.partition_point(|o| o.line < run.line_i);
+            for occurrence in self.occurrences[at..].iter().take_while(|o| o.line == run.line_i) {
+                let start = cosmic_text::Cursor::new(run.line_i, occurrence.columns.start);
+                let end = cosmic_text::Cursor::new(run.line_i, occurrence.columns.end);
+                // The part of it in this row, if any part is.
+                let Some((x, width)) = run.highlight(start, end).filter(|(_, width)| *width > 0.0) else { continue };
+                let shade =
+                    Rectangle { x: text_bounds.x + x, y: text_bounds.y + run.line_top, width, height: run.line_height };
+                let Some(bounds) = text_bounds.intersection(&shade) else { continue };
+                let border = iced::Border { radius: 2.0.into(), ..iced::Border::default() };
+                let quad = renderer::Quad { bounds, border, ..renderer::Quad::default() };
+                renderer.fill_quad(quad, ink.scale_alpha(OCCURRENCE_SHADE));
             }
         }
     }
@@ -1029,6 +1072,8 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
             );
             renderer.fill_editor(&editor, text_bounds.position(), style.value, text_bounds);
         }
+        // Behind the text, as a selection is; under one.
+        self.draw_occurrences(renderer, style.value, text_bounds);
         self.draw_gutter(renderer, theme, &style, bounds, state.numbers);
         self.draw_marks(renderer, theme, text_bounds, state.digit);
         if let Some(mini) = self.miniature(bounds, state.numbers) {

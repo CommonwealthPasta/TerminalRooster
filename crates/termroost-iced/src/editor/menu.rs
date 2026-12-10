@@ -60,6 +60,7 @@ impl App {
         if !pointed.in_selection {
             doc.history.close_step();
             doc.content.set_cursor(pointed.position);
+            self.follow_cursor(id);
         }
         self.strip_menu = None;
         self.editor_popup = Some(Popup { doc: id, at: PopupAt::Pointer, kind: PopupKind::Menu });

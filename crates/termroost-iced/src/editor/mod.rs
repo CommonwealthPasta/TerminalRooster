@@ -18,6 +18,7 @@ mod keys;
 mod language;
 mod menu;
 mod minimap;
+mod occurrences;
 pub(crate) mod picture;
 mod problems;
 mod saved;
@@ -217,6 +218,8 @@ pub struct TextDoc {
     synced: Option<u64>,
     /// What its language server finds wrong in it.
     pub problems: problems::Problems,
+    /// Where else it names what the cursor is on.
+    occurrences: Option<occurrences::Occurrences>,
 }
 
 /// How the file on disk went its own way.
@@ -1240,6 +1243,7 @@ impl App {
                         compared: changes::Compared::default(),
                         synced: None,
                         problems: problems::Problems::default(),
+                        occurrences: None,
                     }));
                 }
                 self.shown_before.remove(&id);
@@ -1283,6 +1287,7 @@ impl App {
                     _ => {
                         doc.history.close_step();
                         doc.content.perform(action);
+                        self.follow_cursor(id);
                     }
                 }
                 Task::none()
@@ -1312,7 +1317,13 @@ impl App {
                 doc.content.set_cursor(Position { line: at, column });
                 // The next step once this one is laid out, which happens
                 // before the next message.
-                next.map_or_else(Task::none, |next| Task::done(Message::Editor(EditorMsg::GoTo(id, line, next))))
+                match next {
+                    Some(next) => Task::done(Message::Editor(EditorMsg::GoTo(id, line, next))),
+                    None => {
+                        self.follow_cursor(id);
+                        Task::none()
+                    }
+                }
             }
             EditorMsg::Indent(id, back) => {
                 let version = self.next_version();

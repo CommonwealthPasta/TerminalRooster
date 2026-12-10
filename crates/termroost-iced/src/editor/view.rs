@@ -144,6 +144,7 @@ impl App {
                         .minimap(self.prefs.minimap)
                         .changes(&t.compared.lines)
                         .marks(&t.problems.marks)
+                        .occurrences(t.occurrences_now())
                         .key_binding(move |press| keys::binding(&keymap, id, ways, press));
                 // Keys go to a dialog, not to the editor behind it (which keeps
                 // the keyboard for when the dialog closes).
