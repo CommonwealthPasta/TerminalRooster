@@ -72,6 +72,84 @@ fn range(from: (u32, u32), to: (u32, u32)) -> Value {
 }
 
 #[test]
+fn a_tailwind_file_tracks_both_servers_through_open_edit_and_close() {
+    let p = project("");
+    let path = p.root.join("index.html");
+    std::fs::write(p.root.join("tailwind.config.js"), "").unwrap();
+    let mut hub = Hub::idle();
+    let html = ServerId(1);
+    let tailwind = ServerId(2);
+    let (primary, html_messages) = Server::fake(html, "html", &p.root);
+    let (classes, class_messages) = Server::fake(tailwind, "tailwind", &p.root);
+    hub.started(primary, None);
+    hub.started(classes, None);
+    hub.open(&path, "<div".into());
+    for (id, messages) in [(html, &html_messages), (tailwind, &class_messages)] {
+        make_ready(&mut hub, id, messages, json!({"completionProvider": {}}));
+        assert_eq!(sent(messages, "textDocument/didOpen")["textDocument"]["languageId"], "html");
+    }
+    let typed = "<div class=\"";
+    hub.change(&path, typed.into());
+    for messages in [&html_messages, &class_messages] {
+        assert_eq!(sent(messages, "textDocument/didChange")["contentChanges"][0]["text"], typed);
+    }
+    let at = (0, typed.len());
+    hub.secondary_completion(&path, at, None).unwrap();
+    sent(&class_messages, "textDocument/completion");
+    nothing_sent(&html_messages);
+    hub.request(&path, Request::Completion { at, typed: None }).unwrap();
+    sent(&html_messages, "textDocument/completion");
+    hub.close(&path);
+    for messages in [&html_messages, &class_messages] {
+        assert_eq!(sent(messages, "textDocument/didClose")["textDocument"]["uri"], uri::from_path(&path));
+    }
+    assert!(hub.servers.iter().all(|server| server.idle_since.is_some()));
+}
+
+#[test]
+fn completions_use_server_triggers_positions_defaults_and_edits() {
+    let p = project("/*😀*/ use tracing::");
+    let (mut hub, id, to) = hub_with_fake(&p);
+    make_ready(&mut hub, id, &to, json!({ "completionProvider": { "triggerCharacters": [":"] } }));
+    let text = std::fs::read_to_string(&p.file).unwrap();
+    hub.open(&p.file, text.clone());
+    sent(&to, "textDocument/didOpen");
+    for (typed, kind) in [(Some(':'), 2), (Some('i'), 1), (None, 1)] {
+        let req = hub.request(&p.file, Request::Completion { at: (0, text.len()), typed }).unwrap();
+        let message = to.try_recv().unwrap();
+        assert_eq!(message["method"], "textDocument/completion");
+        let params = &message["params"];
+        assert_eq!(params["position"]["character"], text.encode_utf16().count());
+        assert_eq!(params["context"]["triggerKind"], kind);
+        assert_eq!(params["context"].get("triggerCharacter").is_some(), kind == 2);
+        let caret = text.encode_utf16().count() as u32;
+        let span = range((0, caret), (0, caret));
+        let item = json!({
+            "label":"info!", "filterText":"info", "sortText":"001", "textEditText":"info",
+            "additionalTextEdits":[{"range":range((0,0), (0,0)), "newText":"// log\n"}]
+        });
+        let result = json!({"items":[item], "itemDefaults":{"editRange":{"insert":span,"replace":span}}});
+        let events = hub.handle(from(id, json!({"id":message["id"], "result":result})));
+        let [Event::Answered { id, answer: Ok(Answer::Completion(items, Encoding::Utf16)) }] = &events[..] else {
+            panic!("{events:?}")
+        };
+        assert_eq!(*id, req);
+        let [item] = &items[..] else { panic!("{items:?}") };
+        assert_eq!(item.range, Range::of(&span));
+        assert_eq!(item.new_text, "info");
+        assert_eq!(item.additional_edits[0].new_text, "// log\n");
+    }
+    let items = completion::items(&json!([
+        {"label":"info"}, {"label":"warn!", "insertText":"warn"},
+        {"label":"error", "textEdit":{"range":range((0,1),(0,2)), "newText":"error"}},
+        {"label":"snippet", "insertTextFormat":2, "insertText":"${1:symbol}"}
+    ]));
+    assert_eq!(items.iter().map(|i| i.new_text.as_str()).collect::<Vec<_>>(), ["info", "warn", "error", "${1:symbol}"]);
+    assert!(items[3].snippet);
+    assert!(completion::items(&Value::Null).is_empty());
+}
+
+#[test]
 fn a_file_is_opened_changed_and_closed_in_its_server() {
     let p = project("fn main() {}\n");
     let (mut hub, id, to) = hub_with_fake(&p);
@@ -226,6 +304,7 @@ fn answers_are_read_in_each_of_their_forms() {
         version: 1,
         text: "fn mäin() {}\n".into(),
         with: With::Failed,
+        secondary: None,
         found: BTreeMap::new(),
         answers: BTreeMap::new(),
         told: Vec::new(),

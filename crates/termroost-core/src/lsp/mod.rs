@@ -290,15 +290,19 @@ fn uses_tailwind(d: &Path) -> bool {
 /// Whether `has` holds for `dir` or a folder above it, up to the top of
 /// its git repository.
 fn project_has(dir: &Path, has: impl Fn(&Path) -> bool) -> bool {
+    project_root(dir, has).is_some()
+}
+
+fn project_root(dir: &Path, has: impl Fn(&Path) -> bool) -> Option<&Path> {
     for d in dir.ancestors() {
         if has(d) {
-            return true;
+            return Some(d);
         }
         if d.join(".git").exists() {
             break;
         }
     }
-    false
+    None
 }
 
 /// Where a package stands on this computer.

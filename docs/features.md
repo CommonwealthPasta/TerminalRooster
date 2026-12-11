@@ -72,6 +72,8 @@ Files opened from **Files** can be edited directly in place:
 
 #### Language features
 
+**Code completion** opens a list at the cursor as you type. For example, in a Rust project that uses `tracing`, type `use tracing::` to see its exports. Use `↑` and `↓` to choose, `Enter` or `Tab` to insert, and `Esc` to dismiss. You can also click a suggestion or press `Ctrl+Space` to open the list. Local files use their installed language server. Files without one, including remote files, offer matching words and qualified names from nearby lines.
+
 With a language's server installed (see [Language support](#language-support-in-neovim); the same servers, offered below the editor when missing), the built-in editor can:
 
 - **Go to definition** (`F12`, or `Ctrl`+click): jumps to where the symbol at the cursor is defined, opening its file if needed. **Go back** (`Alt+Left`) and **Go forward** (`Alt+Right`) return along the way you came, and so do the mouse's back and forward buttons, wherever the pointer is. With several definitions, a list lets you pick.
@@ -85,7 +87,7 @@ With a language's server installed (see [Language support](#language-support-in-
 - **Format file** (`Shift+Alt+F`): formats with the language's formatter (rustfmt, for Rust) as one undo step.
 - **Errors and warnings:** underlined in the text as the server finds them. The line under the editor counts them (click the count, or press `Shift+Alt+P`, for the list; click a problem to go to it) and shows the message of the one the cursor is on. `F8` / `Shift+F8` step through them.
 
-The line under the editor names the server and what it is busy with; one still loading a project has no answers yet. A server starts with the first file of a project and is ended a few minutes after its last file closes. ESLint, Tailwind CSS, and the servers for Python, Go, OCaml, and Haskell run in Neovim only, for now.
+The line under the editor names the server and shows when it is loading a project. A server starts with the first file of a project and is ended a few minutes after its last file closes. Projects configured for Tailwind CSS also get class-name suggestions from the installed Tailwind server. The ESLint integration runs in Neovim.
 
 ### Image viewer
 

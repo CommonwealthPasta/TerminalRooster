@@ -18,6 +18,7 @@ pub struct Ways {
     pub back: bool,
     pub forward: bool,
     pub pick: bool,
+    pub complete: bool,
 }
 
 /// What a key press does in the editor of file `doc`. The editor's own
@@ -35,6 +36,14 @@ pub fn binding(keymap: &Keymap, doc: DocId, ways: Ways, press: KeyPress) -> Opti
     let typed = press.text.as_deref().and_then(|t| t.chars().find(|c| !c.is_control()));
     if let Some(c) = typed.filter(|_| mods.control() && mods.alt()) {
         return Some(Binding::Insert(c));
+    }
+    if ways.complete && mods.is_empty() {
+        match press.key.as_ref() {
+            Key::Named(Named::ArrowDown) => return editor(EditorMsg::StepCompletion(doc, 1)),
+            Key::Named(Named::ArrowUp) => return editor(EditorMsg::StepCompletion(doc, -1)),
+            Key::Named(Named::Enter | Named::Tab) => return editor(EditorMsg::AcceptCompletion(doc, None)),
+            _ => {}
+        }
     }
     // A list of usages over the text: up and down it, and to the one picked.
     if ways.pick && mods.is_empty() {
@@ -215,6 +224,18 @@ mod tests {
         assert_eq!(b(picking, named(Named::F12, Code::F12, Modifiers::SHIFT)), "ShowUsages");
         // Without one they are the text's.
         let text = Ways::default();
+        assert_eq!(b(text, named(Named::Space, Code::Space, Modifiers::CTRL)), "Complete");
+        let completing = Ways { complete: true, ..text };
+        for (key, code) in [(Named::Enter, Code::Enter), (Named::Tab, Code::Tab)] {
+            assert!(matches!(
+                binding(&keymap, DocId(1), completing, named(key, code, none)),
+                Some(Binding::Custom(Message::Editor(EditorMsg::AcceptCompletion(_, None))))
+            ));
+        }
+        for (key, code, rows) in [(Named::ArrowUp, Code::ArrowUp, -1), (Named::ArrowDown, Code::ArrowDown, 1)] {
+            assert!(matches!(binding(&keymap, DocId(1), completing, named(key, code, none)),
+                Some(Binding::Custom(Message::Editor(EditorMsg::StepCompletion(_, n)))) if n == rows));
+        }
         assert_eq!(b(text, named(Named::F12, Code::F12, Modifiers::SHIFT)), "ShowUsages");
         assert!(b(text, named(Named::ArrowDown, Code::ArrowDown, none)).starts_with("Move"));
         assert_eq!(b(text, named(Named::Enter, Code::Enter, none)), "Enter");

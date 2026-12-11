@@ -41,6 +41,8 @@ two-face = { version = "0.4", default-features = false, features = ["syntect-def
 # How many columns a character takes in the editor's minimap; the version
 # other dependencies already bring.
 unicode-width = "0.2"
+# Expand the LSP snippet edits used by HTML, CSS and JSON completions.
+editor-core = "0.5"
 
 # Desktop notifications: Windows toasts (with a click handler), and D-Bus elsewhere.
 [target.'cfg(windows)'.dependencies]

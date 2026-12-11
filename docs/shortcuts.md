@@ -50,6 +50,8 @@ These apply only while a file open in the built-in editor has the keyboard, wher
 | `Ctrl+F` | Find in the file |
 | `F3` / `Shift+F3` | Next / previous match (also from the find box) |
 | `Shift+F10`, menu key | Open the menu at the cursor |
+| `Ctrl+Space` | Show completions at the cursor |
+| `↑` / `↓`, `Enter` or `Tab`, `Esc` | Choose, insert, or dismiss a completion while the list is open |
 | `F12` | Go to definition |
 | `Shift+F12` | Show usages |
 | `Alt+Left` / `Alt+Right` | Go back / forward |

@@ -24,19 +24,39 @@ fn position(content: &Content, line: u32, character: u32, encoding: Encoding) ->
     Position { line, column: encoding.column(&text, character) }
 }
 
-/// Makes a server's `edits` to `content`. Whether there was anything to
-/// make.
-pub(super) fn apply(content: &mut Content, edits: &[TextEdit], encoding: Encoding) -> bool {
+pub(super) enum Caret {
+    Keep,
+    /// Place the caret after the primary edit, or at the first snippet placeholder.
+    Complete(Option<(usize, usize)>),
+}
+
+/// Character offset in the text inserted at `from`, in editor coordinates.
+fn in_insert(from: Position, inserted: &str, offset: usize) -> Position {
+    let bytes = inserted.char_indices().nth(offset).map_or(inserted.len(), |(i, _)| i);
+    let prefix = &inserted[..bytes];
+    match prefix.rsplit_once('\n') {
+        None => Position { column: from.column + bytes, ..from },
+        Some((_, last)) => {
+            Position { line: from.line + prefix.bytes().filter(|&b| b == b'\n').count(), column: last.len() }
+        }
+    }
+}
+
+/// For a completion the first edit inserts the selected item. Keep the caret
+/// at its end as earlier edits (typically imports) move it down the file.
+fn apply(content: &mut Content, edits: &[TextEdit], encoding: Encoding, policy: Caret) -> bool {
     let key = |p: &Position| (p.line, p.column);
-    let mut spans: Vec<(Position, Position, &str)> = edits
+    let mut spans: Vec<_> = edits
         .iter()
-        .map(|edit| {
+        .enumerate()
+        .map(|(index, edit)| {
             let from = position(content, edit.range.start.line, edit.range.start.character, encoding);
             let to = position(content, edit.range.end.line, edit.range.end.character, encoding);
-            if key(&to) < key(&from) { (to, from, edit.new_text.as_str()) } else { (from, to, edit.new_text.as_str()) }
+            let (from, to) = if key(&to) < key(&from) { (to, from) } else { (from, to) };
+            (from, to, edit.new_text.as_str(), index)
         })
         // One that changes nothing isn't one.
-        .filter(|(from, to, new_text)| key(from) != key(to) || !new_text.is_empty())
+        .filter(|(from, to, new_text, _)| key(from) != key(to) || !new_text.is_empty())
         .collect();
     if spans.is_empty() {
         return false;
@@ -48,7 +68,8 @@ pub(super) fn apply(content: &mut Content, edits: &[TextEdit], encoding: Encodin
     spans.sort_by_key(|(from, ..)| std::cmp::Reverse(key(from)));
     let before = content.cursor().position;
     let mut made_up_to: Option<Position> = None;
-    for (from, to, new_text) in spans {
+    let mut caret: Option<Cursor> = None;
+    for (from, to, new_text, index) in spans {
         // Edits of one change don't overlap; one that does is left out.
         if made_up_to.is_some_and(|start| key(&to) > key(&start)) {
             continue;
@@ -60,6 +81,29 @@ pub(super) fn apply(content: &mut Content, edits: &[TextEdit], encoding: Encodin
         } else {
             content.perform(Action::Edit(Edit::Paste(Arc::new(new_text.to_owned()))));
         }
+        if let Caret::Complete(placeholder) = policy {
+            let end = content.cursor().position;
+            if index == 0 {
+                caret = Some(match placeholder {
+                    Some((a, b)) => Cursor {
+                        position: in_insert(from, new_text, b),
+                        selection: (a != b).then(|| in_insert(from, new_text, a)),
+                    },
+                    None => Cursor { position: end, selection: None },
+                });
+            } else if let Some(cursor) = &mut caret {
+                for at in std::iter::once(&mut cursor.position).chain(cursor.selection.as_mut()) {
+                    if at.line == to.line {
+                        at.column = end.column + at.column.saturating_sub(to.column);
+                    }
+                    at.line = end.line + at.line.saturating_sub(to.line);
+                }
+            }
+        }
+    }
+    if let Some(caret) = caret {
+        content.move_to(caret);
+        return true;
     }
     // The cursor back to its line, as near as that still goes.
     let line = before.line.min(content.line_count().saturating_sub(1));
@@ -107,11 +151,11 @@ fn files(n: usize) -> String {
 impl App {
     /// Makes a server's `edits` to the text of an open file, as one step
     /// to undo. Whether anything changed.
-    pub(super) fn edit_doc(&mut self, id: DocId, edits: &[TextEdit], encoding: Encoding) -> bool {
+    pub(super) fn edit_doc(&mut self, id: DocId, edits: &[TextEdit], encoding: Encoding, caret: Caret) -> bool {
         let version = self.next_version();
         let Some(doc) = self.text_mut(id) else { return false };
         let before = Snapshot::of(&doc.content, doc.version);
-        if !apply(&mut doc.content, edits, encoding) {
+        if !apply(&mut doc.content, edits, encoding, caret) {
             return false;
         }
         doc.history.push(before);
@@ -146,7 +190,7 @@ impl App {
             }
             in_editor += 1;
             for id in open {
-                if self.edit_doc(id, &file.edits, encoding) {
+                if self.edit_doc(id, &file.edits, encoding, Caret::Keep) {
                     tasks.push(self.text_changed(id));
                 }
             }
@@ -209,7 +253,7 @@ mod tests {
         for edits in cases {
             for encoding in [Encoding::Utf16, Encoding::Utf8] {
                 let mut content = Content::with_text(original);
-                let changed = apply(&mut content, &edits, encoding);
+                let changed = apply(&mut content, &edits, encoding, Caret::Keep);
                 let expected = apply_edits(original, &edits, encoding);
                 assert_eq!(text(&content), expected, "{edits:?} {encoding:?}");
                 assert_eq!(changed, expected != original, "{edits:?}");
@@ -222,12 +266,12 @@ mod tests {
     fn the_cursor_stays_on_its_line() {
         let mut content = Content::with_text("fn a() {}\nfn main() {a();}\n");
         content.set_cursor(Position { line: 1, column: 11 });
-        assert!(apply(&mut content, &[edit((1, 11), (1, 15), "\n    a();\n")], Encoding::Utf8));
+        assert!(apply(&mut content, &[edit((1, 11), (1, 15), "\n    a();\n")], Encoding::Utf8, Caret::Keep));
         assert_eq!(text(&content), "fn a() {}\nfn main() {\n    a();\n}\n");
         assert_eq!(content.cursor().position, Position { line: 1, column: 11 });
         // A line that got shorter: at its end.
         content.set_cursor(Position { line: 2, column: 8 });
-        assert!(apply(&mut content, &[edit((2, 0), (2, 8), "a")], Encoding::Utf8));
+        assert!(apply(&mut content, &[edit((2, 0), (2, 8), "a")], Encoding::Utf8, Caret::Keep));
         assert_eq!(content.cursor().position, Position { line: 2, column: 1 });
     }
 
