@@ -808,8 +808,10 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let (Some(last), Some(drag)) = (state.drag, &self.on_drag) else { return };
+                // (As above: the cursor has the pointer where the page is.)
+                let Some(position) = cursor.land().position() else { return };
                 // Above or below the hunk: its first or last line.
                 let y = (position.y - bounds.y).clamp(0.0, (bounds.height - 1.0).max(0.0));
                 if let Some(line) = Self::line_at(state, &m, y).filter(|l| *l != last) {
@@ -1229,6 +1231,8 @@ mod tests {
         Pressed(TextPos, Grab),
         Dragged(&'static str, TextPos),
         Released,
+        Chose(usize),
+        DraggedOnto(usize),
     }
 
     /// Space above and below the hunks, which the page is scrolled past.
@@ -1343,5 +1347,17 @@ mod tests {
                 // Below the hunks: nothing.
             ]
         );
+    }
+
+    #[test]
+    fn lines_are_chosen_by_dragging_where_the_page_is_scrolled_to() {
+        let (a, b) = hunks();
+        let said = drive(
+            &a,
+            &b,
+            |lines, name| if name == "a" { lines.on_choose(|l, _| Said::Chose(l), Said::DraggedOnto) } else { lines },
+            &[(1.0, 0.0, Step::Press), (1.0, 1.0, Step::Move)],
+        );
+        assert_eq!(said, [Said::Chose(0), Said::DraggedOnto(1)]);
     }
 }
