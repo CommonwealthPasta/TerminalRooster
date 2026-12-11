@@ -50,7 +50,7 @@ pub use termroost_core::files::FolderRead;
 use termroost_core::files::new_file_path;
 #[cfg(test)]
 use termroost_core::files::{create_file, create_folder, list_dir};
-use termroost_core::git::{Change, Changed, FileStatus};
+use termroost_core::git::{self, Change, Changed, FileStatus};
 
 use crate::app::{App, Dialog, Message};
 use crate::context_menu::context_menu;
@@ -104,6 +104,8 @@ pub struct FilesState {
     /// session shown is on another, they are forgotten: the same path can
     /// be a different folder there.
     host: Option<String>,
+    /// Root last read for display. A folder can change while another root is watched.
+    root: Option<PathBuf>,
     /// Folders shown open, by full path. The root is always open.
     expanded: HashSet<PathBuf>,
     /// What was read of each folder.
@@ -496,11 +498,15 @@ fn push_rows<'a>(
 }
 
 impl App {
-    /// The folder the Files tab shows: the visible session's.
+    /// The session's starting folder, or the focused terminal's folder when it leaves that tree.
     pub(crate) fn files_root(&self) -> Option<PathBuf> {
         let s = self.core.state();
         match s.active_tab() {
-            Some(tab) => Some(s.tab_working_dir(tab)),
+            Some(tab) => {
+                let start = s.tab_working_dir(tab);
+                let cwd = tab.focused_pane.and_then(|id| s.pane(id)).and_then(|pane| pane.cwd.as_ref());
+                Some(cwd.filter(|dir| !git::is_within(dir, &start)).cloned().unwrap_or(start))
+            }
             None => s.selected_project.and_then(|p| s.project(p)).map(|p| p.working_dir.clone()),
         }
     }
@@ -528,18 +534,19 @@ impl App {
         self.prefs.panel_open && self.prefs.side_tab == SideTab::Files && self.settings.is_none()
     }
 
-    /// Reads the shown root folder if it hasn't been read yet (a new session,
-    /// or one that moved to another folder).
+    /// Reads newly shown folders, including cached ones that weren't being watched.
     pub(crate) fn ensure_files_root(&mut self) -> Option<Task<Message>> {
         if !self.files_shown() {
             return None;
         }
         let root = self.files_root()?;
         self.check_files_host(&self.files_machine());
-        if self.files.listings.contains_key(&root) || self.files.reading.contains(&root) {
+        if self.files.root.as_ref() == Some(&root)
+            && (self.files.listings.contains_key(&root) || self.files.reading.contains(&root))
+        {
             return None;
         }
-        Some(self.read_dirs(vec![root]))
+        Some(self.read_files_tree(root))
     }
 
     /// Closes the menu of an entry, if one is open.
@@ -552,9 +559,16 @@ impl App {
     pub(crate) fn refresh_files(&mut self) -> Task<Message> {
         self.files.watch.retry();
         match self.files_root().filter(|_| self.files_shown()) {
-            Some(root) => self.read_dirs(shown_dirs(&root, &self.files)),
+            Some(root) => self.read_files_tree(root),
             None => Task::none(),
         }
+    }
+
+    fn read_files_tree(&mut self, root: PathBuf) -> Task<Message> {
+        self.check_files_host(&self.files_machine());
+        let dirs = shown_dirs(&root, &self.files);
+        self.files.root = Some(root);
+        self.read_dirs(dirs)
     }
 
     /// Watches what the Files tab shows, or nothing when it is not on screen.
@@ -1260,6 +1274,31 @@ fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool, link: bool, remote: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_follow_the_terminal_outside_its_starting_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let child = project.join("src");
+        let sibling = dir.path().join("project-tools");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), &project);
+        let pane = app.core.state().active_tab().unwrap().focused_pane.unwrap();
+        let _ = app.update(Message::ShowPanel(SideTab::Files));
+        assert_eq!(app.files_root().as_ref(), Some(&project));
+        for (cwd, expected) in [(&child, &project), (&sibling, &sibling), (&child, &project), (&project, &project)] {
+            let _ = app.update(Message::Core(termroost_core::Event::CwdChanged { pane, dir: cwd.clone() }));
+            assert_eq!(app.files_root().as_ref(), Some(expected), "terminal is in {cwd:?}");
+        }
+
+        let _ = app.update(Message::Split(pane, termroost_core::Axis::Vertical));
+        let _ = app.update(Message::Core(termroost_core::Event::CwdChanged { pane, dir: sibling.clone() }));
+        assert_eq!(app.files_root().as_ref(), Some(&project), "a background pane moved");
+        let _ = app.update(Message::FocusPane(pane));
+        assert_eq!(app.files_root().as_ref(), Some(&sibling));
+    }
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
