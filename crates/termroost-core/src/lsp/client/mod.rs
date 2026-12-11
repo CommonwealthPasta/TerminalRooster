@@ -10,6 +10,7 @@
 //! messages from servers arrive on [`Hub::incoming`], and each one is handed
 //! back to [`Hub::handle`], which says what came of it ([`Event`]).
 
+mod completion;
 mod server;
 mod setup;
 mod text;
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+pub use self::completion::Completion;
 use self::server::{Pending, Server, State};
 pub use self::setup::{Root, Target, target};
 pub use self::text::{Encoding, Pos, Range, TextEdit, apply_edits};
@@ -66,6 +68,9 @@ pub type At = (usize, usize);
 /// What can be asked of a file's server.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    /// Suggestions at the caret. A trigger character is sent only when
+    /// the server registered it; ordinary typing and manual requests invoke completion.
+    Completion { at: At, typed: Option<char> },
     /// Where what is at a place is defined.
     Definition(At),
     /// What refers to what is at a place: its usages, where it is declared
@@ -87,6 +92,7 @@ pub enum Request {
 /// The kind of a [`Request`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    Completion,
     Definition,
     References,
     Occurrences,
@@ -99,6 +105,7 @@ pub enum Kind {
 impl Request {
     pub fn kind(&self) -> Kind {
         match self {
+            Request::Completion { .. } => Kind::Completion,
             Request::Definition(_) => Kind::Definition,
             Request::References(_) => Kind::References,
             Request::Occurrences(_) => Kind::Occurrences,
@@ -158,6 +165,7 @@ pub struct WorkspaceEdit {
 /// A server's answer to a [`Request`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
+    Completion(Vec<Completion>, Encoding),
     Definition(Vec<Location>),
     /// File by file, down each file; each place once.
     References(Vec<Location>),
@@ -276,6 +284,8 @@ struct Doc {
     version: i32,
     text: String,
     with: With,
+    /// Contextual suggestions such as Tailwind classes in a JSX file.
+    secondary: Option<(Target, With)>,
     /// What its server finds in it, by kind (the identifier it is asked
     /// by; "" for what it sends unasked), as the server counts.
     found: BTreeMap<String, Vec<(Range, Diagnostic)>>,
@@ -288,6 +298,12 @@ struct Doc {
 
 /// How to run each installed server, by name.
 type Installed = fn() -> BTreeMap<&'static str, super::Server>;
+
+impl Doc {
+    fn served_by(&self, id: ServerId) -> bool {
+        self.with == With::Server(id) || self.secondary.as_ref().is_some_and(|(_, with)| *with == With::Server(id))
+    }
+}
 
 /// Every language server that runs, and the files open in them.
 pub struct Hub {
@@ -352,10 +368,6 @@ impl Hub {
         self.servers.iter().find(|s| s.id == id)
     }
 
-    fn server_mut(&mut self, id: ServerId) -> Option<&mut Server> {
-        self.servers.iter_mut().find(|s| s.id == id)
-    }
-
     /// Where language support for file `path` stands.
     pub fn status(&self, path: &Path) -> Status {
         let Some(doc) = self.docs.get(&uri::key(path)) else { return Status::None };
@@ -381,7 +393,12 @@ impl Hub {
     pub fn missing(&self, path: &Path) -> Option<Package> {
         match self.status(path) {
             Status::NotInstalled(package) => Some(package),
-            _ => None,
+            _ => self
+                .docs
+                .get(&uri::key(path))?
+                .secondary
+                .as_ref()
+                .and_then(|(target, with)| (*with == With::NotInstalled).then_some(target.package)),
         }
     }
 
@@ -393,8 +410,14 @@ impl Hub {
         if self.docs.contains_key(&key) {
             return self.change(path, text);
         }
-        let Some(target) = setup::target(path) else { return };
+        let primary = setup::target(path);
+        let mut secondary = setup::tailwind(path, primary.as_ref());
+        let Some(target) = primary.or_else(|| secondary.take()) else { return };
         let with = self.attach(&target);
+        let secondary = secondary.map(|t| {
+            let with = self.attach(&t);
+            (t, with)
+        });
         let doc = Doc {
             path: path.to_path_buf(),
             uri: uri::from_path(path),
@@ -402,13 +425,12 @@ impl Hub {
             version: 1,
             text,
             with,
+            secondary,
             found: BTreeMap::new(),
             answers: BTreeMap::new(),
             told: Vec::new(),
         };
-        if let With::Server(id) = with
-            && let Some(server) = self.server_mut(id)
-        {
+        for server in self.servers.iter_mut().filter(|s| doc.served_by(s.id)) {
             server.idle_since = None;
             if server.state == State::Ready {
                 did_open(server, &key, &doc);
@@ -426,51 +448,73 @@ impl Hub {
         }
         doc.version += 1;
         doc.text = text;
-        let With::Server(id) = doc.with else { return };
-        let Some(server) = self.servers.iter_mut().find(|s| s.id == id && s.state == State::Ready) else { return };
-        let params = json!({
-            "textDocument": { "uri": doc.uri, "version": doc.version },
-            "contentChanges": [{ "text": doc.text }],
-        });
-        server.notify("textDocument/didChange", params);
-        pull(server, &key, doc);
+        for server in self.servers.iter_mut().filter(|s| doc.served_by(s.id) && s.state == State::Ready) {
+            let params = json!({
+                "textDocument": { "uri": doc.uri, "version": doc.version },
+                "contentChanges": [{ "text": doc.text }],
+            });
+            server.notify("textDocument/didChange", params);
+            if doc.with == With::Server(server.id) {
+                pull(server, &key, doc);
+            }
+        }
     }
 
     /// An open file was written to disk as its text is.
     pub fn saved(&mut self, path: &Path) {
         let Some(doc) = self.docs.get(&uri::key(path)) else { return };
-        let With::Server(id) = doc.with else { return };
-        let Some(server) = self.server(id).filter(|s| s.state == State::Ready) else { return };
-        // Only a server that said it wants to know.
-        let save = server.capabilities.get("textDocumentSync").and_then(|sync| sync.get("save"));
-        if save.is_some_and(|save| !save.is_null() && save.as_bool() != Some(false)) {
-            server.notify("textDocument/didSave", json!({ "textDocument": { "uri": doc.uri } }));
+        for server in self.servers.iter().filter(|s| doc.served_by(s.id) && s.state == State::Ready) {
+            // Only a server that said it wants to know.
+            let save = server.capabilities.pointer("/textDocumentSync/save");
+            if save.is_some_and(|save| !save.is_null() && save.as_bool() != Some(false)) {
+                server.notify("textDocument/didSave", json!({ "textDocument": { "uri": doc.uri } }));
+            }
         }
     }
 
     /// A file is no longer open in any editor.
     pub fn close(&mut self, path: &Path) {
         let Some(doc) = self.docs.remove(&uri::key(path)) else { return };
-        let With::Server(id) = doc.with else { return };
-        let others = self.docs.values().any(|d| d.with == With::Server(id));
-        let Some(server) = self.server_mut(id) else { return };
-        if server.state == State::Ready {
-            server.notify("textDocument/didClose", json!({ "textDocument": { "uri": doc.uri } }));
+        for server in self.servers.iter_mut().filter(|s| doc.served_by(s.id)) {
+            if server.state == State::Ready {
+                server.notify("textDocument/didClose", json!({ "textDocument": { "uri": doc.uri } }));
+            }
+            if !self.docs.values().any(|d| d.served_by(server.id)) {
+                server.idle_since = Some(Instant::now());
+            }
         }
-        if !others {
-            server.idle_since = Some(Instant::now());
-        }
+    }
+
+    /// Whether this server completes after this punctuation (for example ':' in Rust).
+    pub fn completion_trigger(&self, path: &Path, typed: char) -> bool {
+        let Some(doc) = self.docs.get(&uri::key(path)) else { return false };
+        self.servers.iter().any(|s| doc.served_by(s.id) && completion::is_trigger(&s.capabilities, typed))
     }
 
     /// Asks the server of open file `path` for something. Its answer comes
     /// as an [`Event::Answered`] with the id returned.
     pub fn request(&mut self, path: &Path, request: Request) -> Result<RequestId, Refused> {
+        self.request_from(path, request, false)
+    }
+
+    /// Ask for framework-specific completions alongside the file's own language (Tailwind in HTML, for example).
+    pub fn secondary_completion(&mut self, path: &Path, at: At, typed: Option<char>) -> Result<RequestId, Refused> {
+        self.request_from(path, Request::Completion { at, typed }, true)
+    }
+
+    fn request_from(&mut self, path: &Path, request: Request, secondary: bool) -> Result<RequestId, Refused> {
         let key = uri::key(path);
         let doc = self.docs.get(&key).ok_or(Refused::NotServed)?;
-        let name = doc.target.server;
-        let id = match doc.with {
+        let (target, with) = if secondary {
+            let (t, w) = doc.secondary.as_ref().ok_or(Refused::NotServed)?;
+            (t, *w)
+        } else {
+            (&doc.target, doc.with)
+        };
+        let name = target.server;
+        let id = match with {
             With::Server(id) => id,
-            With::NotInstalled => return Err(Refused::NotInstalled(doc.target.package)),
+            With::NotInstalled => return Err(Refused::NotInstalled(target.package)),
             With::NoProject => return Err(Refused::NotServed),
             With::Failed => return Err(Refused::Stopped(name)),
         };
@@ -487,6 +531,17 @@ impl Hub {
         };
         let file = json!({ "uri": doc.uri });
         let (method, capability, params) = match &request {
+            Request::Completion { at, typed } => {
+                let context = match typed.filter(|&c| completion::is_trigger(&server.capabilities, c)) {
+                    Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c }),
+                    None => json!({ "triggerKind": 1 }),
+                };
+                (
+                    "textDocument/completion",
+                    "completionProvider",
+                    json!({ "textDocument": file, "position": place(*at), "context": context }),
+                )
+            }
             Request::Definition(at) => (
                 "textDocument/definition",
                 "definitionProvider",
@@ -558,10 +613,24 @@ impl Hub {
         if self.ended.get(&(target.server, root_key)).is_some_and(|n| *n >= MAX_STARTS) {
             return With::Failed;
         }
-        let Some(how) = (self.installed)().remove(target.server) else { return With::NotInstalled };
+        let Some(mut how) = (self.installed)().remove(target.server) else { return With::NotInstalled };
+        if target.package == Package::OCaml && !how.cmd.iter().any(|arg| arg == "--root") {
+            if root.join("_opam").join("bin").join(format!("ocamllsp{}", std::env::consts::EXE_SUFFIX)).is_file() {
+                how.cmd.truncate(1);
+                how.cmd.extend(["exec", "--", "ocamllsp"].map(String::from));
+            } else if !how.cmd.iter().any(|arg| arg == "--switch") {
+                return With::NotInstalled;
+            }
+        }
+        if target.package == Package::Python {
+            let python = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
+            if let Some(venv) = [".venv", "venv"].iter().map(|dir| root.join(dir).join(python)).find(|p| p.is_file()) {
+                how.settings.get_or_insert_with(|| json!({}))["python"]["pythonPath"] = json!(venv);
+            }
+        }
         self.next_server += 1;
         let id = ServerId(self.next_server);
-        match Server::spawn(id, target.server, root, &how.cmd, &how.path, self.incoming.0.clone()) {
+        match Server::spawn(id, target.server, root, &how, self.incoming.0.clone()) {
             Ok(server) => {
                 self.started(server, how.settings.as_ref());
                 With::Server(id)
@@ -595,23 +664,33 @@ impl Hub {
     /// Servers were installed (or removed): files whose server wasn't
     /// there get one now.
     pub fn installed_changed(&mut self) {
-        let waiting: Vec<String> =
-            self.docs.iter().filter(|(_, d)| d.with == With::NotInstalled).map(|(key, _)| key.clone()).collect();
-        for key in waiting {
-            let Some(target) = self.docs.get(&key).map(|d| d.target.clone()) else { continue };
+        let mut waiting = Vec::new();
+        for (key, doc) in &self.docs {
+            if doc.with == With::NotInstalled {
+                waiting.push((key.clone(), doc.target.clone(), false));
+            }
+            if let Some((target, With::NotInstalled)) = &doc.secondary {
+                waiting.push((key.clone(), target.clone(), true));
+            }
+        }
+        for (key, target, secondary) in waiting {
             let with = self.attach(&target);
             if let Some(doc) = self.docs.get_mut(&key) {
-                doc.with = with;
+                if secondary {
+                    doc.secondary = Some((target, with));
+                } else {
+                    doc.with = with;
+                }
             }
-            self.open_in_ready(&key);
+            self.open_in_ready(&key, with);
         }
     }
 
     /// Tells the server of the file with `key` of it, if it is ready to
     /// hear: one still starting is told when it is.
-    fn open_in_ready(&mut self, key: &str) {
+    fn open_in_ready(&mut self, key: &str, with: With) {
         let Some(doc) = self.docs.get(key) else { return };
-        let With::Server(id) = doc.with else { return };
+        let With::Server(id) = with else { return };
         if let Some(server) = self.servers.iter_mut().find(|s| s.id == id) {
             server.idle_since = None;
             if server.state == State::Ready {
@@ -677,7 +756,13 @@ impl Hub {
                 events.push(Event::Answered { id, answer: Err(Refused::Stopped(server.name).to_string()) });
             }
         }
-        for doc in self.docs.values_mut().filter(|d| d.with == With::Server(server.id)) {
+        for doc in self.docs.values_mut().filter(|d| d.served_by(server.id)) {
+            if doc.with != With::Server(server.id) {
+                if let Some((_, with)) = &mut doc.secondary {
+                    *with = With::Failed;
+                }
+                continue;
+            }
             doc.with = With::Failed;
             doc.found.clear();
             doc.answers.clear();
@@ -714,7 +799,7 @@ impl Hub {
                 server.notify("initialized", json!({}));
                 server.notify("workspace/didChangeConfiguration", json!({ "settings": server.settings }));
                 let id = server.id;
-                for (key, doc) in self.docs.iter().filter(|(_, d)| d.with == With::Server(id)) {
+                for (key, doc) in self.docs.iter().filter(|(_, d)| d.served_by(id)) {
                     did_open(server, key, doc);
                 }
                 vec![Event::Changed]
@@ -884,6 +969,11 @@ fn capabilities() -> Value {
         "textDocument": {
             "synchronization": { "didSave": true },
             "definition": { "linkSupport": true },
+            "completion": {
+                "contextSupport": true,
+                "completionItem": { "snippetSupport": true, "insertReplaceSupport": true },
+                "completionList": { "itemDefaults": ["editRange", "insertTextFormat"] }
+            },
             "references": {},
             "documentHighlight": {},
             "hover": { "contentFormat": ["markdown", "plaintext"] },
@@ -911,7 +1001,9 @@ fn did_open(server: &mut Server, key: &str, doc: &Doc) {
         "text": doc.text,
     });
     server.notify("textDocument/didOpen", json!({ "textDocument": file }));
-    pull(server, key, doc);
+    if doc.with == With::Server(server.id) {
+        pull(server, key, doc);
+    }
 }
 
 /// Asks a server for what it finds in a file, of each kind it gives only
@@ -1012,6 +1104,7 @@ fn diagnostics(list: &Value) -> Vec<(Range, Diagnostic)> {
 /// A server's `result` for a request of `kind` about `doc`, read.
 fn answer(kind: Kind, result: &Value, encoding: Encoding, doc: Option<&Doc>) -> Answer {
     match kind {
+        Kind::Completion => Answer::Completion(completion::items(result), encoding),
         Kind::Definition => {
             let one = |value: &Value| {
                 // A link names the file and the name in it; a location just

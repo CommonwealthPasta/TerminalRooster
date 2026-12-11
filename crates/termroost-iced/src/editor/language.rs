@@ -202,7 +202,7 @@ impl App {
     }
 
     /// Tells a file's server of its text as it is now.
-    fn lsp_sync_doc(&mut self, id: DocId) {
+    pub(super) fn lsp_sync_doc(&mut self, id: DocId) {
         let Some(OpenFile { path, kind: DocKind::Text(doc), .. }) = self.doc_mut(id) else { return };
         if doc.synced.is_none_or(|synced| synced == doc.version) {
             return;
@@ -379,12 +379,15 @@ impl App {
                 Event::Answered { id, answer } => {
                     if let Some(asked) = self.lsp.asked.remove(&id) {
                         tasks.push(self.lsp_answered(asked, answer));
+                    } else {
+                        self.completion_answered(id, answer);
                     }
                 }
                 Event::Said { server, message, error: true } => self.lsp_say(format!("{server}: {message}")),
                 Event::Stopped { server, .. } => self.lsp_say(format!("{server} stopped.")),
                 Event::Diagnostics { path, items } => self.set_problems(&path, items),
-                Event::Said { .. } | Event::Changed => {}
+                Event::Changed => self.completion_server_changed(),
+                Event::Said { .. } => {}
             }
         }
         Task::batch(tasks)
@@ -468,7 +471,7 @@ impl App {
                     self.lsp.note = Some((id, "Not formatted: the text changed meanwhile.".into()));
                     return Task::none();
                 }
-                if self.edit_doc(id, &edits, encoding) {
+                if self.edit_doc(id, &edits, encoding, super::edits::Caret::Keep) {
                     return self.text_changed(id);
                 }
                 self.lsp.note = Some((id, "Nothing to format.".into()));
@@ -848,7 +851,8 @@ mod edit_tests {
         app.lsp.note = None;
         let _ = app.lsp_answered(Asked { doc: id, what: Waiting::CanRename(at) }, Ok(Answer::PrepareRename(None)));
         assert_eq!(app.lsp.note, None);
-        assert!(app.editor_popup.is_none());
+        let DocKind::Text(doc) = &app.shown_doc().unwrap().kind else { panic!("expected text") };
+        assert!(app.editor_popup_view(id, doc).is_none(), "a stale answer opens no rename box");
         // Nothing there to rename.
         app.text_mut(id).unwrap().content.set_cursor(at);
         let _ = app.lsp_answered(Asked { doc: id, what: Waiting::CanRename(at) }, Ok(Answer::PrepareRename(None)));

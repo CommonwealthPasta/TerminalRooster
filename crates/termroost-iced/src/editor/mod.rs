@@ -8,6 +8,7 @@ pub(crate) mod apps;
 mod changes;
 pub(crate) mod code;
 pub(crate) mod code_theme;
+mod completion;
 pub(crate) mod disk;
 mod edits;
 mod external;
@@ -339,6 +340,9 @@ pub enum EditorMsg {
     Server(termroost_core::lsp::client::Incoming),
     /// Time to tell the language servers of what was typed.
     SyncServers,
+    CompleteAfterTyping(DocId, u64),
+    StepCompletion(DocId, isize),
+    AcceptCompletion(DocId, Option<usize>),
     /// Time to end the language servers no file needs any more.
     ServersTick,
     /// Go to one of the places a menu lists, by its number.
@@ -401,6 +405,7 @@ impl EditorMsg {
                 | EditorMsg::Find(..)
                 | EditorMsg::Server(..)
                 | EditorMsg::SyncServers
+                | EditorMsg::CompleteAfterTyping(..)
                 | EditorMsg::RenameInput(..)
                 | EditorMsg::Said(..)
                 | EditorMsg::UsagesRead { .. }
@@ -1059,6 +1064,9 @@ impl App {
 
     /// The text of a file in the built-in editor changed, in whatever way.
     fn text_changed(&mut self, id: DocId) -> Task<Message> {
+        if matches!(&self.editor_popup, Some(Popup { doc, kind: PopupKind::Completion(_), .. }) if *doc == id) {
+            self.editor_popup = None;
+        }
         self.refind(id);
         self.compare(id)
     }
@@ -1277,6 +1285,7 @@ impl App {
             EditorMsg::Action(id, action) => {
                 // Whatever floats over the text is about where the cursor was,
                 // and so is what is said under it.
+                let completing = self.completion_for(id).is_some();
                 self.editor_popup = None;
                 if !matches!(action, Action::Scroll { .. }) {
                     self.lsp.note = None;
@@ -1285,11 +1294,20 @@ impl App {
                 let Some(doc) = self.text_mut(id) else { return Task::none() };
                 match &action {
                     Action::Edit(edit) => {
+                        let trigger = match edit {
+                            Edit::Insert(c) => Some(Some(*c)),
+                            Edit::Backspace if completing => Some(None),
+                            _ => None,
+                        };
                         let kind = history::Kind::of(edit);
                         doc.keep_for_undo(kind);
                         doc.content.perform(action);
                         doc.version = version;
-                        return self.text_changed(id);
+                        let changed = self.text_changed(id);
+                        if let Some(typed) = trigger {
+                            self.queue_completion(id, typed, false);
+                        }
+                        return changed;
                     }
                     // Scrolling doesn't end what is being typed; moving the cursor does.
                     Action::Scroll { .. } => doc.content.perform(action),
@@ -1534,6 +1552,15 @@ impl App {
                 Task::none()
             }
             EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
+            EditorMsg::CompleteAfterTyping(id, version) => {
+                self.request_completion(id, version);
+                Task::none()
+            }
+            EditorMsg::StepCompletion(id, rows) => {
+                self.step_completion(id, rows);
+                Task::none()
+            }
+            EditorMsg::AcceptCompletion(id, index) => self.accept_completion(id, index),
             EditorMsg::SyncServers => {
                 self.lsp_sync();
                 Task::none()

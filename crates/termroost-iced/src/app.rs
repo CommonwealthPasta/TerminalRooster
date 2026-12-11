@@ -1249,6 +1249,13 @@ impl App {
         if self.has_files_to_check() && self.window_focused {
             subs.push(iced::time::every(crate::files::POLL).map(|_| Message::Editor(EditorMsg::DiskPoll)));
         }
+        if let Some(queued) = self.completion_timer() {
+            subs.push(
+                iced::time::every(Duration::from_millis(100))
+                    .with(queued)
+                    .map(|((id, version), _)| Message::Editor(EditorMsg::CompleteAfterTyping(id, version))),
+            );
+        }
         if self.lsp.hub.is_running() {
             subs.push(
                 Subscription::run_with(Servers(self.lsp.hub.incoming()), |s| s.0.clone())
@@ -3457,6 +3464,7 @@ impl App {
             | Action::FindPrevious
             | Action::EditorMenu
             | Action::GoToDefinition
+            | Action::Complete
             | Action::ShowUsages
             | Action::GoBack
             | Action::GoForward

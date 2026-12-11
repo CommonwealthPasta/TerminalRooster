@@ -32,6 +32,7 @@ pub struct Popup {
 
 #[derive(Clone, Debug)]
 pub enum PopupKind {
+    Completion(super::completion::Suggestions),
     /// What can be done at the cursor, or with the selection.
     Menu,
     /// The places something is defined at, to pick one.
@@ -43,7 +44,11 @@ pub enum PopupKind {
     /// its documentation, as Markdown.
     Info(String),
     /// A new name for what is at `at`, being typed; it `was` called that.
-    Rename { at: Position, name: String, was: String },
+    Rename {
+        at: Position,
+        name: String,
+        was: String,
+    },
 }
 
 impl App {
@@ -73,6 +78,10 @@ impl App {
         self.editor_popup = None;
         let act = |app: &mut App, action| app.update_editor(EditorMsg::Action(id, action));
         match action {
+            Action::Complete => {
+                self.queue_completion(id, None, true);
+                Task::none()
+            }
             Action::EditorSave => self.update_editor(EditorMsg::Save(id)),
             Action::EditorUndo => self.update_editor(EditorMsg::Undo(id)),
             Action::EditorRedo => self.update_editor(EditorMsg::Redo(id)),
@@ -140,6 +149,7 @@ impl App {
     ) -> Option<(Element<'a, Message>, PopupAt)> {
         let popup = self.editor_popup.as_ref().filter(|popup| popup.doc == id)?;
         let content = match &popup.kind {
+            PopupKind::Completion(list) => self.completion_menu(id, list)?,
             PopupKind::Menu => self.editor_menu(id, t),
             PopupKind::Places(places) => self.places_menu(id, places),
             PopupKind::Usages => self.usages_popup()?,
@@ -186,6 +196,7 @@ impl App {
         // What a language server is asked: only of a file that has one.
         let served = self.doc(id).is_some_and(|(_, doc)| self.lsp_ready(&doc.path));
         let items = column![
+            item("Show completions", Action::Complete, true),
             item("Go to definition", Action::GoToDefinition, served),
             item("Show usages", Action::ShowUsages, served),
             item("Show type and docs", Action::ShowInfo, served),
@@ -307,7 +318,8 @@ mod tests {
         // Typing closes it.
         let typed = text_editor::Action::Edit(Edit::Insert('x'));
         let _ = app.update(Message::Editor(EditorMsg::Action(id, typed)));
-        assert!(app.editor_popup.is_none());
+        let DocKind::Text(doc) = &app.shown_doc().unwrap().kind else { panic!("expected text") };
+        assert!(app.editor_popup_view(id, doc).is_none(), "typing closes the menu");
     }
 
     #[test]

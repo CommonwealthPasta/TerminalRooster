@@ -69,22 +69,22 @@ pub(super) struct Server {
 }
 
 impl Server {
-    /// Starts `command` in `root` with `paths` first on its PATH, and the
+    /// Starts the installed server in `root` with its environment, and the
     /// threads that pass its messages on to `incoming`.
     pub fn spawn(
         id: ServerId,
         name: &'static str,
         root: &Path,
-        command: &[String],
-        paths: &[String],
+        how: &crate::lsp::Server,
         incoming: async_channel::Sender<Incoming>,
     ) -> std::io::Result<Server> {
-        let (program, args) = command.split_first().ok_or_else(|| std::io::Error::other("no command"))?;
+        let (program, args) = how.cmd.split_first().ok_or_else(|| std::io::Error::other("no command"))?;
         let mut cmd = Command::new(program);
+        cmd.envs(&how.env);
         cmd.args(args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if !paths.is_empty() {
+        if !how.path.is_empty() {
             let old = std::env::var_os("PATH").unwrap_or_default();
-            let all = paths.iter().map(PathBuf::from).chain(std::env::split_paths(&old));
+            let all = how.path.iter().map(PathBuf::from).chain(std::env::split_paths(&old));
             if let Ok(path) = std::env::join_paths(all) {
                 cmd.env("PATH", path);
             }

@@ -134,6 +134,7 @@ impl App {
                     back: self.lsp.can_go_back(),
                     forward: self.lsp.can_go_forward(),
                     pick: self.picking_usage(id),
+                    complete: self.completion_for(id).is_some_and(|s| s.is_ready()),
                 };
                 let (found, found_now) = self.find_shades(id, t);
                 let mut editor =
