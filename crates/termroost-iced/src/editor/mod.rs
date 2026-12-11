@@ -25,6 +25,7 @@ mod problems;
 mod saved;
 #[cfg(test)]
 mod scroll_bench;
+mod strip;
 mod text;
 mod usages;
 mod view;
@@ -286,6 +287,11 @@ pub enum EditorMsg {
     /// asking once about all those with unsaved changes. The tab is shown
     /// if the file shown is closed.
     CloseBeside(Option<DocId>, Side),
+    /// Move a document tab to the position currently occupied by another.
+    MoveTab {
+        id: DocId,
+        to: DocId,
+    },
     /// Open the menu of a tab of the strip, or close it (`None`).
     Menu(Option<MenuOf>),
     /// Neovim or Vim was asked to quit a moment ago: if it hasn't (it has
@@ -1200,6 +1206,20 @@ impl App {
             EditorMsg::Close(id) => {
                 self.strip_menu = None;
                 self.close_docs(vec![id])
+            }
+            EditorMsg::MoveTab { id, to } => {
+                self.strip_menu = None;
+                let Some(files) = self.session_files_mut() else { return Task::none() };
+                let position = |id| files.open.iter().position(|doc| doc.id == id);
+                if let (Some(from), Some(to)) = (position(id), position(to))
+                    && from != to
+                {
+                    let doc = files.open.remove(from);
+                    files.open.insert(to, doc);
+                    self.open_files_dirty = true;
+                    return self.focus_active();
+                }
+                Task::none()
             }
             EditorMsg::CloseBeside(tab, side) => {
                 self.strip_menu = None;

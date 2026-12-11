@@ -68,7 +68,7 @@ impl App {
         // Right-clicking a tab opens its menu, under it.
         let with_menu = |tab: Element<'a, Message>, of: MenuOf, at: usize| {
             let tab = mouse_area(tab).on_right_press(Message::Editor(EditorMsg::Menu(Some(of))));
-            let menu = (self.strip_menu == Some(of)).then(|| tab_menu(of, at, files.open.len()));
+            let menu = (self.strip_menu == Some(of)).then(|| tab_menu(of, at, &files.open));
             Element::from(context_menu(tab, menu, Message::Editor(EditorMsg::Menu(None))))
         };
         let terminals =
@@ -92,7 +92,8 @@ impl App {
             let item = tip(item, display_dir(&doc.path), tooltip::Position::Bottom);
             strip = strip.push(with_menu(item, MenuOf::Doc(doc.id), at));
         }
-        container(column![container(strip.wrap()).padding([5, 8]), ui::divider()]).into()
+        let strip = super::strip::draggable_tabs(strip, &files.open);
+        container(column![container(strip).padding([5, 8]), ui::divider()]).into()
     }
 
     /// A file shown in place of the terminals.
@@ -273,9 +274,8 @@ fn conflict_banner<'a>(id: DocId, conflict: Option<Conflict>) -> Element<'a, Mes
     banner(message, buttons, tone)
 }
 
-/// The menu of tab `of` of the strip, `at` among the `open` files (the
-/// terminals' tab is left of them all): what it closes.
-fn tab_menu<'a>(of: MenuOf, at: usize, open: usize) -> Element<'a, Message> {
+/// The menu of a tab at its current position among the open documents.
+fn tab_menu<'a>(of: MenuOf, at: usize, open: &[OpenFile]) -> Element<'a, Message> {
     let item = |label: &'static str, msg: EditorMsg| {
         button(text(label).size(13))
             .width(Length::Fill)
@@ -287,14 +287,20 @@ fn tab_menu<'a>(of: MenuOf, at: usize, open: usize) -> Element<'a, Message> {
     match of {
         MenuOf::Terminals => items = items.push(item("Close all other tabs", EditorMsg::CloseBeside(None, Side::Both))),
         MenuOf::Doc(id) => {
+            if at > 0 {
+                items = items.push(item("Move tab left", EditorMsg::MoveTab { id, to: open[at - 1].id }));
+            }
+            if let Some(next) = open.get(at + 1) {
+                items = items.push(item("Move tab right", EditorMsg::MoveTab { id, to: next.id }));
+            }
             items = items.push(item("Close", EditorMsg::Close(id)));
-            if open > 1 {
+            if open.len() > 1 {
                 items = items.push(item("Close other tabs", EditorMsg::CloseBeside(Some(id), Side::Both)));
             }
             if at > 0 {
                 items = items.push(item("Close tabs to the left", EditorMsg::CloseBeside(Some(id), Side::Left)));
             }
-            if at + 1 < open {
+            if at + 1 < open.len() {
                 items = items.push(item("Close tabs to the right", EditorMsg::CloseBeside(Some(id), Side::Right)));
             }
         }
