@@ -840,6 +840,8 @@ pub struct DiffColors {
     /// Over the line whose menu is open, and its outline.
     pub marked: Color,
     pub marked_edge: Color,
+    /// Behind text selected.
+    pub selection: Color,
     pub number: Color,
     pub text: Color,
 }
@@ -854,6 +856,8 @@ pub fn diff_colors(t: &Theme) -> DiffColors {
         chosen_bar: accent(t),
         marked: ink(t).scale_alpha(by_tone(t, 0.06, 0.08)),
         marked_edge: accent(t),
+        // As in text to copy from, such as the commit's message.
+        selection: accent(t).scale_alpha(0.3),
         number: faint(t),
         text: ink(t),
     }

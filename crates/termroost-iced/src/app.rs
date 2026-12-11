@@ -1875,6 +1875,10 @@ impl App {
                 if let Some(task) = self.find_key(&key, physical_key, modifiers) {
                     return task;
                 }
+                // Copying from a commit.
+                if let Some(task) = self.commit_key(&key, physical_key, modifiers) {
+                    return task;
+                }
                 if let Some(action) = self.keymap.action(&key, physical_key, modifiers)
                     && !action.in_terminal()
                 {

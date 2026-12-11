@@ -11,7 +11,7 @@ use iced::{Alignment, Element, Font, Length};
 use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature, Version};
 
 use super::changes_view::hunk_items;
-use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, MessagePart, Place};
+use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, MessagePart, Place, Selection, Spot};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
 use crate::diff_lines::{self, DiffLines, FileColors};
@@ -42,7 +42,7 @@ impl App {
             .map_or(&[][..], |x| &x.refs[..]);
         let mut page = column![commit_card(doc, c, d, refs, &self.keymap), summary(doc, c, &d.files)].spacing(12);
         let theme = self.diff_theme();
-        for file in &d.files {
+        for (index, file) in d.files.iter().enumerate() {
             let open = (file.status != FileStatus::Deleted).then(|| {
                 let path = c.repo.worktree.join(&file.path);
                 icon_button(Icon::Open, Message::Files(FilesMsg::Open(path)), "Open the file as it is now")
@@ -54,7 +54,8 @@ impl App {
                 let colors = self.sources.colors(file, theme);
                 let place = Place { doc, section: None, version: Version::Commit(d.id.clone()) };
                 let font_size = self.prefs.font_size;
-                block = block.push(file_body(&place, self.line_menu.as_ref(), file, font_size, theme, colors));
+                let shown = Shown { place, menu: self.line_menu.as_ref(), selection: c.selection.as_ref(), index };
+                block = block.push(file_body(&shown, file, font_size, theme, colors));
             }
             page = page.push(container(block).width(Length::Fill).style(theme::diff_file));
         }
@@ -76,9 +77,9 @@ impl App {
         context_menu(page, menu, Message::GitView(GitViewMsg::LineMenu(None))).at_pointer().into()
     }
 
-    /// The menu of a line of a hunk: it opens the file there, and among the
-    /// changes stages, unstages or reverts the hunk (or the lines chosen in
-    /// it).
+    /// The menu of a line of a hunk: it opens the file there, copies the
+    /// text selected, and among the changes stages, unstages or reverts the
+    /// hunk (or the lines chosen in it).
     fn line_menu<'a>(&'a self, at: &LineAt) -> Element<'a, Message> {
         let item = |label: String, press: Option<Message>| {
             button(text(label).size(13))
@@ -89,12 +90,16 @@ impl App {
                 .into()
         };
         let open = item("Open at this line".into(), Some(Message::GitView(GitViewMsg::OpenLine(at.clone()))));
-        let changes = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc);
-        let hunk_items = match changes.map(|d| &d.kind) {
-            Some(DocKind::Changes(c)) => hunk_items(c, at),
-            _ => Vec::new(),
-        };
-        let items = std::iter::once(open).chain(hunk_items.into_iter().map(|(label, press)| item(label, press)));
+        let mut items: Vec<Element<'a, Message>> = vec![open];
+        let doc = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc);
+        if let Some(DocKind::Commit(c)) = doc.map(|d| &d.kind)
+            && c.selection.as_ref().is_some_and(|s| !s.is_empty())
+        {
+            items.push(item("Copy".into(), Some(Message::GitView(GitViewMsg::CopySelected(at.place.doc)))));
+        }
+        if let Some(DocKind::Changes(c)) = doc.map(|d| &d.kind) {
+            items.extend(hunk_items(c, at).into_iter().map(|(label, press)| item(label, press)));
+        }
         container(column(items)).padding(4).width(180).style(theme::menu).into()
     }
 }
@@ -360,23 +365,43 @@ pub(super) fn file_body_with<'a>(
     container(body.push(space::vertical().height(4))).width(Length::Fill).into()
 }
 
-/// A file's hunks of a commit, shown at `place`, to look at (a line's
-/// menu `open`), its code in the colors of `theme` (`colors` once the whole
-/// file is read).
+/// Where a file of a commit is shown: at `place`, a line's menu `menu`
+/// open, `selection` of the commit's text selected, the file `index` of the
+/// commit's.
+struct Shown<'a> {
+    place: Place,
+    menu: Option<&'a LineAt>,
+    selection: Option<&'a Selection>,
+    index: usize,
+}
+
+/// A file's hunks of a commit, shown as `shown` says, to look at and copy
+/// from, its code in the colors of `theme` (`colors` once the whole file is
+/// read).
 fn file_body<'a>(
-    place: &Place,
-    open: Option<&LineAt>,
+    shown: &Shown<'_>,
     file: &'a FileDiff,
     font_size: f32,
     theme: CodeTheme,
     colors: Option<Rc<RefCell<FileColors>>>,
 ) -> Element<'a, Message> {
     let digits = file_digits(file);
+    let (doc, f) = (shown.place.doc, shown.index);
+    let dragging = shown.selection.is_some_and(|s| s.dragging);
     let lines = |i, hunk: &'a Hunk| {
+        let selected = shown.selection.and_then(|s| s.in_hunk(f, i, hunk.lines.len()));
+        let at = move |pos| Spot { file: f, hunk: i, pos };
         let lines = DiffLines::new(&hunk.lines, digits, font_size)
             .highlight(&file.path, file.old_path.as_deref(), theme)
-            .file_colors(colors.clone());
-        with_menu(lines, place, open, file, i)
+            .file_colors(colors.clone())
+            .selectable(
+                selected,
+                dragging,
+                move |pos, grab| Message::GitView(GitViewMsg::SelectFrom(doc, at(pos), grab)),
+                move |pos| Message::GitView(GitViewMsg::SelectTo(doc, at(pos))),
+                Message::GitView(GitViewMsg::SelectDone(doc)),
+            );
+        with_menu(lines, &shown.place, shown.menu, file, i)
     };
     file_body_with(file, lines, |_| Row::new())
 }

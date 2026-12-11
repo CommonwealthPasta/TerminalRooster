@@ -11,8 +11,10 @@
 //! and kept.
 //!
 //! Lines can be pressed, and dragged over, to choose some of them (for
-//! staging a few lines of a hunk); the app keeps which are chosen. And
-//! right-clicked, for a menu: the line it is for is marked while it is open.
+//! staging a few lines of a hunk); the app keeps which are chosen. Or their
+//! text can be selected instead, to copy it; the app keeps what is selected.
+//! And right-clicked, for a menu: the line it is for is marked while it is
+//! open.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -74,6 +76,43 @@ pub struct DiffLines<'a, M> {
     on_press: Option<Box<dyn Fn(usize, keyboard::Modifiers) -> M + 'a>>,
     on_drag: Option<Box<dyn Fn(usize) -> M + 'a>>,
     on_menu: Option<Box<dyn Fn(usize) -> M + 'a>>,
+    /// The text selected, drawn as such.
+    selected: Option<(TextPos, TextPos)>,
+    select: Option<Select<'a, M>>,
+}
+
+/// A place in the text of the lines: before character `char` of line
+/// `line` (counted in characters, a tab being one, without the `\r` of a
+/// CRLF ending). A `line` past the last is the end of the last one, its
+/// line break included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub line: usize,
+    pub char: usize,
+}
+
+/// How a press in the text selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grab {
+    /// From where it was pressed, as it is dragged.
+    Caret,
+    /// The word pressed (a double click), and whole words as it is dragged.
+    Word,
+    /// The line pressed (a triple click), and whole lines as it is dragged.
+    Line,
+    /// Up to where it was pressed, from where the selection started (Shift
+    /// held).
+    Extend,
+}
+
+/// What selecting the text sends.
+struct Select<'a, M> {
+    /// Whether a selection is being dragged, from these lines or others
+    /// shown with them: the pointer then selects where it goes over these.
+    dragging: bool,
+    press: Box<dyn Fn(TextPos, Grab) -> M + 'a>,
+    drag: Box<dyn Fn(TextPos) -> M + 'a>,
+    release: M,
 }
 
 /// How lines are colored as code.
@@ -100,6 +139,8 @@ impl<'a, M> DiffLines<'a, M> {
             on_press: None,
             on_drag: None,
             on_menu: None,
+            selected: None,
+            select: None,
         }
     }
 
@@ -149,6 +190,24 @@ impl<'a, M> DiffLines<'a, M> {
         self.on_menu = Some(Box::new(menu));
         self
     }
+
+    /// The text can be selected (instead of lines chosen), `selected` of it
+    /// is: `press` gets where it was pressed and how, `drag` each place the
+    /// pointer goes to over these lines while `dragging` (a selection
+    /// started here or in lines shown with these), and `release` is sent
+    /// when the button pressed here is let go.
+    pub fn selectable(
+        mut self,
+        selected: Option<(TextPos, TextPos)>,
+        dragging: bool,
+        press: impl Fn(TextPos, Grab) -> M + 'a,
+        drag: impl Fn(TextPos) -> M + 'a,
+        release: M,
+    ) -> Self {
+        self.selected = selected;
+        self.select = Some(Select { dragging, press: Box::new(press), drag: Box::new(drag), release });
+        self
+    }
 }
 
 /// How many digits line numbers up to `max` take.
@@ -194,6 +253,13 @@ struct Rows {
     starts: Vec<usize>,
 }
 
+impl Rows {
+    /// The columns of text a row holds.
+    fn cols(&self) -> usize {
+        self.key.2
+    }
+}
+
 #[derive(Default)]
 struct State {
     metrics: Option<Metrics>,
@@ -207,6 +273,12 @@ struct State {
     /// The line last pressed or dragged onto, while the button is held.
     drag: Option<usize>,
     modifiers: keyboard::Modifiers,
+    /// The last press in the text, to tell double and triple clicks.
+    last_click: Option<mouse::Click>,
+    /// Text is being selected from a press here: the button is held.
+    selecting: bool,
+    /// Where a selection was last dragged to over these lines.
+    dragged_to: Option<TextPos>,
 }
 
 /// How a piece of text looks: its color (none: the diff's text color), and
@@ -493,6 +565,49 @@ impl<M> DiffLines<'_, M> {
         let line = starts.partition_point(|s| *s <= row).checked_sub(1)?;
         (line + 1 < starts.len()).then_some(line)
     }
+
+    /// The place in the text at `at` (from the widget's top left): the gap
+    /// between characters nearest to it with `nearest`, else the character
+    /// it is on. Above or below the lines, their first or last row; left of
+    /// the text, its start.
+    fn pos_at(&self, state: &State, m: &Metrics, at: Point, nearest: bool) -> Option<TextPos> {
+        let starts = &state.rows.starts;
+        let rows = *starts.last()?;
+        if rows == 0 || starts.len() != self.lines.len() + 1 {
+            return None;
+        }
+        let row = ((at.y / m.row_h).floor().max(0.0) as usize).min(rows - 1);
+        let line = starts.partition_point(|s| *s <= row) - 1;
+        let cols = state.rows.cols();
+        let x = ((at.x - self.text_x(m)) / m.cell_w).clamp(0.0, cols as f32);
+        let col = (row - starts[line]) as f32 * cols as f32 + x;
+        Some(TextPos { line, char: char_at(&self.lines[line].text, col, nearest) })
+    }
+}
+
+/// The character of `text` (as [`styled`] shows it) at column `col`: the
+/// gap between characters nearest to it with `nearest`, else the character
+/// it falls on. Past the end, the number of characters.
+fn char_at(text: &str, col: f32, nearest: bool) -> usize {
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let mut at = 0;
+    let mut n = 0;
+    for c in text.chars() {
+        let next = if c == '\t' { at + TAB - at % TAB } else { at + 1 };
+        let edge = if nearest { (at + next) as f32 / 2.0 } else { next as f32 };
+        if col < edge {
+            return n;
+        }
+        at = next;
+        n += 1;
+    }
+    n
+}
+
+/// The column character `char` of `text` is at, as [`styled`] shows it.
+fn col_of(text: &str, char: usize) -> usize {
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    text.chars().take(char).fold(0, |col, c| if c == '\t' { col + TAB - col % TAB } else { col + 1 })
 }
 
 /// How a line shows, a character to a column, each with its look from
@@ -548,8 +663,7 @@ fn runs(row: &[(char, Look)]) -> Vec<Run> {
 
 /// The columns a line takes, as [`styled`] shows it.
 fn width(text: &str) -> usize {
-    let text = text.strip_suffix('\r').unwrap_or(text);
-    text.chars().fold(0, |col, c| if c == '\t' { col + TAB - col % TAB } else { col + 1 })
+    col_of(text, usize::MAX)
 }
 
 /// The rows each line takes with `cols` columns to a row: where each line
@@ -645,6 +759,47 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
                 }
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => state.modifiers = *mods,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if self.select.is_some() => {
+                let (Some(select), Some(at)) = (&self.select, cursor.position_in(bounds)) else { return };
+                let click = mouse::Click::new(at, mouse::Button::Left, state.last_click);
+                state.last_click = Some(click);
+                let grab = match click.kind() {
+                    _ if state.modifiers.shift() => Grab::Extend,
+                    mouse::click::Kind::Single => Grab::Caret,
+                    mouse::click::Kind::Double => Grab::Word,
+                    mouse::click::Kind::Triple => Grab::Line,
+                };
+                // A caret goes between characters, a word or line is
+                // picked by the character pressed.
+                let nearest = matches!(grab, Grab::Caret | Grab::Extend);
+                let Some(pos) = self.pos_at(state, &m, at, nearest) else { return };
+                shell.publish((select.press)(pos, grab));
+                state.selecting = true;
+                state.dragged_to = Some(pos);
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if self.select.as_ref().is_some_and(|s| s.dragging) => {
+                let Some(select) = &self.select else { return };
+                // The cursor, not the event, has the pointer where the page
+                // is scrolled to; and it is still given above another layer
+                // or outside the page, where it goes while dragging.
+                let Some(p) = cursor.land().position() else { return };
+                let over = p.y >= bounds.y && p.y < bounds.y + bounds.height;
+                let pos = over.then(|| self.pos_at(state, &m, Point::new(p.x - bounds.x, p.y - bounds.y), true));
+                let pos = pos.flatten();
+                if let Some(pos) = pos.filter(|p| state.dragged_to != Some(*p)) {
+                    shell.publish((select.drag)(pos));
+                }
+                state.dragged_to = pos;
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.select.is_some() => {
+                state.dragged_to = None;
+                if std::mem::take(&mut state.selecting)
+                    && let Some(select) = &self.select
+                {
+                    shell.publish(select.release.clone());
+                }
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let (Some(press), Some(at)) = (&self.on_press, cursor.position_in(bounds)) else { return };
                 if let Some(line) = Self::line_at(state, &m, at.y) {
@@ -683,6 +838,13 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
+        if let Some(select) = &self.select {
+            return if select.dragging || cursor.is_over(layout.bounds()) {
+                mouse::Interaction::Text
+            } else {
+                mouse::Interaction::None
+            };
+        }
         let m = self.metrics(state);
         // A hand over the lines that can be chosen: the changed ones.
         let changed = cursor
@@ -766,6 +928,23 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DiffLines<'_, M> {
                 let edge = Border { width: 1.0, color: colors.marked_edge, radius: 0.0.into() };
                 let bounds = Rectangle { x: bounds.x, y, width: bounds.width, height };
                 renderer.fill_quad(Quad { bounds, border: edge, snap: true, ..Quad::default() }, colors.marked);
+            }
+            if let Some((from, to)) = self.selected.filter(|(from, to)| (from.line..=to.line).contains(&i)) {
+                // Its columns, and one past the text for its line break.
+                let a = if i == from.line { col_of(&line.text, from.char) } else { 0 };
+                let b = if i == to.line { col_of(&line.text, to.char) } else { width(&line.text) + 1 };
+                let rows = starts[i + 1] - start;
+                for row in 0..rows {
+                    let first = row.saturating_mul(cols);
+                    // The line break goes past the end of a full last row.
+                    let end = if row + 1 == rows { usize::MAX } else { first.saturating_add(cols) };
+                    let (a, b) = (a.max(first), b.min(end));
+                    if a < b {
+                        let x = text_x + (a - first) as f32 * m.cell_w;
+                        let y = y + row as f32 * m.row_h;
+                        quad(renderer, x, y, (b - a) as f32 * m.cell_w, m.row_h, colors.selection);
+                    }
+                }
             }
             let gutter = format!("{} {}", number(line.old), number(line.new));
             let x = bounds.x + PADDING;
@@ -1031,5 +1210,138 @@ mod tests {
     #[test]
     fn digits_of_line_numbers() {
         assert_eq!((digits(0), digits(9), digits(10), digits(99), digits(100), digits(12_345)), (1, 1, 2, 2, 3, 5));
+    }
+
+    #[test]
+    fn a_column_is_a_place_in_the_text() {
+        // A tab takes columns 0 to 4, then "ab".
+        let at = |col, nearest| char_at("\tab\r", col, nearest);
+        assert_eq!((at(0.0, true), at(1.9, true), at(2.0, true), at(4.4, true), at(4.6, true)), (0, 0, 1, 1, 2));
+        assert_eq!((at(3.9, false), at(4.0, false), at(5.5, false)), (0, 1, 2), "the character it is on");
+        assert_eq!((at(9.0, true), at(9.0, false)), (3, 3), "past the end, without the \\r");
+        assert_eq!((col_of("\tab", 0), col_of("\tab", 1), col_of("\tab", 3), col_of("\tab", 9)), (0, 4, 6, 6));
+        assert_eq!(col_of("x\ty", 2), 4);
+    }
+
+    /// What lines say, in the tests that drive them.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Said {
+        Pressed(TextPos, Grab),
+        Dragged(&'static str, TextPos),
+        Released,
+    }
+
+    /// Space above and below the hunks, which the page is scrolled past.
+    const TOP: f32 = 1000.0;
+    const FONT_SIZE: f32 = 14.0;
+
+    /// What the pointer does in a step of [`drive`].
+    #[derive(Clone, Copy)]
+    enum Step {
+        Move,
+        Press,
+        Release,
+        Shift,
+    }
+
+    /// A page 600 by 200 of two hunks, "a" and "b", scrolled down to them,
+    /// with `config` applied to each, sent `steps`: the column and row of
+    /// the page the pointer goes to (see [`spot`]), and what it does there.
+    /// All they said.
+    fn drive<'a>(
+        a: &'a [DiffLine],
+        b: &'a [DiffLine],
+        config: impl Fn(DiffLines<'a, Said>, &'static str) -> DiffLines<'a, Said>,
+        steps: &[(f32, f32, Step)],
+    ) -> Vec<Said> {
+        use iced::widget::{column, scrollable, space};
+        let page = column![
+            space::vertical().height(TOP),
+            config(DiffLines::new(a, 1, FONT_SIZE), "a"),
+            config(DiffLines::new(b, 1, FONT_SIZE), "b"),
+            space::vertical().height(TOP),
+        ];
+        let page: Element<'a, Said> = scrollable(page).height(200).into();
+        let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+        let settings = iced::Settings { fonts, ..iced::Settings::default() };
+        let mut ui = iced_test::Simulator::with_size(settings, Size::new(600.0, 200.0), page);
+        ui.point_at(Point::new(300.0, 100.0));
+        let down = mouse::ScrollDelta::Pixels { x: 0.0, y: -TOP };
+        let _ = ui.simulate([Event::Mouse(mouse::Event::WheelScrolled { delta: down })]);
+        for &(col, row, step) in steps {
+            let at = spot(col, row);
+            ui.point_at(at);
+            let event = match step {
+                // As winit gives it: where it is in the window.
+                Step::Move => Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Step::Press => Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Step::Release => Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                Step::Shift => Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+            };
+            let _ = ui.simulate([event]);
+        }
+        ui.into_messages().collect()
+    }
+
+    /// Where column `col` of the text of row `row` of the page is: the
+    /// hunks start at its top, once scrolled. (Measured with the fonts
+    /// loaded, as the lines are.)
+    fn spot(col: f32, row: f32) -> Point {
+        let m = Metrics::measure(FONT_SIZE);
+        Point::new(PADDING + (2 + 4) as f32 * m.cell_w + col * m.cell_w, (row + 0.5) * m.row_h)
+    }
+
+    fn hunks() -> (Vec<DiffLine>, Vec<DiffLine>) {
+        (vec![line("let a = 1;"), kind(LineKind::Added, "\tlet b = 2;")], vec![kind(LineKind::Removed, "fn x() {}")])
+    }
+
+    #[test]
+    fn pressing_the_text_says_where_and_how() {
+        let (a, b) = hunks();
+        let at = |step| (3.4, 0.0, step);
+        let steps = [at(Step::Press), at(Step::Press), at(Step::Shift), at(Step::Press), at(Step::Release)];
+        let said = drive(
+            &a,
+            &b,
+            |lines, name| lines.selectable(None, false, Said::Pressed, move |p| Said::Dragged(name, p), Said::Released),
+            &steps,
+        );
+        let pos = |char| TextPos { line: 0, char };
+        assert_eq!(
+            said,
+            [
+                // Nearer the gap before "a" than the one after it.
+                Said::Pressed(pos(3), Grab::Caret),
+                // A double click: the character it is on.
+                Said::Pressed(pos(3), Grab::Word),
+                Said::Pressed(pos(3), Grab::Extend),
+                Said::Released,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_selection_is_dragged_over_the_hunks_where_the_page_is_scrolled_to() {
+        let (a, b) = hunks();
+        // After the tab (columns 0 to 4) and "l": before the "e".
+        let in_a = (5.2, 1.0, Step::Move);
+        let steps = [in_a, (5.4, 1.0, Step::Move), (3.4, 2.0, Step::Move), in_a, (3.4, 3.0, Step::Move)];
+        let said = drive(
+            &a,
+            &b,
+            |lines, name| lines.selectable(None, true, Said::Pressed, move |p| Said::Dragged(name, p), Said::Released),
+            &steps,
+        );
+        let pos = |line, char| TextPos { line, char };
+        assert_eq!(
+            said,
+            [
+                Said::Dragged("a", pos(1, 2)),
+                // Not again for the same place.
+                Said::Dragged("b", pos(0, 3)),
+                Said::Dragged("a", pos(1, 2)),
+                // Below the hunks: nothing.
+            ]
+        );
     }
 }

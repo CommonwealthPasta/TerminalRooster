@@ -5,6 +5,7 @@
 
 mod changes;
 mod changes_view;
+mod select;
 mod sources;
 mod view;
 
@@ -13,17 +14,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::Task;
+use iced::keyboard::{Key, Modifiers, key::Physical};
 use iced::widget::operation::{self, RelativeOffset};
 use iced::widget::text_editor::{self, Content};
 use termroost_core::git::{CommitDetails, FileDiff, Repo, Version, WorkingChanges};
 
 pub use changes::{ChangesDoc, Pick, Section};
+pub use select::{Selection, Spot};
 pub use sources::Sources;
 pub(crate) use view::status_tone;
 
 use crate::app::{App, Message};
-use crate::diff_lines::Source;
+use crate::diff_lines::{Grab, Source};
 use crate::editor::{DocId, DocKind, EditorApp, OpenFile};
+use crate::keymap::Action;
 
 /// Widget id of the scrollable a commit is shown in, so a commit picked
 /// next starts at its top.
@@ -53,6 +57,8 @@ pub struct CommitDoc {
     /// from (not to change).
     pub subject: Content,
     pub body: Content,
+    /// Text selected in the changes, to copy.
+    pub selection: Option<Selection>,
 }
 
 /// The subject of a commit's message or the rest of it.
@@ -82,7 +88,43 @@ impl CommitDoc {
             all_folded: None,
             subject: Content::new(),
             body: Content::new(),
+            selection: None,
         }
+    }
+
+    /// The files it changed, once read.
+    fn files(&self) -> &[FileDiff] {
+        files_of(&self.details)
+    }
+
+    /// Selects from `at` of its changes, pressed, as `grab` says.
+    fn select(&mut self, at: Spot, grab: Grab) {
+        self.selection = Some(Selection::press(self.files(), at, grab, self.selection.as_ref()));
+    }
+
+    /// Takes the selection being dragged on to `at`.
+    fn select_to(&mut self, at: Spot) {
+        if let Some(s) = self.selection.as_mut().filter(|s| s.dragging) {
+            s.drag(files_of(&self.details), at);
+        }
+    }
+
+    /// The button selecting was let go.
+    fn end_select(&mut self) {
+        if let Some(s) = &mut self.selection {
+            s.dragging = false;
+        }
+    }
+
+    /// Selects all its changes' text.
+    fn select_all(&mut self) {
+        self.selection = Selection::all(self.files());
+    }
+
+    /// The text selected in its changes (those shown), unless none is.
+    fn selected_text(&self) -> Option<String> {
+        let text = self.selection.as_ref()?.text(self.files(), |f| !self.folded(f));
+        (!text.is_empty()).then_some(text)
     }
 
     /// The commit as read (or why it couldn't be), its message ready to
@@ -102,6 +144,17 @@ impl CommitDoc {
         if action.is_edit() {
             return;
         }
+        // Selecting there instead.
+        if matches!(
+            action,
+            text_editor::Action::Click(_)
+                | text_editor::Action::Drag(_)
+                | text_editor::Action::SelectWord
+                | text_editor::Action::SelectLine
+                | text_editor::Action::SelectAll
+        ) {
+            self.selection = None;
+        }
         match part {
             MessagePart::Subject => self.subject.perform(action),
             MessagePart::Body => self.body.perform(action),
@@ -117,17 +170,19 @@ impl CommitDoc {
         self.all_folded.unwrap_or_else(|| starts_folded(file)) != self.toggled.contains(&file.path)
     }
 
-    /// Folds a file, or unfolds it.
+    /// Folds a file, or unfolds it. What was selected moves, so it goes.
     fn toggle_file(&mut self, path: String) {
         if !self.toggled.remove(&path) {
             self.toggled.insert(path);
         }
+        self.selection = None;
     }
 
     /// Folds every file, or unfolds every file.
     fn fold_all(&mut self, fold: bool) {
         self.all_folded = Some(fold);
         self.toggled.clear();
+        self.selection = None;
     }
 
     /// Whether one of `files` shows its changes: Collapse all would fold it.
@@ -140,6 +195,14 @@ impl std::fmt::Debug for CommitDoc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Not the changes: logs must not show what is in people's files.
         f.debug_struct("CommitDoc").field("repo", &self.repo.worktree).field("id", &self.id).finish()
+    }
+}
+
+/// The files a commit changed, once read.
+fn files_of(details: &Option<Result<CommitDetails, String>>) -> &[FileDiff] {
+    match details {
+        Some(Ok(d)) => &d.files,
+        _ => &[],
     }
 }
 
@@ -191,6 +254,15 @@ pub enum GitViewMsg {
     FoldCommit(DocId, bool),
     /// Selecting in the message of the commit shown, or moving about in it.
     SelectInMessage(DocId, MessagePart, text_editor::Action),
+    /// The text of the commit's changes was pressed at this place: select
+    /// from there, as `Grab` says.
+    SelectFrom(DocId, Spot, Grab),
+    /// The pointer pressed on the commit's changes was dragged to this place.
+    SelectTo(DocId, Spot),
+    /// The button pressed on the commit's changes was let go.
+    SelectDone(DocId),
+    /// Copy the text selected in the commit's changes.
+    CopySelected(DocId),
     /// Show the uncommitted changes of the session's repository.
     OpenChanges,
     /// The changes were read (the read's number, for the changes view of `DocId`).
@@ -364,6 +436,27 @@ impl App {
                     c.select_in_message(part, action);
                 }
             }
+            GitViewMsg::SelectFrom(doc, at, grab) => {
+                if let Some(c) = self.commit_doc_mut(doc) {
+                    c.select(at, grab);
+                }
+            }
+            GitViewMsg::SelectTo(doc, at) => {
+                if let Some(c) = self.commit_doc_mut(doc) {
+                    c.select_to(at);
+                }
+            }
+            GitViewMsg::SelectDone(doc) => {
+                if let Some(c) = self.commit_doc_mut(doc) {
+                    c.end_select();
+                }
+            }
+            GitViewMsg::CopySelected(doc) => {
+                self.line_menu = None;
+                if let Some(text) = self.commit_doc_mut(doc).and_then(|c| c.selected_text()) {
+                    return iced::clipboard::write(text);
+                }
+            }
             GitViewMsg::ToggleFile(doc, path) => {
                 if let Some(c) = self.commit_doc_mut(doc) {
                     c.toggle_file(path);
@@ -412,6 +505,28 @@ impl App {
     /// Closes the menu of a line of a hunk, if one is open.
     pub(crate) fn close_line_menu(&mut self) -> bool {
         self.line_menu.take().is_some()
+    }
+
+    /// A key pressed while a commit is shown: the editor's Copy (or the
+    /// terminals') copies the text selected in its changes, and Select all
+    /// selects all of it. None for other keys, and while the commit's
+    /// message has the keyboard (it takes them itself).
+    pub(crate) fn commit_key(&mut self, key: &Key, physical: Physical, mods: Modifiers) -> Option<Task<Message>> {
+        if self.dialog.is_some() || self.asks.open() {
+            return None;
+        }
+        let doc = self.shown_doc().filter(|d| matches!(d.kind, DocKind::Commit(_)))?.id;
+        let editor = self.keymap.editor_action(key, physical, mods);
+        let copy = editor == Some(Action::EditorCopy) || self.keymap.action(key, physical, mods) == Some(Action::Copy);
+        let c = self.commit_doc_mut(doc)?;
+        if copy {
+            return c.selected_text().map(iced::clipboard::write);
+        }
+        if editor == Some(Action::EditorSelectAll) {
+            c.select_all();
+            return Some(Task::none());
+        }
+        None
     }
 
     /// Opens the file of a line of a commit or of the changes where that
@@ -567,5 +682,110 @@ mod tests {
         let at = LineAt { place: commit("abc"), ..at };
         assert_eq!(at.index_in(&commit("abc"), "a.rs", 1), Some(4));
         assert_eq!(at.index_in(&commit("def"), "a.rs", 1), None);
+    }
+
+    /// An app on a database in `dir`, showing commit "abc" of `files` in
+    /// place of its session's terminals.
+    fn app_showing(dir: &std::path::Path, files: Vec<FileDiff>) -> (App, DocId) {
+        let mut app = crate::editor::tests::app_with_a_project(dir, dir);
+        let tab = app.active_tab_id().expect("a session");
+        let id = app.new_doc_id();
+        let repo =
+            Repo { machine: Default::default(), worktree: dir.into(), git_dir: dir.into(), common_dir: dir.into() };
+        let mut c = CommitDoc::new(repo, "abc".into());
+        let who = termroost_core::git::Signature { name: "Ann".into(), email: "ann@example.com".into(), time: 0 };
+        let message = "Change: Totals".into();
+        let details = CommitDetails {
+            id: "abc".into(),
+            parents: Vec::new(),
+            author: who.clone(),
+            committer: who,
+            message,
+            files,
+        };
+        c.set_details(Ok(details));
+        let session = app.editors.entry(tab).or_default();
+        session.open.push(OpenFile { id, path: dir.into(), kind: DocKind::Commit(Box::new(c)) });
+        session.shown = Some(id);
+        (app, id)
+    }
+
+    /// A file of `lines` (each added), changed as `status` says.
+    fn changed(path: &str, status: FileStatus, lines: &[&str]) -> FileDiff {
+        let lines: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| termroost_core::git::DiffLine {
+                kind: termroost_core::git::LineKind::Added,
+                text: (*text).into(),
+                old: None,
+                new: Some(i as u32 + 1),
+                no_newline: false,
+            })
+            .collect();
+        FileDiff {
+            status,
+            hunks: vec![Hunk { new_lines: lines.len() as u32, lines, ..file(path, 0).hunks[0].clone() }],
+            ..file(path, 0)
+        }
+    }
+
+    #[test]
+    fn text_selected_in_a_commit_is_copied_by_its_keys_and_menu() {
+        use iced::keyboard::key::Code;
+
+        use crate::diff_lines::TextPos;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![
+            changed("a.rs", FileStatus::Modified, &["let total = a + b;\r", "total"]),
+            changed("gone.rs", FileStatus::Deleted, &["fn gone() {}"]),
+        ];
+        let (mut app, id) = app_showing(dir.path(), files);
+        let at = |file, line, char| Spot { file, hunk: 0, pos: TextPos { line, char } };
+        let send = |app: &mut App, m| {
+            let _ = app.update(Message::GitView(m));
+        };
+        let selected = |app: &mut App| app.commit_doc_mut(id).and_then(|c| c.selected_text());
+        let key = |c: &str, code| (Key::Character(c.into()), Physical::Code(code));
+        let (copy, all) = (key("c", Code::KeyC), key("a", Code::KeyA));
+
+        assert!(app.commit_key(&copy.0, copy.1, Modifiers::CTRL).is_none(), "nothing selected: Ctrl+C is left alone");
+        send(&mut app, GitViewMsg::SelectFrom(id, at(0, 0, 4), Grab::Caret));
+        send(&mut app, GitViewMsg::SelectTo(id, at(0, 0, 9)));
+        send(&mut app, GitViewMsg::SelectDone(id));
+        send(&mut app, GitViewMsg::SelectTo(id, at(0, 0, 12)));
+        assert_eq!(selected(&mut app).as_deref(), Some("total"), "let go, it stays");
+        assert!(app.commit_key(&copy.0, copy.1, Modifiers::CTRL).is_some(), "Ctrl+C copies it");
+        assert!(app.commit_key(&copy.0, copy.1, Modifiers::empty()).is_none());
+
+        // Its menu copies it too.
+        let place = Place { doc: id, section: None, version: Version::Commit("abc".into()) };
+        let line = LineAt { place, path: "a.rs".into(), hunk: 0, index: 0, line: 1 };
+        let items = |app: &mut App, at: &LineAt| {
+            send(app, GitViewMsg::LineMenu(Some(at.clone())));
+            let fonts = crate::theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+            let settings = iced::Settings { default_font: crate::theme::UI, fonts, ..iced::Settings::default() };
+            let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(1250.0, 900.0), app.view());
+            ["Open at this line", "Copy"].map(|label| ui.find(label).is_ok())
+        };
+        assert_eq!(items(&mut app, &line), [true, true]);
+        send(&mut app, GitViewMsg::CopySelected(id));
+        assert_eq!(app.line_menu, None, "copying closes the menu");
+
+        // Ctrl+A selects all, over the files.
+        assert!(app.commit_key(&all.0, all.1, Modifiers::CTRL).is_some());
+        assert_eq!(selected(&mut app).as_deref(), Some("let total = a + b;\ntotal\nfn gone() {}"));
+
+        // Selecting in the message instead unselects; so does folding.
+        let click = text_editor::Action::Click(iced::Point::ORIGIN);
+        send(&mut app, GitViewMsg::SelectInMessage(id, MessagePart::Subject, click));
+        assert_eq!(selected(&mut app), None);
+        send(&mut app, GitViewMsg::SelectFrom(id, at(0, 1, 0), Grab::Line));
+        assert_eq!(selected(&mut app).as_deref(), Some("total\n"));
+        assert_eq!(items(&mut app, &line), [true, true]);
+        send(&mut app, GitViewMsg::ToggleFile(id, "gone.rs".into()));
+        assert_eq!(selected(&mut app), None);
+        assert_eq!(items(&mut app, &line), [true, false], "no Copy without a selection");
     }
 }

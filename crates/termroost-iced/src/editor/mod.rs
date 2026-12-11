@@ -1640,7 +1640,7 @@ fn indent(doc: &mut TextDoc, back: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use termroost_core::{Command, Outcome};
 
     use super::*;
