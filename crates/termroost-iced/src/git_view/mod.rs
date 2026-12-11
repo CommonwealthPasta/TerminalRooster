@@ -222,7 +222,8 @@ pub struct Place {
 }
 
 /// A line of a file in a commit or among the changes, right-clicked: its
-/// menu opens the file at it, and it is marked while the menu is open.
+/// menu opens the file at it or copies it, and it is marked while the menu
+/// is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineAt {
     pub place: Place,
@@ -231,8 +232,9 @@ pub struct LineAt {
     /// The hunk (by its index in the file), and the line in it.
     pub hunk: usize,
     pub index: usize,
-    /// Where the file is opened, in `place.version`, from 1.
-    pub line: u32,
+    /// Where the file is opened, in `place.version`, from 1. None for a
+    /// file deleted, which isn't there to open.
+    pub line: Option<u32>,
 }
 
 impl LineAt {
@@ -263,6 +265,8 @@ pub enum GitViewMsg {
     SelectDone(DocId),
     /// Copy the text selected in the commit's changes.
     CopySelected(DocId),
+    /// Copy the text of a line of a hunk.
+    CopyLine(LineAt),
     /// Show the uncommitted changes of the session's repository.
     OpenChanges,
     /// The changes were read (the read's number, for the changes view of `DocId`).
@@ -457,6 +461,12 @@ impl App {
                     return iced::clipboard::write(text);
                 }
             }
+            GitViewMsg::CopyLine(at) => {
+                self.line_menu = None;
+                if let Some(text) = self.line_text(&at) {
+                    return iced::clipboard::write(text);
+                }
+            }
             GitViewMsg::ToggleFile(doc, path) => {
                 if let Some(c) = self.commit_doc_mut(doc) {
                     c.toggle_file(path);
@@ -507,6 +517,22 @@ impl App {
         self.line_menu.take().is_some()
     }
 
+    /// The text of a line of a commit or of the changes, without the `\r`
+    /// of a CRLF ending.
+    fn line_text(&self, at: &LineAt) -> Option<String> {
+        let doc = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc)?;
+        let file = match (&doc.kind, at.place.section) {
+            (DocKind::Commit(c), _) => c.files().iter().find(|f| f.path == at.path),
+            (DocKind::Changes(c), Some(section)) => match &c.changes {
+                Some(Ok(changes)) => section.files(changes).find(|f| f.path == at.path),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let text = &file.hunks.get(at.hunk)?.lines.get(at.index)?.text;
+        Some(text.strip_suffix('\r').unwrap_or(text).to_owned())
+    }
+
     /// A key pressed while a commit is shown: the editor's Copy (or the
     /// terminals') copies the text selected in its changes, and Select all
     /// selects all of it. None for other keys, and while the commit's
@@ -538,16 +564,16 @@ impl App {
                 DocKind::Changes(c) => Some(c.repo.clone()),
                 _ => None,
             });
-        let Some(repo) = repo else { return Task::none() };
+        let (Some(repo), Some(line)) = (repo, at.line) else { return Task::none() };
         let path = repo.worktree.join(&at.path);
         let (tx, rx) = async_channel::bounded(1);
         let file = path.clone();
         std::thread::spawn(move || {
             let found = repo.machine.metadata(&file).is_ok_and(|meta| meta.is_file).then(|| {
-                repo.line_now(&at.place.version, &at.path, at.line).unwrap_or_else(|e| {
+                repo.line_now(&at.place.version, &at.path, line).unwrap_or_else(|e| {
                     // Near enough, most of the time.
                     tracing::warn!(error = %e, "following a line to the working tree failed");
-                    at.line
+                    line
                 })
             });
             let _ = tx.send_blocking(found);
@@ -672,7 +698,7 @@ mod tests {
     fn only_the_line_right_clicked_is_marked() {
         let place = |doc, section, version| Place { doc: DocId::of(doc), section, version };
         let unstaged = place(1, Some(Section::Unstaged), Version::WorkTree);
-        let at = LineAt { place: unstaged.clone(), path: "a.rs".into(), hunk: 1, index: 4, line: 20 };
+        let at = LineAt { place: unstaged.clone(), path: "a.rs".into(), hunk: 1, index: 4, line: Some(20) };
         assert_eq!(at.index_in(&unstaged, "a.rs", 1), Some(4));
         assert_eq!(at.index_in(&unstaged, "a.rs", 0), None, "another hunk");
         assert_eq!(at.index_in(&unstaged, "b.rs", 1), None, "another file");
@@ -759,17 +785,21 @@ mod tests {
         assert!(app.commit_key(&copy.0, copy.1, Modifiers::CTRL).is_some(), "Ctrl+C copies it");
         assert!(app.commit_key(&copy.0, copy.1, Modifiers::empty()).is_none());
 
-        // Its menu copies it too.
+        // Its menu copies it too, or the line; a deleted file's lines have
+        // nothing to open.
         let place = Place { doc: id, section: None, version: Version::Commit("abc".into()) };
-        let line = LineAt { place, path: "a.rs".into(), hunk: 0, index: 0, line: 1 };
+        let line = LineAt { place, path: "a.rs".into(), hunk: 0, index: 0, line: Some(1) };
+        assert_eq!(app.line_text(&line).as_deref(), Some("let total = a + b;"), "without the \\r");
+        let gone = LineAt { path: "gone.rs".into(), line: None, ..line.clone() };
         let items = |app: &mut App, at: &LineAt| {
             send(app, GitViewMsg::LineMenu(Some(at.clone())));
             let fonts = crate::theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
             let settings = iced::Settings { default_font: crate::theme::UI, fonts, ..iced::Settings::default() };
             let mut ui = iced_test::Simulator::with_size(settings, iced::Size::new(1250.0, 900.0), app.view());
-            ["Open at this line", "Copy"].map(|label| ui.find(label).is_ok())
+            ["Open at this line", "Copy", "Copy line"].map(|label| ui.find(label).is_ok())
         };
-        assert_eq!(items(&mut app, &line), [true, true]);
+        assert_eq!(items(&mut app, &line), [true, true, true]);
+        assert_eq!(items(&mut app, &gone), [false, true, true]);
         send(&mut app, GitViewMsg::CopySelected(id));
         assert_eq!(app.line_menu, None, "copying closes the menu");
 
@@ -783,9 +813,9 @@ mod tests {
         assert_eq!(selected(&mut app), None);
         send(&mut app, GitViewMsg::SelectFrom(id, at(0, 1, 0), Grab::Line));
         assert_eq!(selected(&mut app).as_deref(), Some("total\n"));
-        assert_eq!(items(&mut app, &line), [true, true]);
+        assert_eq!(items(&mut app, &line), [true, true, true]);
         send(&mut app, GitViewMsg::ToggleFile(id, "gone.rs".into()));
         assert_eq!(selected(&mut app), None);
-        assert_eq!(items(&mut app, &line), [true, false], "no Copy without a selection");
+        assert_eq!(items(&mut app, &line), [true, false, true], "no Copy without a selection");
     }
 }

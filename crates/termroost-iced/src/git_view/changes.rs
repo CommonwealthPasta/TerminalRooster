@@ -914,7 +914,7 @@ mod tests {
             path: "f.txt".into(),
             hunk: 0,
             index: 1,
-            line: 1,
+            line: Some(1),
         };
         let items = |d: &ChangesDoc, section| {
             hunk_items(d, &at(section))

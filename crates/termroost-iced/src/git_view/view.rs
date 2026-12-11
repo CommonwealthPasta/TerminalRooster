@@ -78,8 +78,8 @@ impl App {
     }
 
     /// The menu of a line of a hunk: it opens the file there, copies the
-    /// text selected, and among the changes stages, unstages or reverts the
-    /// hunk (or the lines chosen in it).
+    /// text selected or the line, and among the changes stages, unstages or
+    /// reverts the hunk (or the lines chosen in it).
     fn line_menu<'a>(&'a self, at: &LineAt) -> Element<'a, Message> {
         let item = |label: String, press: Option<Message>| {
             button(text(label).size(13))
@@ -89,14 +89,17 @@ impl App {
                 .on_press_maybe(press)
                 .into()
         };
-        let open = item("Open at this line".into(), Some(Message::GitView(GitViewMsg::OpenLine(at.clone()))));
-        let mut items: Vec<Element<'a, Message>> = vec![open];
+        let mut items: Vec<Element<'a, Message>> = Vec::new();
+        if at.line.is_some() {
+            items.push(item("Open at this line".into(), Some(Message::GitView(GitViewMsg::OpenLine(at.clone())))));
+        }
         let doc = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc);
         if let Some(DocKind::Commit(c)) = doc.map(|d| &d.kind)
             && c.selection.as_ref().is_some_and(|s| !s.is_empty())
         {
             items.push(item("Copy".into(), Some(Message::GitView(GitViewMsg::CopySelected(at.place.doc)))));
         }
+        items.push(item("Copy line".into(), Some(Message::GitView(GitViewMsg::CopyLine(at.clone())))));
         if let Some(DocKind::Changes(c)) = doc.map(|d| &d.kind) {
             items.extend(hunk_items(c, at).into_iter().map(|(label, press)| item(label, press)));
         }
@@ -105,8 +108,7 @@ impl App {
 }
 
 /// The lines of hunk `hunk` of `file`, shown at `place`, with a menu when
-/// right-clicked (not a deleted file: there is none to open), its line
-/// marked while `open`.
+/// right-clicked, its line marked while `open`.
 pub(super) fn with_menu<'a>(
     lines: DiffLines<'a, Message>,
     place: &Place,
@@ -115,12 +117,13 @@ pub(super) fn with_menu<'a>(
     hunk: usize,
 ) -> DiffLines<'a, Message> {
     let lines = lines.marked(open.and_then(|m| m.index_in(place, &file.path, hunk)));
-    let Some(h) = file.hunks.get(hunk).filter(|_| file.status != FileStatus::Deleted) else { return lines };
+    let Some(h) = file.hunks.get(hunk) else { return lines };
     let place = place.clone();
     lines.on_menu(move |index| {
-        let at =
-            h.new_line(index).map(|line| LineAt { place: place.clone(), path: file.path.clone(), hunk, index, line });
-        Message::GitView(GitViewMsg::LineMenu(at))
+        // A deleted file isn't there to open.
+        let line = h.new_line(index).filter(|_| file.status != FileStatus::Deleted);
+        let at = LineAt { place: place.clone(), path: file.path.clone(), hunk, index, line };
+        Message::GitView(GitViewMsg::LineMenu(Some(at)))
     })
 }
 
