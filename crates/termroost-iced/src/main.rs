@@ -9,6 +9,7 @@ mod askpass;
 mod bell;
 mod branches;
 mod busy;
+mod close_sessions;
 mod code_map;
 mod color_picker;
 mod context_menu;
