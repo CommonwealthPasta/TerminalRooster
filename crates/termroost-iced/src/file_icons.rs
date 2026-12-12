@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use iced::widget::{Svg, svg};
 use iced::{Color, Theme};
 
+use crate::editor::media;
 use crate::theme;
 use crate::themes::ThemeDef;
 
@@ -27,6 +28,8 @@ pub enum Glyph {
     Config,
     Markdown,
     Image,
+    Audio,
+    Video,
     Lock,
     Shell,
     Git,
@@ -37,7 +40,7 @@ pub enum Glyph {
 }
 
 /// The files, in the order of [`Glyph`].
-const SOURCES: [&[u8]; 14] = [
+const SOURCES: [&[u8]; 16] = [
     include_bytes!("../icons/files/file.svg"),
     include_bytes!("../icons/files/text.svg"),
     include_bytes!("../icons/files/code.svg"),
@@ -45,6 +48,8 @@ const SOURCES: [&[u8]; 14] = [
     include_bytes!("../icons/files/config.svg"),
     include_bytes!("../icons/files/markdown.svg"),
     include_bytes!("../icons/files/image.svg"),
+    include_bytes!("../icons/files/audio.svg"),
+    include_bytes!("../icons/files/video.svg"),
     include_bytes!("../icons/files/lock.svg"),
     include_bytes!("../icons/files/shell.svg"),
     include_bytes!("../icons/files/git.svg"),
@@ -160,7 +165,11 @@ pub fn file(name: &str) -> Look {
         | "crate" => Look(Archive, Yellow),
         // Dotfiles such as `.editorconfig` set something up.
         "" if name.starts_with('.') => Look(Config, Muted),
-        _ => Look(File, Muted),
+        _ => match media::kind_of(std::path::Path::new(&name)) {
+            Some(media::Kind::Audio) => Look(Audio, Cyan),
+            Some(media::Kind::Video) => Look(Video, Magenta),
+            None => Look(File, Muted),
+        },
     }
 }
 
@@ -223,6 +232,8 @@ mod tests {
     fn files_are_known_by_their_extension_in_any_case() {
         assert_eq!(file("main.rs"), Look(Code, Orange));
         assert_eq!(file("App.TSX"), Look(Code, Cyan));
+        assert_eq!(file("Track.MP3"), Look(Audio, Cyan));
+        assert_eq!(file("Movie.WebM"), Look(Video, Magenta));
         assert_eq!(file("README.md"), Look(Markdown, Blue));
         assert_eq!(file("site.tar.gz"), Look(Archive, Yellow), "the last extension counts");
         assert_eq!(file("notes"), Look(File, Muted));

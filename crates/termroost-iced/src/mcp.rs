@@ -464,7 +464,7 @@ impl App {
         };
         if line.is_some() && !goes_to_lines {
             opened.push_str(
-                " Not at the line: pictures have none, and an editor other than Neovim or Vim opens a file at its top.",
+                " Pictures and media have no lines. An editor other than Neovim or Vim opens a file at its top.",
             );
         }
         if self.active_tab_id() != Some(tab) {
@@ -971,8 +971,7 @@ mod tests {
         let (mut app, projects) = app_with(dir.path(), &["a"]);
         let root = dir.path().join("a");
         let (tab, from) = session_of(&app, projects[0]);
-        let not_at = " Not at the line: pictures have none, and an editor other than Neovim or Vim opens a file at \
-                      its top.";
+        let not_at = " Pictures and media have no lines. An editor other than Neovim or Vim opens a file at its top.";
 
         let drawing = root.join("drawing.svg");
         std::fs::write(&drawing, r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#).unwrap();

@@ -2,7 +2,7 @@
 //! one of them can be shown in place of the session's terminals. A commit
 //! picked in the Git tab opens among them too (see `git_view`). Pictures
 //! open in a viewer instead of the editor; an SVG can be switched between
-//! the two.
+//! the two. Audio and video open in the player.
 
 pub(crate) mod apps;
 mod changes;
@@ -18,6 +18,7 @@ pub(crate) mod history;
 mod info;
 mod keys;
 mod language;
+pub(crate) mod media;
 mod menu;
 mod minimap;
 mod occurrences;
@@ -155,11 +156,11 @@ impl OpenFile {
     pub fn goes_to_lines(&self) -> bool {
         match &self.kind {
             DocKind::Text(_) | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => true,
-            // Read as its name says: as a picture, or as text.
-            DocKind::Loading => picture::kind_of(&self.path).is_none(),
+            DocKind::Loading => picture::kind_of(&self.path).is_none() && media::kind_of(&self.path).is_none(),
             DocKind::Terminal { name, .. } => external::is_vim(name),
             DocKind::Picture(_)
-            | DocKind::Restored(OpenAs::Picture)
+            | DocKind::Media(_)
+            | DocKind::Restored(OpenAs::Picture | OpenAs::Media)
             | DocKind::Commit(_)
             | DocKind::Changes(_)
             | DocKind::Map(_) => false,
@@ -173,6 +174,7 @@ pub enum DocKind {
     Loading,
     Text(Box<TextDoc>),
     Picture(Box<PictureDoc>),
+    Media(Box<media::MediaDoc>),
     /// Open before a restart, not read (or its editor not started) yet.
     Restored(OpenAs),
     /// A terminal editor (Neovim, Vim) has it open.
@@ -203,6 +205,7 @@ pub enum OpenAs {
     /// Neovim or Vim (or the editor command set).
     Terminal,
     Picture,
+    Media,
 }
 
 /// A text file in the built-in editor.
@@ -335,6 +338,9 @@ pub enum EditorMsg {
     PictureLoaded(DocId, Result<FilePicture, String>),
     /// A picture that changed on disk was read again.
     PictureReloaded(DocId, Result<FilePicture, String>),
+    MediaLoaded(DocId, Result<media::Info, String>),
+    Media(DocId, media::Action),
+    MediaTick,
     /// A picture was zoomed or moved.
     Zoom(DocId, Zoom),
     /// Show an SVG's text instead of its picture.
@@ -410,6 +416,9 @@ impl EditorMsg {
                 | EditorMsg::Reloaded(..)
                 | EditorMsg::PictureLoaded(..)
                 | EditorMsg::PictureReloaded(..)
+                | EditorMsg::MediaLoaded(..)
+                | EditorMsg::Media(..)
+                | EditorMsg::MediaTick
                 | EditorMsg::Zoom(..)
                 | EditorMsg::Bases(..)
                 | EditorMsg::Compared(..)
@@ -568,7 +577,11 @@ impl App {
             if let Some(doc) = self.doc_mut(id) {
                 doc.kind = DocKind::Loading;
             }
-            return if how == OpenAs::Picture { self.read_picture(id, path) } else { self.read_doc(id, path) };
+            return match how {
+                OpenAs::Picture => self.read_picture(id, path),
+                OpenAs::Media => self.read_media(id, path),
+                _ => self.read_doc(id, path),
+            };
         }
         let line = self.go_to.remove(&id);
         let wanted = match self.launch_editor(tab, &path, line) {
@@ -610,6 +623,7 @@ impl App {
             DocKind::Text(t) => Some(t),
             DocKind::Loading
             | DocKind::Picture(_)
+            | DocKind::Media(_)
             | DocKind::Restored(_)
             | DocKind::Terminal { .. }
             | DocKind::Commit(_)
@@ -745,6 +759,7 @@ impl App {
             DocKind::Terminal { handle, .. } => operation::focus(crate::terminal_view::widget_id(handle.pane())),
             DocKind::Loading
             | DocKind::Picture(_)
+            | DocKind::Media(_)
             | DocKind::Restored(_)
             | DocKind::Commit(_)
             | DocKind::Changes(_)
@@ -761,14 +776,22 @@ impl App {
     /// [`App::open_file`], at `line` (from 1) if given: the built-in editor,
     /// Neovim and Vim go there, also when the file is open already.
     pub(crate) fn open_file_at(&mut self, path: PathBuf, line: Option<u32>) -> Task<Message> {
+        self.open_in_active_session(path, line).1
+    }
+
+    pub(crate) fn open_in_active_session(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+    ) -> (Option<DocId>, Task<Message>) {
         let Some(tab) = self.active_tab_id() else {
             self.error = Some("Files open in place of a session's terminals: start a session first.".into());
-            return Task::none();
+            return (None, Task::none());
         };
         match self.open_file_in(tab, path, line) {
             // The keyboard goes to it: now, or once it is read.
-            (Some(_), opened) => Task::batch([self.focus_active(), opened]),
-            (None, opened) => opened,
+            (Some(id), opened) => (Some(id), Task::batch([self.focus_active(), opened])),
+            other => other,
         }
     }
 
@@ -791,9 +814,10 @@ impl App {
             return (Some(id), go);
         }
         let id = self.new_doc_id();
-        // Pictures open in the viewer, whichever editor files open in.
+        // The viewer and player are independent of the choice of editor.
         let picture = picture::kind_of(&path).is_some();
-        if self.prefs.file_editor == FileEditor::Terminal && !picture {
+        let media = media::kind_of(&path).is_some();
+        if self.prefs.file_editor == FileEditor::Terminal && !picture && !media {
             let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return (None, Task::none()) };
             let files = self.editors.entry(tab).or_default();
             files.open.push(OpenFile { id, path, kind });
@@ -806,6 +830,9 @@ impl App {
         self.shown_before.insert(id, before);
         if picture {
             return (Some(id), self.read_picture(id, path));
+        }
+        if media {
+            return (Some(id), self.read_media(id, path));
         }
         if let Some(line) = line {
             self.go_to.insert(id, line);
@@ -855,14 +882,10 @@ impl App {
                     handle.write(keys);
                 }
             }
-            DocKind::Loading | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => {
+            DocKind::Loading | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) if doc.goes_to_lines() => {
                 self.go_to.insert(id, line);
             }
-            DocKind::Restored(OpenAs::Picture)
-            | DocKind::Picture(_)
-            | DocKind::Commit(_)
-            | DocKind::Changes(_)
-            | DocKind::Map(_) => {}
+            _ => {}
         }
         Task::none()
     }
@@ -1534,7 +1557,10 @@ impl App {
                 }
                 Task::none()
             }
-            EditorMsg::PictureLoaded(id, Err(e)) => {
+            EditorMsg::MediaLoaded(id, Ok(info)) => return self.media_loaded(id, info),
+            EditorMsg::Media(id, action) => self.update_media(id, action),
+            EditorMsg::MediaTick => self.media_tick(),
+            EditorMsg::PictureLoaded(id, Err(e)) | EditorMsg::MediaLoaded(id, Err(e)) => {
                 let Some((tab, doc)) = self.doc(id) else { return Task::none() };
                 let name = self.file_label(Some(tab), &doc.path);
                 // An SVG that can't be drawn opens as text, to be put right.

@@ -846,6 +846,9 @@ pub struct App {
     pub(crate) searches: Searches,
     /// The files each session has open.
     pub(crate) editors: HashMap<TabId, SessionFiles>,
+    /// Only the visible file can play.
+    pub(crate) playback: Option<crate::editor::media::Playback>,
+    pub(crate) media_workers: crate::editor::media::Workers,
     /// The tab of the strip of open files whose menu is open.
     pub(crate) strip_menu: Option<MenuOf>,
     /// What floats over the text of a file in the built-in editor.
@@ -1071,6 +1074,8 @@ impl App {
             files: FilesState::default(),
             searches: Searches::default(),
             editors: HashMap::new(),
+            playback: None,
+            media_workers: Default::default(),
             strip_menu: None,
             editor_popup: None,
             lsp: crate::editor::Lsp::default(),
@@ -1239,6 +1244,9 @@ impl App {
         ];
         if self.meter_shows() {
             subs.push(iced::time::every(meter::POLL).map(|_| Message::Meter(MeterMsg::Poll)));
+        }
+        if self.playback.as_ref().is_some_and(|p| p.started()) {
+            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Editor(EditorMsg::MediaTick)));
         }
         if let Some(prompts) = &self.askpass {
             subs.push(Subscription::run_with(Prompts(prompts.clone()), |p| p.0.clone()).map(Message::AskPass));
@@ -1494,7 +1502,11 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        if self.closing {
+            return task;
+        }
         let revived = self.revive_shown();
+        self.sync_playback();
         self.tell_opened();
         // Whatever closed a terminal or a session, or started removing a
         // worktree, takes along what was about it.
@@ -2999,6 +3011,8 @@ impl App {
     fn quit(&mut self) -> Task<Message> {
         // Agents can't reach it any more.
         self.mcp = None;
+        self.playback = None;
+        self.media_workers.shutdown();
         // A file half rewritten by the search dialog would be left cut short.
         search::wait_for_writing();
         self.flush_pending();

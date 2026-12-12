@@ -683,7 +683,11 @@ impl App {
             },
             FilesMsg::Open(path) => {
                 self.files.menu = None;
-                self.open_file(path)
+                let (id, opened) = self.open_in_active_session(path, None);
+                if let Some(id) = id {
+                    self.play_opened_media(id);
+                }
+                opened
             }
             FilesMsg::Poll => self.refresh_files(),
             FilesMsg::Menu(path) => {

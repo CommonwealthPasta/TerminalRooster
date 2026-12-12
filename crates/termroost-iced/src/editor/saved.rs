@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use termroost_core::TabId;
 
-use super::{DocId, DocKind, OpenAs, OpenFile, SessionFiles, picture};
+use super::{DocId, DocKind, OpenAs, OpenFile, SessionFiles, media, picture};
 
 /// Key in the core's front-end storage. Not in the preferences: those are
 /// written again on every window move.
@@ -36,6 +36,8 @@ struct SavedFile {
     /// It was shown as a picture (an SVG can be shown as text too).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     picture: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    media: bool,
 }
 
 impl SavedFile {
@@ -43,18 +45,26 @@ impl SavedFile {
         let how = match doc.kind {
             DocKind::Terminal { .. } => OpenAs::Terminal,
             DocKind::Picture(_) => OpenAs::Picture,
+            DocKind::Media(_) => OpenAs::Media,
             DocKind::Restored(how) => how,
             // Still being read: a raster file can only be a picture.
             DocKind::Loading if picture::kind_of(&doc.path) == Some(picture::Kind::Raster) => OpenAs::Picture,
+            DocKind::Loading if media::kind_of(&doc.path).is_some() => OpenAs::Media,
             _ => OpenAs::Text,
         };
-        SavedFile { path: doc.path.clone(), terminal: how == OpenAs::Terminal, picture: how == OpenAs::Picture }
+        SavedFile {
+            path: doc.path.clone(),
+            terminal: how == OpenAs::Terminal,
+            picture: how == OpenAs::Picture,
+            media: how == OpenAs::Media,
+        }
     }
 
     fn open_as(&self) -> OpenAs {
         match (self.terminal, self.picture) {
             (true, _) => OpenAs::Terminal,
             (_, true) => OpenAs::Picture,
+            _ if self.media => OpenAs::Media,
             _ => OpenAs::Text,
         }
     }
@@ -170,6 +180,17 @@ mod tests {
         assert!(matches!(kinds[0], DocKind::Restored(Picture)));
         assert!(matches!(kinds[1], DocKind::Restored(Text)), "an SVG shown as text stays text");
         assert!(matches!(kinds[2], DocKind::Restored(Picture)), "a PNG still being read is a picture");
+    }
+
+    #[test]
+    fn player_tabs_come_back_without_starting_playback() {
+        let editors =
+            BTreeMap::from([(TabId(1), files(&[("/w/demo.MP4", Text), ("/w/song.ogg", OpenAs::Media)], Some(1)))]);
+        let json = serde_json::to_string(&Saved::of(editors.iter())).unwrap();
+        let restored = restore_all(serde_json::from_str(&json).unwrap());
+        let session = &restored[0].1;
+        assert!(session.open.iter().all(|doc| matches!(doc.kind, DocKind::Restored(OpenAs::Media))));
+        assert_eq!(session.shown, Some(session.open[1].id));
     }
 
     #[test]

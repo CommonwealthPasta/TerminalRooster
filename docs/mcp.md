@@ -36,11 +36,11 @@ The server is **off by default**. While it is off, agents can't reach the app.
 - **Refusals:** It refuses the repository's main working tree. It refuses a worktree with uncommitted changes, unless `discard_changes` is `true`. It also refuses while programs outside Terminal Rooster's terminals are working in the folder; they are named so they can be stopped.
 - **Your own session:** If the agent's own session is in the worktree, the agent stops along with that session, before the answer can reach it. A banner in Terminal Rooster says what the agent removed and which sessions closed.
 
-`open_file` takes the file as an absolute `path` and, optionally, a `line` counted from 1. It opens the file the way a click in the **Files** tab does: in the built-in editor, or in Neovim or Vim, whichever **Settings → Editor → Edit files with** is set to, and pictures in the image viewer. The file is not changed.
+`open_file` takes the file as an absolute `path` and, optionally, a `line` counted from 1. It opens text in the editor selected under **Settings → Editor → Edit files with**, pictures in the image viewer, and music and videos in the media player without starting playback. The file is not changed.
 
 - **Where:** The file opens in the session the agent runs in, in place of its terminals; click **Terminals** in the tab strip to go back to the agent. If that session is not the one on screen, you are left where you are, and the file is showing when you select the session. An agent that doesn't run in one of Terminal Rooster's terminals opens the file in the session on screen.
 - **Keyboard:** The file does not take the keyboard, so what you are typing as it opens doesn't land in it. Click in the file to edit it.
-- **Line:** The built-in editor, Neovim, and Vim go to the line, also when the file is open already. A custom editor command opens the file at its top, and pictures have no lines; the agent is told when the line was not gone to.
+- **Line:** The built-in editor, Neovim, and Vim go to the line, also when the file is open already. A custom editor command opens the file at its top. Pictures, music, and videos have no lines. The agent is told when the line was not gone to.
 - **Same file, one tab:** A file in the session's folder is the same open file as when you click it in **Files**, also when the agent reaches the folder through a link or writes the path another way.
 - **Refusals:** It refuses a path with no file at it, and a folder. A file the editor can't show (binary, not UTF-8, or over 5 MB in the built-in editor) is not opened, the agent is told why, and the session shows what it showed before.
 

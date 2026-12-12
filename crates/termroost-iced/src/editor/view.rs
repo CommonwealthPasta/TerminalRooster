@@ -103,6 +103,7 @@ impl App {
             DocKind::Changes(c) => self.view_changes(doc.id, c),
             DocKind::Map(m) => self.view_map(doc.id, m),
             DocKind::Loading | DocKind::Restored(_) => center(muted_text("Reading…")).into(),
+            DocKind::Media(media) => self.view_media(doc, media),
             DocKind::Picture(p) => {
                 let id = doc.id;
                 let view = PictureView::new(&p.file.picture, p.zoom, move |z| Message::Editor(EditorMsg::Zoom(id, z)));
