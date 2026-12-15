@@ -276,6 +276,46 @@ fn the_map_is_compared_with_commits() {
     assert_eq!(changed(&app), ["draw Changed", "frame Added"]);
 }
 
+/// What an agent is told the map says of `place`, once it is.
+fn reads(app: &mut App, place: String) -> termroost_core::mcp::ToolResult {
+    let tool = termroost_core::mcp::Tool::ReadCodeMap { place };
+    let (call, answered) = termroost_core::mcp::Call::new(tool, Vec::new());
+    let _ = app.update(Message::Mcp(crate::mcp::McpMsg::Call(call)));
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(answer) = answered.try_recv() {
+            return answer;
+        }
+        assert!(Instant::now() < until, "the agent never heard");
+        step(app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn an_agent_reads_the_map_as_it_is_now_though_nobody_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    shop(&root);
+    let mut app = app_with_a_project(dir.path(), &root);
+    send(&mut app, MapMsg::Open);
+    settle(&mut app, Duration::from_secs(10));
+    // The user goes back to the terminals, and an agent writes.
+    send(&mut app, MapMsg::Open);
+    assert!(app.shown_map().is_none());
+    write(&root, "app/src/view.rs", "pub fn draw() {\n    frame();\n}\n\nfn frame() {}\n");
+    let at = |end: &str| root.join(end).to_string_lossy().into_owned();
+    let read = reads(&mut app, at("app/src/view.rs#frame"));
+    assert!(!read.is_error && !read.text.contains("incomplete"), "{read:?}");
+    let read: serde_json::Value = serde_json::from_str(&read.text).unwrap();
+    assert_eq!(read["used_by"][0]["place"], "app/src/view.rs#draw");
+
+    // A folder beside it, whose name only starts the same.
+    let beside = dir.path().join("app-2/app/src/view.rs#frame");
+    let refused = reads(&mut app, beside.to_string_lossy().into_owned());
+    assert!(refused.is_error && refused.text.starts_with("No map of that project is open."), "{refused:?}");
+}
+
 /// With the rust-analyzer this computer has, if it has one.
 #[test]
 fn installing_a_language_is_no_change_to_the_project() {
@@ -317,6 +357,53 @@ fn what_is_not_code_has_a_page_of_its_own() {
     let mut ui = iced_test::Simulator::with_size(iced::Settings::default(), WINDOW, app.view_map(id, map));
     assert!(ui.find("Not code of this project").is_ok());
     assert!(ui.find("Show code").is_err(), "there is none to show");
+}
+
+/// An agent's call, answered by a thread.
+fn call(app: &mut App, tool: termroost_core::mcp::Tool) -> termroost_core::mcp::ToolResult {
+    let (call, answered) = termroost_core::mcp::Call::new(tool, Vec::new());
+    let _ = app.update(Message::Mcp(crate::mcp::McpMsg::Call(call)));
+    answered.recv_blocking().expect("an answer")
+}
+
+#[test]
+fn what_an_agent_says_of_the_code_is_on_the_map() {
+    use termroost_core::mcp::Tool;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    shop(dir.path());
+    let mut app = open(dir.path());
+    let at = |end: &str| dir.path().join(end).to_string_lossy().into_owned();
+    let link =
+        |to: Option<String>, label: &str| Tool::LinkCode { from: at("app/src/view.rs#draw"), to, label: label.into() };
+    let wrong = call(&mut app, link(Some(at("core/src/disk.rs#write")), "x"));
+    assert!(wrong.is_error && wrong.text.contains("no function or type write"), "{wrong:?}");
+
+    assert!(!call(&mut app, link(Some(at("core/src/disk.rs#read")), "Over a pipe")).is_error);
+    assert!(!call(&mut app, link(Some("Sentry".into()), "Reports errors")).is_error);
+    assert!(!call(&mut app, link(None, "Runs each frame")).is_error);
+    while shown(&app).1.said.len() < 3 {
+        settle_after_a_change(&mut app);
+    }
+    assert_eq!(seen(&app).0, ["app", "core", "(Sentry)"]);
+    let (id, map) = shown(&app);
+    let labels: Vec<_> = map.scene.arrows.iter().flat_map(|a| &a.notes).map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, ["Over a pipe", "Reports errors"]);
+
+    // What it says of one function, to an agent that asks.
+    let draw = Place { file: "app/src/view.rs".into(), name: "draw".into(), nth: 0 };
+    send(&mut app, MapMsg::Go(id, Scope::Item(draw.clone())));
+    assert_eq!(shown(&app).1.facts.notes.len(), 1);
+    let read = reads(&mut app, at("app/src/view.rs#draw"));
+    let read: serde_json::Value = serde_json::from_str(&read.text).unwrap();
+    assert_eq!(read["used_by"][0]["place"], "app/src/main.rs#main");
+    assert_eq!(read["uses"][0]["notes"][0], "Over a pipe");
+    assert_eq!(read["notes"][0], "Runs each frame");
+
+    // The user takes one back.
+    send(&mut app, MapMsg::Unsay(id, draw, Some(Place::outside("Sentry")), "Reports errors".into()));
+    settle_after_a_change(&mut app);
+    assert_eq!(shown(&app).1.said.len(), 2);
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use iced::Task;
 use serde_json::{Value, json};
+use termroost_core::code_map::said;
 use termroost_core::detect;
 use termroost_core::files::FsError;
 use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
@@ -132,6 +133,16 @@ impl App {
                 Tool::OpenFile { path, line } => return self.find_file(call, path, line),
                 Tool::ListProjects => call.answer(self.list_projects(&call.ancestors, call.host.as_deref())),
                 Tool::AddTask { title, project } => return self.agent_adds_task(&call, title, project),
+                Tool::ReadCodeMap { place } => return self.read_code_map(call, place),
+                Tool::LinkCode { from, to, label } => {
+                    on_code(call, move || said::add(&from, to.as_deref(), &label));
+                }
+                Tool::UnlinkCode { path, from, to, label } => {
+                    on_code(call, move || said::remove_in(&path, &from, to.as_deref(), label.as_deref()));
+                }
+                Tool::ListCodeLinks { path } => on_code(call, move || {
+                    said::list(&path).map(|links| serde_json::to_string_pretty(&links).expect("serializes"))
+                }),
             },
             McpMsg::Checked(call, path, checked) => return self.agent_removes(call, path, checked),
             McpMsg::Found(call, tab, line, found) => return self.agent_opens(call, tab, line, found),
@@ -533,6 +544,22 @@ impl McpRemoval {
         self.call.answer(if result.is_ok() { ToolResult::ok(text) } else { ToolResult::error(text) });
     }
 }
+
+/// Does an agent's `work` on what is said of a project's code, on a thread:
+/// it reads the files that names. The map hears of it from the disk.
+fn on_code(call: Call, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    if call.host.is_some() {
+        return call.answer(ToolResult::error(NO_REMOTE_MAP));
+    }
+    std::thread::spawn(move || {
+        call.answer(match work() {
+            Ok(done) => ToolResult::ok(done),
+            Err(why) => ToolResult::error(why),
+        });
+    });
+}
+
+pub(crate) const NO_REMOTE_MAP: &str = "Projects on another computer have no code map yet.";
 
 /// The program agents start as their MCP server, with the argument `mcp`.
 ///

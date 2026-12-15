@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::{Rectangle, Task};
+use serde_json::{Value, json};
 use termroost_core::code_map::graph::{Graph, Note, Place};
 use termroost_core::code_map::links::{Links, Progress};
 use termroost_core::code_map::said::{self, Said};
@@ -26,6 +27,7 @@ use termroost_core::code_map::scan::{Batch, Scanner};
 use termroost_core::code_map::scene::{Change, Detail, Options, Part, Scene, Scope, Sight};
 use termroost_core::git::{Commit, Repo, is_within, same_path};
 use termroost_core::lsp::client::{Answer, RequestId, Status};
+use termroost_core::mcp::{Call, ToolResult};
 
 use crate::app::{App, Message};
 use crate::editor::{DocId, DocKind, OpenFile};
@@ -35,6 +37,16 @@ use layout::Plan;
 
 /// How often a map that isn't complete asks on, and shows what is new.
 pub const TICK: Duration = Duration::from_millis(400);
+/// How long after an agent asks what the map says it is told: what it wrote
+/// just before has to be read first.
+const READ_AFTER: Duration = Duration::from_millis(700);
+/// The longest an agent waits for a map that is still being made.
+const READ_WITHIN: Duration = Duration::from_secs(40);
+/// How long a map that isn't on screen is kept up to date after an agent
+/// asked what it says.
+const KEPT_UP: Duration = Duration::from_secs(120);
+/// The most places an agent is told of at once.
+const MAX_LISTED: usize = 150;
 /// How often, at most, the map is drawn anew while it is first asked about.
 const REDRAW: Duration = Duration::from_millis(1200);
 
@@ -112,6 +124,14 @@ struct Facts {
     changed_uses: Vec<Detail>,
 }
 
+/// An agent that waits to hear what the map says of a place.
+struct Reader {
+    call: Call,
+    /// `absolute path#name`.
+    place: String,
+    since: Instant,
+}
+
 /// A project's map, open in place of the terminals.
 pub struct MapDoc {
     root: PathBuf,
@@ -136,6 +156,9 @@ pub struct MapDoc {
     reading: bool,
     /// How many languages it was said are missing.
     missing: usize,
+    readers: Vec<Reader>,
+    /// Until when it is kept up to date though it isn't on screen.
+    kept_up: Option<Instant>,
     now: Arc<Graph>,
     /// The map what changed is told by; `None` until there is a whole one.
     since: Option<Arc<Graph>>,
@@ -182,6 +205,8 @@ impl MapDoc {
             drawn_at: None,
             reading: false,
             missing: 0,
+            readers: Vec::new(),
+            kept_up: None,
             now: Arc::default(),
             since: None,
             compared: None,
@@ -307,6 +332,44 @@ impl MapDoc {
         self.go(scope);
         true
     }
+
+    /// What it says of `place` (`absolute path#name`), for an agent.
+    fn says_of(&self, place: &str) -> ToolResult {
+        let (path, name) = place.split_once('#').unwrap_or((place, ""));
+        let path: PathBuf = Path::new(path).components().collect();
+        let below = path.components().skip(self.root.components().count());
+        let file = below.map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let place = Place { file: file.as_str().into(), name: name.trim().into(), nth: 0 };
+        let part = match (place.is_top(), self.now.places.contains_key(&place)) {
+            (false, true) => Part::Item(place),
+            (true, true) => Part::File(place.file),
+            (true, false) if path.is_dir() => Part::Folder(place.file),
+            _ => return ToolResult::error(format!("{} is not on the map.", place.end())),
+        };
+        let sight = Sight { before: None, options: Options { tests: true, types: true }, now: &self.now };
+        let listed = |ties: Vec<Tie>| -> Vec<Value> {
+            let one = |tie: &Tie| {
+                let mut one = json!({ "place": tie.place.end(), "times": tie.times });
+                if tie.guess {
+                    one["unconfirmed"] = json!(true);
+                }
+                if !tie.said.is_empty() {
+                    one["notes"] = tie.said.iter().map(|(_, _, note)| note.label.as_str()).collect();
+                }
+                one
+            };
+            ties.iter().take(MAX_LISTED).map(one).collect()
+        };
+        let mut said = json!({
+            "used_by": listed(tied(sight.details(None, Some(&part)), |d| &d.from)),
+            "uses": listed(tied(sight.details(Some(&part), None), |d| &d.to)),
+            "notes": sight.notes(&part).iter().map(|(_, note)| note.label.as_str()).collect::<Vec<_>>(),
+        });
+        if !self.is_drawn() {
+            said["incomplete"] = json!("The map is still being made: ask again in a minute for all of it.");
+        }
+        ToolResult::ok(serde_json::to_string_pretty(&said).expect("serializes"))
+    }
 }
 
 /// What is at the other end of each use, those that matter most first.
@@ -363,19 +426,21 @@ impl App {
         }
     }
 
-    /// The maps to keep up to date: the one on screen.
+    /// The maps to keep up to date: the one on screen, and those an agent
+    /// asked about lately.
     fn live_maps(&self) -> Vec<(DocId, &MapDoc)> {
         let shown = self.shown_map().map(|(id, _)| id);
         let maps = self.editors.values().flat_map(|f| &f.open).filter_map(|d| match &d.kind {
             DocKind::Map(map) => Some((d.id, &**map)),
             _ => None,
         });
-        maps.filter(|(id, _)| shown == Some(*id)).collect()
+        let live = |map: &MapDoc| !map.readers.is_empty() || map.kept_up.is_some_and(|until| until > Instant::now());
+        maps.filter(|(id, map)| shown == Some(*id) || live(map)).collect()
     }
 
-    /// Whether a map has more to ask or to show.
+    /// Whether a map has more to ask, to show, or to tell an agent.
     pub(crate) fn map_waits(&self) -> bool {
-        let waits = |map: &MapDoc| !map.is_done() || map.links.can_ask_again(&self.lsp.hub);
+        let waits = |map: &MapDoc| !map.is_done() || !map.readers.is_empty() || map.links.can_ask_again(&self.lsp.hub);
         self.live_maps().iter().any(|(_, map)| waits(map))
     }
 
@@ -410,7 +475,9 @@ impl App {
                     map.since = Some(map.now.clone());
                 }
                 map.look(whole || first);
-                return self.draw_map(id);
+                let next = self.draw_map(id);
+                self.answer_readers(id);
+                return next;
             }
             MapMsg::Tick => {
                 let live: Vec<DocId> = self.live_maps().into_iter().map(|(id, _)| id).collect();
@@ -585,6 +652,7 @@ impl App {
         tasks.push(self.draw_map(id));
         tasks.push(self.languages_wanted(&wanted));
         tasks.push(self.read_compared(id));
+        self.answer_readers(id);
         Task::batch(tasks)
     }
 
@@ -650,6 +718,47 @@ impl App {
         let path = place.file.split('/').fold(map.root.clone(), |path, part| path.join(part));
         let line = map.now.places.get(place).map(|about| about.line as u32 + 1);
         self.open_file_at(path, line)
+    }
+
+    /// An agent asks what the map of a project says of `place` (`absolute
+    /// path#name`). It is told once the map has caught up with the files: it
+    /// may have written some just now, and the map may not be on screen.
+    pub(crate) fn read_code_map(&mut self, call: Call, place: String) -> Task<Message> {
+        if call.host.is_some() {
+            call.answer(ToolResult::error(crate::mcp::NO_REMOTE_MAP));
+            return Task::none();
+        }
+        let path = PathBuf::from(place.split('#').next().unwrap_or_default());
+        let maps = self.editors.values().flat_map(|f| &f.open).filter(|d| matches!(d.kind, DocKind::Map(_)));
+        // The innermost: a repository may hold another.
+        let of = maps.filter(|d| is_within(&path, &d.path)).max_by_key(|d| d.path.as_os_str().len()).map(|d| d.id);
+        let Some((id, map)) = of.and_then(|id| Some((id, self.map_mut(id)?))) else {
+            call.answer(ToolResult::error(
+                "No map of that project is open. The user opens it with the map button of the Files tab, \
+                 or Ctrl+Shift+G.",
+            ));
+            return Task::none();
+        };
+        let now = Instant::now();
+        map.readers.push(Reader { call, place, since: now });
+        map.kept_up = Some(now + KEPT_UP);
+        self.ask_map(id)
+    }
+
+    /// Tells the agents that wait what map `id` says, once it has caught up
+    /// or they waited long enough.
+    fn answer_readers(&mut self, id: DocId) {
+        let Some(map) = self.map_mut(id) else { return };
+        let drawn = map.is_drawn();
+        let due = |r: &Reader| {
+            let waited = r.since.elapsed();
+            (drawn && waited >= READ_AFTER) || waited >= READ_WITHIN
+        };
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut map.readers).into_iter().partition(due);
+        map.readers = waiting;
+        for reader in due {
+            reader.call.answer(map.says_of(&reader.place));
+        }
     }
 
     /// What the map waits for, if it does: `None` once it is complete.
