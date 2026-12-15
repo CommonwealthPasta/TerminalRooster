@@ -83,7 +83,7 @@ pub fn read(root: &Path) -> Vec<Said> {
 }
 
 /// What a [`FILE`] with this text says.
-fn parse(text: &str) -> Vec<Said> {
+pub(super) fn parse(text: &str) -> Vec<Said> {
     match serde_json::from_str::<Kept>(text) {
         Ok(kept) => kept.links,
         Err(e) => {

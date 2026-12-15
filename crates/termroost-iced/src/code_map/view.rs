@@ -91,7 +91,7 @@ impl App {
             None => unknown(map),
         };
         let broken = broken(map);
-        let clear = map.has_changes().then(|| {
+        let clear = (map.has_changes() && map.compared.is_none()).then(|| {
             let clear = ui::small("Clear changes", theme::button_ghost);
             let clear = clear.on_press(Message::Map(MapMsg::ClearChanges(id)));
             tip(clear, "Mark only what changes from now on", tooltip::Position::Bottom)
@@ -107,6 +107,7 @@ impl App {
             broken,
             status,
             clear,
+            self.view_compare(id, map),
             toggle("Types", map.options.types, MapMsg::Types(id, !map.options.types), "Where types are named, too"),
             toggle("Tests", map.options.tests, MapMsg::Tests(id, !map.options.tests), "Tests and examples, too"),
         ]
@@ -170,7 +171,7 @@ fn view_here<'a>(map: &'a MapDoc) -> Element<'a, Message> {
 fn view_changes<'a>(id: DocId, map: &'a MapDoc) -> Element<'a, Message> {
     let title = column![
         text("Changes").size(14).font(SEMIBOLD),
-        muted_text("Since the map was opened or cleared").wrapping(text::Wrapping::WordOrGlyph),
+        muted_text(map.compared_with()).wrapping(text::Wrapping::WordOrGlyph),
     ]
     .spacing(5);
     let mut places = Column::new().spacing(1);

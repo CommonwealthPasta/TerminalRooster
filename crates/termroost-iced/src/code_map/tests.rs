@@ -2,6 +2,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iced::{Point, Size};
+use termroost_core::code_map::commits;
+use termroost_core::git::Rev;
 use termroost_core::lsp::client::Hub;
 
 use super::*;
@@ -55,6 +57,16 @@ fn step(app: &mut App) {
     if map.drawing {
         let graph = Graph::of(map.links.files(), &map.said, &map.now);
         send(app, MapMsg::Drawn(id, Arc::new(graph)));
+    }
+    let (_, map) = the_map(app);
+    if let Some(compared) = map.compared.as_ref().filter(|c| c.reading && !c.is_done()) {
+        let of = |rev: Rev| Arc::new(commits::graph(map.repo.as_ref().unwrap(), &rev, map.links.files()).unwrap());
+        let graphs = match &compared.against {
+            Against::Since(c) => (of(Rev::Commit(c.id.clone())), None),
+            Against::Only(c) => (of(Rev::Before(c.id.clone())), Some(of(Rev::Commit(c.id.clone())))),
+        };
+        let against = compared.against.clone();
+        send(app, MapMsg::Compared(id, against, Ok(graphs)));
     }
     let (_, map) = the_map(app);
     if map.reading {
@@ -184,6 +196,84 @@ fn what_an_agent_changes_is_marked_until_it_is_cleared() {
     send(&mut app, MapMsg::ClearChanges(id));
     let (_, map) = shown(&app);
     assert!(!map.has_changes() && map.scene.blocks.iter().all(|b| b.change.is_none()));
+}
+
+/// Runs git in `dir`; `false` when there is none.
+fn git(dir: &Path, args: &[&str]) -> bool {
+    let who = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+    let out = std::process::Command::new("git").args(who).args(args).current_dir(dir).output();
+    out.is_ok_and(|out| out.status.success())
+}
+
+#[test]
+fn the_map_is_compared_with_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    if !git(dir.path(), &["init", "-q"]) {
+        return eprintln!("git not available; skipping");
+    }
+    let commit = |subject: &str| {
+        assert!(git(dir.path(), &["add", "-A"]) && git(dir.path(), &["commit", "-q", "-m", subject]));
+    };
+    shop(dir.path());
+    // Code the map passes over, though git has it.
+    write(dir.path(), ".storybook/main.ts", "export function story() {}\n");
+    write(dir.path(), "gen/made.ts", "export function made() {}\n");
+    assert!(git(dir.path(), &["add", "-f", "gen/made.ts"]));
+    write(dir.path(), ".gitignore", "gen/\n");
+    commit("First");
+    write(dir.path(), "app/src/view.rs", "pub fn draw() {\n    frame();\n}\n\nfn frame() {}\n");
+    commit("Frame the view");
+    write(dir.path(), "net/src/lib.rs", "pub fn fetch() {\n    load();\n}\n");
+    std::fs::remove_file(dir.path().join("core/src/disk.rs")).unwrap();
+    commit("Load over the network");
+    let mut app = open(dir.path());
+    let (id, map) = shown(&app);
+    assert!(map.facts.changed.is_empty(), "nothing since it opened");
+    let log = map.repo.as_ref().unwrap().log(false, 10).unwrap();
+    let changed = |app: &App| -> Vec<String> {
+        let (_, map) = shown(app);
+        map.facts.changed.iter().map(|(place, change)| format!("{} {change:?}", place.name)).collect()
+    };
+
+    // What one changed, as it was then.
+    send(&mut app, MapMsg::Compare(id, Some(Against::Only(log[1].clone()))));
+    settle(&mut app, Duration::from_secs(10));
+    assert_eq!(changed(&app), ["draw Changed", "frame Added"]);
+    assert_eq!(seen(&app).0, ["app", "core"], "there was no `net` yet");
+    // What changed since the first: that, and what came later.
+    send(&mut app, MapMsg::Compare(id, Some(Against::Since(log[2].clone()))));
+    settle(&mut app, Duration::from_secs(10));
+    assert_eq!(changed(&app), ["draw Changed", "frame Added", "read Removed", "fetch Added"]);
+    assert_eq!(seen(&app).0, ["app", "core", "net"]);
+    let arrow = |app: &App, name: &str| {
+        let (_, map) = shown(app);
+        let at = seen(app).1.iter().position(|a| a == name).unwrap_or_else(|| panic!("{:?}", seen(app).1));
+        map.scene.arrows[at].change
+    };
+    assert_eq!(arrow(&app, "net > core"), Some(Change::Added));
+    // The first commit of all is all new.
+    send(&mut app, MapMsg::Compare(id, Some(Against::Only(log[2].clone()))));
+    settle(&mut app, Duration::from_secs(10));
+    assert!(shown(&app).1.scene.blocks.iter().all(|b| b.change == Some(Change::Added)));
+
+    send(&mut app, MapMsg::Compare(id, None));
+    assert!(changed(&app).is_empty() && seen(&app).0.contains(&"net".to_owned()), "back to what is there");
+
+    // From the Git tab, with the map of another folder on screen: that of
+    // the commit's own repository shows.
+    let place = dir.path().to_path_buf();
+    let statuses = vec![((None, place.clone()), termroost_core::git::Status::of(&place))];
+    let _ = app.update(Message::GitStatus { statuses, gone: vec![] });
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(elsewhere.path(), "a.py", "def a(): pass\n");
+    let _ = app.show_map_of(elsewhere.path().to_path_buf());
+    settle(&mut app, Duration::from_secs(10));
+    let (id, _) = shown(&app);
+    send(&mut app, MapMsg::Compare(id, Some(Against::Only(log[1].clone()))));
+    assert!(app.error.take().is_some() && shown(&app).1.compared.is_none(), "it has no commits");
+    send(&mut app, MapMsg::OpenCommit(log[1].clone()));
+    settle(&mut app, Duration::from_secs(10));
+    assert_eq!(changed(&app), ["draw Changed", "frame Added"]);
 }
 
 /// With the rust-analyzer this computer has, if it has one.
@@ -368,6 +458,25 @@ fn pictures_of_a_real_project() {
         let part = shown(&app).1.scene.blocks.iter().find(|b| Some(b.label.as_str()) == pick).map(|b| b.part.clone());
         send(&mut app, MapMsg::Did(id, Did::Picked(part)));
         shot(&app, &format!("scope{at}"));
+    }
+    // With `TR_MAP_COMMIT`, what that commit changed.
+    if let Ok(commit) = std::env::var("TR_MAP_COMMIT") {
+        let log = shown(&app).1.repo.as_ref().unwrap().log(false, 300).unwrap();
+        let commit = log.into_iter().find(|c| c.id.starts_with(&commit)).expect("a commit of the log");
+        send(&mut app, MapMsg::Go(id, Scope::Folder("".into())));
+        let start = Instant::now();
+        send(&mut app, MapMsg::Compare(id, Some(Against::Only(commit))));
+        settle(&mut app, Duration::from_secs(60));
+        println!("commit read in {:?}", start.elapsed());
+        shot(&app, "commit");
+        for (at, scope) in std::env::var("TR_MAP_IN").unwrap_or_default().split(';').enumerate() {
+            send(&mut app, MapMsg::Go(id, Scope::Folder(scope.into())));
+            shot(&app, &format!("commit-in{at}"));
+        }
+        let commits = shown(&app).1.repo.as_ref().unwrap().log(false, 100);
+        let _ = app.update(Message::Map(MapMsg::Commits(id, true)));
+        send(&mut app, MapMsg::CommitsRead(id, commits));
+        shot(&app, "commits");
     }
     app.lsp.hub.shutdown();
 }

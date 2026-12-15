@@ -162,6 +162,29 @@ fn settle(links: &mut Links, hub: &mut Hub) {
     }
 }
 
+/// The files of a real project with what its real servers say of them.
+pub(in crate::code_map) fn ask_all(root: &Path) -> Files {
+    let (tx, batches) = async_channel::unbounded();
+    let _scanner = crate::code_map::scan::Scanner::start(root, tx);
+    let (mut hub, mut links) = (Hub::new(), Links::new(root));
+    links.update(batches.recv_blocking().unwrap().read, &[], &mut hub);
+    let (incoming, start) = (hub.incoming(), Instant::now());
+    while !links.is_done() && start.elapsed() < Duration::from_secs(1500) {
+        links.ask(&mut hub);
+        while let Ok(message) = incoming.try_recv() {
+            for event in hub.handle(message) {
+                if let Event::Answered { id, answer } = event {
+                    links.answered(id, &answer);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    println!("{}: {:?} in {:?}", root.display(), links.progress(), start.elapsed());
+    hub.shutdown();
+    links.files().clone()
+}
+
 /// What uses what, as `from > to`.
 fn uses(links: &Links) -> Vec<String> {
     let graph = Graph::of(links.files(), &[], &Graph::default());
@@ -279,7 +302,7 @@ fn a_real_project() {
             let mention = &file.outline.mentions[link.mention];
             match &link.refers {
                 Refers::Unasked => kinds[0] += 1,
-                Refers::To(_) => kinds[1] += 1,
+                Refers::To(_) | Refers::Likely(_) => kinds[1] += 1,
                 Refers::Elsewhere => kinds[2] += 1,
                 Refers::Unknown | Refers::Unserved => {
                     kinds[3] += 1;

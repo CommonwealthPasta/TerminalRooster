@@ -20,6 +20,7 @@ mod diff;
 mod ignored;
 mod line_changes;
 mod stash;
+mod tree;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -33,6 +34,7 @@ pub use checkout::Detached;
 pub use diff::{CommitDetails, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Signature, Version, WorkingChanges};
 pub use line_changes::{Committed, LineChange, line_changes};
 pub use stash::{Stash, Unstashed};
+pub use tree::Rev;
 
 use serde::{Deserialize, Serialize};
 

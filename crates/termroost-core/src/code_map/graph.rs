@@ -179,6 +179,7 @@ impl Graph {
                 let item = |id: &ItemId| called.get(&id.file).and_then(|places| places.get(id.index));
                 let (to, guessed) = match &link.refers {
                     Refers::To(id) => (item(id), false),
+                    Refers::Likely(id) => (item(id), true),
                     // A server that read the file doesn't know: likely code
                     // that isn't built here. What it calls in its own file
                     // is plain to see; the rest isn't.
@@ -296,6 +297,28 @@ pub fn is_test_file(file: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_still_being_asked_about_uses_what_it_did() {
+        use super::super::links::{File, Link, Read};
+        use super::super::outline;
+        let read = |path: &str, text: &str| Read {
+            path: path.into(),
+            language: Language::Python,
+            outline: Arc::new(outline::read(Language::Python, text)),
+            text: text.into(),
+        };
+        let cart = read("cart.py", "def add(): pass\n");
+        let main = read("main.py", "from cart import add\nadd()\n");
+        let files = |refers: Refers| -> Files {
+            let link = Link { mention: 0, refers };
+            [("cart.py".into(), File::known(&cart, vec![])), ("main.py".into(), File::known(&main, vec![link]))].into()
+        };
+        let known = Graph::of(&files(Refers::To(ItemId { file: "cart.py".into(), index: 0 })), &[], &Graph::default());
+        assert_eq!(known.uses.len(), 1);
+        // `cart.py` comes before `main.py`, whose top level calls it.
+        assert_eq!(Graph::of(&files(Refers::Unasked), &[], &known).uses, known.uses);
+    }
 
     #[test]
     fn test_files_are_told_by_their_names() {

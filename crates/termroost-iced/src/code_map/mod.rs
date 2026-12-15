@@ -9,6 +9,7 @@
 //! since the map was first complete is marked until that is cleared.
 
 mod canvas;
+mod compare;
 mod layout;
 mod view;
 
@@ -23,12 +24,13 @@ use termroost_core::code_map::links::{Links, Progress};
 use termroost_core::code_map::said::{self, Said};
 use termroost_core::code_map::scan::{Batch, Scanner};
 use termroost_core::code_map::scene::{Change, Detail, Options, Part, Scene, Scope, Sight};
-use termroost_core::git::{is_within, same_path};
+use termroost_core::git::{Commit, Repo, is_within, same_path};
 use termroost_core::lsp::client::{Answer, RequestId, Status};
 
 use crate::app::{App, Message};
 use crate::editor::{DocId, DocKind, OpenFile};
 use canvas::{Camera, Did};
+use compare::{Against, Commits, Compared};
 use layout::Plan;
 
 /// How often a map that isn't complete asks on, and shows what is new.
@@ -61,6 +63,18 @@ pub enum MapMsg {
     /// Take back something said of a place, or of what it has to do with
     /// another.
     Unsay(DocId, Place, Option<Place>, String),
+    /// Open the menu of commits to compare with, or close it.
+    Commits(DocId, bool),
+    /// The commits for it were read.
+    CommitsRead(DocId, Result<Vec<Commit>, String>),
+    /// Compare with a commit; `None`: with how things were when the map
+    /// opened.
+    Compare(DocId, Option<Against>),
+    /// The maps of a commit: before it, and with it where that is what is
+    /// shown.
+    Compared(DocId, Against, Result<(Arc<Graph>, Option<Arc<Graph>>), String>),
+    /// Show what a commit of the project on screen changed.
+    OpenCommit(Commit),
     /// What changed until now is known: mark what does from here on.
     ClearChanges(DocId),
 }
@@ -101,6 +115,8 @@ struct Facts {
 /// A project's map, open in place of the terminals.
 pub struct MapDoc {
     root: PathBuf,
+    /// The repository it is of, if it is one.
+    repo: Option<Repo>,
     links: Links,
     /// What agents and people say of the code.
     said: Vec<Said>,
@@ -123,6 +139,10 @@ pub struct MapDoc {
     now: Arc<Graph>,
     /// The map what changed is told by; `None` until there is a whole one.
     since: Option<Arc<Graph>>,
+    /// What it is compared with instead, if the user chose to.
+    compared: Option<Compared>,
+    /// The commits to choose from, while their menu is open.
+    commits: Option<Commits>,
 
     /// Where one stands; `None` until there is something to stand on.
     scope: Option<Scope>,
@@ -152,6 +172,7 @@ impl MapDoc {
             links: Links::new(&root),
             said: Vec::new(),
             _scanner: Scanner::start(&root, tx),
+            repo: compare::repo_in(&root),
             root,
             batches,
             read: false,
@@ -163,6 +184,8 @@ impl MapDoc {
             missing: 0,
             now: Arc::default(),
             since: None,
+            compared: None,
+            commits: None,
             scope: None,
             back: Vec::new(),
             options: Options::default(),
@@ -177,12 +200,26 @@ impl MapDoc {
     }
 
     fn sight(&self) -> Sight<'_> {
-        Sight { now: &self.now, before: self.since.as_deref(), options: self.options }
+        let (now, before) = match &self.compared {
+            None => (&self.now, &self.since),
+            Some(compared) => (compared.after.as_ref().unwrap_or(&self.now), &compared.before),
+        };
+        Sight { now, before: before.as_deref(), options: self.options }
     }
 
     /// Whether there is nothing to wait for: all was asked, and is drawn.
     pub fn is_done(&self) -> bool {
-        self.read && self.links.is_done() && !self.stale && !self.drawing
+        self.is_drawn() && self.compared.as_ref().is_none_or(Compared::is_done)
+    }
+
+    /// All that is known of what is there now is on the map.
+    fn is_drawn(&self) -> bool {
+        self.knows_all() && !self.stale && !self.drawing
+    }
+
+    /// All that can be known of what is there now is.
+    fn knows_all(&self) -> bool {
+        self.read && self.links.is_done()
     }
 
     /// Something differs from when the map was first complete.
@@ -423,6 +460,15 @@ impl App {
                     self.error = Some(why);
                 }
             }
+            MapMsg::Commits(id, open) => return self.open_commits(id, open),
+            MapMsg::CommitsRead(id, commits) => {
+                if let Some(Commits { read, .. }) = self.map_mut(id).and_then(|map| map.commits.as_mut()) {
+                    *read = Some(commits);
+                }
+            }
+            MapMsg::Compare(id, against) => return self.compare_map(id, against),
+            MapMsg::Compared(id, against, graphs) => self.map_compared(id, &against, graphs),
+            MapMsg::OpenCommit(commit) => return self.open_commit_map(commit),
             MapMsg::ClearChanges(id) => {
                 if let Some(map) = self.map_mut(id) {
                     map.since = Some(map.now.clone());
@@ -538,6 +584,7 @@ impl App {
         }
         tasks.push(self.draw_map(id));
         tasks.push(self.languages_wanted(&wanted));
+        tasks.push(self.read_compared(id));
         Task::batch(tasks)
     }
 
@@ -611,7 +658,7 @@ impl App {
             return Some("Reading…".into());
         }
         if map.links.is_done() {
-            return None;
+            return map.compared.as_ref().filter(|c| !c.is_done()).map(|_| "Reading the commit…".into());
         }
         if map.since.is_some() {
             return Some("Updating…".into());

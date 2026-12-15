@@ -6,6 +6,7 @@
 //! server that serves the file says that, so the map shows what the
 //! program does rather than what looks alike.
 
+pub mod commits;
 pub mod graph;
 mod language;
 pub mod links;

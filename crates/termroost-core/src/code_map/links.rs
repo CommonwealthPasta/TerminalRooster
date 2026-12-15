@@ -43,6 +43,8 @@ pub enum Refers {
     Unasked,
     /// This item.
     To(ItemId),
+    /// This item, going by what a later version of the file says.
+    Likely(ItemId),
     /// Something no item stands for: a variable, a field, or what another
     /// project or the language itself defines.
     Elsewhere,
@@ -77,6 +79,21 @@ pub struct File {
 
 /// The files of a project, by what the map calls them.
 pub type Files = BTreeMap<Arc<str>, File>;
+
+impl File {
+    /// A file of which all is known that will be.
+    pub(super) fn known(read: &Read, links: Vec<Link>) -> File {
+        File {
+            path: read.path.clone(),
+            language: read.language,
+            outline: read.outline.clone(),
+            links,
+            text: None,
+            again: true,
+            version: 0,
+        }
+    }
+}
 
 /// A file as it was read.
 #[derive(Clone, Debug)]
@@ -210,7 +227,7 @@ impl Links {
             match link.refers {
                 Refers::Unasked => {}
                 Refers::Unknown | Refers::Unserved => progress.unknown += 1,
-                Refers::To(_) | Refers::Elsewhere => progress.known += 1,
+                Refers::To(_) | Refers::Likely(_) | Refers::Elsewhere => progress.known += 1,
             }
         }
         progress
@@ -613,9 +630,9 @@ fn still(refers: Refers, now_at: &HashMap<Arc<str>, Vec<Option<usize>>>) -> Refe
 
 /// What became of the items of a file that was read again.
 #[derive(Default)]
-struct Moved {
+pub(super) struct Moved {
     /// Where each item is now, by where it was; `None` for one that is gone.
-    to: Vec<Option<usize>>,
+    pub to: Vec<Option<usize>>,
     /// The names of those that came or went.
     names: Vec<String>,
 }
@@ -623,7 +640,7 @@ struct Moved {
 /// Finds the items of `old` in `new`: an item is the same one while it has
 /// the same name and owner, wherever in the file it is. Of several alike,
 /// the first stays the first.
-fn moved(old: &Outline, new: &Outline) -> Moved {
+pub(super) fn moved(old: &Outline, new: &Outline) -> Moved {
     let mut places: HashMap<_, VecDeque<usize>> = HashMap::new();
     for (index, item) in new.items.iter().enumerate() {
         places.entry(key_of(item)).or_default().push_back(index);
@@ -645,4 +662,4 @@ fn key_of(item: &Item) -> (&str, Option<&str>, ItemKind) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -28,7 +28,7 @@ const MAX_GATHER: Duration = Duration::from_secs(2);
 /// How often a folder is looked at that can't be watched.
 const POLL: Duration = Duration::from_secs(4);
 /// Larger files are data, or made by a program.
-const MAX_FILE: u64 = 1024 * 1024;
+pub(super) const MAX_FILE: u64 = 1024 * 1024;
 /// Text whose lines are longer than this on average was squeezed by a
 /// program: nobody reads its functions.
 const MAX_AVERAGE_LINE: usize = 400;
@@ -229,6 +229,11 @@ fn read_all(paths: &[&Path]) -> Vec<Read> {
     on_threads(paths, |path| read_file(path))
 }
 
+/// [`read_all`], of files whose texts are here.
+pub(super) fn read_texts(files: &[(PathBuf, &str)]) -> Vec<Read> {
+    on_threads(files, |(path, text)| read_text(path, text))
+}
+
 fn on_threads<T: Sync>(files: &[T], read_one: impl Fn(&T) -> Option<Read> + Sync) -> Vec<Read> {
     let threads = std::thread::available_parallelism().map_or(4, usize::from).min(files.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -255,6 +260,12 @@ fn on_threads<T: Sync>(files: &[T], read_one: impl Fn(&T) -> Option<Read> + Sync
 /// program squeezed.
 pub fn read_file(path: &Path) -> Option<Read> {
     read_text(path, &std::fs::read_to_string(path).ok()?)
+}
+
+/// Whether a file, by its path in a project, is in a folder the map passes
+/// over.
+pub(super) fn is_skipped(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(folders, _)| folders.split('/').any(|f| SKIPPED.contains(&f)))
 }
 
 /// Reads the outline of a file with this text, as [`read_file`] does.
