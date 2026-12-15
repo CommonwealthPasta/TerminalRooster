@@ -217,6 +217,17 @@ impl Server {
         self.out = None;
     }
 
+    /// Ends its process at once, and those it started: `opam exec` and
+    /// rustup's stand-ins start the server proper. Returns them all.
+    pub fn end(&mut self) -> Vec<u32> {
+        self.out = None;
+        let Some(mut child) = self.child.take() else { return Vec::new() };
+        let ended = crate::detect::end_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        ended
+    }
+
     /// What it is busy with, for the user: "Indexing" or the like.
     pub fn busy_with(&self) -> Option<&str> {
         self.progress.last().map(|(_, title)| title.as_str())
@@ -225,12 +236,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Its input closes with `out`, which ends most servers; one that
-        // lingers is ended.
-        self.out = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Its input closes, which ends most servers; one that lingers is
+        // ended.
+        self.end();
     }
 }

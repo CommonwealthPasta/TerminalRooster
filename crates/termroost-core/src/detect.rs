@@ -609,6 +609,18 @@ fn tree(children: &HashMap<Pid, Vec<Pid>>, root: u32) -> Vec<Pid> {
     seen
 }
 
+/// Ends process `root` and every process below it. Returns their ids, to
+/// wait for.
+pub(crate) fn end_tree(root: u32) -> Vec<u32> {
+    let Ok(mut sys) = System::new() else { return Vec::new() };
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let tree = tree(&children_of(&sys), root);
+    for process in tree.iter().filter_map(|pid| sys.process(*pid)) {
+        process.kill();
+    }
+    tree.into_iter().map(Pid::as_u32).collect()
+}
+
 /// The given shells and every process below them that is running now.
 pub(crate) fn process_trees(shells: &[u32]) -> Vec<u32> {
     let Ok(mut sys) = System::new() else { return shells.to_vec() };
