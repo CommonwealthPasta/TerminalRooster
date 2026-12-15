@@ -2,9 +2,9 @@
 //! - the 64x64 PNG as raw RGBA for the window icon (all platforms);
 //! - `terminalrooster.ico` as the executable's icon on Windows.
 //!
-//! Reads the C# grammar in `src/editor/syntaxes/` for the file editor: read
-//! while the app runs, it would hold up the first C# file opened by a tenth
-//! of a second.
+//! Reads the grammars in `src/editor/syntaxes/` for the file editor: read
+//! while the app runs, they would hold up the first file opened by a tenth of
+//! a second or two.
 
 use std::path::Path;
 
@@ -14,15 +14,17 @@ fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     let out = Path::new(&out);
 
-    let csharp = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/editor/syntaxes/csharp.sublime-syntax");
-    println!("cargo:rerun-if-changed={}", csharp.display());
-    let grammar = std::fs::read_to_string(&csharp).unwrap_or_else(|e| panic!("cannot read {}: {e}", csharp.display()));
-    // The editor's lines come without their ends (`false`).
-    let grammar = SyntaxDefinition::load_from_str(&grammar.replace('\r', ""), false, None)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", csharp.display()));
     let mut syntaxes = SyntaxSetBuilder::new();
-    syntaxes.add(grammar);
-    syntect::dumps::dump_to_uncompressed_file(&syntaxes.build(), out.join("csharp.syntaxes")).unwrap();
+    for name in ["csharp", "java", "javadoc"] {
+        let file = format!("{}/src/editor/syntaxes/{name}.sublime-syntax", env!("CARGO_MANIFEST_DIR"));
+        println!("cargo:rerun-if-changed={file}");
+        let grammar = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+        // The editor's lines come without their ends (`false`).
+        let grammar = SyntaxDefinition::load_from_str(&grammar.replace('\r', ""), false, None)
+            .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+        syntaxes.add(grammar);
+    }
+    syntect::dumps::dump_to_uncompressed_file(&syntaxes.build(), out.join("own.syntaxes")).unwrap();
 
     let icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/icons");
 

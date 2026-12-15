@@ -35,23 +35,21 @@ use crate::theme::MONO;
 /// The languages: the ones iced's highlighter has.
 static SYNTAXES: LazyLock<parsing::SyntaxSet> = LazyLock::new(two_face::syntax::extra_no_newlines);
 
-/// C#, for the one in [`SYNTAXES`], whose grammar is from 2019. It took the
-/// braces of a pattern (`x is { } y`) for a block's: the first was marked as
-/// an error, and the second ended the method, so the code after it lost its
-/// colors. This one is read by `build.rs` from `syntaxes/`.
-static CSHARP: LazyLock<parsing::SyntaxSet> = LazyLock::new(|| {
-    let csharp = include_bytes!(concat!(env!("OUT_DIR"), "/csharp.syntaxes"));
-    dumps::from_uncompressed_data(csharp).expect("build.rs wrote it")
+/// C# and Java, for those in [`SYNTAXES`], whose grammars are from 2019. They
+/// took the braces of C#'s patterns (`x is { } y`) and those in Java's text
+/// blocks for a block's: one was marked as an error, or ended the method, and
+/// the code after it lost its colors. These are read by `build.rs` from
+/// `syntaxes/`.
+static OWN: LazyLock<parsing::SyntaxSet> = LazyLock::new(|| {
+    let own = include_bytes!(concat!(env!("OUT_DIR"), "/own.syntaxes"));
+    dumps::from_uncompressed_data(own).expect("build.rs wrote it")
 });
 
 /// The language `token` names (see [`token`]), and the set it is from; plain
 /// text for one not known.
 fn language_of(token: &str) -> (&'static parsing::SyntaxSet, &'static parsing::SyntaxReference) {
-    let set = if ["cs", "csx"].iter().any(|ext| token.eq_ignore_ascii_case(ext)) { &*CSHARP } else { &*SYNTAXES };
-    match set.find_syntax_by_token(token) {
-        Some(syntax) => (set, syntax),
-        None => (&SYNTAXES, SYNTAXES.find_syntax_plain_text()),
-    }
+    let named = |set: &'static parsing::SyntaxSet| Some((set, set.find_syntax_by_token(token)?));
+    named(&OWN).or_else(|| named(&SYNTAXES)).unwrap_or_else(|| (&SYNTAXES, SYNTAXES.find_syntax_plain_text()))
 }
 
 /// How far apart the highlighter remembers where it was, in lines: after a
@@ -922,7 +920,7 @@ mod tests {
     }
 
     /// Lines of C# with braces and brackets that aren't a block's.
-    const CSHARP_PATTERNS: [&str; 14] = [
+    const CSHARP: [&str; 14] = [
         "if (a is { } b) { }",
         "if (a is not { } b) { }",
         "if (a is not null and not { }) { }",
@@ -939,48 +937,87 @@ mod tests {
         "using var b = new A() { X = { 1, 2 } };",
     ];
 
+    /// Java since 13, in a method: what the grammar it had didn't know.
+    const JAVA: [&str; 16] = [
+        "String b = \"\"\"\n    { \\\"\"\" \"a\": {\n    \"\"\".trim();",
+        "int b = switch (a) { case 1, 2 -> 3; case B -> { yield 4; } default -> 5; };",
+        "int b = switch (a) { case B(var c, D(int d, _)) when c > 1 && d(e -> e) -> c; case null, default -> 2; };",
+        "switch (a) { case \"b\": c(); break; default: d(); }",
+        "c(switch (a) { case B b -> 1; default -> 2; }, d);",
+        "if (a instanceof B b && b.c()) { }",
+        "if (a instanceof final B b) { }",
+        "if (a instanceof B<C>(int c, D(var d, var e)) && c > d) { }",
+        "record B<C>(@D(\"e\") int c, C... d) implements E { B { c = 1; } }",
+        "enum B { C(1), D { void e() { } }; B(int c) { } }",
+        "sealed interface B permits C, d.E { }",
+        "final class B { void c() { int yield = 1; } }",
+        "B @C [] b = new @C B[] { null };",
+        "b((c, d) -> { e(); });",
+        "b((int c,\n   int d) -> {\n   e(); });",
+        "A<B>.C<D> b = null;",
+    ];
+
+    /// The lines before one of [`CSHARP`] or [`JAVA`], which is in a method.
+    const IN_METHOD: [&str; 4] = ["class A", "{", "    void B()", "    {"];
+
     #[test]
-    fn a_pattern_in_braces_in_csharp_ends_no_block() {
-        // The line after each looks as it does after a plain one.
+    fn newer_csharp_and_java_leaves_the_code_after_it_its_colors() {
         for theme in CodeTheme::ALL {
-            let after = |line: &str| {
-                let mut h = Highlighter::new(theme, "cs");
-                for line in ["class A", "{", "    void B()", "    {", line] {
-                    h.highlight_line(line).for_each(drop);
+            for (token, cases) in [("cs", &CSHARP[..]), ("java", &JAVA[..])] {
+                // The line after each looks as it does after a plain one.
+                let after = |case: &str| {
+                    let mut h = Highlighter::new(theme, token);
+                    for line in IN_METHOD.into_iter().chain(case.lines()) {
+                        h.highlight_line(line).for_each(drop);
+                    }
+                    h.highlight_line("return C(d, \"e\");").collect::<Vec<_>>()
+                };
+                let expected = after("C();");
+                for case in cases {
+                    assert_eq!(after(case), expected, "{theme}: {case}");
                 }
-                h.highlight_line("return C(d, \"e\");").collect::<Vec<_>>()
-            };
-            let expected = after("C();");
-            for line in CSHARP_PATTERNS {
-                assert_eq!(after(line), expected, "{theme}: {line}");
             }
         }
     }
 
     #[test]
-    fn nothing_in_csharp_patterns_is_marked_as_an_error() {
-        let (syntaxes, syntax) = language_of("cs");
-        for line in CSHARP_PATTERNS {
-            let (mut parser, mut stack) = (parsing::ParseState::new(syntax), parsing::ScopeStack::new());
-            for line in ["class A", "{", "    void B()", "    {", line, "    }", "}", "class C { }"] {
-                for (_, op) in parser.parse_line(line, syntaxes).unwrap() {
-                    stack.apply(&op).unwrap();
-                    let invalid = stack.scopes.iter().find(|s| s.build_string().starts_with("invalid"));
-                    assert_eq!(invalid, None, "{line}");
+    fn nothing_in_newer_csharp_and_java_is_marked_as_an_error() {
+        for (token, cases) in [("cs", &CSHARP[..]), ("java", &JAVA[..])] {
+            let (syntaxes, syntax) = language_of(token);
+            for case in cases {
+                let (mut parser, mut stack) = (parsing::ParseState::new(syntax), parsing::ScopeStack::new());
+                for line in IN_METHOD.into_iter().chain(case.lines()).chain(["    }", "}", "class C { }"]) {
+                    for (_, op) in parser.parse_line(line, syntaxes).unwrap() {
+                        stack.apply(&op).unwrap();
+                        let invalid = stack.scopes.iter().find(|s| s.build_string().starts_with("invalid"));
+                        assert_eq!(invalid, None, "{case}");
+                    }
                 }
+                assert_eq!(stack.to_string().trim(), format!("source.{token}"), "every block is closed: {case}");
             }
-            assert_eq!(stack.to_string().trim(), "source.cs", "every block is closed: {line}");
         }
     }
 
     #[test]
-    fn the_csharp_grammar_lacks_nothing() {
-        assert!(CSHARP.find_unlinked_contexts().is_empty(), "{:?}", CSHARP.find_unlinked_contexts());
-        for name in ["Program.cs", "build.csx", "PROGRAM.CS", "build.cake"] {
+    fn a_java_doc_comment_ends() {
+        let mut h = Highlighter::new(CodeTheme::Ocean, "java");
+        let plain: Vec<Highlight> = h.highlight_line("int a = 1;").map(|(_, x)| x).collect();
+        for line in ["/**", " * <p>A {@code b} <a href=\"c\">d</a> &amp;", " * @param e f", " */"] {
+            h.highlight_line(line).for_each(drop);
+        }
+        assert_eq!(h.highlight_line("int a = 1;").map(|(_, x)| x).collect::<Vec<_>>(), plain);
+    }
+
+    #[test]
+    fn the_own_grammars_lack_nothing() {
+        assert!(OWN.find_unlinked_contexts().is_empty(), "{:?}", OWN.find_unlinked_contexts());
+        let names = ["Program.cs", "build.csx", "PROGRAM.CS", "build.cake", "Main.java"];
+        for (name, language) in names.into_iter().zip(["C#", "C#", "C#", "C#", "Java"]) {
             let (syntaxes, syntax) = language_of(&token(Path::new(name)));
-            assert!(std::ptr::eq(syntaxes, &*CSHARP), "{name}");
-            assert_eq!(syntax.name, "C#", "{name}");
+            assert!(std::ptr::eq(syntaxes, &*OWN), "{name}");
+            assert_eq!(syntax.name, language, "{name}");
         }
+        assert_eq!(language_of("rs").1.name, "Rust");
         assert_eq!(language_of("no such language").1.name, "Plain Text");
     }
 
