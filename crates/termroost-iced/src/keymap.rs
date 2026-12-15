@@ -46,6 +46,7 @@ pub enum Action {
     NotesPopup,
     SearchFiles,
     ReplaceInFiles,
+    CodeMap,
     SplitRight,
     SplitDown,
     CloseTerminal,
@@ -98,7 +99,7 @@ struct Info {
 
 impl Action {
     /// In the order Settings lists them.
-    pub const ALL: [Action; 57] = [
+    pub const ALL: [Action; 58] = [
         Action::NewProject,
         Action::NewSession,
         Action::NextSession,
@@ -117,6 +118,7 @@ impl Action {
         Action::NotesPopup,
         Action::SearchFiles,
         Action::ReplaceInFiles,
+        Action::CodeMap,
         Action::SplitRight,
         Action::SplitDown,
         Action::CloseTerminal,
@@ -186,6 +188,7 @@ impl Action {
             Action::NotesPopup => ("notes_popup", "Show / hide notes popup", GENERAL, &["Ctrl+Shift+M"]),
             Action::SearchFiles => ("search_files", "Search in files", GENERAL, &["Ctrl+Shift+S"]),
             Action::ReplaceInFiles => ("replace_in_files", "Replace in files", GENERAL, &["Ctrl+Shift+H"]),
+            Action::CodeMap => ("code_map", "Show / hide the code map", GENERAL, &["Ctrl+Shift+G"]),
             Action::SplitRight => ("split_right", "Split right", TERMINALS, &["Ctrl+Shift+E"]),
             Action::SplitDown => ("split_down", "Split down", TERMINALS, &["Ctrl+Shift+O"]),
             Action::CloseTerminal => ("close_terminal", "Close terminal", TERMINALS, &["Ctrl+Shift+W"]),

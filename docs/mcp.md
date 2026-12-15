@@ -1,6 +1,6 @@
 # Agents (MCP)
 
-Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at. An agent told to note something for later can add it to a project's tasks.
+Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at. An agent told to note something for later can add it to a project's tasks. And one that writes a request to another program can put that connection on the project's [code map](features.md#code-map).
 
 The server is **off by default**. While it is off, agents can't reach the app.
 
@@ -25,6 +25,10 @@ The server is **off by default**. While it is off, agents can't reach the app.
 | `open_file` | Shows you a file, at a line if the agent gives one, in the editor files open in (see [Files](features.md#files)). |
 | `list_projects` | Lists the projects: id, name, folder, and group. The project of the session the calling agent runs in is marked `"yours": true`. Archived projects aren't listed. |
 | `add_task` | Adds a task to a project's list (see [Tasks](features.md#tasks)). |
+| `read_code_map` | Says what uses a folder, file, or function, and what it uses, from the project's open [code map](features.md#code-map). |
+| `link_code` | Adds a link the code doesn't show, or a note, to the code map. |
+| `unlink_code` | Removes one. |
+| `list_code_links` | Lists them, with whether the code they name changed since. |
 
 `remove_worktree` takes the worktree's top folder as an absolute `path`. It closes every session working in that folder and waits for their processes to exit. Then git deletes the folder in the background. The tool answers once git is done.
 
@@ -46,6 +50,20 @@ The server is **off by default**. While it is off, agents can't reach the app.
 - **Project:** Without `project`, the task goes to the project of the session the agent runs in, whichever project is on screen. With `project`, an id from `list_projects`, it goes to that project.
 - **Notification:** You are told as of other things agents do, as loudly as **Settings → Notifications** has it for agents (see [Notifications](notifications.md#tasks-added-by-agents)): the task goes in the list under the bell, and pops up in the window, or as a desktop notification while Terminal Rooster is in the background. **Show** on the pop-up, its entry under the bell, or a click on the desktop notification goes to the project and opens its **Tasks** tab.
 - **Refusals:** It refuses an archived project, and an id no project has. An agent that doesn't run in one of Terminal Rooster's terminals has to give `project`: the task doesn't go to the project on screen in its place.
+
+### The code map
+
+`link_code` takes `from`, the function the connection starts at, as its file's absolute path, `#`, and its name (`/src/app/client.ts#fetchOrders`; members as the language writes them, `Cart::total` in Rust and `Cart.total` elsewhere). `to` is another function of the same repository, written the same way, or the name of something that isn't code there (`Stripe`). `label` says what the connection is, in up to 200 characters (`GET /orders`). Without `to`, it is a note on `from`.
+
+- **Checked:** A function that isn't there is refused, with the names that are.
+- **Kept:** In `.terminalrooster/code-map.json` at the top of the repository, one line for each, so it goes with the code and branches merge. It works without the map being open.
+- **Out of date:** Each link remembers the text of both ends. `list_code_links` gives each a `state`: `ok`, that the code changed since, or that it is gone. Adding the same link again confirms it.
+
+`read_code_map` takes a `place`: a folder, a file, or a function in one. It needs the project's map to be open in Terminal Rooster, on screen or not, and says so when it isn't. It answers once the map has caught up with the files, also with what the agent just wrote, and after 40 seconds with what is known so far (`incomplete`). Uses that no language server confirmed are marked `unconfirmed`.
+
+To have an agent fill in a project's connections, ask it to, for example: "Find the HTTP requests and their handlers, and add them to the code map."
+
+Projects on another computer have no code map yet, so these tools refuse agents there.
 
 ## Agents on another computer
 

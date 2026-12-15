@@ -16,6 +16,8 @@
 pub mod agent;
 pub mod alert;
 pub mod askpass;
+#[cfg(feature = "code-map")]
+pub mod code_map;
 pub mod codex_hook;
 pub mod command;
 pub mod detect;

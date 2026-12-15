@@ -38,6 +38,9 @@ use super::Package;
 const LINGER: Duration = Duration::from_secs(5 * 60);
 /// How long a server asked to end gets before it is ended.
 const STOP_WAIT: Duration = Duration::from_secs(3);
+/// How long a server must have had nothing to do before it is taken to
+/// know its whole project: some load it in several goes.
+const SETTLE: Duration = Duration::from_millis(1500);
 /// How often a server that ends by itself is started again for a folder.
 const MAX_STARTS: u32 = 3;
 
@@ -48,6 +51,14 @@ pub struct ServerId(u32);
 /// Something asked of a server ([`Hub::request`]); its answer names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(u64);
+
+#[cfg(all(test, feature = "code-map"))]
+impl RequestId {
+    /// For tests elsewhere: any id.
+    pub(crate) fn of(n: u64) -> RequestId {
+        RequestId(n)
+    }
+}
 
 /// A message from a server, or word that it ended: for [`Hub::handle`].
 #[derive(Clone, Debug)]
@@ -224,6 +235,25 @@ impl std::fmt::Display for Refused {
     }
 }
 
+/// What became of a file on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    Created,
+    Written,
+    Deleted,
+}
+
+impl FileChange {
+    /// The protocol's number for it.
+    fn code(self) -> u8 {
+        match self {
+            FileChange::Created => 1,
+            FileChange::Written => 2,
+            FileChange::Deleted => 3,
+        }
+    }
+}
+
 /// Where language support for a file stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -276,11 +306,17 @@ enum With {
     Failed,
 }
 
-/// A file open in an editor.
+/// A file open in an editor, or looked into.
 struct Doc {
     path: PathBuf,
     uri: String,
     target: Target,
+    /// An editor has it open: what is wrong in it is worth knowing.
+    edited: bool,
+    /// How many look into it ([`Hub::look_into`]).
+    lookers: usize,
+    /// An editor has changed it since: it is not what they look into.
+    other_text: bool,
     version: i32,
     text: String,
     with: With,
@@ -407,11 +443,68 @@ impl Hub {
     /// already this is [`Hub::change`].
     pub fn open(&mut self, path: &Path, text: String) {
         let key = uri::key(path);
-        if self.docs.contains_key(&key) {
-            return self.change(path, text);
+        let looked_into = self.docs.get(&key).map(|d| (d.edited, d.lookers, same_lines(&d.text, &text)));
+        match looked_into {
+            None => self.add(path, text, true),
+            Some((true, ..)) => self.change(path, text),
+            // Nobody wanted to know what is wrong in it until now: opened
+            // anew, its server says that again, and one for suggestions is
+            // found too.
+            Some((false, lookers, same)) => {
+                self.forget(path);
+                self.add(path, text, true);
+                if let Some(doc) = self.docs.get_mut(&key) {
+                    doc.lookers = lookers;
+                    doc.other_text = !same;
+                }
+            }
         }
+    }
+
+    /// Opens a file no editor has, to ask about what is in it: its server
+    /// is started if none runs for its project. Nothing is said of what is
+    /// wrong in it. Returns whether it can be asked about: not when an
+    /// editor has it open with another text. If it can, [`Hub::leave`] it
+    /// after: several may look into one file.
+    pub fn look_into(&mut self, path: &Path, text: &str) -> bool {
+        let key = uri::key(path);
+        match self.docs.get(&key) {
+            Some(doc) if doc.edited && !same_lines(&doc.text, text) => return false,
+            Some(doc) if doc.edited => {}
+            Some(_) => self.set_text(path, text.to_owned()),
+            None => self.add(path, text.to_owned(), false),
+        }
+        let Some(doc) = self.docs.get_mut(&key) else { return false };
+        doc.lookers += 1;
+        doc.other_text = false;
+        true
+    }
+
+    /// Whether a file that is looked into still has the text it was looked
+    /// into with, as far as its server knows: places in it mean the same.
+    pub fn still_as_looked_into(&self, path: &Path) -> bool {
+        self.docs.get(&uri::key(path)).is_some_and(|d| d.lookers > 0 && !d.other_text)
+    }
+
+    /// Whether an editor has a file open.
+    pub fn is_edited(&self, path: &Path) -> bool {
+        self.docs.get(&uri::key(path)).is_some_and(|d| d.edited)
+    }
+
+    /// One less looks into a file. It stays open while others do, or an
+    /// editor has it.
+    pub fn leave(&mut self, path: &Path) {
+        let Some(doc) = self.docs.get_mut(&uri::key(path)) else { return };
+        doc.lookers = doc.lookers.saturating_sub(1);
+        if doc.lookers == 0 && !doc.edited {
+            self.forget(path);
+        }
+    }
+
+    fn add(&mut self, path: &Path, text: String, edited: bool) {
+        let key = uri::key(path);
         let primary = setup::target(path);
-        let mut secondary = setup::tailwind(path, primary.as_ref());
+        let mut secondary = if edited { setup::tailwind(path, primary.as_ref()) } else { None };
         let Some(target) = primary.or_else(|| secondary.take()) else { return };
         let with = self.attach(&target);
         let secondary = secondary.map(|t| {
@@ -422,6 +515,9 @@ impl Hub {
             path: path.to_path_buf(),
             uri: uri::from_path(path),
             target,
+            edited,
+            lookers: 0,
+            other_text: false,
             version: 1,
             text,
             with,
@@ -439,8 +535,15 @@ impl Hub {
         self.docs.insert(key, doc);
     }
 
-    /// The text of an open file changed.
+    /// The text of a file open in an editor changed there.
     pub fn change(&mut self, path: &Path, text: String) {
+        if let Some(doc) = self.docs.get_mut(&uri::key(path)) {
+            doc.other_text |= doc.lookers > 0 && !same_lines(&doc.text, &text);
+        }
+        self.set_text(path, text);
+    }
+
+    fn set_text(&mut self, path: &Path, text: String) {
         let key = uri::key(path);
         let Some(doc) = self.docs.get_mut(&key) else { return };
         if doc.text == text {
@@ -474,6 +577,14 @@ impl Hub {
 
     /// A file is no longer open in any editor.
     pub fn close(&mut self, path: &Path) {
+        let Some(doc) = self.docs.get_mut(&uri::key(path)) else { return };
+        doc.edited = false;
+        if doc.lookers == 0 {
+            self.forget(path);
+        }
+    }
+
+    fn forget(&mut self, path: &Path) {
         let Some(doc) = self.docs.remove(&uri::key(path)) else { return };
         for server in self.servers.iter_mut().filter(|s| doc.served_by(s.id)) {
             if server.state == State::Ready {
@@ -481,6 +592,31 @@ impl Hub {
             }
             if !self.docs.values().any(|d| d.served_by(server.id)) {
                 server.idle_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Whether the server of open file `path` has loaded its project, so
+    /// its answers are of all of it: it has had nothing to do for a while.
+    pub fn settled(&self, path: &Path) -> bool {
+        let Some(With::Server(id)) = self.docs.get(&uri::key(path)).map(|d| d.with) else { return false };
+        self.server(id).is_some_and(|s| s.quiet_for().is_some_and(|quiet| quiet >= SETTLE))
+    }
+
+    /// Files were written, made or deleted by someone else: the servers of
+    /// their projects hear, and are not [`Hub::settled`] until they had time
+    /// to read them.
+    pub fn changed_on_disk(&mut self, changes: &[(PathBuf, FileChange)]) {
+        for server in self.servers.iter_mut().filter(|s| s.state == State::Ready) {
+            let root = uri::key(&server.root);
+            let inside: Vec<Value> = changes
+                .iter()
+                .filter(|(path, _)| uri::is_within(&uri::key(path), &root))
+                .map(|(path, change)| json!({ "uri": uri::from_path(path), "type": change.code() }))
+                .collect();
+            if !inside.is_empty() {
+                server.quiet_since = Instant::now();
+                server.notify("workspace/didChangeWatchedFiles", json!({ "changes": inside }));
             }
         }
     }
@@ -711,6 +847,31 @@ impl Hub {
         self.servers.retain(|s| !matches!(s.state, State::Stopping(since) if now.duration_since(since) > STOP_WAIT));
     }
 
+    /// Ends the servers whose projects are in `folder`, which is to be
+    /// deleted: Windows deletes no folder a process works in. Returns their
+    /// processes, to wait for. Files still open there have no server then.
+    pub fn end_in(&mut self, folder: &Path) -> Vec<u32> {
+        let folder = uri::key(folder);
+        let mut ended = Vec::new();
+        let mut gone = Vec::new();
+        self.servers.retain_mut(|server| {
+            let inside = uri::is_within(&uri::key(&server.root), &folder);
+            if inside {
+                server.stop();
+                server.exit();
+                ended.extend(server.end());
+                gone.push(server.id);
+            }
+            !inside
+        });
+        for doc in self.docs.values_mut().filter(|d| gone.iter().any(|id| d.served_by(*id))) {
+            doc.with = With::Failed;
+            doc.found.clear();
+            doc.answers.clear();
+        }
+        ended
+    }
+
     /// Ends every server, as when the program quits.
     pub fn shutdown(&mut self) {
         for server in &mut self.servers {
@@ -796,6 +957,8 @@ impl Hub {
                     server.pulls.insert(String::new(), identifier);
                 }
                 server.state = State::Ready;
+                server.quiet_since = Instant::now();
+                server.heard = Instant::now();
                 server.notify("initialized", json!({}));
                 server.notify("workspace/didChangeConfiguration", json!({ "settings": server.settings }));
                 let id = server.id;
@@ -899,7 +1062,8 @@ impl Hub {
             "textDocument/publishDiagnostics" => {
                 let Some(path) = text("uri").and_then(uri::to_path) else { return Vec::new() };
                 let id = server.id;
-                let Some(doc) = self.docs.get_mut(&uri::key(&path)).filter(|d| d.with == With::Server(id)) else {
+                let ours = |d: &&mut Doc| d.edited && d.with == With::Server(id);
+                let Some(doc) = self.docs.get_mut(&uri::key(&path)).filter(ours) else {
                     return Vec::new();
                 };
                 // Of an earlier text: what is found in this one follows.
@@ -918,6 +1082,7 @@ impl Hub {
                 };
                 let value = params.get("value").unwrap_or(&Value::Null);
                 let part = |key: &str| value.get(key).and_then(Value::as_str);
+                let checks = server::is_check(&token);
                 match part("kind") {
                     Some("begin") => {
                         server.progress.retain(|(known, _)| *known != token);
@@ -926,9 +1091,32 @@ impl Hub {
                     Some("end") => {
                         server.progress.retain(|(known, _)| *known != token);
                     }
-                    _ => return Vec::new(),
+                    // It is still at it.
+                    _ => {
+                        server.heard = Instant::now();
+                        return Vec::new();
+                    }
+                }
+                if !checks {
+                    server.quiet_since = Instant::now();
+                    server.heard = Instant::now();
                 }
                 vec![Event::Changed]
+            }
+            // rust-analyzer's own word for whether it is done loading, and
+            // for what keeps it from it, such as a mistake in a Cargo.toml.
+            "experimental/serverStatus" => {
+                server.loading = params.get("quiescent").and_then(Value::as_bool) == Some(false);
+                server.quiet_since = Instant::now();
+                server.heard = Instant::now();
+                let trouble = text("message").filter(|_| text("health") == Some("error")).map(str::to_owned);
+                let mut events = vec![Event::Changed];
+                if trouble != server.trouble {
+                    let said = trouble.clone().map(|message| Event::Said { server: server.name, message, error: true });
+                    events.extend(said);
+                    server.trouble = trouble;
+                }
+                events
             }
             "window/showMessage" => {
                 let kind = params.get("type").and_then(Value::as_u64).unwrap_or(4);
@@ -942,6 +1130,9 @@ impl Hub {
             // Roslyn has loaded the project: what it finds in the open
             // files is only right from now on.
             "workspace/projectInitializationComplete" => {
+                server.loading = false;
+                server.quiet_since = Instant::now();
+                server.heard = Instant::now();
                 self.pull_all(index);
                 Vec::new()
             }
@@ -989,6 +1180,7 @@ fn capabilities() -> Value {
             "diagnostics": { "refreshSupport": true },
         },
         "window": { "workDoneProgress": true },
+        "experimental": { "serverStatusNotification": true },
     })
 }
 
@@ -1009,6 +1201,9 @@ fn did_open(server: &mut Server, key: &str, doc: &Doc) {
 /// Asks a server for what it finds in a file, of each kind it gives only
 /// when asked.
 fn pull(server: &mut Server, key: &str, doc: &Doc) {
+    if !doc.edited {
+        return;
+    }
     let kinds: Vec<Option<String>> = server.pulls.values().cloned().collect();
     for identifier in kinds {
         let mut params = json!({ "textDocument": { "uri": doc.uri } });
@@ -1038,6 +1233,12 @@ fn tell(doc: &mut Doc, encoding: Encoding) -> Vec<Event> {
     }
     doc.told = items.clone();
     vec![Event::Diagnostics { path: doc.path.clone(), items }]
+}
+
+/// Whether two texts have the same lines: an editor may end them another
+/// way than the file on disk does, which moves nothing.
+fn same_lines(a: &str, b: &str) -> bool {
+    lines_of(a.trim_end()) == lines_of(b.trim_end())
 }
 
 /// The text of each line of `text`, without its line break.

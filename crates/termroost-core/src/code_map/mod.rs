@@ -1,0 +1,18 @@
+//! The map of a project's code: the functions and types each file defines,
+//! and which of them use which.
+//!
+//! A file's text says what it defines and every name in it ([`outline`]),
+//! but not what a name refers to: many types have a `new`. The language
+//! server that serves the file says that, so the map shows what the
+//! program does rather than what looks alike.
+
+pub mod commits;
+pub mod graph;
+mod language;
+pub mod links;
+pub mod outline;
+pub mod said;
+pub mod scan;
+pub mod scene;
+
+pub use language::Language;

@@ -43,6 +43,7 @@ use termroost_core::git::{Committed, LineChange};
 use termroost_core::{GridSize, PaneId, RemoteStatus, TabId, TerminalHandle, lsp};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
+use crate::code_map::MapDoc;
 use crate::git_view::{ChangesDoc, CommitDoc};
 pub use apps::EditorApp;
 use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
@@ -138,14 +139,15 @@ impl OpenFile {
         match &self.kind {
             DocKind::Commit(c) => format!("Commit {}", c.short()),
             DocKind::Changes(_) => "Changes".to_owned(),
+            DocKind::Map(_) => "Map".to_owned(),
             _ => self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into()),
         }
     }
 
-    /// It is a file (not a commit or the changes), so it is opened again
+    /// It is a file (not a commit, the changes or a map), so it is opened again
     /// after a restart.
     pub fn is_file(&self) -> bool {
-        !matches!(self.kind, DocKind::Commit(_) | DocKind::Changes(_))
+        !matches!(self.kind, DocKind::Commit(_) | DocKind::Changes(_) | DocKind::Map(_))
     }
 
     /// Whether it goes to a line it is sent to (see `App::go_to_line`):
@@ -156,9 +158,11 @@ impl OpenFile {
             // Read as its name says: as a picture, or as text.
             DocKind::Loading => picture::kind_of(&self.path).is_none(),
             DocKind::Terminal { name, .. } => external::is_vim(name),
-            DocKind::Picture(_) | DocKind::Restored(OpenAs::Picture) | DocKind::Commit(_) | DocKind::Changes(_) => {
-                false
-            }
+            DocKind::Picture(_)
+            | DocKind::Restored(OpenAs::Picture)
+            | DocKind::Commit(_)
+            | DocKind::Changes(_)
+            | DocKind::Map(_) => false,
         }
     }
 }
@@ -187,6 +191,8 @@ pub enum DocKind {
     Commit(Box<CommitDoc>),
     /// The uncommitted changes of the repository at `path`.
     Changes(Box<ChangesDoc>),
+    /// The map of the project at `path`.
+    Map(Box<MapDoc>),
 }
 
 /// What a file was shown in.
@@ -343,7 +349,7 @@ pub enum EditorMsg {
     /// interface's tone.
     Theme(Option<code_theme::CodeTheme>),
     /// What a language server sent.
-    Server(termroost_core::lsp::client::Incoming),
+    Server(Vec<termroost_core::lsp::client::Incoming>),
     /// Time to tell the language servers of what was typed.
     SyncServers,
     CompleteAfterTyping(DocId, u64),
@@ -425,7 +431,7 @@ impl App {
         self.editors.get(&self.active_tab_id()?)
     }
 
-    fn session_files_mut(&mut self) -> Option<&mut SessionFiles> {
+    pub(crate) fn session_files_mut(&mut self) -> Option<&mut SessionFiles> {
         let tab = self.active_tab_id()?;
         self.editors.get_mut(&tab)
     }
@@ -595,7 +601,7 @@ impl App {
         self.doc(id).map(|(tab, _)| self.core.tab_machine(tab)).unwrap_or_default()
     }
 
-    fn doc_mut(&mut self, id: DocId) -> Option<&mut OpenFile> {
+    pub(crate) fn doc_mut(&mut self, id: DocId) -> Option<&mut OpenFile> {
         self.editors.values_mut().flat_map(|f| f.open.iter_mut()).find(|d| d.id == id)
     }
 
@@ -607,7 +613,8 @@ impl App {
             | DocKind::Restored(_)
             | DocKind::Terminal { .. }
             | DocKind::Commit(_)
-            | DocKind::Changes(_) => None,
+            | DocKind::Changes(_)
+            | DocKind::Map(_) => None,
         }
     }
 
@@ -701,6 +708,7 @@ impl App {
                     self.forget_usages(doc.id, usages.as_deref());
                 }
                 DocKind::Text(_) => self.lsp_close(&doc.path),
+                DocKind::Map(mut map) => self.map_closed(&mut map),
                 _ => {}
             }
         }
@@ -739,7 +747,8 @@ impl App {
             | DocKind::Picture(_)
             | DocKind::Restored(_)
             | DocKind::Commit(_)
-            | DocKind::Changes(_) => Task::none(),
+            | DocKind::Changes(_)
+            | DocKind::Map(_) => Task::none(),
         })
     }
 
@@ -849,7 +858,11 @@ impl App {
             DocKind::Loading | DocKind::Restored(OpenAs::Text | OpenAs::Terminal) => {
                 self.go_to.insert(id, line);
             }
-            DocKind::Restored(OpenAs::Picture) | DocKind::Picture(_) | DocKind::Commit(_) | DocKind::Changes(_) => {}
+            DocKind::Restored(OpenAs::Picture)
+            | DocKind::Picture(_)
+            | DocKind::Commit(_)
+            | DocKind::Changes(_)
+            | DocKind::Map(_) => {}
         }
         Task::none()
     }
@@ -1080,7 +1093,7 @@ impl App {
     /// Closes a file; its session shows the file next to it, else its terminals.
     /// One never read (it could not be) gives the screen back to what it
     /// took it from. A terminal editor is ended.
-    fn close_doc(&mut self, id: DocId) {
+    pub(crate) fn close_doc(&mut self, id: DocId) {
         self.open_files_dirty = true;
         if self.strip_menu == Some(MenuOf::Doc(id)) {
             self.strip_menu = None;
@@ -1114,6 +1127,7 @@ impl App {
                 self.forget_usages(id, usages.as_deref());
             }
             Some(OpenFile { path, kind: DocKind::Text(_), .. }) => self.lsp_close(&path),
+            Some(OpenFile { kind: DocKind::Map(mut map), .. }) => self.map_closed(&mut map),
             _ => {}
         }
     }

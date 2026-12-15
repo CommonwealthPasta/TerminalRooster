@@ -101,6 +101,7 @@ impl App {
         match &doc.kind {
             DocKind::Commit(c) => self.view_commit(doc.id, c),
             DocKind::Changes(c) => self.view_changes(doc.id, c),
+            DocKind::Map(m) => self.view_map(doc.id, m),
             DocKind::Loading | DocKind::Restored(_) => center(muted_text("Reading…")).into(),
             DocKind::Picture(p) => {
                 let id = doc.id;

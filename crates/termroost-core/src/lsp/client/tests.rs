@@ -295,12 +295,128 @@ fn places_are_counted_as_the_server_counts() {
 }
 
 #[test]
+fn a_file_is_looked_into_beside_the_editor() {
+    let p = project("fn main() {}\r\n");
+    let mut hub = Hub::idle();
+    // Nobody has it open: it is open for as long as it is looked into.
+    assert!(hub.look_into(&p.file, "fn main() {}\r\n"));
+    hub.leave(&p.file);
+    assert_eq!(hub.status(&p.file), Status::None);
+
+    // The editor has it open too, with line breaks of its own.
+    hub.open(&p.file, "fn main() {}\n".into());
+    assert!(hub.look_into(&p.file, "fn main() {}\r\n"));
+    hub.close(&p.file);
+    assert_ne!(hub.status(&p.file), Status::None, "still looked into");
+    hub.leave(&p.file);
+    assert_eq!(hub.status(&p.file), Status::None);
+
+    // With changes not saved, what the file holds can't be asked about: also
+    // when they are made while it is looked into.
+    hub.open(&p.file, "fn changed() {}\n".into());
+    assert!(!hub.look_into(&p.file, "fn main() {}\r\n"));
+    hub.change(&p.file, "fn main() {}\n".into());
+    assert!(hub.look_into(&p.file, "fn main() {}\r\n") && hub.still_as_looked_into(&p.file));
+    hub.change(&p.file, "\nfn main() {}\n".into());
+    assert!(!hub.still_as_looked_into(&p.file));
+    hub.leave(&p.file);
+    assert!(hub.is_edited(&p.file), "the editor keeps it");
+    hub.close(&p.file);
+    assert_eq!(hub.status(&p.file), Status::None);
+
+    // Two look into it: it stays open for the second.
+    assert!(hub.look_into(&p.file, "fn main() {}\r\n") && hub.look_into(&p.file, "fn main() {}\r\n"));
+    hub.leave(&p.file);
+    assert!(hub.still_as_looked_into(&p.file));
+    hub.leave(&p.file);
+    assert_eq!(hub.status(&p.file), Status::None);
+}
+
+/// A server's word that it is in trouble, or that what it was at goes on.
+#[test]
+fn a_server_says_what_keeps_it_from_loading() {
+    let p = project("fn main() {}\n");
+    let mut hub = Hub::idle();
+    let (server, _to) = Server::fake(ServerId(1), "rust-analyzer", &p.root);
+    hub.servers.push(server);
+    let status = |health: &str, message: Value| {
+        let params = json!({ "health": health, "quiescent": true, "message": message });
+        from(ServerId(1), json!({ "jsonrpc": "2.0", "method": "experimental/serverStatus", "params": params }))
+    };
+    let said = Event::Said { server: "rust-analyzer", message: "Failed to load workspaces.".into(), error: true };
+    assert_eq!(hub.handle(status("error", json!("Failed to load workspaces."))), [Event::Changed, said]);
+    assert_eq!(hub.handle(status("error", json!("Failed to load workspaces."))), [Event::Changed], "said once");
+    assert_eq!(hub.handle(status("ok", Value::Null)), [Event::Changed]);
+    assert_eq!(hub.handle(status("warning", json!("Some crates have no build data."))), [Event::Changed]);
+}
+
+#[test]
+fn a_progress_nobody_hears_of_again_is_not_waited_for() {
+    let p = project("fn main() {}\n");
+    let (mut server, _to) = Server::fake(ServerId(1), "gopls", &p.root);
+    server.state = State::Ready;
+    server.progress.push(("1".into(), "Error loading workspace".into()));
+    assert_eq!(server.quiet_for(), None, "it is at something");
+    let checks = ("rust-analyzer/flycheck/0".to_owned(), "cargo clippy".to_owned());
+    let at_something = std::mem::replace(&mut server.progress, vec![checks]);
+    assert!(server.quiet_for().is_some(), "looking for mistakes holds nothing up");
+    server.progress = at_something;
+    // A while ago (if the computer runs that long).
+    let Some(then) = Instant::now().checked_sub(Duration::from_secs(200)) else { return };
+    server.heard = then;
+    assert!(server.quiet_for().is_some());
+}
+
+/// With the rust-analyzer this computer has, if it has one: the user hears
+/// that a project can't be loaded.
+#[test]
+fn a_project_that_cannot_be_loaded_is_told_of() {
+    if !crate::lsp::servers().contains_key("rust-analyzer") {
+        return eprintln!("rust-analyzer not installed; skipping");
+    }
+    let p = project("fn main() {}\n");
+    std::fs::write(p.root.join("Cargo.toml"), "[package\nname = demo\n").unwrap();
+    let mut hub = Hub::new();
+    hub.open(&p.file, "fn main() {}\n".into());
+    let said = wait_for(&mut hub, 120, "hearing of the mistake", |event| match event {
+        Event::Said { message, error: true, .. } => Some(message.clone()),
+        _ => None,
+    });
+    assert!(!said.trim().is_empty());
+    println!("told: {said}");
+    hub.shutdown();
+}
+
+/// With the rust-analyzer this computer has, if it has one: the folder it
+/// works in can be deleted once it is ended there.
+#[test]
+fn a_folder_is_let_go_of() {
+    if !crate::lsp::servers().contains_key("rust-analyzer") {
+        return eprintln!("rust-analyzer not installed; skipping");
+    }
+    let p = project("fn main() {}\n");
+    let mut hub = Hub::new();
+    assert!(hub.look_into(&p.file, "fn main() {}\n"));
+    wait_for(&mut hub, 120, "starting", |event| (*event == Event::Changed).then_some(()));
+    let beside = p.root.with_extension("other");
+    assert!(hub.end_in(&beside).is_empty() && hub.is_running(), "not its folder");
+    let ended = hub.end_in(p.root.parent().unwrap());
+    assert!(!ended.is_empty() && !hub.is_running());
+    assert!(crate::detect::wait_for_exit(&ended, Duration::from_secs(20)), "{ended:?}");
+    std::fs::remove_dir_all(&p.root).expect("nothing works in it");
+    assert_eq!(hub.status(&p.file), Status::Stopped("rust-analyzer"));
+}
+
+#[test]
 fn answers_are_read_in_each_of_their_forms() {
     let p = project("fn main() {}\n");
     let doc = Doc {
         path: p.file.clone(),
         uri: uri::from_path(&p.file),
         target: target(&p.file).unwrap(),
+        edited: true,
+        lookers: 0,
+        other_text: false,
         version: 1,
         text: "fn mäin() {}\n".into(),
         with: With::Failed,

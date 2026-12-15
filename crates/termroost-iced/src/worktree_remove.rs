@@ -382,6 +382,12 @@ impl App {
             let editors = self.drop_session_files(tab);
             left.pids.extend(editors);
         }
+        // Nor do language servers let go of it, started for a file or a map,
+        // nor a map that another session has open of it.
+        if repo.machine.host().is_none() {
+            self.close_maps_in(&path);
+            left.pids.extend(self.lsp.hub.end_in(&path));
+        }
         if let Some(earlier) = self.removal(&path)
             && earlier.banner.is_some()
             && earlier.banner == self.error

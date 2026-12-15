@@ -372,14 +372,14 @@ impl App {
     }
 
     /// A message from a language server: what it answers, finds or says.
-    pub(super) fn lsp_incoming(&mut self, incoming: Incoming) -> Task<Message> {
+    pub(super) fn lsp_incoming(&mut self, incoming: Vec<Incoming>) -> Task<Message> {
         let mut tasks = Vec::new();
-        for event in self.lsp.hub.handle(incoming) {
+        for event in incoming.into_iter().flat_map(|i| self.lsp.hub.handle(i)).collect::<Vec<_>>() {
             match event {
                 Event::Answered { id, answer } => {
                     if let Some(asked) = self.lsp.asked.remove(&id) {
                         tasks.push(self.lsp_answered(asked, answer));
-                    } else {
+                    } else if !self.map_answered(id, &answer) {
                         self.completion_answered(id, answer);
                     }
                 }
@@ -390,6 +390,8 @@ impl App {
                 Event::Said { .. } => {}
             }
         }
+        // A map on screen has more to ask, now that some is answered.
+        tasks.push(self.map_goes_on());
         Task::batch(tasks)
     }
 
@@ -578,6 +580,9 @@ impl App {
     pub(crate) fn back_button(&mut self, forward: bool) -> Task<Message> {
         // Not behind a dialog or a question, and not from the settings.
         if self.dialog.is_some() || self.asks.open() || self.settings.is_some() {
+            return Task::none();
+        }
+        if !forward && self.map_back() {
             return Task::none();
         }
         let shown = self.shown_doc().filter(|doc| matches!(doc.kind, DocKind::Text(_))).map(|doc| doc.id);

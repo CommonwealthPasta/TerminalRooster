@@ -976,7 +976,7 @@ fn with_pathspecs<'a>(dir: &Path, args: &[&str], paths: impl IntoIterator<Item =
 
 /// Runs git in `dir`, its output as it is (the text of files may be in any
 /// encoding).
-fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = command(dir, args).output().map_err(spawn_error)?;
     if out.status.success() {
         return Ok(out.stdout);

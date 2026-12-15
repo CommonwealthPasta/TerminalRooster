@@ -8,6 +8,7 @@ use iced::{Element, Length, Task};
 use termroost_core::git::{Commit, Detached, Head, Repo, Stash};
 
 use crate::app::{App, Dialog, Message};
+use crate::code_map::MapMsg;
 use crate::dialogs::{DialogParts, para};
 use crate::git_panel::{GitOp, ago, shorten};
 use crate::sidebar::display_dir;
@@ -108,6 +109,11 @@ impl App {
         items.push(item("Check out this commit".into(), detach));
         let revert = (idle && !later).then(|| Message::AskRevert(c.id.clone()));
         items.push(item("Revert…".into(), revert));
+        // The map is of this computer's files.
+        if self.active_repo().is_some_and(|repo| !repo.machine.is_remote()) {
+            let show = Message::Map(MapMsg::OpenCommit(c.clone()));
+            items.push(item("Show on the code map".into(), Some(show)));
+        }
         Some(menu(items))
     }
 

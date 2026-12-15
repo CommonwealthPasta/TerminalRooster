@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iced::futures::StreamExt as _;
 use iced::widget::{column, container, operation, pane_grid, row, stack, text_editor};
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ use crate::all_tasks::{AllTasks, AllTasksMsg};
 use crate::archive::ArchiveMsg;
 use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
+use crate::code_map::MapMsg;
 use crate::color_picker::{ColorPicker, Hsl};
 use crate::dictation::{Dictating, DictationMsg};
 use crate::editor::code_theme::CodeTheme;
@@ -800,6 +802,8 @@ pub enum Message {
     Branches(BranchesMsg),
     /// Commits shown in place of the terminals.
     GitView(GitViewMsg),
+    /// The map of a project's code.
+    Map(MapMsg),
 
     /// Puts text on the clipboard.
     CopyText(String),
@@ -1258,11 +1262,15 @@ impl App {
         }
         if self.lsp.hub.is_running() {
             subs.push(
-                Subscription::run_with(Servers(self.lsp.hub.incoming()), |s| s.0.clone())
+                // As many at once as have come: the map asks thousands of things.
+                Subscription::run_with(Servers(self.lsp.hub.incoming()), |s| s.0.clone().ready_chunks(256))
                     .map(|m| Message::Editor(EditorMsg::Server(m))),
             );
             // Servers no file needs any more are ended after a while.
             subs.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::Editor(EditorMsg::ServersTick)));
+        }
+        if self.map_waits() {
+            subs.push(iced::time::every(crate::code_map::TICK).map(|_| Message::Map(MapMsg::Tick)));
         }
         // A server hears of what is typed once typing pauses.
         if self.lsp_stale() {
@@ -1566,6 +1574,7 @@ impl App {
             Message::Runs(msg) => !msg.loggable(),
             Message::Dictation(msg) => !msg.loggable(),
             Message::GitView(msg) => !msg.loggable(),
+            Message::Map(msg) => !msg.loggable(),
             Message::AllTasks(msg) => !msg.loggable(),
             Message::Usages(msg) => !msg.loggable(),
             Message::Search(msg) => !msg.loggable(),
@@ -2748,6 +2757,7 @@ impl App {
             Message::Remotes(msg) => return self.update_remotes(msg),
             Message::Branches(msg) => return self.update_branches(msg),
             Message::GitView(msg) => return self.update_git_view(msg),
+            Message::Map(msg) => return self.update_map(msg),
             Message::LogAllBranches(all) => {
                 self.prefs.log_all_branches = all;
                 self.mark_prefs();
@@ -3434,6 +3444,7 @@ impl App {
             Action::ToggleRun => return self.update(Message::TogglePanel(SideTab::Run)),
             Action::NotesPopup => return self.update(Message::Notes(NotesMsg::OpenPopup)),
             Action::SearchFiles => return self.update_search(SearchMsg::Open { replace: false }),
+            Action::CodeMap => return self.update_map(MapMsg::Open),
             Action::ReplaceInFiles => return self.update_search(SearchMsg::Open { replace: true }),
             Action::Dictate => return self.dictation_shortcut(focused),
             Action::FontBigger | Action::FontSmaller | Action::FontReset => {

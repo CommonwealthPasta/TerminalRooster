@@ -11,6 +11,9 @@ use crate::model::{ProjectId, TabId};
 /// The most characters a task added with [`Tool::AddTask`] has: its list
 /// shows every task whole.
 const MAX_TASK_CHARS: usize = 2000;
+/// The most characters said of a piece of code with [`Tool::LinkCode`]: they
+/// show on an arrow of the map.
+const MAX_LABEL_CHARS: usize = 200;
 
 /// A tool call, its arguments checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,37 @@ pub enum Tool {
         /// session the agent runs in.
         project: Option<ProjectId>,
     },
+    /// What uses a part of a project, and what it uses, as the map of the
+    /// project's code has it.
+    ReadCodeMap {
+        /// A folder, a file, or a function in one (`path#name`).
+        place: String,
+    },
+    /// Say what the code doesn't: what a function has to do with another, or
+    /// with something that isn't code of the project.
+    LinkCode {
+        /// `absolute path#function`, or a whole file.
+        from: String,
+        /// The same, or the name of what isn't code of the project; `None`
+        /// notes something on `from` itself.
+        to: Option<String>,
+        label: String,
+    },
+    /// Take that back.
+    UnlinkCode {
+        /// A file or folder of the project.
+        path: PathBuf,
+        /// As [`Tool::ListCodeLinks`] gives them.
+        from: String,
+        to: Option<String>,
+        /// Only the one that says this.
+        label: Option<String>,
+    },
+    /// All that was said of a project's code this way.
+    ListCodeLinks {
+        /// A file or folder of the project.
+        path: PathBuf,
+    },
 }
 
 impl Tool {
@@ -63,6 +97,13 @@ impl std::fmt::Debug for Logged<'_> {
             Tool::AddTask { title, project } => {
                 f.debug_struct("AddTask").field("chars", &title.chars().count()).field("project", project).finish()
             }
+            // Where it is in the code, not what is said of it.
+            Tool::LinkCode { from, to, label } => f
+                .debug_struct("LinkCode")
+                .field("from", from)
+                .field("to", to)
+                .field("chars", &label.chars().count())
+                .finish(),
             tool => std::fmt::Debug::fmt(tool, f),
         }
     }
@@ -99,6 +140,10 @@ const REMOVE_WORKTREE: &str = "remove_worktree";
 const OPEN_FILE: &str = "open_file";
 const LIST_PROJECTS: &str = "list_projects";
 const ADD_TASK: &str = "add_task";
+const READ_CODE_MAP: &str = "read_code_map";
+const LINK_CODE: &str = "link_code";
+const UNLINK_CODE: &str = "unlink_code";
+const LIST_CODE_LINKS: &str = "list_code_links";
 
 /// The tools, as `tools/list` returns them.
 pub(crate) fn list() -> Value {
@@ -230,6 +275,115 @@ pub(crate) fn list() -> Value {
                 "openWorldHint": false,
             },
         },
+        {
+            "name": READ_CODE_MAP,
+            "title": "Read code map",
+            "description": "Says what uses a part of a project and what it uses, from Terminal Rooster's map of \
+                the project's code, which language servers resolved: useful before changing something others \
+                rely on. It also gives the links and notes added with link_code. The user must have the map \
+                open (the map button of the Files tab). It answers once the map has caught up with the files, \
+                which can take a while when it was just opened.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "place": {
+                        "type": "string",
+                        "description": "A folder, a file, or a function or type in one, as an absolute path: \
+                            /src/app/cart.rs#Cart::total. Members are written as in the language: Cart::total \
+                            in Rust, Cart.total elsewhere.",
+                    },
+                },
+                "required": ["place"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
+            "name": LINK_CODE,
+            "title": "Link code",
+            "description": "Adds a link to Terminal Rooster's map of a project's code for a connection that can't \
+                be seen in the code itself: an HTTP request and the handler that answers it, a message and who \
+                receives it, a process that is started, a service or database that is used. Ordinary calls are \
+                on the map already: don't add those. Add one when you write such a connection, or when the user \
+                asks for them. Without to, it is a note on from itself. The links are kept in \
+                .terminalrooster/code-map.json in the repository, to be committed with the code. Adding the \
+                same link again confirms that it still holds after the code changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "string",
+                        "description": "The function the connection starts from, as its file's absolute path, # \
+                            and its name: /src/app/client.ts#fetchOrders. Members are written as in the \
+                            language: Cart::total in Rust, Cart.total elsewhere. A path alone is the whole file.",
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Where it leads: a function in the same repository, written as from is, or \
+                            the short name of something that isn't code there, such as Stripe or Postgres: \
+                            orders. Use the same name each time.",
+                    },
+                    "label": {
+                        "type": "string",
+                        "maxLength": MAX_LABEL_CHARS,
+                        "description": "What the connection is, in a few words, such as GET /orders.",
+                    },
+                },
+                "required": ["from", "label"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        },
+        {
+            "name": UNLINK_CODE,
+            "title": "Unlink code",
+            "description": "Removes a link or note that was added with link_code, when it no longer holds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Any file or folder of the repository, as an absolute path.",
+                    },
+                    "from": { "type": "string", "description": "The link's from, as list_code_links gives it." },
+                    "to": {
+                        "type": "string",
+                        "description": "Its to, as list_code_links gives it. Leave it out for a note.",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Its label, when only one of several between the two is to go.",
+                    },
+                },
+                "required": ["path", "from"],
+                "additionalProperties": false,
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": LIST_CODE_LINKS,
+            "title": "List code links",
+            "description": "Lists the links and notes added with link_code to a project's code map. Each has a \
+                state: ok, or that the code it names changed since or is gone. Look at those again: add them \
+                again if they hold, else remove them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Any file or folder of the repository, as an absolute path.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
     ])
 }
 
@@ -251,6 +405,10 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
         OPEN_FILE => &["path", "line"],
         LIST_PROJECTS => &[],
         ADD_TASK => &["title", "project"],
+        READ_CODE_MAP => &["place"],
+        LINK_CODE => &["from", "to", "label"],
+        UNLINK_CODE => &["path", "from", "to", "label"],
+        LIST_CODE_LINKS => &["path"],
         _ => return Err(ParseError::Unknown),
     };
     if let Some(other) = args.keys().find(|k| !known.contains(&k.as_str())) {
@@ -265,6 +423,23 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
         }
         Some(_) => Err(wrong("path", what)),
         None => Err(wrong("path", "given")),
+    };
+    // The text given as `arg`, if it is.
+    let optional = |arg: &str| match args.get(arg) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_owned())),
+        Some(_) => Err(wrong(arg, "a text")),
+    };
+    let required = |arg: &str| optional(arg)?.ok_or_else(|| wrong(arg, "given"));
+    // A place in the code: an absolute path, perhaps with a name after `#`.
+    let place = |arg: &str| {
+        let place = required(arg)?;
+        let path = place.split('#').next().unwrap_or_default();
+        if PathBuf::from(path).is_absolute() {
+            Ok(place)
+        } else {
+            Err(wrong(arg, "an absolute path, with # and the function's name"))
+        }
     };
     match name {
         LIST_SESSIONS => Ok(Tool::ListSessions),
@@ -304,6 +479,21 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             };
             Ok(Tool::AddTask { title, project })
         }
+        READ_CODE_MAP => Ok(Tool::ReadCodeMap { place: place("place")? }),
+        LINK_CODE => {
+            let label = required("label")?;
+            if label.chars().count() > MAX_LABEL_CHARS {
+                return Err(wrong("label", &format!("at most {MAX_LABEL_CHARS} characters")));
+            }
+            Ok(Tool::LinkCode { from: place("from")?, to: optional("to")?, label })
+        }
+        UNLINK_CODE => Ok(Tool::UnlinkCode {
+            path: path("a file or folder")?,
+            from: required("from")?,
+            to: optional("to")?,
+            label: optional("label")?,
+        }),
+        LIST_CODE_LINKS => Ok(Tool::ListCodeLinks { path: path("a file or folder")? }),
         _ => {
             let path = path("a folder")?;
             let discard_changes = match args.get("discard_changes") {
@@ -334,7 +524,9 @@ mod tests {
     fn every_listed_tool_parses() {
         let tools = list();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, [LIST_SESSIONS, CLOSE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK]);
+        let sessions = [LIST_SESSIONS, CLOSE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK];
+        let code = [READ_CODE_MAP, LINK_CODE, UNLINK_CODE, LIST_CODE_LINKS];
+        assert_eq!(names, [&sessions[..], &code].concat());
         for t in tools.as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
             assert!(t["description"].as_str().is_some_and(|d| !d.contains("  ")), "{t}");
@@ -412,6 +604,50 @@ mod tests {
             );
         }
         assert_eq!(refused(json!({"title": "Fix the build", "session": 3})), "add_task takes no argument session.");
+    }
+
+    #[test]
+    fn code_map_calls() {
+        let file = std::env::temp_dir().join("client.ts").to_string_lossy().into_owned();
+        let from = format!("{file}#orders");
+        assert_eq!(
+            parse("link_code", &args(json!({"from": from, "to": "Stripe", "label": " Charges the card "}))),
+            Ok(Tool::LinkCode { from: from.clone(), to: Some("Stripe".into()), label: "Charges the card".into() })
+        );
+        assert_eq!(
+            parse("link_code", &args(json!({"from": file, "label": "Made by a tool"}))),
+            Ok(Tool::LinkCode { from: file.clone(), to: None, label: "Made by a tool".into() })
+        );
+        assert_eq!(
+            parse("read_code_map", &args(json!({"place": from}))),
+            Ok(Tool::ReadCodeMap { place: from.clone() })
+        );
+        assert_eq!(
+            parse("unlink_code", &args(json!({"path": file, "from": "client.ts#orders", "to": "Stripe"}))),
+            Ok(Tool::UnlinkCode {
+                path: file.clone().into(),
+                from: "client.ts#orders".into(),
+                to: Some("Stripe".into()),
+                label: None
+            })
+        );
+        let refused = |name: &str, a: Value| match parse(name, &args(a)) {
+            Err(ParseError::Arguments(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused("link_code", json!({"from": from})), "label must be given.");
+        assert_eq!(
+            refused("link_code", json!({"from": "client.ts#orders", "label": "x"})),
+            "from must be an absolute path, with # and the function's name."
+        );
+        assert_eq!(
+            refused("link_code", json!({"from": from, "label": "x".repeat(201)})),
+            "label must be at most 200 characters."
+        );
+        assert_eq!(refused("list_code_links", json!({})), "path must be given.");
+        // A log gets where, not what.
+        let tool = Tool::LinkCode { from: "a#b".into(), to: None, label: "secret".into() };
+        assert!(!format!("{:?}", tool.logged()).contains("secret"));
     }
 
     #[test]
