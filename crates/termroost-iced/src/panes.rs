@@ -22,8 +22,8 @@ use crate::worktree::WorktreeMsg;
 
 /// Space between the buttons of a terminal's title bar.
 const CONTROL_SPACING: f32 = 2.0;
-/// Width of the two buttons narrow terminals get, which the title leaves room for.
-const COMPACT_CONTROLS_WIDTH: f32 = 2.0 * ICON_BUTTON_WIDTH + CONTROL_SPACING;
+/// Width of the four buttons narrow terminals get, which the title leaves room for.
+const COMPACT_CONTROLS_WIDTH: f32 = 4.0 * ICON_BUTTON_WIDTH + 3.0 * CONTROL_SPACING;
 /// Space between a terminal's title and its buttons.
 const TITLE_GAP: f32 = 8.0;
 /// Height of the bar over the terminals.
@@ -248,28 +248,9 @@ impl App {
 
         let k = &self.keymap;
         let remote = handle.as_ref().is_some_and(|h| h.remote().is_some());
-        let pop_out = (keeps_running && !elsewhere && !remote && crate::host_exe::WINDOWS_OF_THEIR_OWN)
-            .then(|| icon_button(Icon::Open, Message::OpenInWindow(pane), "Open in its own window"));
-        // A terminal that runs a command stops it or runs it again instead.
-        let first: Element<'_, Message> = match self.run_control(pane) {
-            Some(control) => control,
-            None => pick_list(&AgentKind::ALL[..], None::<AgentKind>, move |k| Message::StartAgent(pane, k))
-                .placeholder("Start agent")
-                .text_size(12)
-                .padding([2, 8])
-                .style(theme::dropdown)
-                .menu_style(theme::dropdown_menu)
-                .into(),
-        };
-        let full = row![first]
-            .push(pop_out)
-            .push(icon_button(
-                Icon::Mic,
-                Message::Dictation(DictationMsg::Toggle(pane)),
-                k.tip("Dictate", Action::Dictate),
-            ))
-            .push(icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings & resume command"))
-            .extend([
+        let settings = |about| icon_button(Icon::Settings, Message::PaneSettings(pane), about);
+        let split_and_close = || {
+            [
                 icon_button(
                     Icon::SplitRight,
                     Message::Split(pane, Axis::Vertical),
@@ -281,19 +262,42 @@ impl App {
                     k.tip("Split down", Action::SplitDown),
                 ),
                 icon_button(Icon::Close, Message::ClosePane(pane), k.tip("Close terminal", Action::CloseTerminal)),
-            ])
+            ]
+        };
+        let full = || {
+            let pop_out = (keeps_running && !elsewhere && !remote && crate::host_exe::WINDOWS_OF_THEIR_OWN)
+                .then(|| icon_button(Icon::Open, Message::OpenInWindow(pane), "Open in its own window"));
+            // A terminal that runs a command stops it or runs it again instead.
+            let first: Element<'_, Message> = match self.run_control(pane) {
+                Some(control) => control,
+                None => pick_list(&AgentKind::ALL[..], None::<AgentKind>, move |k| Message::StartAgent(pane, k))
+                    .placeholder("Start agent")
+                    .text_size(12)
+                    .padding([2, 8])
+                    .style(theme::dropdown)
+                    .menu_style(theme::dropdown_menu)
+                    .into(),
+            };
+            row![first]
+                .push(pop_out)
+                .push(icon_button(
+                    Icon::Mic,
+                    Message::Dictation(DictationMsg::Toggle(pane)),
+                    k.tip("Dictate", Action::Dictate),
+                ))
+                .push(settings("Terminal settings & resume command"))
+                .extend(split_and_close())
+                .spacing(CONTROL_SPACING)
+                .align_y(Alignment::Center)
+        };
+        // Narrow panes get only the essentials. Keep `COMPACT_CONTROLS_WIDTH` in step.
+        let compact = row![settings("Terminal settings, agents & resume command")]
+            .extend(split_and_close())
             .spacing(CONTROL_SPACING)
             .align_y(Alignment::Center);
-        // Narrow panes get only the essentials. Keep `COMPACT_CONTROLS_WIDTH` in step.
-        let compact = row![
-            icon_button(Icon::Settings, Message::PaneSettings(pane), "Terminal settings, agents & resume command"),
-            icon_button(Icon::Close, Message::ClosePane(pane), k.tip("Close terminal", Action::CloseTerminal)),
-        ]
-        .spacing(CONTROL_SPACING)
-        .align_y(Alignment::Center);
 
-        let title_bar = pane_grid::TitleBar::new(leave_room(title_row, COMPACT_CONTROLS_WIDTH))
-            .controls(pane_grid::Controls::dynamic(full, compact))
+        let title_bar = pane_grid::TitleBar::new(leave_room(title_row, full(), COMPACT_CONTROLS_WIDTH))
+            .controls(pane_grid::Controls::dynamic(full(), compact))
             .always_show_controls()
             .padding(Padding { top: 3.0, right: 4.0, bottom: 3.0, left: 10.0 })
             .style(theme::title_bar(active));
@@ -305,5 +309,68 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill);
         pane_grid::Content::new(body).title_bar(title_bar).style(theme::pane_frame(active))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use iced::{Point, Size};
+
+    use super::*;
+    use crate::notify::Notice;
+
+    /// Windows from one too narrow for all of a terminal's buttons to a wide one.
+    const WIDTHS: [f32; 5] = [200.0, 320.0, 420.0, 600.0, 1200.0];
+
+    /// What a click on the terminal's button `from_right` places from its
+    /// right edge sends, with the terminal alone in a window `width` wide.
+    fn clicked(app: &App, width: f32, from_right: f32) -> Vec<Message> {
+        let settings = iced::Settings {
+            default_font: theme::UI,
+            default_text_size: theme::TEXT.into(),
+            fonts: theme::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect(),
+            ..Default::default()
+        };
+        let mut ui = iced_test::Simulator::with_size(settings, Size::new(width, 400.0), app.view_main());
+        let x = width - 4.0 - ICON_BUTTON_WIDTH / 2.0 - from_right * (ICON_BUTTON_WIDTH + CONTROL_SPACING);
+        ui.point_at(Point::new(x, HEADER_HEIGHT + 3.0 + ICON_BUTTON_WIDTH / 2.0 + 1.0));
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    }
+
+    /// The title bar swaps its buttons for fewer when the title leaves them no
+    /// room: a long title took the split buttons away from a wide terminal.
+    #[test]
+    fn a_terminal_can_be_split_whatever_its_title_and_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), dir.path());
+        app.prefs.panel_open = false;
+        let pane = app.core.state().active_tab().unwrap().focused_pane.unwrap();
+        for long in [false, true] {
+            if long {
+                // In the title bar with the title, and here at once: a title
+                // comes from the shell, some time after it starts.
+                let headline = "UCRT64:/d/projects/windows/a-project-with-a-long-name ".repeat(4);
+                let notice = Notice { category: Category::Error, headline, detail: None, at: Instant::now() };
+                app.notices.entry(pane).or_default().add(notice);
+            }
+            for width in WIDTHS {
+                let close = clicked(&app, width, 0.0);
+                assert!(close.iter().any(|m| matches!(m, Message::ClosePane(p) if *p == pane)), "{width}: {close:?}");
+                for (from_right, axis) in [(1.0, Axis::Horizontal), (2.0, Axis::Vertical)] {
+                    let sent = clicked(&app, width, from_right);
+                    let split = |m: &Message| matches!(m, Message::Split(p, a) if *p == pane && *a == axis);
+                    assert!(sent.iter().any(split), "{axis:?} at {width}, long title: {long}: {sent:?}");
+                }
+                // All the buttons, where there is room for them and some title.
+                if width > 400.0 {
+                    let sent = clicked(&app, width, 4.0);
+                    let dictates = |m: &Message| matches!(m, Message::Dictation(DictationMsg::Toggle(p)) if *p == pane);
+                    assert!(sent.iter().any(dictates), "Dictate at {width}, long title: {long}: {sent:?}");
+                }
+            }
+        }
     }
 }
