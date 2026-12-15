@@ -707,6 +707,15 @@ impl App {
         }
     }
 
+    /// Closes the maps of projects in `folder`, which is to be deleted.
+    pub(crate) fn close_maps_in(&mut self, folder: &Path) {
+        let maps = self.editors.values().flat_map(|f| &f.open).filter(|d| matches!(d.kind, DocKind::Map(_)));
+        let inside: Vec<DocId> = maps.filter(|d| is_within(&d.path, folder)).map(|d| d.id).collect();
+        for id in inside {
+            self.close_doc(id);
+        }
+    }
+
     /// A map closes: the files it was asking about are left.
     pub(crate) fn map_closed(&mut self, map: &mut MapDoc) {
         map.links.stop(&mut self.lsp.hub);

@@ -359,6 +359,20 @@ fn what_is_not_code_has_a_page_of_its_own() {
     assert!(ui.find("Show code").is_err(), "there is none to show");
 }
 
+#[test]
+fn the_maps_of_a_folder_that_goes_are_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    shop(&root);
+    let mut app = app_with_a_project(dir.path(), &root);
+    send(&mut app, MapMsg::Open);
+    let (id, _) = shown(&app);
+    app.close_maps_in(&dir.path().join("rep"));
+    assert!(app.doc(id).is_some(), "another folder");
+    app.close_maps_in(dir.path());
+    assert!(app.doc(id).is_none());
+}
+
 /// An agent's call, answered by a thread.
 fn call(app: &mut App, tool: termroost_core::mcp::Tool) -> termroost_core::mcp::ToolResult {
     let (call, answered) = termroost_core::mcp::Call::new(tool, Vec::new());
