@@ -55,6 +55,8 @@ Integration also gives each terminal its own command history so `Up` in a restor
 
 Other shells (`zsh`, `fish`, `cmd`, WSL) launch unmodified and work automatically if they emit `OSC 133;D;<status>` for exit codes and `OSC 7` or `OSC 9;9` for directories (as `fish` and many prompt themes do). You can disable shell integration in **Settings → Notifications**.
 
+Anything printed in a terminal can report a directory, even a file you show with `cat`. On Windows, looking at a network share logs in to its server, so a share is only followed (by the Files tab and restored terminals) when the session's own folder is on it.
+
 ## Quitting with running programs
 
 Closing the window while programs are running (agents, builds, dev servers) prompts for confirmation and lists them. Agents resume their conversation on next launch, though an in-progress reply will be cut off.

@@ -305,7 +305,9 @@ pub enum Event {
     /// The shell in a terminal reported a new working directory; `None` for
     /// one without a path on this computer (inside WSL, or after `ssh`).
     /// [`crate::Core::apply_event`] records it, so the terminal starts there
-    /// again after a restart.
+    /// again after a restart. Whatever prints in the terminal can report one:
+    /// read the recorded one ([`crate::Pane::cwd`]), which leaves out what
+    /// isn't safe to open.
     CwdChanged {
         pane: PaneId,
         dir: Option<std::path::PathBuf>,

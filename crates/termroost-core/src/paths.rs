@@ -3,7 +3,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::error::{Error, Result};
 
@@ -32,6 +32,28 @@ pub fn default_data_dir() -> Result<PathBuf> {
 /// `~/.local/share/termroost` on Linux, `%APPDATA%\termroost\data` on Windows.
 pub fn legacy_data_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", LEGACY_NAME).map(|d| d.data_dir().to_path_buf())
+}
+
+/// Whether `dir` is on a drive of this computer or on the network share that
+/// `start` is on. Anything else Windows would log in to a server for, or is
+/// a device. Always so on other systems, whose paths name no servers.
+pub(crate) fn is_local_or_on_share_of(dir: &Path, start: &Path) -> bool {
+    fn prefix(p: &Path) -> Option<Prefix<'_>> {
+        match p.components().next()? {
+            Component::Prefix(p) => Some(p.kind()),
+            _ => None,
+        }
+    }
+    let share = |p: &Path| match prefix(p)? {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Some((server.to_string_lossy().to_lowercase(), share.to_string_lossy().to_lowercase()))
+        }
+        _ => None,
+    };
+    match prefix(dir) {
+        None | Some(Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => true,
+        Some(_) => share(dir).is_some_and(|d| share(start) == Some(d)),
+    }
 }
 
 /// Moves everything in TermRoost's data directory (`legacy`) into `new_dir`,
@@ -138,6 +160,28 @@ impl InstanceLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn other_servers_shares_are_left_alone() {
+        let follows = |dir: &str, start: &str| is_local_or_on_share_of(Path::new(dir), Path::new(start));
+        for start in [r"C:\work", r"\\nas\code\app"] {
+            assert!(follows(r"D:\projects", start) && follows(r"\\?\D:\projects", start));
+            for dir in [
+                r"\\attacker\share",
+                r"\\attacker\code\app",
+                r"\\nas\other",
+                r"\\?\UNC\attacker\share",
+                r"\\.\pipe\x",
+                r"\\?\GLOBALROOT\Device\Mup\attacker\share",
+            ] {
+                assert!(!follows(dir, start), "{dir} from {start}");
+            }
+        }
+        assert!(follows(r"\\NAS\Code\lib", r"\\nas\code\app"));
+        assert!(follows(r"\\?\UNC\nas\code\lib", r"\\nas\code\app"));
+        assert!(!follows(r"\\nas\code\lib", r"C:\work"), "nor the one it isn't on");
+    }
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

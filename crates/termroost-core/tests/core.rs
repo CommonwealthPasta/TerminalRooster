@@ -1092,6 +1092,25 @@ fn restored_terminals_start_where_their_shell_was() {
     wait_for_text(&mut core, pane, "app]");
 }
 
+/// Anything printed in a terminal can name a folder: one on another
+/// computer's share isn't taken, as looking at it logs in there.
+#[cfg(windows)]
+#[test]
+fn network_folders_named_in_a_terminal_are_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some("cmd /c more".into()))).unwrap();
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    let mut reported = |dir: &str| {
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(dir.into()) });
+        core.state().pane(pane).unwrap().cwd.clone()
+    };
+    assert_eq!(reported(r"C:\Windows"), Some(r"C:\Windows".into()));
+    assert_eq!(reported(r"\\not-a-server.invalid\share"), None);
+}
+
 /// Waits until `needle` shows `count` times in the terminal.
 fn wait_for_count(core: &mut Core, pane: PaneId, needle: &str, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(15);

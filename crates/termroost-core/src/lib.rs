@@ -417,11 +417,15 @@ impl Core {
             Event::AgentObserved { pane, agent } => self.record_agent(*pane, agent.as_ref()),
             Event::ProcessExited { pane, .. } => self.runs.ended(*pane),
             Event::CwdChanged { pane, dir } => {
+                // A file shown in the terminal can say this too, and looking
+                // at a network share logs in to its server.
+                let start = self.state.pane_start(*pane);
+                let dir = dir.clone().filter(|d| start.is_some_and(|s| paths::is_local_or_on_share_of(d, &s)));
                 if let Some(p) = self.state.panes.get_mut(pane)
-                    && p.cwd != *dir
+                    && p.cwd != dir
                 {
                     tracing::debug!(%pane, ?dir, "working directory changed");
-                    p.cwd = dir.clone();
+                    p.cwd = dir;
                     self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
                 }
             }

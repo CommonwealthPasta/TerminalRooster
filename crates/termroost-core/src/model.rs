@@ -116,7 +116,7 @@ pub struct Pane {
     /// Directory the shell was last in, as the shell reported it. The shell
     /// starts here again when the pane is restored; `None` means the tab's
     /// working directory (the shell reported none, or one without a path on
-    /// this computer).
+    /// this computer, or on a network share the session isn't on).
     pub cwd: Option<PathBuf>,
     /// The terminal's program runs under a helper process of its own and
     /// keeps running when TerminalRooster quits (see [`crate::host`]).
@@ -393,6 +393,15 @@ impl AppState {
             .clone()
             .or_else(|| self.project(tab.project).map(|p| p.working_dir.clone()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
+    /// Where a terminal starts anew: its command's directory, or its tab's.
+    pub(crate) fn pane_start(&self, pane: PaneId) -> Option<PathBuf> {
+        let p = self.pane(pane)?;
+        match &p.run {
+            Some(run) => Some(run.cwd.clone()),
+            None => self.tab(p.tab).map(|t| self.tab_working_dir(t)),
+        }
     }
 
     pub fn gui_value(&self, key: &str) -> Option<&str> {
