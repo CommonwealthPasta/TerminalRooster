@@ -35,6 +35,7 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Shift+M` | Show / hide the notes popup |
 | `Ctrl+Shift+S` | Search in files (again to close) |
 | `Ctrl+Shift+H` | Replace in files |
+| `Ctrl+Shift+G` | Show / hide the code map |
 | `Ctrl+Shift+=` / `-` / `0` | Increase / decrease / reset font size |
 
 ## Built-in editor shortcuts

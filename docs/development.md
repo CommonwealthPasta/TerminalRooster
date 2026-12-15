@@ -37,7 +37,13 @@ A project's `host` names the SSH host its folder is on. The core's `remote` modu
 
 Front ends reach a project's files and git through `Core::project_machine` / `tab_machine`, a `Machine` that is this computer or the host. `git::Repo` carries its `Machine`, so its methods run git where the repository is. Requests use the connection the terminals made; they don't connect by themselves.
 
-### The helper for remote hosts
+### The code map
+
+`code_map` in the core (feature `code-map`, which only the app turns on) has tree-sitter read what each file defines and every name in it (`outline`, with each language's node kinds in `language`), and asks the language server of the file where each name is defined (`links`, through the editor's `lsp::client::Hub`). `graph` is what came of that at one moment, `scene` what is seen of it from one place, and `commits` makes the graph of a commit without checking it out. A new language needs a grammar, its node kinds, and a server in `lsp::client::setup`.
+
+Three tests do nothing unless asked: `code_map::links::tests::a_real_project` maps the project in `TR_MAP_ROOT` with its real servers and prints how it went (`TR_MAP_OUT=<file>` lists every name and what it refers to); `code_map::commits::tests::a_real_commit` compares the map made of commit `TR_MAP_REV` with what the servers say of a copy of its files in `TR_MAP_THEN`; and the app's `code_map::tests::pictures_of_a_real_project` draws the map into `TR_SHOT_DIR`.
+
+## The helper for remote hosts
 
 `cargo xtask remote` builds `terminalrooster-remote` for Linux with musl, linked statically, into `target/x86_64-unknown-linux-musl/release/`. A build of the app finds it there and copies it to hosts, so it runs on any 64-bit Linux, whatever its C library. It needs the Rust target and a C compiler for the bundled SQLite:
 
