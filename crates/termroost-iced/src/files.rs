@@ -53,6 +53,7 @@ use termroost_core::files::{create_file, create_folder, list_dir};
 use termroost_core::git::{self, Change, Changed, FileStatus};
 
 use crate::app::{App, Dialog, Message};
+use crate::code_map::MapMsg;
 use crate::context_menu::context_menu;
 use crate::drag_pointer::follow;
 use crate::file_delete::{self, BIN, Gone, Kept};
@@ -1052,8 +1053,10 @@ impl App {
             .then(|| file_menu(root.clone(), true, false, false, remote));
         let path = context_menu(path, menu, Message::Files(FilesMsg::CloseMenu));
         let search = self.keymap.tip("Search in files", Action::SearchFiles);
+        let map = self.keymap.tip("Map of the code", Action::CodeMap);
         let top = row![
             path,
+            (!remote).then(|| icon_button(Icon::Map, Message::Map(MapMsg::Open), map)),
             icon_button(Icon::Search, Message::Search(SearchMsg::Open { replace: false }), search),
             icon_button(Icon::Plus, Message::Files(FilesMsg::NewFile(root.clone())), "New file"),
         ]

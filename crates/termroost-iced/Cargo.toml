@@ -13,8 +13,9 @@ name = "terminalrooster"
 path = "src/main.rs"
 
 [dependencies]
-# Dictation: speech to text in terminals.
-termroost-core = { workspace = true, features = ["dictation"] }
+# Dictation: speech to text in terminals. The code map: a project drawn as
+# its parts and what uses what.
+termroost-core = { workspace = true, features = ["dictation", "code-map"] }
 iced = { workspace = true, features = ["selector"] }
 rfd.workspace = true
 serde.workspace = true

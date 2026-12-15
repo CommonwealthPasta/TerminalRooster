@@ -38,10 +38,12 @@ pub enum Icon {
     /// Running a command.
     Run,
     Stop,
+    /// The map of a project's code.
+    Map,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 27] = [
+const SOURCES: [&[u8]; 28] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -69,6 +71,7 @@ const SOURCES: [&[u8]; 27] = [
     include_bytes!("../icons/ui/commit.svg"),
     include_bytes!("../icons/ui/run.svg"),
     include_bytes!("../icons/ui/stop.svg"),
+    include_bytes!("../icons/ui/map.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized

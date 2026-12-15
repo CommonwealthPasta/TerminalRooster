@@ -167,7 +167,7 @@ fn live_completion(file: &str, setup: &[(&str, &str)], before: &str, typed: &str
     let mut last_try = None;
     loop {
         while let Ok(message) = incoming.try_recv() {
-            send(&mut app, EditorMsg::Server(message));
+            send(&mut app, EditorMsg::Server(vec![message]));
         }
         let status = app.lsp.hub.status(&path);
         assert!(matches!(status, Status::Ready(_) | Status::Starting(_) | Status::Busy(..)), "{file}: {status:?}");
