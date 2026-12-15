@@ -2170,8 +2170,12 @@ impl App {
                 return crate::reveal::in_background(dir, true).map(Message::FolderOpened);
             }
             Message::FolderOpened(result) => {
-                if let (Some(st), Err(e)) = (&mut self.settings, result) {
-                    st.folder_error = Some(format!("Could not open the file manager: {e}"));
+                if let Err(e) = result {
+                    let error = Some(format!("Could not open the file manager: {e}"));
+                    match &mut self.settings {
+                        Some(st) => st.folder_error = error,
+                        None => self.error = error,
+                    }
                 }
             }
             Message::SystemTheme(mode) => {

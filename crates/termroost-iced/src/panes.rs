@@ -13,6 +13,7 @@ use crate::keymap::Action;
 use crate::leave_room::leave_room;
 use crate::notify::Category;
 use crate::recent::RecentMsg;
+use crate::reveal;
 use crate::side_panel::SideTab;
 use crate::sidebar::{branch_label, muted_text, place_label, place_path};
 use crate::terminal_view::TerminalView;
@@ -247,9 +248,15 @@ impl App {
         title_row = title_row.push(container(text(title).size(12).wrapping(text::Wrapping::None)).clip(true));
 
         let k = &self.keymap;
-        let remote = handle.as_ref().is_some_and(|h| h.remote().is_some());
+        let remote = self.core.tab_machine(tab.id).host().is_some();
         let pop_out = (keeps_running && !elsewhere && !remote && crate::host_exe::WINDOWS_OF_THEIR_OWN)
             .then(|| icon_button(Icon::Open, Message::OpenInWindow(pane), "Open in its own window"));
+        // This computer's file manager can't show another one's folders, and
+        // where a terminal goes while it shows in another window isn't known here.
+        let folder = s.pane_dir(pane).filter(|_| !remote && !elsewhere).map(|dir| {
+            let label = format!("{}\n{}", reveal::label(true), dir.display());
+            icon_button(Icon::Folder, Message::OpenFolder(dir), label)
+        });
         // A terminal that runs a command stops it or runs it again instead.
         let first: Element<'_, Message> = match self.run_control(pane) {
             Some(control) => control,
@@ -263,6 +270,7 @@ impl App {
         };
         let full = row![first]
             .push(pop_out)
+            .push(folder)
             .push(icon_button(
                 Icon::Mic,
                 Message::Dictation(DictationMsg::Toggle(pane)),
@@ -305,5 +313,51 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill);
         pane_grid::Content::new(body).title_bar(title_bar).style(theme::pane_frame(active))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use termroost_core::Event;
+
+    const WINDOW: iced::Size = iced::Size::new(1100.0, 640.0);
+
+    /// The folders a click on the folder button of the only terminal opens.
+    fn opened(app: &App) -> Vec<PathBuf> {
+        let fonts = theme::FONTS.iter().map(|font| std::borrow::Cow::Borrowed(*font)).collect();
+        let settings = iced::Settings { default_font: theme::UI, fonts, ..Default::default() };
+        let mut ui = iced_test::Simulator::with_size(settings, WINDOW, app.view_main());
+        // Sixth from the right: close, two splits, settings and dictation follow it.
+        let x = WINDOW.width - 4.0 - 5.0 * (ICON_BUTTON_WIDTH + CONTROL_SPACING) - ICON_BUTTON_WIDTH / 2.0;
+        let y = HEADER_HEIGHT + 1.0 + 3.0 + ICON_BUTTON_WIDTH / 2.0;
+        ui.point_at(iced::Point::new(x, y));
+        let _ = ui.simulate(iced_test::simulator::click());
+        ui.into_messages().filter_map(|m| if let Message::OpenFolder(dir) = m { Some(dir) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_folder_button_opens_the_folder_the_terminal_is_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, other) = (dir.path().join("project"), dir.path().join("other"));
+        std::fs::create_dir(&project).unwrap();
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), &project);
+        let pane = app.core.state().active_tab().unwrap().focused_pane.unwrap();
+        assert_eq!(opened(&app), [project.as_path()], "its shell hasn't said where it is");
+        let _ = app.update(Message::Core(Event::CwdChanged { pane, dir: Some(other.clone()) }));
+        assert_eq!(opened(&app), [other.as_path()]);
+        let _ = app.update(Message::Core(Event::CwdChanged { pane, dir: None }));
+        assert_eq!(opened(&app), [project.as_path()], "it went where this computer has no path for");
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_opened_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), dir.path());
+        let gone = reveal::reveal(Path::new("/no/such/folder"), true);
+        let _ = app.update(Message::FolderOpened(gone));
+        let error = app.error.as_deref().unwrap();
+        assert!(error.contains("doesn't exist"), "{error}");
     }
 }

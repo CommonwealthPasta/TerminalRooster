@@ -1105,10 +1105,11 @@ fn network_folders_named_in_a_terminal_are_not_followed() {
     let pane = only_pane(&core);
     let mut reported = |dir: &str| {
         core.apply_event(&Event::CwdChanged { pane, dir: Some(dir.into()) });
-        core.state().pane(pane).unwrap().cwd.clone()
+        (core.state().pane(pane).unwrap().cwd.clone(), core.state().pane_dir(pane).unwrap())
     };
-    assert_eq!(reported(r"C:\Windows"), Some(r"C:\Windows".into()));
-    assert_eq!(reported(r"\\not-a-server.invalid\share"), None);
+    let windows = std::path::PathBuf::from(r"C:\Windows");
+    assert_eq!(reported(r"C:\Windows"), (Some(windows.clone()), windows));
+    assert_eq!(reported(r"\\not-a-server.invalid\share"), (None, dir.path().into()));
 }
 
 /// Waits until `needle` shows `count` times in the terminal.
