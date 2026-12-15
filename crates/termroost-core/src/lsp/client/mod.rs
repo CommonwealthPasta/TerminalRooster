@@ -52,6 +52,14 @@ pub struct ServerId(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(u64);
 
+#[cfg(all(test, feature = "code-map"))]
+impl RequestId {
+    /// For tests elsewhere: any id.
+    pub(crate) fn of(n: u64) -> RequestId {
+        RequestId(n)
+    }
+}
+
 /// A message from a server, or word that it ended: for [`Hub::handle`].
 #[derive(Clone, Debug)]
 pub struct Incoming {

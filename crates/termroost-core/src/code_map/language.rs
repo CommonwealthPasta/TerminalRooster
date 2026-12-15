@@ -7,6 +7,7 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use super::outline::ItemKind;
+use crate::lsp::Package;
 
 /// A language whose files the map reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +87,20 @@ impl Language {
             Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
         }
         .into()
+    }
+
+    /// What is installed for its language server.
+    pub(super) fn package(self) -> Package {
+        match self {
+            Language::Rust => Package::Rust,
+            Language::Python => Package::Python,
+            Language::Go => Package::Go,
+            Language::OCaml | Language::OCamlInterface => Package::OCaml,
+            Language::Haskell => Package::Haskell,
+            Language::CSharp => Package::CSharp,
+            Language::Dart => Package::Dart,
+            Language::JavaScript | Language::TypeScript | Language::Tsx => Package::TypeScript,
+        }
     }
 
     /// What stands between an owner and what it owns.

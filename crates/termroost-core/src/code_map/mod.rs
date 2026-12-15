@@ -7,6 +7,8 @@
 //! program does rather than what looks alike.
 
 mod language;
+pub mod links;
 pub mod outline;
+pub mod scan;
 
 pub use language::Language;
