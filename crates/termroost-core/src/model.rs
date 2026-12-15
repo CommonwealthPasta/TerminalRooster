@@ -115,7 +115,8 @@ pub struct Pane {
     pub agent: Option<AgentSession>,
     /// Directory the shell was last in, as the shell reported it. The shell
     /// starts here again when the pane is restored; `None` means the tab's
-    /// working directory.
+    /// working directory (the shell reported none, or one without a path on
+    /// this computer, or on a network share the session isn't on).
     pub cwd: Option<PathBuf>,
     /// The terminal's program runs under a helper process of its own and
     /// keeps running when TerminalRooster quits (see [`crate::host`]).
@@ -394,6 +395,21 @@ impl AppState {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     }
 
+    /// The directory a terminal is in: where its shell last said it was, else
+    /// where it started.
+    pub fn pane_dir(&self, pane: PaneId) -> Option<PathBuf> {
+        self.pane(pane)?.cwd.clone().or_else(|| self.pane_start(pane))
+    }
+
+    /// Where a terminal starts anew: its command's directory, or its tab's.
+    pub(crate) fn pane_start(&self, pane: PaneId) -> Option<PathBuf> {
+        let p = self.pane(pane)?;
+        match &p.run {
+            Some(run) => Some(run.cwd.clone()),
+            None => self.tab(p.tab).map(|t| self.tab_working_dir(t)),
+        }
+    }
+
     pub fn gui_value(&self, key: &str) -> Option<&str> {
         self.gui.get(key).map(String::as_str)
     }
@@ -431,4 +447,53 @@ impl AppState {
 
 pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::Invocation;
+
+    #[test]
+    fn a_terminal_is_where_its_shell_says_else_where_it_started() {
+        let (id, tab) = (PaneId(1), TabId(1));
+        let pane = Pane {
+            id,
+            tab,
+            resume_command: None,
+            agent: None,
+            cwd: None,
+            keep_running: false,
+            run: None,
+            created_at: 0,
+        };
+        let mut s = AppState::default();
+        s.tabs.push(Tab {
+            id: tab,
+            project: ProjectId(1),
+            title: "t".into(),
+            working_dir: Some("/work".into()),
+            layout: Layout::Pane(id),
+            focused_pane: Some(id),
+            sort_order: 0,
+            created_at: 0,
+        });
+        assert_eq!(s.pane_dir(id), None, "no such terminal");
+        s.panes.insert(id, pane);
+        assert_eq!(s.pane_dir(id), Some("/work".into()));
+
+        s.panes.get_mut(&id).unwrap().run = Some(Box::new(RunSpec {
+            key: "own:1".into(),
+            name: "build".into(),
+            invocation: Invocation::Line("make".into()),
+            cwd: "/work/app".into(),
+            env: Vec::new(),
+            stop_input: None,
+            reload: None,
+        }));
+        assert_eq!(s.pane_dir(id), Some("/work/app".into()), "where its command runs");
+
+        s.panes.get_mut(&id).unwrap().cwd = Some("/elsewhere".into());
+        assert_eq!(s.pane_dir(id), Some("/elsewhere".into()));
+    }
 }

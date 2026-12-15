@@ -3,7 +3,7 @@
 # When a command typed at the prompt starts, tells the terminal what runs:
 # OSC 633;E with the command, then OSC 133;C. After it, tells how it ended:
 # OSC 633;E with the command line, then OSC 133;D with the exit status.
-# When the working directory changes, reports it with OSC 633;P;Cwd=<dir>.
+# At every prompt, reports the working directory with OSC 633;P;Cwd=<dir>.
 # Keeps the terminal's own history in the file TERMINALROOSTER_HISTFILE names.
 # TerminalRooster starts bash with PROMPT_COMMAND set to source this file on
 # the first prompt (after ~/.bashrc has run); it then takes that entry out of
@@ -54,6 +54,7 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
     __terminalrooster_escaped=
     __terminalrooster_histcmd="${HISTCMD-}"
     __terminalrooster_pwd=
+    __terminalrooster_cwd=
 
     # Escapes $1 for an OSC 633 parameter into __terminalrooster_escaped (not
     # printed: capturing output takes a subshell, which is slow in Git Bash).
@@ -104,6 +105,8 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
         fi
         __terminalrooster_histcmd="${HISTCMD-}"
         # Where the shell is, so the terminal starts there after a restart.
+        # Said at every prompt: what ran may have said otherwise (the shell of
+        # another computer, over ssh).
         if [[ "$PWD" != "$__terminalrooster_pwd" ]]; then
             __terminalrooster_pwd="$PWD"
             local dir="$PWD"
@@ -113,8 +116,9 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
                 dir="$(builtin pwd -W 2>/dev/null)" || dir="$PWD"
             fi
             __terminalrooster_escape "$dir"
-            builtin printf '\e]633;P;Cwd=%s\a' "$__terminalrooster_escaped"
+            __terminalrooster_cwd="$__terminalrooster_escaped"
         fi
+        builtin printf '\e]633;P;Cwd=%s\a' "$__terminalrooster_cwd"
         if [[ -n "$__terminalrooster_original" ]]; then
             (exit "$status")
             builtin eval "$__terminalrooster_original"

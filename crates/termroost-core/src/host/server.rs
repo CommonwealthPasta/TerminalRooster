@@ -23,7 +23,7 @@ use alacritty_terminal::vte::ansi::{Processor, Rgb as ARgb};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
 use super::proto::{self, ConnInfo, Exited, Hello, Refusal, Spec, Welcome};
-use crate::session::osc::{self, OscScanner, Signal};
+use crate::session::osc::{self, Cwd, OscScanner, Signal};
 use crate::session::render::Palette;
 use crate::session::{GridSize, snapshot};
 
@@ -138,6 +138,8 @@ struct Shared {
     commands: Sender<Command>,
     poller: Arc<Poller>,
     title: Mutex<Option<String>>,
+    /// Where the shell last said it is.
+    cwd: Mutex<Option<Cwd>>,
     size: Mutex<GridSize>,
 }
 
@@ -185,6 +187,7 @@ fn run(spec: Spec) -> io::Result<()> {
         commands: commands.clone(),
         poller: poller.clone(),
         title: Mutex::new(None),
+        cwd: Mutex::new(None),
         size: Mutex::new(spec.size),
     });
     let config = term::Config { scrolling_history: spec.scrollback_lines, ..Default::default() };
@@ -302,6 +305,7 @@ fn show(hub: &Hub, term: &mut Term<Listener>, clients: &mut Clients, client: Cli
         shell_pid: hub.shell_pid,
         title: hub.shared.title.lock().unwrap().clone(),
         status_busy: hub.shared.status_busy.load(Ordering::Acquire),
+        cwd: hub.shared.cwd.lock().unwrap().clone(),
     };
     client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
     client.send(proto::OUTPUT, snapshot::serialize_state(term));
@@ -437,6 +441,7 @@ fn read_output(
                     hub.shared.status_busy.store(state == "working", Ordering::Release);
                 }
                 Signal::StatusQuery => hub.shared.reply(osc::STATUS_QUERY_REPLY.to_vec()),
+                Signal::Cwd(cwd) => *hub.shared.cwd.lock().unwrap() = Some(cwd),
                 _ => {}
             }
         }
@@ -590,7 +595,13 @@ fn attach(hub: &Hub, client: Client, steal: bool) -> bool {
     let mut clients = hub.clients.lock().unwrap();
     if let Some(code) = *hub.exited.lock().unwrap() {
         // What the program left on the screen, and that it ended.
-        let welcome = Welcome { version: proto::VERSION, shell_pid: hub.shell_pid, title: None, status_busy: false };
+        let welcome = Welcome {
+            version: proto::VERSION,
+            shell_pid: hub.shell_pid,
+            title: None,
+            status_busy: false,
+            cwd: hub.shared.cwd.lock().unwrap().clone(),
+        };
         client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
         client.send(proto::OUTPUT, snapshot::serialize_state(&term));
         tell_exit(&client, code);

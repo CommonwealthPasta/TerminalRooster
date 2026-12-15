@@ -3,7 +3,7 @@
 When Terminal Rooster closes or crashes, running programs exit unless their terminal is set to [keep running](#terminals-that-keep-running). On relaunch, each terminal restores:
 
 - **Saved scrollback (with colors):** Saved every 5 seconds and on close for terminals you interacted with, displayed above the fresh shell prompt. Skipped for terminals resuming a coding agent, since the agent reprints its own conversation.
-- **Working directory:** Starts a fresh shell in its last reported directory (via [shell integration](notifications.md#shell-integration)), falling back to the session's folder if unavailable or deleted.
+- **Working directory:** Starts a fresh shell in its last reported directory (via [shell integration](notifications.md#shell-integration)), falling back to the session's folder if it is unknown, deleted, or on a network share the session isn't on.
 - **Resume command:** Automatically runs the detected agent's resume command.
 
 Restored sessions start lazily when you first open them, preventing dozens of shells and agents from launching all at once.

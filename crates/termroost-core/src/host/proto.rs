@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::PaneId;
 use crate::session::GridSize;
+use crate::session::osc::Cwd;
 
 /// Changes whenever a message changes. A helper only talks to clients of its
 /// own version (a helper outlives the TerminalRooster that started it, and
@@ -73,6 +74,10 @@ pub(crate) struct Welcome {
     /// The program last reported `OSC 7501 state=working`.
     #[serde(default)]
     pub status_busy: bool,
+    /// Where the shell last said it is. `None`: it didn't, or the helper is
+    /// of a version that doesn't tell.
+    #[serde(default)]
+    pub cwd: Option<Cwd>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -317,9 +322,10 @@ mod tests {
     }
 
     #[test]
-    fn welcome_defaults_status_busy_for_older_helpers() {
+    fn welcomes_of_older_helpers_are_understood() {
         let old: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":"bash"}"#).unwrap();
         assert!(!old.status_busy);
+        assert_eq!(old.cwd, None);
         assert_eq!(old.title.as_deref(), Some("bash"));
 
         let new: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":null,"status_busy":true}"#).unwrap();

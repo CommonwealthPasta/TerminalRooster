@@ -1031,7 +1031,7 @@ fn relocating_a_session_moves_idle_shells_only() {
     std::thread::sleep(Duration::from_millis(500));
     // As if both shells had reported a directory of their own.
     for pane in [idle, busy] {
-        core.apply_event(&Event::CwdChanged { pane, dir: dir.path().into() });
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(dir.path().into()) });
     }
 
     let outcome = core.dispatch(Command::RelocateTab { tab, working_dir: moved.clone() }).unwrap();
@@ -1071,7 +1071,7 @@ fn restored_terminals_start_where_their_shell_was() {
         .unwrap();
         let pane = only_pane(&core);
         // What the shell integration sends after a `cd`.
-        core.apply_event(&Event::CwdChanged { pane, dir: inner.clone() });
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(inner.clone()) });
         pane
     };
 
@@ -1090,6 +1090,26 @@ fn restored_terminals_start_where_their_shell_was() {
     std::fs::remove_dir(&inner).unwrap();
     let mut core = restart();
     wait_for_text(&mut core, pane, "app]");
+}
+
+/// Anything printed in a terminal can name a folder: one on another
+/// computer's share isn't taken, as looking at it logs in there.
+#[cfg(windows)]
+#[test]
+fn network_folders_named_in_a_terminal_are_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some("cmd /c more".into()))).unwrap();
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    let mut reported = |dir: &str| {
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(dir.into()) });
+        (core.state().pane(pane).unwrap().cwd.clone(), core.state().pane_dir(pane).unwrap())
+    };
+    let windows = std::path::PathBuf::from(r"C:\Windows");
+    assert_eq!(reported(r"C:\Windows"), (Some(windows.clone()), windows));
+    assert_eq!(reported(r"\\not-a-server.invalid\share"), (None, dir.path().into()));
 }
 
 /// Waits until `needle` shows `count` times in the terminal.
@@ -1422,7 +1442,7 @@ fn leaving_a_folder_frees_it_for_deletion() {
     // Both home terminals say they `cd`ed into the worktree (they did not:
     // only the closed sessions' shells really work there).
     for pane in [idle, busy] {
-        core.apply_event(&Event::CwdChanged { pane, dir: worktree.join("sub") });
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(worktree.join("sub")) });
     }
     std::thread::sleep(Duration::from_millis(500));
 

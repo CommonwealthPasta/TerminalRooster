@@ -28,8 +28,7 @@ use crate::remote::RemoteHost;
 use crate::remote::client::OpenError;
 use crate::remote::wire::{OpenMode, OpenTerminal, Resume};
 use crate::session::input::{self, KeyInput, MouseInput};
-use crate::session::osc::OscScanner;
-use crate::session::osc::Signal;
+use crate::session::osc::{Cwd, OscScanner, Signal};
 use crate::session::render::{RenderContent, SharedPalette};
 use crate::session::shell::ShellCommand;
 use crate::session::snapshot;
@@ -227,8 +226,8 @@ pub(crate) struct Shared {
     subagents: Mutex<Option<Arc<crate::subagents::Watch>>>,
     /// What runs below the shell, as the background scan last saw it.
     programs: Mutex<Vec<Program>>,
-    /// The directory the shell last reported (shells report it at every prompt).
-    cwd: Mutex<Option<PathBuf>>,
+    /// Where the shell last said it is (shells say so at every prompt).
+    cwd: Mutex<Option<Cwd>>,
     /// Locked after the term, never before.
     pin: Mutex<Pin>,
     /// How long the history was when the shell started under earlier output,
@@ -288,14 +287,7 @@ impl Shared {
     /// thread may hold the term lock, so it must not take it.
     pub(crate) fn on_signal(&self, signal: Signal) {
         match signal {
-            Signal::Cwd(dir) => {
-                let mut cwd = self.cwd.lock().unwrap();
-                if cwd.as_ref() != Some(&dir) {
-                    *cwd = Some(dir.clone());
-                    drop(cwd);
-                    self.send(Event::CwdChanged { pane: self.pane, dir });
-                }
-            }
+            Signal::Cwd(cwd) => self.shell_is_in(cwd),
             Signal::Cleared => self.pin.lock().unwrap().screen_cleared(),
             Signal::StatusQuery => {
                 // OSC 7501 capability response so agents like Antigravity (`agy`)
@@ -311,6 +303,16 @@ impl Shared {
                 let alert = self.track(|t| t.signal(signal));
                 self.alert(alert);
             }
+        }
+    }
+
+    /// Records where the shell says it is; tells the front end if that changed.
+    fn shell_is_in(&self, cwd: Cwd) {
+        let mut current = self.cwd.lock().unwrap();
+        if current.as_ref() != Some(&cwd) {
+            *current = Some(cwd.clone());
+            drop(current);
+            self.send(Event::CwdChanged { pane: self.pane, dir: cwd.dir() });
         }
     }
 
@@ -1356,6 +1358,10 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
         shared.send(Event::TitleChanged { pane: shared.pane, title });
     }
     shared.track(|tracker| tracker.set_status_busy(welcome.status_busy));
+    // Said while the terminal showed elsewhere, or nowhere.
+    if let Some(cwd) = welcome.cwd.clone() {
+        shared.shell_is_in(cwd);
+    }
     size
 }
 
@@ -1374,7 +1380,7 @@ fn read_host(
 ) -> HostEnd {
     let shared = &session.shared;
     let mut parser: Processor = Processor::new();
-    let mut scanner = OscScanner::default();
+    let mut scanner = OscScanner::new(shared.remote.get().is_some());
     let mut signals = Vec::new();
     // The size the term was made at, until the screen that fills it comes.
     let mut screen = match welcome {
