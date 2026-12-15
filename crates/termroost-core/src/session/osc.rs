@@ -23,8 +23,10 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 /// Where a shell says it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Cwd {
     /// An absolute path of this system.
     Dir(PathBuf),
@@ -34,11 +36,12 @@ pub(crate) enum Cwd {
 }
 
 impl Cwd {
-    /// The directory, if this system has a path for it.
+    /// The directory, if this system has a path for it. One read from a
+    /// helper may be named as its own computer names it.
     pub fn dir(self) -> Option<PathBuf> {
         match self {
-            Cwd::Dir(dir) => Some(dir),
-            Cwd::Elsewhere => None,
+            Cwd::Dir(dir) if dir.is_absolute() => Some(dir),
+            _ => None,
         }
     }
 }
@@ -660,6 +663,14 @@ mod tests {
     fn hosts_are_one_with_and_without_a_domain() {
         assert!(same_host("Box.local", "box") && same_host("box", "box.example.com"));
         assert!(!same_host("box", "box2") && !same_host("box", "droplet.box"));
+    }
+
+    #[test]
+    fn a_helpers_directory_counts_only_with_a_path_here() {
+        let (here, there) = if cfg!(windows) { (r"C:\Users", "/home/me") } else { ("/home/me", r"C:\Users") };
+        assert_eq!(Cwd::Dir(here.into()).dir(), Some(here.into()));
+        assert_eq!(Cwd::Dir(there.into()).dir(), None);
+        assert_eq!(Cwd::Elsewhere.dir(), None);
     }
 
     #[test]

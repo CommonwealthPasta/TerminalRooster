@@ -1358,6 +1358,10 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
         shared.send(Event::TitleChanged { pane: shared.pane, title });
     }
     shared.track(|tracker| tracker.set_status_busy(welcome.status_busy));
+    // Said while the terminal showed elsewhere, or nowhere.
+    if let Some(cwd) = welcome.cwd.clone() {
+        shared.shell_is_in(cwd);
+    }
     size
 }
 
