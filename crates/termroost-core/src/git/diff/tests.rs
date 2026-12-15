@@ -470,6 +470,44 @@ fn reverts_lines_of_a_crlf_file_with_git() {
     assert_eq!(on_disk(&repo, "f.txt"), edited);
 }
 
+/// A file that is as staged again doesn't count as changed, though its line
+/// endings give it another size than git noted: else git would keep its
+/// worktree from being removed.
+#[test]
+fn a_reverted_file_with_other_line_endings_is_unchanged_with_git() {
+    let Some((dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+    run(&repo, &["config", "core.autocrlf", "true"]);
+    write(&repo, "a [1].txt", &numbered(20).replace('\n', "\r\n"));
+    repo.stage_paths(["a [1].txt"]).unwrap();
+    repo.commit("first", false).unwrap();
+    let path = dir.path().join("linked");
+    repo.add_worktree(&path, "linked", &crate::git::Plan::NewBranch, None).unwrap();
+    let linked = Repo::discover(&path).unwrap();
+    // Written anew with LF, as many programs do: git notes that size.
+    write(&linked, "a [1].txt", &numbered(20));
+    linked.stage_paths(["a [1].txt"]).unwrap();
+    assert_eq!(repo.changes(&path), Ok(0));
+    write(&linked, "a [1].txt", &numbered(20).replace("\n2\n", "\ntwo\n").replace("19\n", "nineteen\n"));
+
+    let file = &linked.working_changes().unwrap().unstaged[0];
+    assert_eq!(file.hunks.len(), 2);
+    linked.revert_hunk(file, 1, None).unwrap();
+    assert_eq!(repo.changes(&path), Ok(1), "the other hunk is still there");
+    assert!(linked.working_changes().unwrap().staged.is_empty(), "and isn't staged");
+    let file = &linked.working_changes().unwrap().unstaged[0];
+    let patch = linked.revert_hunk(file, 0, None).unwrap();
+    assert_eq!(on_disk(&linked, "a [1].txt"), numbered(20).replace('\n', "\r\n"), "git writes CRLF");
+    assert_eq!(repo.changes(&path), Ok(0));
+    assert!(linked.working_changes().unwrap().staged.is_empty());
+
+    linked.unrevert(&patch).unwrap();
+    assert_eq!(repo.changes(&path), Ok(1));
+    let file = &linked.working_changes().unwrap().unstaged[0];
+    linked.revert_hunk(file, 0, None).unwrap();
+    repo.remove_worktree(&path, false).unwrap();
+    assert!(!path.exists());
+}
+
 #[test]
 fn a_last_line_without_a_line_break_with_git() {
     let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
