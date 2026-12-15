@@ -1,0 +1,1463 @@
+%YAML 1.2
+---
+# http://www.sublimetext.com/docs/3/syntax.html
+#
+# From https://github.com/sublimehq/Packages, commit 3629e8bce1 (2021-10-28),
+# see LICENSE-java.txt. The grammar was written anew after it, with branch
+# points all through, which syntect doesn't have. What Java has gained since
+# 13 is added here; each change is marked "Changed".
+name: Java
+scope: source.java
+
+file_extensions:
+  - java
+  - bsh
+
+first_line_match: |-
+  (?x:
+    ^ \#! .* \b(bsh|java)\b                  # shebang
+  | ^ \s* // .*? -\*- .*? \bjava\b .*? -\*-  # editorconfig
+  )
+
+variables:
+  primitives: (?:boolean|byte|char|short|int|float|long|double)
+  # Changed: `sealed` and `non-sealed`, which are names but before a type.
+  storage_modifiers: (?:public|private|protected|static|final|native|synchronized|strictfp|abstract|transient|default|volatile|(?:non-)?sealed(?=\s+(?:public|private|protected|static|abstract|strictfp|class|interface)\b))
+
+  id: (?:[\p{L}_$][\p{L}\p{N}_$]*)
+  classcase_id: (?:\p{Lu}[\p{L}\p{N}_$]*)
+  lowercase_id: (?:[_$]*\p{Ll}[\p{Ll}\p{N}_$]*\b)
+  uppercase_id: (?:[_$]*\p{Lu}[\p{Lu}\p{N}_$]*\b)
+
+  # One dot is mandatory to not compete with other regexes that match an id.
+  before_fqn: (?={{lowercase_id}}\s*\.)
+
+  # utility lookaround
+  # Changed: the parentheses right before the arrow, not from any on.
+  lambda_lookahead: (?:\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|{{id}})\s*->
+
+  # Changed: added. A type that a record's pattern begins with: `a.B<C>(`.
+  record_pattern_lookahead: (?={{id}}(?:\s*\.\s*{{id}})*\s*(?:<[^(){};]*>\s*)?\()
+
+  # digits
+  bin_digit: '[01_]'
+  oct_digit: '[0-7_]'
+  dec_digit: '[\d_]'
+  hex_digit: '[\h_]'
+  dec_exponent: '[eE][-+]?{{dec_digit}}*'
+  hex_exponent: '[pP][-+]?{{dec_digit}}*'
+
+contexts:
+  prototype:
+    # Changed: not the end of a JSP block (`%>`), here and in comments.
+    - include: comments
+    - include: illegal-keywords
+
+  any_POP:
+    - match: (?=\S)
+      pop: true
+
+  immediate_POP:
+    - match: ''
+      pop: true
+
+  main:
+    - include: prototype
+    - include: package-statement
+    - include: import-statement
+    - include: module
+    - include: class
+    - include: annotations
+    # Get modifiers defined on a different line than the class
+    - include: storage-modifiers
+    - include: stray-braces
+    - include: code
+
+  punctuation-accessor-dot:
+    - match: \.
+      scope: punctuation.accessor.dot.java
+
+  punctuation-separator-comma:
+    - match: \,
+      scope: punctuation.separator.comma.java
+
+  punctuation-terminator-semicolon:
+    - match: ;
+      scope: punctuation.terminator.java
+
+  dot-separated-identifier:
+    - match: '{{id}}'
+    - include: punctuation-accessor-dot
+    - include: immediate_POP
+
+  package-statement:
+    - match: \bpackage\b
+      scope: keyword.other.package.java
+      push:
+        - - meta_scope: meta.package-declaration.java
+          - include: immediate_POP
+        - - match: '{{id}}'
+            set:
+              - meta_scope: meta.path.java entity.name.namespace.java
+              - include: dot-separated-identifier
+          - include: any_POP
+
+  import-statement:
+    - match: \bimport\b
+      scope: keyword.control.import.java
+      push:
+        - - meta_scope: meta.import.java
+          - include: immediate_POP
+        - import-statement-body
+
+  import-statement-body:
+    - match: \bstatic\b
+      scope: keyword.control.import.static.java
+      set: static-import-statement-body
+    # Changed: added.
+    - match: \bmodule\b(?=\s+{{id}})
+      scope: keyword.control.import.module.java
+    - include: before-next-import
+    - match: '{{lowercase_id}}'
+      scope: meta.path.java support.type.package.java
+      set:
+        - meta_content_scope: meta.path.java
+        - include: before-next-import
+        - include: package
+        - match: \*
+          scope: meta.path.java keyword.operator.wildcard.asterisk.java
+          pop: true
+        - match: '{{classcase_id}}'
+          scope: support.class.import.java
+          set:
+            - include: before-next-import
+            - include: punctuation-accessor-dot
+            - include: import-class
+            - include: import-wildcard
+            - include: any_POP
+        - include: any_POP
+    - include: any_POP
+
+  static-import-statement-body:
+    - include: before-next-import
+    - match: '{{lowercase_id}}'
+      scope: meta.path.java support.type.package.java
+      set:
+        - meta_content_scope: meta.path.java
+        - include: before-next-import
+        - include: package
+        - match: '{{classcase_id}}'
+          scope: support.class.import.java
+          set:
+            - include: before-next-import
+            - include: punctuation-accessor-dot
+            - include: import-constant
+            - include: import-class
+            - include: import-function
+            - include: import-wildcard
+            - include: any_POP
+        - include: any_POP
+    - include: any_POP
+
+  before-next-import:
+    # Prevent next import statement to be consumed when a current statement isn't terminated with ';'.
+    - match: (?=\bimport\b)
+      pop: true
+    # For a case of a statement immediately before a class definition.
+    - match: (?=\b(?:{{storage_modifiers}}|class|interface|enum|record\s+{{id}})\b)
+      pop: true
+
+  package:
+    - match: '{{lowercase_id}}'
+      scope: support.type.package.java
+    - include: punctuation-accessor-dot
+
+  all-types:
+    - include: primitive-types
+    - include: object-types
+
+  import-constant:
+    - match: '{{uppercase_id}}'
+      scope: constant.other.import.java
+
+  import-class:
+    - match: '{{classcase_id}}'
+      scope: support.class.import.java
+
+  import-function:
+    - match: '{{id}}'
+      scope: support.function.import.java
+
+  import-wildcard:
+    - match: \*
+      scope: keyword.operator.wildcard.asterisk.java
+
+  annotations:
+    - match: \@
+      scope: punctuation.definition.annotation.java
+      push:
+        - - meta_scope: meta.annotation.java
+          - include: immediate_POP
+        - annotation-parameters
+        - - meta_content_scope: meta.annotation.identifier.java
+          - include: immediate_POP
+        - annotation-type-reference
+
+  annotation-type-reference:
+    - match: '{{before_fqn}}'
+      set:
+        - meta_scope: meta.path.java
+        - match: '{{lowercase_id}}'
+          scope: variable.annotation.package.java
+        - include: punctuation-accessor-dot
+        - include: annotation-type-no-fqn
+    - include: annotation-type-no-fqn
+
+  annotation-type-no-fqn:
+    - match: '{{classcase_id}}'
+      scope: variable.annotation.java
+      set: after-annotation-type-reference
+    - include: any_POP
+
+  after-annotation-type-reference:
+    # Changed: not the first of `...`.
+    - match: \.(?!\.)
+      scope: punctuation.accessor.dot.java
+      set: annotation-type-no-fqn
+    - include: any_POP
+
+  annotation-parameters:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.annotation.parameters.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - match: ({{id}})\s*(=)
+          captures:
+            1: variable.parameter.java
+            2: keyword.operator.assignment.java
+          push:
+            - match: (?=[,})])
+              pop: true
+            - include: annotations
+            - include: code
+        - include: annotation-array-initialization
+        - include: annotations
+        - include: code
+    - include: any_POP
+
+  annotation-array-initialization:
+    - match: \{
+      scope: punctuation.section.braces.begin.java
+      push:
+        - meta_scope: meta.braces.annotation-array-initialization.java
+        - include: array-initialization-common
+        - include: annotations
+
+  anonymous-classes-and-new:
+    - match: \bnew\b
+      scope: keyword.other.storage.new.java
+      push:
+        - - meta_scope: meta.instantiation.java
+          - include: immediate_POP
+        - instantiation
+
+  instantiation:
+    # Changed: added.
+    - include: annotations
+    - match: \b{{primitives}}\b
+      scope: storage.type.primitive.java
+      set: array-definition
+    - match: '{{before_fqn}}'
+      set: [after-object-type-in-instantiation, object-type-fqn]
+    - include: object-type-instantiation-no-fqn
+
+  object-type-instantiation-no-fqn:
+    - match: '{{classcase_id}}'
+      scope: support.class.java
+      set: after-object-type-in-instantiation
+    - include: any_POP
+
+  after-object-type-in-instantiation:
+    - match: (?=\[)
+      set: array-definition
+    - match: (?=\()
+      set: object-construction
+    - match: <>
+      scope: punctuation.definition.generic.diamond.java
+      set: object-construction
+    - match: (?=<)
+      set: [after-generic-in-instantiation, generic-type-invocation]
+    - match: \.
+      scope: punctuation.accessor.dot.java
+      set: object-type-instantiation-no-fqn
+    - include: any_POP
+
+  after-generic-in-instantiation:
+    - match: (?=\[)
+      set: array-definition
+    - include: object-construction
+
+  object-construction:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.parens.constructor-arguments.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          set:
+            - match: \{
+              scope: punctuation.section.braces.begin.java
+              set:
+                - meta_scope: meta.class.body.anonymous.java
+                - match: \}
+                  scope: punctuation.section.braces.end.java
+                  pop: true
+                - include: class-body
+            - include: any_POP
+        - include: illegal-parens-terminators
+        - include: code
+    - include: any_POP
+
+  array-definition:
+    - match: \[
+      scope: punctuation.section.brackets.begin.java
+      set:
+        - meta_scope: meta.brackets.array-initialization.java
+        - match: \]
+          scope: punctuation.section.brackets.end.java
+          set:
+            - match: (?=\[)
+              set: array-definition
+            - match: \{
+              scope: punctuation.section.braces.begin.java
+              set: array-initialization
+            - include: any_POP
+        - include: code
+    - include: any_POP
+
+  array-initialization:
+    - meta_scope: meta.braces.array-initialization.java
+    - include: array-initialization-common
+
+  array-initialization-common:
+    - match: \}
+      scope: punctuation.section.braces.end.java
+      pop: true
+    - match: \{
+      scope: punctuation.section.braces.begin.java
+      push: array-initialization
+    - include: code
+
+  class:
+    # Changed: also records. `record` is a name but before another.
+    - match: (?=({{storage_modifiers}}\s+)*(?:(?:class|(?:@)?interface|enum)\b|record\s+{{id}}\s*[<(]))
+      push: [class-meta, class-type]
+
+  class-meta:
+    - meta_scope: meta.class.java
+    - include: immediate_POP
+
+  class-type:
+    - include: storage-modifiers
+    - match: (?:class|(\@?)interface)\b
+      scope: storage.type.java
+      captures:
+        1: punctuation.definition.type.java
+      set:
+        - class-block
+        - class-extends
+        - generic-type-declaration
+        - class-name
+    - match: enum\b
+      scope: storage.type.java
+      set:
+        - enum-block
+        - class-extends
+        - generic-type-declaration
+        - class-name
+    # Changed: added.
+    - match: record\b
+      scope: storage.type.java
+      set:
+        - class-block
+        - class-extends
+        - record-parameters
+        - generic-type-declaration
+        - class-name
+    - include: any_POP
+
+  record-parameters:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.class.parameters.java meta.parens.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: parameters
+        - match: (?=[;{}])
+          pop: true
+    - include: any_POP
+
+  class-name:
+    - meta_scope: meta.class.identifier.java
+    - match: (?!extends|implements){{id}}\b
+      scope: entity.name.class.java
+      pop: true
+    - include: any_POP
+
+  class-extends:
+    - match: extends\b
+      scope: keyword.declaration.extends.java
+      push:
+        - - meta_scope: meta.class.extends.java
+          - match: \,
+            scope: punctuation.separator.comma.java
+            push: inherited-object-type-reference
+          - include: any_POP
+        - inherited-object-type-reference
+    - match: implements\b
+      scope: keyword.declaration.implements.java
+      push:
+        - - meta_scope: meta.class.implements.java
+          - match: \,
+            scope: punctuation.separator.comma.java
+            push: inherited-object-type-reference
+          - include: any_POP
+        - inherited-object-type-reference
+    # Changed: added.
+    - match: permits\b
+      scope: keyword.declaration.permits.java
+      push:
+        - - meta_scope: meta.class.permits.java
+          - match: \,
+            scope: punctuation.separator.comma.java
+            push: inherited-object-type-reference
+          - include: any_POP
+        - inherited-object-type-reference
+    - include: any_POP
+
+  class-block:
+    - match: \{
+      scope: punctuation.section.block.begin.java
+      set:
+        - meta_scope: meta.class.body.java meta.block.java
+        - match: \}
+          scope: punctuation.section.block.end.java
+          pop: true
+        - include: class-body
+    - include: any_POP
+
+  class-body:
+    - include: class
+    - include: annotations
+    - include: fields-and-methods
+    - include: constants-and-special-vars
+    - include: storage-modifiers
+    - include: all-types
+    - include: static-code-block
+    - include: punctuation-separator-comma
+    - include: punctuation-terminator-semicolon
+    - match: (?=<)
+      push: generic-type-declaration
+
+  # Changed: constants are what the block begins with, up to the `;`, on one
+  # line or several. They were told by their case, at the start of a line.
+  enum-block:
+    - match: \{
+      scope: punctuation.section.block.begin.java
+      set: [enum-block-body, enum-constants-begin]
+    - include: any_POP
+
+  enum-block-body:
+    - meta_scope: meta.class.body.java meta.block.java
+    - match: \}
+      scope: punctuation.section.block.end.java
+      pop: true
+    - include: class-body
+
+  enum-constants-begin:
+    - include: annotations
+    - match: (?={{id}})
+      set: enum-constants
+    - include: any_POP
+
+  enum-constants:
+    - match: (?=[;}])
+      pop: true
+    - include: annotations
+    - match: '{{id}}'
+      scope: constant.other.enum.java
+      push:
+        - meta_scope: meta.enum.java
+        - match: \{
+          scope: punctuation.section.block.begin.java
+          push:
+            - meta_scope: meta.enum.body.java meta.block.java
+            - match: \}
+              scope: punctuation.section.block.end.java
+              pop: true
+            - include: class-body
+        - include: parens
+        - include: any_POP
+    - include: punctuation-separator-comma
+
+  # Changed: without lambdas as well, for the labels of a `switch`.
+  code:
+    - include: constants-and-special-vars
+    - include: assignment
+    - include: lambdas
+    - include: parens-or-lambda
+    - include: code-but-lambdas
+
+  code-but-lambdas:
+    - include: constants-and-special-vars
+    - include: assignment
+    - include: strings
+    - include: anonymous-classes-and-new
+    - include: switch
+    - include: keywords-control
+    - include: method-invocations
+    - include: uppercase-identifiers
+    - include: all-types
+    - include: keywords
+    - include: code-block-include
+    - include: parens
+  code-block-include:
+    - match: \{
+      scope: punctuation.section.block.begin.java
+      push:
+        - meta_scope: meta.block.java
+        - match: \}
+          scope: punctuation.section.block.end.java
+          pop: true
+        - include: code-block
+  code-block:
+    # Changed: added, the labels of a `switch`, and types declared in methods.
+    - include: switch-labels
+    - include: yield
+    - match: (?=({{storage_modifiers}}\s+)*(?:(?:class|interface|enum)\s+{{id}}|record\s+{{id}}\s*[<(]))
+      push: [class-meta, class-type]
+    - include: storage-modifiers
+    - include: var-type
+    - include: code
+    - include: annotations
+    - include: code-block-include
+    - include: stray-parens
+
+  # Changed: added from here to `comments`. A label goes on to its `->` or `:`;
+  # `x ->` in it is no lambda.
+  switch:
+    - match: \bswitch\b
+      scope: keyword.control.conditional.switch.java
+      push: [switch-block, switch-selector]
+
+  switch-selector:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.parens.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: illegal-parens-terminators
+        - include: code
+    - include: any_POP
+
+  switch-block:
+    - match: \{
+      scope: punctuation.section.block.begin.java
+      set:
+        - meta_scope: meta.block.java
+        - match: \}
+          scope: punctuation.section.block.end.java
+          pop: true
+        - include: code-block
+    - include: any_POP
+
+  switch-labels:
+    - match: \bcase\b
+      scope: keyword.control.conditional.case.java
+      push: case-label
+    - match: \bdefault\b(?=\s*(?:->|:|$))
+      scope: keyword.control.conditional.default.java
+      push: case-label-end
+
+  case-label:
+    - match: \bwhen\b(?=\s+[^\s,:]|\s*[(!]|\s*$)
+      scope: keyword.control.conditional.when.java
+      set: case-guard
+    - match: \bdefault\b
+      scope: keyword.control.conditional.default.java
+    - include: case-label-ends
+    - match: (?=[;{}])
+      pop: true
+    - include: record-pattern
+    - include: var-type
+    - include: storage-modifiers
+    - include: annotations
+    - include: code-but-lambdas
+
+  case-guard:
+    - include: case-label-ends
+    - match: (?=[;{}])
+      pop: true
+    - include: code-but-lambdas
+
+  case-label-end:
+    - include: case-label-ends
+    - include: any_POP
+
+  case-label-ends:
+    - match: ->
+      scope: storage.type.function.anonymous.java
+      pop: true
+    - match: :(?!:)
+      scope: keyword.operator.ternary.java
+      pop: true
+
+  yield:
+    - match: \byield\b(?=\s+[^\s=]|\s*$)
+      scope: keyword.control.flow.yield.java
+
+  # `Point(int x, Other(var y, _))`, after `case` and `instanceof`.
+  record-pattern:
+    - match: '{{record_pattern_lookahead}}'
+      push: [record-pattern-arguments, record-pattern-type]
+
+  record-pattern-type:
+    - match: (?=<)
+      set: generic-type-invocation
+    - match: '{{classcase_id}}'
+      scope: support.class.java
+    - include: package
+    - include: any_POP
+
+  record-pattern-arguments:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.parens.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: illegal-parens-terminators
+        - include: record-pattern
+        - include: var-type
+        - include: storage-modifiers
+        - include: annotations
+        - include: primitive-types
+        - include: object-and-array-types
+        - include: punctuation-separator-comma
+    - include: any_POP
+
+  instanceof-pattern:
+    - match: \bfinal\b
+      scope: storage.modifier.java
+    - include: annotations
+    - match: '{{record_pattern_lookahead}}'
+      set: [record-pattern-arguments, record-pattern-type]
+    - include: any_POP
+
+  comments:
+    - match: /\*\*/
+      scope: comment.block.empty.java punctuation.definition.comment.java
+    - include: scope:text.html.javadoc
+    - include: comments-inline
+  comments-inline:
+    - match: /\*
+      scope: punctuation.definition.comment.java
+      push:
+        - meta_scope: comment.block.java
+        - match: \*/
+          scope: punctuation.definition.comment.java
+          pop: true
+    - match: //
+      scope: punctuation.definition.comment.java
+      push:
+        - meta_scope: comment.line.double-slash.java
+        - match: \n
+          pop: true
+
+  constants-and-special-vars:
+    - match: \b(true|false|null)\b
+      scope: constant.language.java
+    - match: \b(this|super)\b
+      scope: variable.language.java
+    # hexadecimal floats
+    - match: |-
+        (?x)
+        \b(0[xX])
+        (
+          # 0x1., 0x1.1, 0x1.1p1, 0x1.1p-1, 0x1.p1, 0x1.p-1 | 0x1p1
+          {{hex_digit}}* (?: (\.) {{hex_digit}}* (?:{{hex_exponent}})? | {{hex_exponent}} )
+          # 0x.1, 0x.1p1, 0x.1p-1
+          | (\.) {{hex_digit}}+ (?:{{hex_exponent}})?
+        )
+      scope: meta.number.float.hexadecimal.java
+      captures:
+        1: constant.numeric.base.java
+        2: constant.numeric.value.java
+        3: punctuation.separator.decimal.java
+        4: punctuation.separator.decimal.java
+    # decimal floats
+    - match: |-
+        (?x)
+        \b([0-9]{{dec_digit}}*)
+        (?:
+          # 1., 1.1, 1.1e1, 1.1e-1, 1.e1, 1.e-1, 1.d, 1.1d, 1.1e1d, 1.1e-1d, 1.e1d, 1.e-1d
+          ( (\.) {{dec_digit}}* (?:{{dec_exponent}})? ) ([dDfF]\b)?
+          # 1e1 1e1d
+          | ({{dec_exponent}}) ([dDfF]\b)?
+          # 1d
+          | ([dDfF]\b)
+        )
+        | ( (\.) {{dec_digit}}+ (?:{{dec_exponent}})? ) ([dDfF]\b)?
+      scope: meta.number.float.decimal.java
+      captures:
+        1: constant.numeric.value.java
+        2: constant.numeric.value.java
+        3: punctuation.separator.decimal.java
+        4: constant.numeric.suffix.java
+        5: constant.numeric.value.java
+        6: constant.numeric.suffix.java
+        7: constant.numeric.suffix.java
+        8: constant.numeric.value.java
+        9: punctuation.separator.decimal.java
+        10: constant.numeric.suffix.java
+    # binary integers
+    - match: \b(0[bB])({{bin_digit}}*)([lL]\b)?
+      scope: meta.number.integer.binary.java
+      captures:
+        1: constant.numeric.base.java
+        2: constant.numeric.value.java
+        3: constant.numeric.suffix.java
+    # hexadecimal integers
+    - match: \b(0[xX])({{hex_digit}}*)([lL]\b)?
+      scope: meta.number.integer.hexadecimal.java
+      captures:
+        1: constant.numeric.base.java
+        2: constant.numeric.value.java
+        3: constant.numeric.suffix.java
+    # octal integers
+    - match: \b(0)({{oct_digit}}+)([lL]\b|(?![\d_]))
+      scope: meta.number.integer.octal.java
+      captures:
+        1: constant.numeric.base.java
+        2: constant.numeric.value.java
+        3: constant.numeric.suffix.java
+    # decimal integers
+    - match: \b((0_*)?[1-9]{{dec_digit}}*|0(?![\d_]))([lL]\b)?
+      scope: meta.number.integer.decimal.java
+      captures:
+        1: constant.numeric.value.java
+        2: invalid.illegal.numeric.java
+        3: constant.numeric.suffix.java
+
+  keywords:
+    - match: '::'
+      scope: punctuation.accessor.double-colon.java
+      push:
+        - match: '{{id}}'
+          scope: variable.function.reference.java
+          pop: true
+        - include: any_POP
+    - match: '\?|:'
+      scope: keyword.operator.ternary.java
+    - match: \binstanceof\b
+      scope: keyword.operator.word.instanceof.java
+      # Changed: added.
+      push: instanceof-pattern
+    - match: (<<|>>>?)
+      scope: keyword.operator.bitshift.java
+    - match: (==|!=|<=|>=|<>|<|>)
+      scope: keyword.operator.comparison.java
+    - match: (\-\-|\+\+)
+      scope: keyword.operator.increment-decrement.java
+    - match: (\-|\+|\*|\/|%)
+      scope: keyword.operator.arithmetic.java
+    - match: (!|&&|\|\|)
+      scope: keyword.operator.logical.java
+    - match: (~|\^|&|\|)
+      scope: keyword.operator.bitwise.java
+    - match: (\.)(class\b)?
+      captures:
+        1: punctuation.accessor.dot.java
+        2: variable.language.java
+    - include: punctuation-separator-comma
+    - include: punctuation-terminator-semicolon
+
+  keywords-control:
+    # exceptions
+    - match: \bcatch\b
+      scope: keyword.control.exception.catch.java
+      push:
+        - meta_scope: meta.catch.java
+        - match: (?=\()
+          set:
+            - match: \(
+              scope: punctuation.section.parens.begin.java
+              set:
+                - meta_scope: meta.catch.parameters.java meta.parens.java
+                - match: \)
+                  scope: punctuation.section.parens.end.java
+                  pop: true
+                - match: \|
+                  scope: punctuation.separator.bar.java
+                - include: parameters
+        - include: any_POP
+    - match: \bfinally\b
+      scope: keyword.control.exception.finally.java
+    - match: \btry\b
+      scope: keyword.control.exception.try.java
+      push: declaration-statement-parens
+    # flow
+    - match: \bassert\b
+      scope: keyword.control.flow.assert.java
+      push:
+        - meta_scope: meta.assertion.java
+        - match: (?=;)
+          pop: true
+        - match: ':'
+          scope: punctuation.separator.expressions.java
+        - include: code
+    - match: \bbreak\b
+      scope: keyword.control.flow.break.java
+    - match: \bcontinue\b
+      scope: keyword.control.flow.continue.java
+    - match: \breturn\b
+      scope: keyword.control.flow.return.java
+    - match: \bthrow\b
+      scope: keyword.control.flow.throw.java
+    # conditional
+    - match: \bif\b
+      scope: keyword.control.conditional.if.java
+    - match: \belse\b
+      scope: keyword.control.conditional.else.java
+    - match: \bcase\b
+      scope: keyword.control.conditional.case.java
+    - match: \bdefault\b
+      scope: keyword.control.conditional.default.java
+    # loop
+    - match: \bdo\b
+      scope: keyword.control.loop.do-while.java
+    - match: \bfor\b
+      scope: keyword.control.loop.for.java
+      push: declaration-statement-parens
+    - match: \bwhile\b
+      scope: keyword.control.loop.while.java
+
+  illegal-keywords:
+    - match: \b(goto|const)\b
+      scope: invalid.illegal.keyword.java
+
+  illegal-open-block:
+    - match: \s?(?={)
+      scope: invalid.illegal.stray-terminator-end
+      pop: true
+
+  illegal-semicolon:
+    - match: ;
+      scope: invalid.illegal.stray-terminator-end
+      pop: true
+
+  illegal-parens-terminators:
+    # Pops the stack if anything matches
+    - include: illegal-semicolon
+    - include: illegal-open-block
+
+  method-invocations:
+    - match: (\.)\s*(?=<)
+      captures:
+        1: punctuation.accessor.dot.java
+      push: generic-type-invocation
+    - match: ({{id}})\s*(\()
+      captures:
+        1: variable.function.java
+        2: punctuation.section.parens.begin.java
+      push:
+        - meta_scope: meta.function-call.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: illegal-parens-terminators
+        - include: code
+
+  fields-and-methods:
+    - match: \bvoid\b
+      scope: storage.type.void.java
+      push: method
+    # Changed: added, a record's constructor without parameters: `Name {`.
+    - match: \b{{classcase_id}}(?=\s*\{)
+      scope: meta.method.identifier.java entity.name.function.constructor.java
+    - match: (?={{id}}\s*\()
+      push: method
+    - match: '{{before_fqn}}'
+      push: [field-or-method, after-object-and-array-types, object-type-fqn]
+    - match: \b{{classcase_id}}
+      scope: support.class.java
+      push: [field-or-method, after-object-and-array-types]
+    - match: \b{{primitives}}\b
+      scope: storage.type.primitive.java
+      push: [field-or-method, array-brackets]
+
+  field-or-method:
+    - match: (?={{id}}\s*\()
+      set: method
+    - match: (?=\S)
+      set:
+      - include: before-next-field
+      - match: (?:({{uppercase_id}})|({{id}}))
+        captures:
+          1: entity.name.constant.java
+          2: meta.field.java
+        push: [static-assignment, array-brackets]
+      - include: punctuation-separator-comma
+      - include: any_POP
+
+  before-next-field:
+    # Prevent style from being removed from whole file when making a new expression
+    - match: (?=\b(?:{{storage_modifiers}}|{{primitives}}|void)\b)
+      pop: true
+
+  method:
+    - meta_scope: meta.method.java
+    - match: ({{classcase_id}})\s*(?=\()
+      captures:
+        1: meta.method.identifier.java entity.name.function.constructor.java
+    - match: ({{id}})\s*(?=\()
+      captures:
+        1: meta.method.identifier.java entity.name.function.java
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      push:
+        - meta_scope: meta.method.parameters.java meta.parens.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: parameters
+        - match: \S
+          scope: invalid.illegal.missing-parameter-end
+          pop: true
+    - include: throws
+    - include: annotation-default
+    - match: \{
+      scope: punctuation.section.block.begin.java
+      set:
+        - meta_scope: meta.method.java meta.method.body.java
+        - match: \}
+          scope: punctuation.section.block.end.java
+          pop: true
+        - include: code-block
+    - include: any_POP
+
+  throws:
+    - match: \bthrows\b
+      scope: keyword.declaration.throws.java
+      push:
+      - - meta_scope: meta.method.throws.java
+        - match: \,
+          scope: punctuation.separator.comma.java
+          push: object-type-reference
+        - include: any_POP
+      - object-type-reference
+
+  # Stand-along uppercase id, either type or constant.
+  # Should be used only inside code blocks.
+  uppercase-identifiers:
+    # Popular JDK classes
+    - match: \b(?:UUID|UR[LI])\b
+      scope: support.class.java
+      push: after-object-type
+    # Generic type variable
+    - match: \b\p{Lu}\b
+      scope: support.class.java
+      push: after-object-type
+    # Uppercase constants
+    - match: \b{{uppercase_id}}
+      scope: constant.other.java
+
+  # Stand-alone type, maybe type of the variable or class object reference.
+  # Should be used only inside code blocks.
+  object-types:
+    # Here the match is more complex than 'before_fqn'.
+    # In code block we can't simply distinguish package from variable.
+    - match: (?=\b(?:{{lowercase_id}}\.)+\p{Lu})
+      push: [after-object-type, object-type-fqn]
+    - match: \b{{classcase_id}}\b
+      scope: support.class.java
+      push: after-object-type
+
+  object-type-fqn:
+    - meta_scope: meta.path.java
+    - include: package
+    - match: '{{classcase_id}}'
+      scope: support.class.java
+      pop: true
+    - include: any_POP
+
+  after-object-type:
+    - match: (?=<)
+      set: [array-brackets, generic-type-invocation]
+    - match: \.(?!\.)
+      scope: punctuation.accessor.dot.java
+      set:
+        - match: (?=<)
+          set: generic-type-invocation
+        - match: (?:(class)\b|({{uppercase_id}}))
+          captures:
+            1: variable.language.java
+            2: constant.other.java
+          pop: true
+        - match: '{{classcase_id}}'
+          scope: support.class.java
+          set: after-object-type
+        - include: any_POP
+    - include: array-brackets
+
+  # Used in 'throws' and generic bounds
+  object-type-reference:
+    # Changed: added.
+    - include: annotations
+    - match: '{{before_fqn}}'
+      set:
+        - meta_scope: meta.path.java
+        - include: package
+        - include: object-type-reference-no-fqn
+    - include: object-type-reference-no-fqn
+
+  object-type-reference-no-fqn:
+    - match: '{{classcase_id}}'
+      scope: support.class.java
+      set: after-object-type-reference
+    - include: any_POP
+
+  after-object-type-reference:
+    - match: (?=<)
+      set: generic-type-invocation
+    - match: \.
+      scope: punctuation.accessor.dot.java
+      set: object-type-reference-no-fqn
+    - include: any_POP
+
+  # Used in method's and generic's parameters
+  object-and-array-types:
+    - match: '{{before_fqn}}'
+      push:
+        - meta_scope: meta.path.java
+        - include: package
+        - include: object-and-array-types-no-fqn
+    - match: \b({{primitives}})(?=\s*\[)
+      scope: storage.type.primitive.java
+      push: array-brackets
+    - match: \b{{classcase_id}}
+      scope: support.class.java
+      push: after-object-and-array-types
+
+  object-and-array-types-no-fqn:
+    - match: '{{classcase_id}}'
+      scope: support.class.java
+      set: after-object-and-array-types
+    - include: any_POP
+
+  after-object-and-array-types:
+    # Changed: goes on after the generic, for `A<B>.C`.
+    - match: (?=<)
+      push: generic-type-invocation
+    - match: \.(?!\.)
+      scope: punctuation.accessor.dot.java
+      set: object-and-array-types-no-fqn
+    - include: array-brackets
+
+  # Used in class-level 'extends' and 'implements'
+  inherited-object-type-reference:
+    - match: '{{before_fqn}}'
+      set:
+        - meta_scope: meta.path.java
+        - match: '{{lowercase_id}}'
+          scope: entity.other.inherited-class.package.java
+        - include: punctuation-accessor-dot
+        - include: inherited-object-type-reference-no-fqn
+    - include: inherited-object-type-reference-no-fqn
+
+  inherited-object-type-reference-no-fqn:
+    - match: (?!class|extends|implements|interface){{id}}
+      scope: entity.other.inherited-class.java
+      set: after-inherited-object-type-reference
+    - include: any_POP
+
+  after-inherited-object-type-reference:
+    - match: (?=<)
+      set: generic-type-invocation
+    - match: \.
+      scope: punctuation.accessor.dot.java
+      set: inherited-object-type-reference-no-fqn
+    - include: any_POP
+
+  generic-type-declaration:
+    - match: <
+      scope: punctuation.definition.generic.begin.java
+      push: generic-type-parameter
+    - include: any_POP
+
+  generic-type-terminator:
+    - include: illegal-semicolon
+    # These characters can't appear in a generic. If we've matched
+    # them then someone forgot to close it.
+    - match: (?=[{}()])
+      pop: true
+    - match: '>'
+      scope: punctuation.definition.generic.end.java
+      pop: true
+
+  generic-type-parameter:
+    - meta_scope: meta.generic.declaration.java
+    - match: \b{{id}}\b
+      scope: variable.parameter.type.java
+      push: generic-type-bounds
+    - include: generic-type-terminator
+
+  generic-type-bounds:
+    - match: (,)|(?=>)
+      captures:
+        1: punctuation.separator.comma.java
+      pop: true
+    - match: \bextends\b
+      scope: keyword.declaration.extends.java
+      push: [generic-type-extends-multiple-bounds, object-type-reference]
+    - match: \bsuper\b
+      scope: keyword.declaration.super.java
+      push: object-type-reference
+
+  generic-type-extends-multiple-bounds:
+    - match: '&'
+      scope: keyword.operator.multiple-bounds.java
+      set: [generic-type-extends-multiple-bounds, object-type-reference]
+    - include: any_POP
+
+  generic-type-invocation:
+    - match: <
+      scope: punctuation.definition.generic.begin.java
+      set: generic-type-argument
+    - include: any_POP
+
+  generic-type-argument:
+    - meta_scope: meta.generic.java
+    - match: \?
+      scope: keyword.operator.wildcard.java
+      push: generic-type-bounds
+    - include: generic-type-terminator
+    - include: object-and-array-types
+    - include: annotations
+    - include: punctuation-separator-comma
+
+  annotation-default:
+    - match: \bdefault\b
+      scope: keyword.declaration.default.java
+      push:
+        - meta_scope: meta.annotation.default.java
+        - match: (?=;)
+          pop: true
+        - include: code
+
+  parameters:
+    - match: \bfinal\b
+      scope: storage.modifier.java
+    # Changed: added, in a lambda's.
+    - match: \bvar\b(?=\s+{{id}})
+      scope: storage.type.var.java
+    - include: annotations
+    - include: primitive-types
+    - include: object-and-array-types
+    - match: \.\.\.
+      scope: keyword.operator.variadic.java
+    # Changed: added, after an annotation: `Object @A [] a`.
+    - match: \[\s*\]
+      scope: storage.modifier.array.java
+    - match: '{{id}}'
+      scope: variable.parameter.java
+      push: array-brackets
+    - include: punctuation-separator-comma
+
+  lambdas:
+    - match: (?={{lambda_lookahead}})
+      push: lambda-params
+
+  lambda-params:
+    - meta_scope: meta.function.anonymous.parameters.java
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.function.anonymous.parameters.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          set: lambda-arrow
+        - include: parameters
+    - match: '{{id}}'
+      scope: variable.parameter.java
+      set: lambda-arrow
+
+  lambda-arrow:
+    - match: ->
+      scope: storage.type.function.anonymous.java
+      set:
+        - meta_scope: meta.function.anonymous.body.java
+        - match: (?=[)};])
+          pop: true
+        - include: code
+
+  # Changed: added, for lambdas with parameters on several lines, which
+  # aren't known for one until the arrow.
+  parens-or-lambda:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      push:
+        - meta_scope: meta.parens.java
+        - match: \)(?=\s*->)
+          scope: punctuation.section.parens.end.java
+          set: lambda-arrow
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: illegal-parens-terminators
+        - include: code
+
+  parens:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      push:
+        - meta_scope: meta.parens.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: illegal-parens-terminators
+        - include: code
+
+  declaration-statement-parens:
+    - match: \(
+      scope: punctuation.section.parens.begin.java
+      set:
+        - meta_scope: meta.parens.java
+        - match: \)
+          scope: punctuation.section.parens.end.java
+          pop: true
+        - include: illegal-open-block
+        - include: code-block
+    - include: any_POP
+
+  primitive-types:
+    - match: \b{{primitives}}\b
+      scope: storage.type.primitive.java
+      push: array-brackets
+
+  var-type:
+    - match: \bvar\b
+      scope: storage.type.var.java
+
+  array-brackets:
+    - match: \[\s*\]
+      scope: storage.modifier.array.java
+    - include: any_POP
+
+  static-assignment:
+    - match: \=
+      scope: keyword.operator.assignment.java
+      set:
+        - meta_scope: meta.assignment.rhs.java
+        - match: (?=[,;])
+          pop: true
+        - include: before-next-field
+        - include: code
+        - include: stray-parens
+    - include: any_POP
+
+  assignment:
+    - match: ([|&^*/+-]\=|\=(?!=))
+      scope: keyword.operator.assignment.java
+      push:
+        - meta_scope: meta.assignment.rhs.java
+        - match: (?=;|\)|\}|,)
+          pop: true
+        - include: code
+  static-code-block:
+    - match: \{
+      scope: punctuation.section.block.begin.java
+      push:
+        - meta_scope: meta.static.body.java
+        - match: \}
+          scope: punctuation.section.block.end.java
+          pop: true
+        - include: code-block
+  storage-modifiers:
+    - match: \b{{storage_modifiers}}\b
+      scope: storage.modifier.java
+  stray-braces:
+    - match: \}
+      scope: invalid.illegal.stray-brace-end
+  stray-parens:
+    - match: \)
+      scope: invalid.illegal.stray-parens-end
+
+  strings:
+    # Changed: added, text blocks.
+    - match: \"{3}
+      scope: punctuation.definition.string.begin.java
+      push:
+        - meta_include_prototype: false
+        - meta_scope: string.quoted.double.block.java
+        - match: \"{3}
+          scope: punctuation.definition.string.end.java
+          pop: true
+        - include: string-escapes
+    - match: \"
+      scope: punctuation.definition.string.begin.java
+      push:
+        - meta_include_prototype: false
+        - meta_scope: string.quoted.double.java
+        - match: \"
+          scope: punctuation.definition.string.end.java
+          pop: true
+        - include: strings-common
+    - match: \'
+      scope: punctuation.definition.string.begin.java
+      push:
+        - meta_include_prototype: false
+        - meta_scope: string.quoted.single.java
+        - match: \'
+          scope: punctuation.definition.string.end.java
+          pop: true
+        - include: strings-common
+
+  strings-common:
+    - match: \n
+      scope: invalid.illegal.newline.java
+      pop: true
+    - include: string-escapes
+
+  string-escapes:
+    - match: \\u+\h{4}
+      scope: constant.character.escape.unicode.java
+    - match: \\[0-3]?[0-7]{1,2}
+      scope: constant.character.escape.octal.java
+    # Changed: also `\s`.
+    - match: \\[btnfrs"'\\]
+      scope: constant.character.escape.java
+    - match: \\.
+      scope: invalid.illegal.escape.java
+
+  module:
+    - match: (?=\b(?:open\s+)?module\b)
+      push:
+      - - meta_scope: meta.module.java
+        - include: immediate_POP
+      - - match: \bopen\b
+          scope: storage.modifier.java
+        - match: \bmodule\b
+          scope: storage.type.java
+          set: [module-body, module-identifier-scope, module-identifier]
+
+  module-identifier-scope:
+    - meta_scope: meta.module.identifier.java
+    - include: immediate_POP
+
+  module-identifier:
+    - match: '{{id}}'
+      set:
+        - - meta_scope: entity.name.module.java
+          - include: immediate_POP
+        - dot-separated-identifier
+    - include: any_POP
+
+  module-body:
+    - match: \{
+      scope: punctuation.section.braces.begin.java
+      set:
+        - meta_scope: meta.module.body.java
+        - include: module-body-content
+        - match: \}
+          scope: punctuation.section.braces.end.java
+          pop: true
+    - include: any_POP
+
+  module-body-content:
+    - match: \bexports\b
+      scope: keyword.other.module.exports.java
+      push: [exports-statement-scope, exports-or-opens-statement]
+    - match: \bopens\b
+      scope: keyword.other.module.opens.java
+      push: [opens-statement-scope, exports-or-opens-statement]
+    - match: \brequires\b
+      scope: keyword.other.module.requires.java
+      push: requires-statement
+    - match: \buses\b
+      scope: keyword.other.module.uses.java
+      push: [uses-statement-scope, object-type-reference]
+    - match: \bprovides\b
+      scope: keyword.other.module.provides.java
+      push: [provides-statement-scope, provides-with-statement, object-type-reference]
+    - include: punctuation-terminator-semicolon
+
+  # Should always come before module/package patterns
+  module-statement-terminator:
+    - match: (?=[;\}])
+      pop: true
+    - match: (?=\b(?:requires|exports|uses|provides|opens)\b)
+      pop: true
+
+  support-type-module:
+    - match: '{{id}}'
+      push:
+        - - meta_scope: support.type.module.java
+          - include: immediate_POP
+        - dot-separated-identifier
+
+  exports-statement-scope:
+    - meta_scope: meta.exports.java
+    - include: immediate_POP
+
+  opens-statement-scope:
+    - meta_scope: meta.opens.java
+    - include: immediate_POP
+
+  exports-or-opens-statement:
+    - match: \bto\b
+      scope: keyword.other.module.to.java
+      set:
+        - include: module-statement-terminator
+        - include: support-type-module
+        - include: punctuation-separator-comma
+    - include: module-statement-terminator
+    - match: '{{id}}'
+      push:
+        - - meta_scope: support.type.package.java
+          - include: immediate_POP
+        - dot-separated-identifier
+
+  requires-statement:
+    - meta_scope: meta.requires.java
+    - match: \btransitive\b
+      scope: keyword.other.module.transitive.java
+    - include: module-statement-terminator
+    - include: support-type-module
+
+  uses-statement-scope:
+    - meta_scope: meta.uses.java
+    - include: immediate_POP
+
+  provides-statement-scope:
+    - meta_scope: meta.provides.java
+    - include: immediate_POP
+
+  provides-with-statement:
+    - match: \bwith\b
+      scope: keyword.other.module.with.java
+      set:
+        - - match: \,
+            scope: punctuation.separator.comma.java
+            push: object-type-reference
+          - include: any_POP
+        - object-type-reference
+    - include: any_POP

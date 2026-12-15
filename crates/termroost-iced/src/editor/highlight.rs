@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use iced::advanced::text;
 use iced::advanced::text::highlighter::Format;
 use iced::{Color, Font, font};
-use two_face::re_exports::syntect::{highlighting, parsing};
+use two_face::re_exports::syntect::{dumps, highlighting, parsing};
 
 use super::DocId;
 use super::code_theme::{self, CodeTheme};
@@ -34,6 +34,23 @@ use crate::theme::MONO;
 
 /// The languages: the ones iced's highlighter has.
 static SYNTAXES: LazyLock<parsing::SyntaxSet> = LazyLock::new(two_face::syntax::extra_no_newlines);
+
+/// C# and Java, for those in [`SYNTAXES`], whose grammars are from 2019. They
+/// took the braces of C#'s patterns (`x is { } y`) and those in Java's text
+/// blocks for a block's: one was marked as an error, or ended the method, and
+/// the code after it lost its colors. These are read by `build.rs` from
+/// `syntaxes/`.
+static OWN: LazyLock<parsing::SyntaxSet> = LazyLock::new(|| {
+    let own = include_bytes!(concat!(env!("OUT_DIR"), "/own.syntaxes"));
+    dumps::from_uncompressed_data(own).expect("build.rs wrote it")
+});
+
+/// The language `token` names (see [`token`]), and the set it is from; plain
+/// text for one not known.
+fn language_of(token: &str) -> (&'static parsing::SyntaxSet, &'static parsing::SyntaxReference) {
+    let named = |set: &'static parsing::SyntaxSet| Some((set, set.find_syntax_by_token(token)?));
+    named(&OWN).or_else(|| named(&SYNTAXES)).unwrap_or_else(|| (&SYNTAXES, SYNTAXES.find_syntax_plain_text()))
+}
 
 /// How far apart the highlighter remembers where it was, in lines: after a
 /// change it reads again from the last such line before it.
@@ -44,6 +61,8 @@ type Place = (parsing::ParseState, parsing::ScopeStack);
 
 /// Reads code line by line, and says how each piece of a line looks.
 pub struct Highlighter {
+    /// The languages `syntax` is one of.
+    syntaxes: &'static parsing::SyntaxSet,
     syntax: &'static parsing::SyntaxReference,
     rules: highlighting::Highlighter<'static>,
     /// The page color of the theme, which marks nothing as text.
@@ -56,9 +75,10 @@ impl Highlighter {
     /// For code in the language `token` names (see [`token`]), in the
     /// colors of `theme`.
     pub fn new(theme: CodeTheme, token: &str) -> Highlighter {
-        let syntax = SYNTAXES.find_syntax_by_token(token).unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        let (syntaxes, syntax) = language_of(token);
         let rules = theme.rules();
         Highlighter {
+            syntaxes,
             syntax,
             rules: highlighting::Highlighter::new(rules),
             page: rules.settings.background.unwrap_or(highlighting::Color::BLACK),
@@ -98,7 +118,7 @@ impl Highlighter {
         }
         self.current_line += 1;
         let place = self.caches.last_mut().expect("the first line's state is kept");
-        read_line(&self.rules, self.page, place, line)
+        read_line(self.syntaxes, &self.rules, self.page, place, line)
     }
 
     /// The line read next.
@@ -107,16 +127,17 @@ impl Highlighter {
     }
 }
 
-/// The pieces of `line`, read on from `place` with `rules`, and how each
-/// looks; `place` goes on past the line.
+/// The pieces of `line`, read on from `place` in one of the languages in
+/// `syntaxes`, and how each looks by `rules`; `place` goes on past the line.
 fn read_line<'a>(
+    syntaxes: &parsing::SyntaxSet,
     rules: &'a highlighting::Highlighter<'static>,
     page: highlighting::Color,
     place: &'a mut Place,
     line: &str,
 ) -> impl Iterator<Item = (Range<usize>, Highlight)> + use<'a> {
     let (parser, stack) = place;
-    let ops = parser.parse_line(line, &SYNTAXES).unwrap_or_default();
+    let ops = parser.parse_line(line, syntaxes).unwrap_or_default();
     // Each piece ends where the next change of scope is, and the last one
     // where the line does.
     let ends = ops.iter().map(|(at, _)| *at).chain([line.len()]).collect::<Vec<_>>();
@@ -421,7 +442,8 @@ impl DocHighlighter {
             if Instant::now() >= deadline {
                 return false;
             }
-            let look = look_of(line, read_line(&self.reader.rules, self.reader.page, &mut guess.place, line));
+            let Highlighter { syntaxes, rules, page, .. } = &self.reader;
+            let look = look_of(line, read_line(syntaxes, rules, *page, &mut guess.place, line));
             guess.looks.push(look);
         }
     }
@@ -895,6 +917,108 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean));
         assert_ne!(a, Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Dracula), "the theme changed");
+    }
+
+    /// Lines of C# with braces and brackets that aren't a block's.
+    const CSHARP: [&str; 14] = [
+        "if (a is { } b) { }",
+        "if (a is not { } b) { }",
+        "if (a is not null and not { }) { }",
+        "if (a is A { X: > 1 and < 5, Y: \"b\" } b) { }",
+        "if (a is A { X: 1 } or B { Y.Z: 2 } b) { }",
+        "if (a is A { X: { } x }) { }",
+        "if (a is [1, .., 3]) { }",
+        "var b = a switch { { X: 1 } => 1, A { } or B { } => 2, not { } => 3, _ => 4 };",
+        "var b = a with { X = 1 };",
+        "int[] b = [1, 2, 3];",
+        "var b = \"\"\"{ \"a\": \"\"\";",
+        "var b = $\"{a:F2} b {a}\";",
+        "var b = (x: 1, y: A<int, string>(2));",
+        "using var b = new A() { X = { 1, 2 } };",
+    ];
+
+    /// Java since 13, in a method: what the grammar it had didn't know.
+    const JAVA: [&str; 16] = [
+        "String b = \"\"\"\n    { \\\"\"\" \"a\": {\n    \"\"\".trim();",
+        "int b = switch (a) { case 1, 2 -> 3; case B -> { yield 4; } default -> 5; };",
+        "int b = switch (a) { case B(var c, D(int d, _)) when c > 1 && d(e -> e) -> c; case null, default -> 2; };",
+        "switch (a) { case \"b\": c(); break; default: d(); }",
+        "c(switch (a) { case B b -> 1; default -> 2; }, d);",
+        "if (a instanceof B b && b.c()) { }",
+        "if (a instanceof final B b) { }",
+        "if (a instanceof B<C>(int c, D(var d, var e)) && c > d) { }",
+        "record B<C>(@D(\"e\") int c, C... d) implements E { B { c = 1; } }",
+        "enum B { C(1), D { void e() { } }; B(int c) { } }",
+        "sealed interface B permits C, d.E { }",
+        "final class B { void c() { int yield = 1; } }",
+        "B @C [] b = new @C B[] { null };",
+        "b((c, d) -> { e(); });",
+        "b((int c,\n   int d) -> {\n   e(); });",
+        "A<B>.C<D> b = null;",
+    ];
+
+    /// The lines before one of [`CSHARP`] or [`JAVA`], which is in a method.
+    const IN_METHOD: [&str; 4] = ["class A", "{", "    void B()", "    {"];
+
+    #[test]
+    fn newer_csharp_and_java_leaves_the_code_after_it_its_colors() {
+        for theme in CodeTheme::ALL {
+            for (token, cases) in [("cs", &CSHARP[..]), ("java", &JAVA[..])] {
+                // The line after each looks as it does after a plain one.
+                let after = |case: &str| {
+                    let mut h = Highlighter::new(theme, token);
+                    for line in IN_METHOD.into_iter().chain(case.lines()) {
+                        h.highlight_line(line).for_each(drop);
+                    }
+                    h.highlight_line("return C(d, \"e\");").collect::<Vec<_>>()
+                };
+                let expected = after("C();");
+                for case in cases {
+                    assert_eq!(after(case), expected, "{theme}: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_in_newer_csharp_and_java_is_marked_as_an_error() {
+        for (token, cases) in [("cs", &CSHARP[..]), ("java", &JAVA[..])] {
+            let (syntaxes, syntax) = language_of(token);
+            for case in cases {
+                let (mut parser, mut stack) = (parsing::ParseState::new(syntax), parsing::ScopeStack::new());
+                for line in IN_METHOD.into_iter().chain(case.lines()).chain(["    }", "}", "class C { }"]) {
+                    for (_, op) in parser.parse_line(line, syntaxes).unwrap() {
+                        stack.apply(&op).unwrap();
+                        let invalid = stack.scopes.iter().find(|s| s.build_string().starts_with("invalid"));
+                        assert_eq!(invalid, None, "{case}");
+                    }
+                }
+                assert_eq!(stack.to_string().trim(), format!("source.{token}"), "every block is closed: {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_java_doc_comment_ends() {
+        let mut h = Highlighter::new(CodeTheme::Ocean, "java");
+        let plain: Vec<Highlight> = h.highlight_line("int a = 1;").map(|(_, x)| x).collect();
+        for line in ["/**", " * <p>A {@code b} <a href=\"c\">d</a> &amp;", " * @param e f", " */"] {
+            h.highlight_line(line).for_each(drop);
+        }
+        assert_eq!(h.highlight_line("int a = 1;").map(|(_, x)| x).collect::<Vec<_>>(), plain);
+    }
+
+    #[test]
+    fn the_own_grammars_lack_nothing() {
+        assert!(OWN.find_unlinked_contexts().is_empty(), "{:?}", OWN.find_unlinked_contexts());
+        let names = ["Program.cs", "build.csx", "PROGRAM.CS", "build.cake", "Main.java"];
+        for (name, language) in names.into_iter().zip(["C#", "C#", "C#", "C#", "Java"]) {
+            let (syntaxes, syntax) = language_of(&token(Path::new(name)));
+            assert!(std::ptr::eq(syntaxes, &*OWN), "{name}");
+            assert_eq!(syntax.name, language, "{name}");
+        }
+        assert_eq!(language_of("rs").1.name, "Rust");
+        assert_eq!(language_of("no such language").1.name, "Plain Text");
     }
 
     #[test]
