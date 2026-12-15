@@ -50,13 +50,11 @@ mod imp {
         let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         // Explorer doesn't understand forward slashes, which project folders may have.
         let path = path.to_string_lossy().replace('/', "\\");
+        let select = if is_dir { "" } else { "/select," };
         let mut cmd = Command::new(root.join("explorer.exe"));
-        if is_dir {
-            cmd.arg(&path);
-        } else {
-            // Explorer parses its own command line: the quotes go around the path only.
-            cmd.raw_arg(format!("/select,\"{path}\""));
-        }
+        // Explorer parses its own command line: the quotes go around the path
+        // only, and always, since it ends an unquoted path at a comma.
+        cmd.raw_arg(format!("{select}\"{path}\""));
         // Explorer's exit status says nothing (it is 1 when it worked).
         super::run(&mut cmd).map(drop)
     }
