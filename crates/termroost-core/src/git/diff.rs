@@ -519,7 +519,27 @@ impl Repo {
         let patch = patch_of(file, hunk, lines, true, "reverted")?;
         let args = ["apply", "--reverse", "--recount", "--whitespace=nowarn", "-"];
         git_with_input(&self.worktree, &args, patch.as_bytes())?;
+        if let Err(e) = self.settle_index(&file.path) {
+            tracing::warn!(repo = %self.worktree.display(), error = %e, "a reverted file may still count as changed");
+        }
         Ok(patch)
+    }
+
+    /// Has git see that the file at `path` is as it is staged again, if it is.
+    /// `git apply` writes a file with the line endings git is set to
+    /// (`core.autocrlf`), not those it had, so it can have another size than
+    /// the index noted for the same content. Git goes by the size: it lists
+    /// the file as changed, and refuses to remove the worktree or to rebase,
+    /// until the file is staged anew.
+    fn settle_index(&self, path: &str) -> Result<(), String> {
+        // Empty when nothing differs, the file's mode included: staging it
+        // then changes only what the index notes about the file.
+        let args = ["--no-optional-locks", "--literal-pathspecs", "diff-files", "--numstat", "--no-ext-diff"];
+        let left = git(&self.worktree, &[&args[..], &["--no-textconv", "--", path]].concat())?;
+        if !left.is_empty() {
+            return Ok(());
+        }
+        git(&self.worktree, &["update-index", "--", path]).map(drop)
     }
 
     /// Puts back in the working tree what [`Repo::revert_hunk`] took out,

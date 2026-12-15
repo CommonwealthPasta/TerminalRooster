@@ -654,6 +654,7 @@ impl App {
                     }
                     c.take(n, *read);
                 }
+                return self.reread_standings();
             }
             GitViewMsg::Reverted(doc, n, done, read) => {
                 if let Some(c) = self.changes_doc_mut(doc) {
@@ -670,6 +671,7 @@ impl App {
                     }
                     c.take(n, *read);
                 }
+                return self.reread_standings();
             }
             GitViewMsg::UndoRevert(doc) => return self.undo_revert(doc),
             GitViewMsg::ChooseLine(doc, section, path, hunk, line, mods) => {
