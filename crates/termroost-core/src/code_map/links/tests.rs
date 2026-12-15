@@ -1,4 +1,10 @@
+use std::time::{Duration, Instant};
+
 use super::*;
+use crate::code_map::graph::Graph;
+use crate::code_map::scan::read_file;
+use crate::code_map::scene::{Options, Scope, Sight};
+use crate::lsp::client::Event;
 
 /// The outline of Rust code.
 fn outline(source: &str) -> Outline {
@@ -133,4 +139,188 @@ fn a_file_with_changes_not_saved_waits_for_the_editor() {
     links.without.clear();
     links.ask(&mut hub);
     assert!(links.unsaved.is_empty() && links.unread().len() == 1, "read again, to be asked about");
+}
+
+/// Asks until all is answered.
+fn settle(links: &mut Links, hub: &mut Hub) {
+    let incoming = hub.incoming();
+    let start = Instant::now();
+    while !links.is_done() {
+        assert!(start.elapsed() < Duration::from_secs(180), "the servers took too long: {:?}", links.progress());
+        for (name, path) in links.unread() {
+            links.text(&name, read_file(&path).unwrap().text);
+        }
+        links.ask(hub);
+        while let Ok(message) = incoming.try_recv() {
+            for event in hub.handle(message) {
+                if let Event::Answered { id, answer } = event {
+                    links.answered(id, &answer);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What uses what, as `from > to`.
+fn uses(links: &Links) -> Vec<String> {
+    let graph = Graph::of(links.files(), &[], &Graph::default());
+    let name = |p: &crate::code_map::graph::Place| if p.is_top() { p.file.to_string() } else { p.name.to_string() };
+    let confirmed = graph.uses.iter().filter(|(_, uses)| uses.guessed == 0);
+    let mut all: Vec<String> = confirmed.map(|((from, to), _)| format!("{} > {}", name(from), name(to))).collect();
+    all.sort();
+    all
+}
+
+/// With the rust-analyzer this computer has, if it has one: a project is
+/// read, and then changed as an agent would, with no editor open.
+#[test]
+fn the_links_follow_what_is_written() {
+    if !crate::lsp::servers().contains_key("rust-analyzer") {
+        return eprintln!("rust-analyzer not installed; skipping");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |file: &str, text: &str| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    write("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n");
+    let main = write("src/main.rs", "mod store;\n\nfn main() {\n    store::Disk.load();\n}\n");
+    let store = write(
+        "src/store.rs",
+        "pub struct Disk;\npub struct Net;\n\nimpl Disk {\n    pub fn load(&self) {}\n}\n\nimpl Net {\n    pub fn load(&self) {}\n}\n",
+    );
+    let mut hub = Hub::new();
+    let mut links = Links::new(root);
+    let read = |paths: &[&PathBuf]| paths.iter().map(|p| read_file(p).unwrap()).collect::<Vec<_>>();
+    links.update(read(&[&main, &store]), &[], &mut hub);
+    settle(&mut links, &mut hub);
+    assert_eq!(uses(&links), ["main > Disk", "main > Disk::load"], "not the other `load`");
+
+    // Another file gets a function that a third, new one calls; lines move;
+    // and `main` now loads from the other.
+    write(
+        "src/store.rs",
+        "//! Where things are kept.\n\npub struct Disk;\npub struct Net;\n\nimpl Disk {\n    pub fn load(&self) {}\n}\n\nimpl Net {\n    pub fn load(&self) {\n        fetch()\n    }\n}\n\npub fn fetch() {}\n",
+    );
+    write("src/main.rs", "mod store;\nmod tool;\n\nfn main() {\n    store::Net.load();\n    tool::run();\n}\n");
+    let tool = write("src/tool.rs", "pub fn run() {\n    crate::store::fetch();\n}\n");
+    use crate::lsp::client::FileChange::{Created, Deleted, Written};
+    hub.changed_on_disk(&[(store.clone(), Written), (main.clone(), Written), (tool.clone(), Created)]);
+    links.update(read(&[&main, &store, &tool]), &[], &mut hub);
+    settle(&mut links, &mut hub);
+    assert_eq!(uses(&links), ["Net::load > fetch", "main > Net", "main > Net::load", "main > run", "run > fetch"]);
+
+    // What is gone is used by nothing, also in files that didn't change.
+    std::fs::remove_file(&tool).unwrap();
+    hub.changed_on_disk(&[(tool.clone(), Deleted)]);
+    links.update(Vec::new(), &[tool], &mut hub);
+    settle(&mut links, &mut hub);
+    assert_eq!(uses(&links), ["Net::load > fetch", "main > Net", "main > Net::load"]);
+    hub.shutdown();
+}
+
+/// Reads a real project and asks its real servers: run by hand, with
+/// `TR_MAP_ROOT` naming the folder.
+#[test]
+fn a_real_project() {
+    let Ok(root) = std::env::var("TR_MAP_ROOT") else { return };
+    let limit = Duration::from_secs(std::env::var("TR_MAP_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600));
+    let root = PathBuf::from(root);
+    let start = Instant::now();
+    let files: Vec<Read> = ignore::WalkBuilder::new(&root)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| read_file(e.path()))
+        .collect();
+    println!("read {} files in {:?}", files.len(), start.elapsed());
+    let mut hub = Hub::new();
+    let mut links = Links::new(&root);
+    let start = Instant::now();
+    links.update(files, &[], &mut hub);
+    let items: usize = links.files().values().map(|f| f.outline.items.len()).sum();
+    let mentions: usize = links.files().values().map(|f| f.outline.mentions.len()).sum();
+    println!("{items} items, {mentions} names, {:?} in {:?}", links.progress(), start.elapsed());
+    let incoming = hub.incoming();
+    let start = Instant::now();
+    let (mut first, mut said) = (None, Instant::now());
+    while !links.is_done() && start.elapsed() < limit {
+        links.ask(&mut hub);
+        while let Ok(message) = incoming.try_recv() {
+            for event in hub.handle(message) {
+                match event {
+                    Event::Answered { id, answer } => {
+                        first.get_or_insert_with(Instant::now);
+                        links.answered(id, &answer);
+                    }
+                    Event::Said { server, message, .. } => println!("{server}: {message}"),
+                    Event::Stopped { server, .. } => println!("{server} stopped"),
+                    _ => {}
+                }
+            }
+            links.ask(&mut hub);
+        }
+        if said.elapsed() > Duration::from_secs(10) {
+            println!("{:?} {:?}", start.elapsed(), links.progress());
+            said = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!("first answer after {:?}", first.map(|f| f - start));
+    println!("done: {} after {:?}; {:?}", links.is_done(), start.elapsed(), links.progress());
+    let mut kinds = [0; 4];
+    let mut unknown: HashMap<(&str, String), usize> = HashMap::new();
+    for (name, file) in links.files() {
+        for link in &file.links {
+            let mention = &file.outline.mentions[link.mention];
+            match &link.refers {
+                Refers::Unasked => kinds[0] += 1,
+                Refers::To(_) => kinds[1] += 1,
+                Refers::Elsewhere => kinds[2] += 1,
+                Refers::Unknown | Refers::Unserved => {
+                    kinds[3] += 1;
+                    *unknown.entry((name, mention.name.clone())).or_default() += 1;
+                }
+            }
+        }
+    }
+    println!("unasked, to an item, elsewhere, unknown: {kinds:?}");
+    let start = Instant::now();
+    let files = links.files().clone();
+    println!("copied in {:?}", start.elapsed());
+    let start = Instant::now();
+    let graph = Graph::of(&files, &[], &Graph::default());
+    println!("{} places, {} uses in {:?}", graph.places.len(), graph.uses.len(), start.elapsed());
+    let sight = Sight { now: &graph, before: Some(&graph), options: Options::default() };
+    for scope in [sight.start(), Scope::Folder("crates/termroost-core/src".into())] {
+        let start = Instant::now();
+        let scene = sight.scene(&scope);
+        println!("{scope:?}: {} blocks, {} arrows in {:?}", scene.blocks.len(), scene.arrows.len(), start.elapsed());
+    }
+    let mut unknown: Vec<_> = unknown.into_iter().collect();
+    unknown.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    println!("most unknown: {:?}", &unknown[..unknown.len().min(25)]);
+    if let Ok(out) = std::env::var("TR_MAP_OUT") {
+        let mut lines = Vec::new();
+        for (name, file) in links.files() {
+            for link in &file.links {
+                let m = &file.outline.mentions[link.mention];
+                let within = m.within.map_or(String::new(), |i| file.outline.items[i].full_name(file.language));
+                let to = match &link.refers {
+                    Refers::To(id) => {
+                        let target = &links.files[&id.file];
+                        format!("{} {}", id.file, target.outline.items[id.index].full_name(target.language))
+                    }
+                    other => format!("{other:?}"),
+                };
+                lines.push(format!("{name}:{}:{}\t{within}\t{}\t{to}", m.at.0 + 1, m.at.1 + 1, m.name));
+            }
+        }
+        std::fs::write(out, lines.join("\n")).unwrap();
+    }
+    hub.shutdown();
 }
