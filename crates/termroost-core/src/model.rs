@@ -115,7 +115,8 @@ pub struct Pane {
     pub agent: Option<AgentSession>,
     /// Directory the shell was last in, as the shell reported it. The shell
     /// starts here again when the pane is restored; `None` means the tab's
-    /// working directory.
+    /// working directory (the shell reported none, or one without a path on
+    /// this computer).
     pub cwd: Option<PathBuf>,
     /// The terminal's program runs under a helper process of its own and
     /// keeps running when TerminalRooster quits (see [`crate::host`]).

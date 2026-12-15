@@ -1031,7 +1031,7 @@ fn relocating_a_session_moves_idle_shells_only() {
     std::thread::sleep(Duration::from_millis(500));
     // As if both shells had reported a directory of their own.
     for pane in [idle, busy] {
-        core.apply_event(&Event::CwdChanged { pane, dir: dir.path().into() });
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(dir.path().into()) });
     }
 
     let outcome = core.dispatch(Command::RelocateTab { tab, working_dir: moved.clone() }).unwrap();
@@ -1071,7 +1071,7 @@ fn restored_terminals_start_where_their_shell_was() {
         .unwrap();
         let pane = only_pane(&core);
         // What the shell integration sends after a `cd`.
-        core.apply_event(&Event::CwdChanged { pane, dir: inner.clone() });
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(inner.clone()) });
         pane
     };
 
@@ -1422,7 +1422,7 @@ fn leaving_a_folder_frees_it_for_deletion() {
     // Both home terminals say they `cd`ed into the worktree (they did not:
     // only the closed sessions' shells really work there).
     for pane in [idle, busy] {
-        core.apply_event(&Event::CwdChanged { pane, dir: worktree.join("sub") });
+        core.apply_event(&Event::CwdChanged { pane, dir: Some(worktree.join("sub")) });
     }
     std::thread::sleep(Duration::from_millis(500));
 

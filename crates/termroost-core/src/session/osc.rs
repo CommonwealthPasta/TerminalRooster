@@ -23,6 +23,26 @@
 
 use std::path::PathBuf;
 
+/// Where a shell says it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Cwd {
+    /// An absolute path of this system.
+    Dir(PathBuf),
+    /// A directory without a path here: inside WSL, or on a computer the
+    /// terminal is logged in to.
+    Elsewhere,
+}
+
+impl Cwd {
+    /// The directory, if this system has a path for it.
+    pub fn dir(self) -> Option<PathBuf> {
+        match self {
+            Cwd::Dir(dir) => Some(dir),
+            Cwd::Elsewhere => None,
+        }
+    }
+}
+
 /// A sequence of interest found in the output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Signal {
@@ -42,8 +62,8 @@ pub(crate) enum Signal {
     StatusQuery,
     /// A program asked for a desktop notification.
     Notify { title: Option<String>, body: String },
-    /// The shell's working directory, as an absolute path of this system.
-    Cwd(PathBuf),
+    /// The shell's working directory.
+    Cwd(Cwd),
     /// The main screen was cleared, or the terminal reset.
     Cleared,
     /// A program set a user variable of the terminal.
@@ -84,9 +104,17 @@ pub(crate) struct OscScanner {
     alt_screen: bool,
     /// Kitty notification being assembled from chunks (`d=0`).
     kitty: Option<(Option<String>, String)>,
+    /// The output is of a terminal on another computer, whose name isn't
+    /// this one's: any name an `OSC 7` URL gives is taken for that computer.
+    remote: bool,
 }
 
 impl OscScanner {
+    /// `remote`: for a terminal on another computer.
+    pub fn new(remote: bool) -> Self {
+        Self { remote, ..Self::default() }
+    }
+
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Signal>) {
         for &b in bytes {
             match self.state {
@@ -199,8 +227,9 @@ impl OscScanner {
                 }
             }
             "7" => {
-                if let Some(dir) = file_url_path(rest).and_then(|p| cwd(&p)) {
-                    out.push(Signal::Cwd(dir));
+                if let Some((host, path)) = split_file_url(rest) {
+                    let at = if self.remote || is_this_computer(host) { cwd(&path) } else { Some(Cwd::Elsewhere) };
+                    out.extend(at.map(Signal::Cwd));
                 }
             }
             "9" => {
@@ -328,13 +357,11 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The path of an `OSC 7` URL: `file://<host>/<path>` (or kitty's
-/// `kitty-shell-cwd://`), percent-decoded. The host is not checked: a shell
-/// on another machine (ssh) names a directory there, which then just does
-/// not exist here.
-fn file_url_path(url: &str) -> Option<String> {
+/// The host and the path of an `OSC 7` URL: `file://<host>/<path>` (or
+/// kitty's `kitty-shell-cwd://`), the path percent-decoded.
+fn split_file_url(url: &str) -> Option<(&str, String)> {
     let rest = url.strip_prefix("file://").or_else(|| url.strip_prefix("kitty-shell-cwd://"))?;
-    let path = &rest[rest.find('/')?..];
+    let (host, path) = rest.split_at(rest.find('/')?);
     let b = path.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -349,16 +376,43 @@ fn file_url_path(url: &str) -> Option<String> {
         out.push(b[i]);
         i += 1;
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some((host, String::from_utf8_lossy(&out).into_owned()))
 }
 
-/// A reported directory as an absolute path of this system, if it is one.
-fn cwd(reported: &str) -> Option<PathBuf> {
+/// Whether the host of an `OSC 7` URL is this computer: after `ssh`, the
+/// shell of another one reports its directories.
+fn is_this_computer(host: &str) -> bool {
+    // On Windows the path tells: those of other systems aren't on a drive,
+    // and WSL, whose can be (`/mnt/c`), may go by a name of its own.
+    if cfg!(windows) || host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // Asked each time: it can change (macOS takes one from the network).
+    match sysinfo::System::host_name() {
+        Ok(own) => same_host(&own, host),
+        Err(_) => true,
+    }
+}
+
+/// Whether two names are one host's, which some shells give with its domain
+/// and others without.
+fn same_host(a: &str, b: &str) -> bool {
+    let name = |h: &str| h.split('.').next().unwrap_or_default().to_lowercase();
+    name(a) == name(b)
+}
+
+/// Where a reported directory is. `None` for what isn't an absolute path on
+/// any system.
+fn cwd(reported: &str) -> Option<Cwd> {
     if reported.chars().any(char::is_control) {
         return None;
     }
     let path = PathBuf::from(if cfg!(windows) { windows_path(reported) } else { reported.to_owned() });
-    path.is_absolute().then_some(path)
+    if path.is_absolute() {
+        return Some(Cwd::Dir(path));
+    }
+    let drive = matches!(reported.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    (drive || reported.starts_with(['/', '\\'])).then_some(Cwd::Elsewhere)
 }
 
 /// A directory as Windows names it. Shells that know only Unix-style paths
@@ -388,7 +442,7 @@ fn windows_path(path: &str) -> String {
 
 /// Turns a `file://` URL into an absolute path of this system.
 pub(crate) fn file_url_to_path(url: &str) -> Option<PathBuf> {
-    file_url_path(url).and_then(|p| cwd(&p))
+    split_file_url(url).and_then(|(_, path)| cwd(&path)).and_then(Cwd::dir)
 }
 
 /// Decodes standard (or URL-safe, padded or unpadded) base64 into UTF-8.
@@ -552,11 +606,17 @@ mod tests {
         assert_eq!(scan(&[&big]), vec![Signal::CommandDone(Some(4))]);
     }
 
+    /// The directories reported; `-` for one without a path here.
     fn cwds(chunks: &[&[u8]]) -> Vec<String> {
-        scan(chunks)
+        shown(scan(chunks))
+    }
+
+    fn shown(signals: Vec<Signal>) -> Vec<String> {
+        signals
             .into_iter()
             .map(|s| match s {
-                Signal::Cwd(d) => d.display().to_string(),
+                Signal::Cwd(Cwd::Dir(d)) => d.display().to_string(),
+                Signal::Cwd(Cwd::Elsewhere) => "-".to_owned(),
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -565,13 +625,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn working_directory_reports() {
-        assert_eq!(cwds(&[b"\x1b]7;file://box/home/me/my%20dir\x07"]), ["/home/me/my dir"]);
-        assert_eq!(cwds(&[b"\x1b]7;kitty-shell-cwd://box/srv\x1b\\"]), ["/srv"]);
+        assert_eq!(cwds(&[b"\x1b]7;file:///home/me/my%20dir\x07"]), ["/home/me/my dir"]);
+        assert_eq!(cwds(&[b"\x1b]7;kitty-shell-cwd://localhost/srv\x1b\\"]), ["/srv"]);
+        let own = sysinfo::System::host_name().unwrap();
+        assert_eq!(cwds(&[format!("\x1b]7;file://{own}/srv\x07").as_bytes()]), ["/srv"]);
         assert_eq!(cwds(&[b"\x1b]633;P;Cwd=/home/me/a\\x3bb\x07"]), ["/home/me/a;b"]);
         assert_eq!(cwds(&[b"\x1b]9;9;\"/opt/x\"\x07"]), ["/opt/x"]);
         // Not absolute, not a file URL, or another VS Code property.
         assert!(cwds(&[b"\x1b]7;relative\x07\x1b]7;http://x/y\x07\x1b]633;P;IsWindows=False\x07"]).is_empty());
-        assert!(cwds(&[b"\x1b]9;9;C:\\Users\x07"]).is_empty());
+        // Another computer's: logged in to with ssh, or a Windows one's.
+        let other = b"\x1b]7;file://not-this-computer/home/me\x07";
+        assert_eq!(cwds(&[other]), ["-"]);
+        assert_eq!(cwds(&[b"\x1b]9;9;C:\\Users\x07"]), ["-"]);
+        // A remote terminal's shell names its own computer.
+        let mut remote = OscScanner::new(true);
+        let mut out = Vec::new();
+        remote.feed(other, &mut out);
+        assert_eq!(shown(out), ["/home/me"]);
     }
 
     #[cfg(windows)]
@@ -582,7 +652,14 @@ mod tests {
         assert_eq!(cwds(&[b"\x1b]7;file://box/C:/Program%20Files\x07"]), [r"C:\Program Files"]);
         assert_eq!(cwds(&[b"\x1b]7;file://box/d/projects\x07"]), [r"D:\projects"]);
         // A path inside MSYS2 or WSL that has no Windows name.
-        assert!(cwds(&[b"\x1b]7;file://box/home/me\x07"]).is_empty());
+        assert_eq!(cwds(&[b"\x1b]7;file://box/home/me\x07"]), ["-"]);
+        assert!(cwds(&[b"\x1b]7;relative\x07\x1b]9;9;~\x07"]).is_empty());
+    }
+
+    #[test]
+    fn hosts_are_one_with_and_without_a_domain() {
+        assert!(same_host("Box.local", "box") && same_host("box", "box.example.com"));
+        assert!(!same_host("box", "box2") && !same_host("box", "droplet.box"));
     }
 
     #[test]

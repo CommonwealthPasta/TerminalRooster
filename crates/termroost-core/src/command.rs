@@ -302,12 +302,13 @@ pub enum Event {
         pane: PaneId,
         agent: Option<ObservedAgent>,
     },
-    /// The shell in a terminal reported a new working directory.
+    /// The shell in a terminal reported a new working directory; `None` for
+    /// one without a path on this computer (inside WSL, or after `ssh`).
     /// [`crate::Core::apply_event`] records it, so the terminal starts there
     /// again after a restart.
     CwdChanged {
         pane: PaneId,
-        dir: std::path::PathBuf,
+        dir: Option<std::path::PathBuf>,
     },
     /// Something the user may want a notification for: a command failed, or
     /// the coding agent in the terminal finished its turn.

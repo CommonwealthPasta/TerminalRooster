@@ -418,10 +418,10 @@ impl Core {
             Event::ProcessExited { pane, .. } => self.runs.ended(*pane),
             Event::CwdChanged { pane, dir } => {
                 if let Some(p) = self.state.panes.get_mut(pane)
-                    && p.cwd.as_ref() != Some(dir)
+                    && p.cwd != *dir
                 {
-                    tracing::debug!(%pane, dir = %dir.display(), "working directory changed");
-                    p.cwd = Some(dir.clone());
+                    tracing::debug!(%pane, ?dir, "working directory changed");
+                    p.cwd = dir.clone();
                     self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
                 }
             }

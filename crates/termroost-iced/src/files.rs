@@ -1289,12 +1289,12 @@ mod tests {
         let _ = app.update(Message::ShowPanel(SideTab::Files));
         assert_eq!(app.files_root().as_ref(), Some(&project));
         for (cwd, expected) in [(&child, &project), (&sibling, &sibling), (&child, &project), (&project, &project)] {
-            let _ = app.update(Message::Core(termroost_core::Event::CwdChanged { pane, dir: cwd.clone() }));
+            let _ = app.update(Message::Core(termroost_core::Event::CwdChanged { pane, dir: Some(cwd.clone()) }));
             assert_eq!(app.files_root().as_ref(), Some(expected), "terminal is in {cwd:?}");
         }
 
         let _ = app.update(Message::Split(pane, termroost_core::Axis::Vertical));
-        let _ = app.update(Message::Core(termroost_core::Event::CwdChanged { pane, dir: sibling.clone() }));
+        let _ = app.update(Message::Core(termroost_core::Event::CwdChanged { pane, dir: Some(sibling.clone()) }));
         assert_eq!(app.files_root().as_ref(), Some(&project), "a background pane moved");
         let _ = app.update(Message::FocusPane(pane));
         assert_eq!(app.files_root().as_ref(), Some(&sibling));
