@@ -331,6 +331,68 @@ mod tests {
     }
 
     #[test]
+    fn reverting_a_hunk_updates_the_uncommitted_count() {
+        check_revert_count("false");
+    }
+
+    #[test]
+    fn reverting_a_hunk_updates_the_uncommitted_count_with_crlf_conversion() {
+        check_revert_count("true");
+    }
+
+    fn check_revert_count(autocrlf: &str) {
+        use iced_test::Simulator;
+        use iced_test::futures::futures::{StreamExt, executor::block_on};
+        use iced_test::runtime;
+
+        fn update(app: &mut App, message: Message) {
+            let Some(mut actions) = runtime::task::into_stream(app.update(message)) else { return };
+            while let Some(action) = block_on(actions.next()) {
+                if let runtime::Action::Output(message) = action {
+                    update(app, message);
+                }
+            }
+        }
+
+        fn panel(app: &App) -> Simulator<'_, Message> {
+            Simulator::with_size(iced::Settings::default(), iced::Size::new(1280.0, 900.0), app.view())
+        }
+
+        fn click(app: &mut App, label: &'static str) {
+            let mut ui = panel(app);
+            ui.click(label).unwrap();
+            for message in ui.into_messages() {
+                update(app, message);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let Some(repo) = two_commits(&root) else { return eprintln!("git not available; skipping") };
+        git(&root, &["config", "core.autocrlf", autocrlf]).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), &root);
+        update(&mut app, Message::GitPoll);
+        update(&mut app, Message::ShowPanel(crate::side_panel::SideTab::Git));
+        panel(&app).find("1 change").unwrap();
+
+        click(&mut app, "Uncommitted changes");
+        click(&mut app, "Revert hunk");
+        panel(&app).find("Reverted a hunk of a.txt.").unwrap();
+        assert!(git(&root, &["diff", "HEAD"]).unwrap().is_empty());
+        assert_eq!(repo.changes(&root), Ok(0));
+        panel(&app).find("Nothing to commit").unwrap();
+        update(&mut app, Message::GitPoll);
+        panel(&app).find("Nothing to commit").unwrap();
+
+        click(&mut app, "Undo");
+        assert!(!git(&root, &["diff", "HEAD"]).unwrap().is_empty());
+        panel(&app).find("1 change").unwrap();
+        update(&mut app, Message::GitPoll);
+        panel(&app).find("1 change").unwrap();
+    }
+
+    #[test]
     fn a_commit_is_reverted_once_confirmed() {
         let dir = tempfile::tempdir().unwrap();
         let Some((mut app, repo)) = app_in_a_repo(dir.path()) else { return eprintln!("git not available; skipping") };
