@@ -37,6 +37,17 @@ sha2 = "0.11"
 # libclang to build; `cargo xtask setup` gets them).
 cpal = { version = "0.18", optional = true }
 whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
+# The code map: what a project's files define, and where they call it.
+tree-sitter = { version = "0.27.3", optional = true }
+tree-sitter-rust = { version = "0.24.2", optional = true }
+tree-sitter-python = { version = "0.25.0", optional = true }
+tree-sitter-go = { version = "0.25.0", optional = true }
+tree-sitter-ocaml = { version = "0.26.0", optional = true }
+tree-sitter-haskell = { version = "0.24.1", optional = true }
+tree-sitter-c-sharp = { version = "0.24.0", optional = true }
+tree-sitter-dart = { version = "0.3.0", optional = true }
+tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-typescript = { version = "0.23.2", optional = true }
 
 [build-dependencies]
 # build.rs: stops a dictation build that can't find CMake, libclang or ALSA,
@@ -48,6 +59,19 @@ pkg-config = { version = "0.3", optional = true }
 [features]
 # Speech to text (`dictation`), for front ends that offer it.
 dictation = ["dep:cpal", "dep:whisper-rs", "dep:cc", "dep:clang-sys", "dep:pkg-config"]
+# The map of a project's code (`code_map`), for front ends that draw it.
+code-map = [
+    "dep:tree-sitter",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-ocaml",
+    "dep:tree-sitter-haskell",
+    "dep:tree-sitter-c-sharp",
+    "dep:tree-sitter-dart",
+    "dep:tree-sitter-javascript",
+    "dep:tree-sitter-typescript",
+]
 
 [dev-dependencies]
 tempfile = "3"
