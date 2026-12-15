@@ -6,12 +6,19 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::text::Encoding;
 use super::{Incoming, Kind, Received, RequestId, ServerId, wire};
+
+/// How long a server that says when it has loaded its project may say
+/// nothing at all before it is taken to have: it may find none to load.
+const NEVER_SAYS: Duration = Duration::from_secs(90);
+/// How long a server may say nothing more of what it said it is at before
+/// it is taken to have forgotten: some leave an error standing that way.
+const NEVER_ENDS: Duration = Duration::from_secs(180);
 
 /// Where a server stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +50,13 @@ pub(super) enum Pending {
     },
 }
 
+/// Whether the progress with this token is of looking for mistakes
+/// (rust-analyzer's `cargo clippy`, minutes long for a project built for the
+/// first time): what is defined where is known without.
+pub(super) fn is_check(token: &str) -> bool {
+    token.contains("/flycheck/")
+}
+
 pub(super) struct Server {
     pub id: ServerId,
     pub name: &'static str,
@@ -66,6 +80,14 @@ pub(super) struct Server {
     pub progress: Vec<(String, String)>,
     /// Since when no open file is its to serve.
     pub idle_since: Option<Instant>,
+    /// It said it is loading its project, or will say when it has.
+    pub loading: bool,
+    /// When it was last heard to start or finish something.
+    pub quiet_since: Instant,
+    /// When it last said anything of how far it is.
+    pub heard: Instant,
+    /// What it last said keeps it from working.
+    pub trouble: Option<String>,
 }
 
 impl Server {
@@ -156,6 +178,12 @@ impl Server {
             pulls: BTreeMap::new(),
             progress: Vec::new(),
             idle_since: None,
+            // These two say when they have; of the others, their progress
+            // is all there is to go by.
+            loading: matches!(name, "rust-analyzer" | "roslyn"),
+            quiet_since: Instant::now(),
+            heard: Instant::now(),
+            trouble: None,
         }
     }
 
@@ -226,6 +254,15 @@ impl Server {
         let _ = child.kill();
         let _ = child.wait();
         ended
+    }
+
+    /// How long it has had its project loaded and nothing it says it is
+    /// busy with; `None` while it hasn't.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        let silent = self.heard.elapsed();
+        let loading = self.loading && silent < NEVER_SAYS;
+        let busy = silent < NEVER_ENDS && self.progress.iter().any(|(token, _)| !is_check(token));
+        (self.state == State::Ready && !loading && !busy).then(|| self.quiet_since.elapsed())
     }
 
     /// What it is busy with, for the user: "Indexing" or the like.

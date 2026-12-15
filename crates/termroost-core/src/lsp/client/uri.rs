@@ -80,6 +80,13 @@ pub fn key(path: &Path) -> String {
     if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text.to_owned() }
 }
 
+/// Whether the path with key `path` is `folder`, or in it ([`key`]s both):
+/// `C:\app-2` is not in `C:\app`.
+pub fn is_within(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches(std::path::MAIN_SEPARATOR);
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with(std::path::MAIN_SEPARATOR))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +107,13 @@ mod tests {
             assert_eq!(from_path(Path::new(path)), *uri);
             assert_eq!(to_path(uri), Some(PathBuf::from(path)), "{uri}");
         }
+    }
+
+    #[test]
+    fn a_folder_beside_one_is_not_in_it() {
+        let within = |path: &str, folder: &str| is_within(&key(Path::new(path)), &key(Path::new(folder)));
+        assert!(within("/work/app", "/work/app") && within("/work/app/src/a.rs", "/work/app/"));
+        assert!(!within("/work/app-2/src/a.rs", "/work/app") && !within("/work", "/work/app"));
     }
 
     #[test]
