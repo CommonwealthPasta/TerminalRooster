@@ -2,7 +2,7 @@
 #
 # After each command typed at the prompt, tells the terminal how it ended:
 # OSC 633;E with the command line, then OSC 133;D with the exit status.
-# When the working directory changes, reports it with OSC 633;P;Cwd=<dir>.
+# At every prompt, reports the working directory with OSC 633;P;Cwd=<dir>.
 # Keeps the terminal's own history in the file TERMINALROOSTER_HISTFILE names.
 # TerminalRooster runs this after the profile, so it wraps whatever prompt
 # function the profile set up (oh-my-posh, starship, ...).
@@ -31,7 +31,6 @@ if (-not $global:__TerminalRoosterLoaded) {
     }
     $global:__TerminalRoosterLastId = (Get-History -Count 1).Id
     $global:__TerminalRoosterPrompt = $function:prompt
-    $global:__TerminalRoosterCwd = $null
 
     function global:prompt {
         # Must come first: anything else run here changes them.
@@ -40,10 +39,10 @@ if (-not $global:__TerminalRoosterLoaded) {
         $esc = [char]27
         $bel = [char]7
         # Where the shell is, so the terminal starts there after a restart
-        # (not in a registry drive or the like).
+        # (not in a registry drive or the like). Said at every prompt: what ran
+        # may have said otherwise (the shell of another computer, over ssh).
         $here = $executionContext.SessionState.Path.CurrentLocation
-        if ($here.Provider.Name -eq 'FileSystem' -and $here.ProviderPath -ne $global:__TerminalRoosterCwd) {
-            $global:__TerminalRoosterCwd = $here.ProviderPath
+        if ($here.Provider.Name -eq 'FileSystem') {
             $dir = $here.ProviderPath -replace '\\', '\\' -replace ';', '\x3b'
             [Console]::Write("$esc]633;P;Cwd=$dir$bel")
         }

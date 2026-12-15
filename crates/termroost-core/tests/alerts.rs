@@ -65,6 +65,12 @@ fn powershell() {
     check(windows_powershell());
 }
 
+#[cfg(windows)]
+#[test]
+fn powershell_says_where_it_is_at_every_prompt() {
+    check_folder(windows_powershell());
+}
+
 /// Git Bash as TerminalRooster starts it: an interactive login shell, which
 /// runs Git's own startup files first.
 #[cfg(windows)]
@@ -78,10 +84,27 @@ fn git_bash() {
     check(bash(format!("\"{exe}\" -i -l")));
 }
 
+#[cfg(windows)]
+#[test]
+fn git_bash_says_where_it_is_at_every_prompt() {
+    let exe = r"C:\Program Files\Git\bin\bash.exe";
+    if !Path::new(exe).is_file() {
+        eprintln!("Git Bash is not installed; skipped");
+        return;
+    }
+    check_folder(bash(format!("\"{exe}\" -i -l")));
+}
+
 #[cfg(not(windows))]
 #[test]
 fn bash_without_startup_files() {
     check(bash("bash --norc --noprofile".into()));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn bash_says_where_it_is_at_every_prompt() {
+    check_folder(bash("bash --norc --noprofile".into()));
 }
 
 fn next_alert(core: &mut Core, pane: PaneId, timeout: Duration) -> Alert {
@@ -180,6 +203,52 @@ fn check(shell: Shell) {
     // Another failure after all that: the integration still runs.
     run(shell.fail);
     assert_eq!(next_alert(&mut core, pane, long), Alert::CommandFailed { code: 3, command: Some(shell.fail.into()) });
+}
+
+/// What a program says of the folder (the shell of another computer, over
+/// ssh, or a file with such a sequence in it) holds only until the next prompt.
+fn check_folder(shell: Shell) {
+    let dir = tempfile::tempdir().unwrap();
+    // As the shell names it, which can be without a link in it.
+    let home = std::fs::canonicalize(dir.path()).unwrap();
+    let is_home = |d: Option<&Path>| d.and_then(|d| std::fs::canonicalize(d).ok()).is_some_and(|d| d == home);
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(shell.command.clone()))).unwrap();
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = core.state().active_tab().unwrap().layout.first_pane();
+    wait_for_text(&mut core, pane, shell.prompt);
+    let h = core.terminal(pane).unwrap();
+    // bash only loads the integration at its first prompt.
+    h.write("\r");
+    wait_for_folder(&mut core, pane, "its own at a prompt", is_home);
+
+    let slashes = other.display().to_string().replace('\\', "/");
+    h.write(format!("{}\r", (shell.print)(&format!(r"\e]633;P;Cwd={slashes}\a"))));
+    wait_for_folder(&mut core, pane, "the one a program names", |d| d == Some(&other));
+    wait_for_folder(&mut core, pane, "its own at the next prompt", is_home);
+
+    h.write(format!("{}\r", (shell.print)(r"\e]7;file://not-this-computer/home/me\a")));
+    wait_for_folder(&mut core, pane, "none, for one without a path here", |d| d.is_none());
+    wait_for_folder(&mut core, pane, "its own at the next prompt", is_home);
+}
+
+/// Waits until the folder recorded for a terminal passes `check`, looking at
+/// it after each event.
+fn wait_for_folder(core: &mut Core, pane: PaneId, what: &str, check: impl Fn(Option<&Path>) -> bool) {
+    let events = core.events();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !check(core.state().pane(pane).unwrap().cwd.as_deref()) {
+        match events.try_recv() {
+            Ok(e) => core.apply_event(&e),
+            Err(_) => {
+                assert!(Instant::now() < deadline, "timed out waiting for a folder: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 /// What the quit confirmation lists: programs started from the shell, not the shell.
