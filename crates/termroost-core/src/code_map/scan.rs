@@ -16,6 +16,7 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::links::Read;
+use super::said::{self, Said};
 use super::{Language, outline};
 use crate::lsp::client::FileChange;
 
@@ -44,6 +45,8 @@ pub struct Batch {
     /// What became of each of them, for the language servers. Empty the
     /// first time, when nothing changed yet.
     pub changes: Vec<(PathBuf, FileChange)>,
+    /// What is said of the project, when that changed.
+    pub said: Option<Vec<Said>>,
 }
 
 /// Reads a project until it is dropped.
@@ -65,9 +68,15 @@ impl Scanner {
         std::thread::spawn(move || {
             let mut known = HashMap::new();
             let mut first = true;
+            let mut said = Vec::new();
             loop {
-                let batch = look(&root, &mut known, first);
-                let news = first || !batch.read.is_empty() || !batch.gone.is_empty();
+                let mut batch = look(&root, &mut known, first);
+                let now = said::read(&root);
+                if now != said {
+                    said.clone_from(&now);
+                    batch.said = Some(now);
+                }
+                let news = first || !batch.read.is_empty() || !batch.gone.is_empty() || batch.said.is_some();
                 if news && batches.send_blocking(batch).is_err() {
                     return;
                 }
@@ -141,7 +150,10 @@ fn counts(root: &Path, path: &Path) -> bool {
         return false;
     }
     // No extension: a folder came, went or was renamed.
-    Language::of(path).is_some() || path.extension().is_none() || path.ends_with(".gitignore")
+    Language::of(path).is_some()
+        || path.extension().is_none()
+        || path.ends_with(".gitignore")
+        || path.ends_with(said::FILE)
 }
 
 /// How a file was when it was last read.

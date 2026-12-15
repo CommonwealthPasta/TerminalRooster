@@ -9,6 +9,7 @@
 mod language;
 pub mod links;
 pub mod outline;
+pub mod said;
 pub mod scan;
 
 pub use language::Language;
