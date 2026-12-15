@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use iced::advanced::text;
 use iced::advanced::text::highlighter::Format;
 use iced::{Color, Font, font};
-use two_face::re_exports::syntect::{highlighting, parsing};
+use two_face::re_exports::syntect::{dumps, highlighting, parsing};
 
 use super::DocId;
 use super::code_theme::{self, CodeTheme};
@@ -34,6 +34,25 @@ use crate::theme::MONO;
 
 /// The languages: the ones iced's highlighter has.
 static SYNTAXES: LazyLock<parsing::SyntaxSet> = LazyLock::new(two_face::syntax::extra_no_newlines);
+
+/// C#, for the one in [`SYNTAXES`], whose grammar is from 2019. It took the
+/// braces of a pattern (`x is { } y`) for a block's: the first was marked as
+/// an error, and the second ended the method, so the code after it lost its
+/// colors. This one is read by `build.rs` from `syntaxes/`.
+static CSHARP: LazyLock<parsing::SyntaxSet> = LazyLock::new(|| {
+    let csharp = include_bytes!(concat!(env!("OUT_DIR"), "/csharp.syntaxes"));
+    dumps::from_uncompressed_data(csharp).expect("build.rs wrote it")
+});
+
+/// The language `token` names (see [`token`]), and the set it is from; plain
+/// text for one not known.
+fn language_of(token: &str) -> (&'static parsing::SyntaxSet, &'static parsing::SyntaxReference) {
+    let set = if ["cs", "csx"].iter().any(|ext| token.eq_ignore_ascii_case(ext)) { &*CSHARP } else { &*SYNTAXES };
+    match set.find_syntax_by_token(token) {
+        Some(syntax) => (set, syntax),
+        None => (&SYNTAXES, SYNTAXES.find_syntax_plain_text()),
+    }
+}
 
 /// How far apart the highlighter remembers where it was, in lines: after a
 /// change it reads again from the last such line before it.
@@ -44,6 +63,8 @@ type Place = (parsing::ParseState, parsing::ScopeStack);
 
 /// Reads code line by line, and says how each piece of a line looks.
 pub struct Highlighter {
+    /// The languages `syntax` is one of.
+    syntaxes: &'static parsing::SyntaxSet,
     syntax: &'static parsing::SyntaxReference,
     rules: highlighting::Highlighter<'static>,
     /// The page color of the theme, which marks nothing as text.
@@ -56,9 +77,10 @@ impl Highlighter {
     /// For code in the language `token` names (see [`token`]), in the
     /// colors of `theme`.
     pub fn new(theme: CodeTheme, token: &str) -> Highlighter {
-        let syntax = SYNTAXES.find_syntax_by_token(token).unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        let (syntaxes, syntax) = language_of(token);
         let rules = theme.rules();
         Highlighter {
+            syntaxes,
             syntax,
             rules: highlighting::Highlighter::new(rules),
             page: rules.settings.background.unwrap_or(highlighting::Color::BLACK),
@@ -98,7 +120,7 @@ impl Highlighter {
         }
         self.current_line += 1;
         let place = self.caches.last_mut().expect("the first line's state is kept");
-        read_line(&self.rules, self.page, place, line)
+        read_line(self.syntaxes, &self.rules, self.page, place, line)
     }
 
     /// The line read next.
@@ -107,16 +129,17 @@ impl Highlighter {
     }
 }
 
-/// The pieces of `line`, read on from `place` with `rules`, and how each
-/// looks; `place` goes on past the line.
+/// The pieces of `line`, read on from `place` in one of the languages in
+/// `syntaxes`, and how each looks by `rules`; `place` goes on past the line.
 fn read_line<'a>(
+    syntaxes: &parsing::SyntaxSet,
     rules: &'a highlighting::Highlighter<'static>,
     page: highlighting::Color,
     place: &'a mut Place,
     line: &str,
 ) -> impl Iterator<Item = (Range<usize>, Highlight)> + use<'a> {
     let (parser, stack) = place;
-    let ops = parser.parse_line(line, &SYNTAXES).unwrap_or_default();
+    let ops = parser.parse_line(line, syntaxes).unwrap_or_default();
     // Each piece ends where the next change of scope is, and the last one
     // where the line does.
     let ends = ops.iter().map(|(at, _)| *at).chain([line.len()]).collect::<Vec<_>>();
@@ -421,7 +444,8 @@ impl DocHighlighter {
             if Instant::now() >= deadline {
                 return false;
             }
-            let look = look_of(line, read_line(&self.reader.rules, self.reader.page, &mut guess.place, line));
+            let Highlighter { syntaxes, rules, page, .. } = &self.reader;
+            let look = look_of(line, read_line(syntaxes, rules, *page, &mut guess.place, line));
             guess.looks.push(look);
         }
     }
@@ -895,6 +919,69 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Ocean));
         assert_ne!(a, Settings::new(DocId(1), Path::new("a.rs"), CodeTheme::Dracula), "the theme changed");
+    }
+
+    /// Lines of C# with braces and brackets that aren't a block's.
+    const CSHARP_PATTERNS: [&str; 14] = [
+        "if (a is { } b) { }",
+        "if (a is not { } b) { }",
+        "if (a is not null and not { }) { }",
+        "if (a is A { X: > 1 and < 5, Y: \"b\" } b) { }",
+        "if (a is A { X: 1 } or B { Y.Z: 2 } b) { }",
+        "if (a is A { X: { } x }) { }",
+        "if (a is [1, .., 3]) { }",
+        "var b = a switch { { X: 1 } => 1, A { } or B { } => 2, not { } => 3, _ => 4 };",
+        "var b = a with { X = 1 };",
+        "int[] b = [1, 2, 3];",
+        "var b = \"\"\"{ \"a\": \"\"\";",
+        "var b = $\"{a:F2} b {a}\";",
+        "var b = (x: 1, y: A<int, string>(2));",
+        "using var b = new A() { X = { 1, 2 } };",
+    ];
+
+    #[test]
+    fn a_pattern_in_braces_in_csharp_ends_no_block() {
+        // The line after each looks as it does after a plain one.
+        for theme in CodeTheme::ALL {
+            let after = |line: &str| {
+                let mut h = Highlighter::new(theme, "cs");
+                for line in ["class A", "{", "    void B()", "    {", line] {
+                    h.highlight_line(line).for_each(drop);
+                }
+                h.highlight_line("return C(d, \"e\");").collect::<Vec<_>>()
+            };
+            let expected = after("C();");
+            for line in CSHARP_PATTERNS {
+                assert_eq!(after(line), expected, "{theme}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_in_csharp_patterns_is_marked_as_an_error() {
+        let (syntaxes, syntax) = language_of("cs");
+        for line in CSHARP_PATTERNS {
+            let (mut parser, mut stack) = (parsing::ParseState::new(syntax), parsing::ScopeStack::new());
+            for line in ["class A", "{", "    void B()", "    {", line, "    }", "}", "class C { }"] {
+                for (_, op) in parser.parse_line(line, syntaxes).unwrap() {
+                    stack.apply(&op).unwrap();
+                    let invalid = stack.scopes.iter().find(|s| s.build_string().starts_with("invalid"));
+                    assert_eq!(invalid, None, "{line}");
+                }
+            }
+            assert_eq!(stack.to_string().trim(), "source.cs", "every block is closed: {line}");
+        }
+    }
+
+    #[test]
+    fn the_csharp_grammar_lacks_nothing() {
+        assert!(CSHARP.find_unlinked_contexts().is_empty(), "{:?}", CSHARP.find_unlinked_contexts());
+        for name in ["Program.cs", "build.csx", "PROGRAM.CS", "build.cake"] {
+            let (syntaxes, syntax) = language_of(&token(Path::new(name)));
+            assert!(std::ptr::eq(syntaxes, &*CSHARP), "{name}");
+            assert_eq!(syntax.name, "C#", "{name}");
+        }
+        assert_eq!(language_of("no such language").1.name, "Plain Text");
     }
 
     #[test]

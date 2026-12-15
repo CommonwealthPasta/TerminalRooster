@@ -1,18 +1,36 @@
 //! Embeds the app icons from `packaging/icons/`:
 //! - the 64x64 PNG as raw RGBA for the window icon (all platforms);
 //! - `terminalrooster.ico` as the executable's icon on Windows.
+//!
+//! Reads the C# grammar in `src/editor/syntaxes/` for the file editor: read
+//! while the app runs, it would hold up the first C# file opened by a tenth
+//! of a second.
 
 use std::path::Path;
 
+use syntect::parsing::{SyntaxDefinition, SyntaxSetBuilder};
+
 fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+
+    let csharp = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/editor/syntaxes/csharp.sublime-syntax");
+    println!("cargo:rerun-if-changed={}", csharp.display());
+    let grammar = std::fs::read_to_string(&csharp).unwrap_or_else(|e| panic!("cannot read {}: {e}", csharp.display()));
+    // The editor's lines come without their ends (`false`).
+    let grammar = SyntaxDefinition::load_from_str(&grammar.replace('\r', ""), false, None)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", csharp.display()));
+    let mut syntaxes = SyntaxSetBuilder::new();
+    syntaxes.add(grammar);
+    syntect::dumps::dump_to_uncompressed_file(&syntaxes.build(), out.join("csharp.syntaxes")).unwrap();
+
     let icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/icons");
 
     let png = icons.join("terminalrooster-64.png");
     println!("cargo:rerun-if-changed={}", png.display());
     let icon = image::open(&png).unwrap_or_else(|e| panic!("cannot read {}: {e}", png.display()));
     let rgba = icon.resize_exact(64, 64, image::imageops::FilterType::Lanczos3).to_rgba8();
-    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("icon-64.rgba");
-    std::fs::write(out, rgba.as_raw()).unwrap();
+    std::fs::write(out.join("icon-64.rgba"), rgba.as_raw()).unwrap();
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let ico = icons.join("terminalrooster.ico");

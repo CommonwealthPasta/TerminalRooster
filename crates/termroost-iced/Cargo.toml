@@ -79,6 +79,9 @@ trash = "5.4"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Reads the language grammars in `src/editor/syntaxes`: the version `two-face`
+# brings, which reads what this one writes.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "yaml-load", "dump-create", "regex-fancy"] }
 winresource = "0.1"
 
 # Packaging: run `cargo xtask package`, which builds and stages the files these
