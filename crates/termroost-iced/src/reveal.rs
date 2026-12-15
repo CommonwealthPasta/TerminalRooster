@@ -22,6 +22,10 @@ pub fn label(is_dir: bool) -> &'static str {
 /// a file is selected in its folder. Waits for the launcher, so call it on a
 /// thread.
 pub fn reveal(path: &Path, is_dir: bool) -> Result<(), String> {
+    // Explorer would show another folder instead, without a word.
+    if is_dir && !path.is_dir() {
+        return Err(format!("{} doesn't exist", path.display()));
+    }
     imp::reveal(path, is_dir)
 }
 
