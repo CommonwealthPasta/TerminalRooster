@@ -1,5 +1,5 @@
-//! The map's page: where one stands, the map, and what is said of the part
-//! picked on it.
+//! The map's page: where one stands, the map, and beside it what was found,
+//! what an agent shows, or what is said of the part picked on it.
 
 use iced::widget::{Column, button, center, column, container, row, space, text, tooltip};
 use iced::{Alignment, Element, Length};
@@ -7,7 +7,8 @@ use termroost_core::code_map::graph::{Note, Place};
 use termroost_core::code_map::scene::{Change, Part, Scope, with_folder};
 
 use super::canvas::{Map, change_tone};
-use super::{MapDoc, MapMsg, Tie};
+use super::whole::Overview;
+use super::{MapDoc, MapMsg, Tie, loading, search, trail};
 use crate::app::{App, Message};
 use crate::editor::DocId;
 use crate::icons::{Icon, icon};
@@ -19,7 +20,7 @@ use crate::ui::{self, tip};
 const FACTS_WIDTH: f32 = 290.0;
 /// About how many letters of the way to where one stands there is room for,
 /// beside the project's name.
-const WAY_CHARS: usize = 52;
+const WAY_CHARS: usize = 40;
 /// The most lines of each of its lists: more are seldom read.
 const MAX_TIES: usize = 200;
 
@@ -27,33 +28,52 @@ impl App {
     pub(crate) fn view_map<'a>(&'a self, id: DocId, map: &'a MapDoc) -> Element<'a, Message> {
         let head = container(self.map_head(id, map)).padding([6, 10]);
         let body: Element<'a, Message> = if map.scope.is_none() {
-            let what = match self.map_status(map) {
-                Some(status) => status,
-                None => "No code here that the map can read.".into(),
-            };
-            center(muted_text(what)).into()
+            match self.map_status(map) {
+                Some(status) => center(loading::view_loading(status, map.first_done())).into(),
+                None => center(muted_text("No code here that the map can read.")).into(),
+            }
         } else {
-            let canvas = iced::widget::canvas(Map {
-                scene: &map.scene,
-                plan: &map.plan,
-                version: map.version,
-                camera: map.camera,
-                picked: map.picked.as_ref(),
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
-            let canvas = Element::from(canvas).map(move |did| Message::Map(MapMsg::Did(id, did)));
+            let canvas: Element<'a, Message> = if map.is_whole {
+                let canvas = iced::widget::canvas(map.overview(id)).width(Length::Fill).height(Length::Fill);
+                Element::from(canvas).map(move |did| Message::Map(MapMsg::DidOnWhole(id, did)))
+            } else {
+                let canvas = iced::widget::canvas(Map {
+                    scene: &map.scene,
+                    plan: &map.plan,
+                    version: map.version,
+                    camera: map.camera,
+                    picked: map.picked.as_ref(),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill);
+                Element::from(canvas).map(move |did| Message::Map(MapMsg::Did(id, did)))
+            };
             let facts = map.picked.clone().or_else(|| match &map.scope {
-                Some(Scope::Item(place)) => Some(Part::of(place.clone())),
+                // What is looked for comes before where one stands.
+                Some(Scope::Item(place)) if !map.is_whole && map.query.trim().is_empty() => {
+                    Some(Part::of(place.clone()))
+                }
                 _ => None,
             });
             // Always there: were it to come with a click, the map would move
             // under the pointer, and take the second click for a first.
-            let beside = match facts {
-                Some(part) => view_facts(id, map, part),
-                None if map.facts.changed.is_empty() && map.facts.changed_uses.is_empty() => view_here(map),
-                None => view_changes(id, map),
+            let beside = match (facts, &map.trail) {
+                (Some(part), _) => view_facts(id, map, part),
+                (None, _) if !map.query.trim().is_empty() => search::view_found(id, map),
+                (None, Some(trail)) if map.is_whole => trail::view_trail(id, trail),
+                _ if map.facts.changed.is_empty() && map.facts.changed_uses.is_empty() => view_here(map),
+                _ => view_changes(id, map),
             };
+            // While the map is first made: beside it, as it can be looked at
+            // meanwhile.
+            let first = self.map_status(map).filter(|_| map.since.is_none());
+            let first = first.map(|status| {
+                let loading = loading::view_loading(status, map.first_done());
+                column![ui::divider(), container(loading).center_x(Length::Fill)].spacing(12)
+            });
+            let beside = container(beside).height(Length::Fill);
+            let beside = column![self.view_map_search(id, map), trail::view_back(id, map), beside, first].spacing(10);
+            let beside = container(beside).padding([10, 12]).width(FACTS_WIDTH).height(Length::Fill);
             row![canvas, ui::vertical_divider(), beside].into()
         };
         let wanted: Vec<_> = map.links.missing().collect();
@@ -87,6 +107,8 @@ impl App {
             way = way.push(step.on_press(Message::Map(MapMsg::Go(id, scope.clone()))));
         }
         let status: Option<Element<'a, Message>> = match self.map_status(map) {
+            // Told beside the map.
+            Some(_) if map.since.is_none() => None,
             Some(status) => Some(muted_text(status).wrapping(text::Wrapping::None).into()),
             None => unknown(map),
         };
@@ -102,11 +124,19 @@ impl App {
             tip(button, what, tooltip::Position::Bottom)
         };
         let way = container(way).width(Length::Fill).clip(true);
+        let show = |label: &str, whole: bool| (label.to_owned(), map.is_whole == whole, MapMsg::ShowWhole(id, whole));
+        let views = [show("Whole", true), show("Parts", false)].map(|(label, on, msg)| (label, on, Message::Map(msg)));
+        let views = tip(
+            ui::segmented(views),
+            "Whole: all of the project at once\nParts: one part at a time, with all it has to do with",
+            tooltip::Position::Bottom,
+        );
         row![
             way,
             broken,
             status,
             clear,
+            views,
             self.view_compare(id, map),
             toggle("Types", map.options.types, MapMsg::Types(id, !map.options.types), "Where types are named, too"),
             toggle("Tests", map.options.tests, MapMsg::Tests(id, !map.options.tests), "Tests and examples, too"),
@@ -114,6 +144,27 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center)
         .into()
+    }
+}
+
+impl MapDoc {
+    /// The whole project, to draw.
+    pub(super) fn overview(&self, id: DocId) -> Overview<'_> {
+        let overall = &self.overall;
+        Overview {
+            id,
+            shape: overall.shape,
+            whole: &overall.parts,
+            nest: &overall.nest,
+            main: &overall.main,
+            version: self.version,
+            aim: overall.aim(),
+            flights: overall.flights,
+            picked: self.picked.as_ref().and_then(|part| overall.parts.find(part)),
+            found: (!self.query.trim().is_empty()).then_some(&self.found_at),
+            stops: &self.stops,
+            stop: self.trail.as_ref().and_then(|trail| trail.at),
+        }
     }
 }
 
@@ -157,14 +208,25 @@ fn view_here<'a>(map: &'a MapDoc) -> Element<'a, Message> {
         Some((name, _)) if !name.is_empty() => name.clone(),
         _ => map.root.file_name().map_or_else(|| "Project".into(), |n| n.to_string_lossy().into_owned()),
     };
-    let parts = map.scene.blocks.iter().filter(|b| !b.outside).count();
-    let parts = if parts == 1 { "1 part".to_owned() } else { format!("{parts} parts") };
-    let body = column![
+    let (about, hint) = if map.is_whole {
+        let nodes = &map.overall.parts.nodes;
+        let files = nodes.iter().filter(|node| matches!(node.block.part, Part::File(_))).count();
+        let files = if files == 1 { "1 file".to_owned() } else { format!("{files} files") };
+        let hint = "Code stands left of what it uses. Only the strongest arrows are drawn: click a part to see all \
+                    of its own.";
+        (format!("{files} · {}", nodes.first().map(|node| super::canvas::about(&node.block)).unwrap_or_default()), hint)
+    } else {
+        let parts = map.scene.blocks.iter().filter(|b| !b.outside).count();
+        let parts = if parts == 1 { "1 part".to_owned() } else { format!("{parts} parts") };
+        (parts, "Click a part to see what uses it, double-click to go in.")
+    };
+    column![
         text(name).size(14).font(SEMIBOLD).wrapping(text::Wrapping::WordOrGlyph),
-        muted_text(parts),
-        muted_text("Click a part to see what uses it, double-click to go in."),
-    ];
-    container(body.spacing(5)).padding([10, 12]).width(FACTS_WIDTH).height(Length::Fill).into()
+        muted_text(about),
+        muted_text(hint),
+    ]
+    .spacing(5)
+    .into()
 }
 
 /// What changed in what is shown, in words.
@@ -201,11 +263,7 @@ fn view_changes<'a>(id: DocId, map: &'a MapDoc) -> Element<'a, Message> {
         space::vertical().height(4),
     ]
     .spacing(14);
-    container(column![title, ui::scroll(lists).height(Length::Fill)].spacing(12))
-        .padding([10, 12])
-        .width(FACTS_WIDTH)
-        .height(Length::Fill)
-        .into()
+    column![title, ui::scroll(lists).height(Length::Fill)].spacing(12).into()
 }
 
 /// A place's name in a list.
@@ -253,9 +311,14 @@ fn view_facts<'a>(id: DocId, map: &'a MapDoc, part: Part) -> Element<'a, Message
         Part::File(file) => Some(Place::top(file.clone())),
         Part::Item(place) => Some(place.clone()),
     };
-    let enter = (map.scope.as_ref() != Some(&part.scope())).then(|| {
-        let label = if matches!(part, Part::Item(_) | Part::Outside(_)) { "Focus" } else { "Open" };
-        ui::small(label, theme::button_secondary).on_press(Message::Map(MapMsg::Go(id, part.scope())))
+    let enter = (map.is_whole || map.scope.as_ref() != Some(&part.scope())).then(|| {
+        let is_item = matches!(part, Part::Item(_) | Part::Outside(_));
+        let (label, go) = match (map.is_whole, is_item) {
+            (true, false) => ("Zoom in", MapMsg::Go(id, part.scope())),
+            (_, true) => ("Focus", MapMsg::Focus(id, part.scope())),
+            (false, false) => ("Open", MapMsg::Focus(id, part.scope())),
+        };
+        ui::small(label, theme::button_secondary).on_press(Message::Map(go))
     });
     let code = code.map(|place| {
         ui::small("Show code", theme::button_secondary).on_press(Message::Map(MapMsg::OpenCode(id, place)))
@@ -276,11 +339,7 @@ fn view_facts<'a>(id: DocId, map: &'a MapDoc, part: Part) -> Element<'a, Message
         space::vertical().height(4),
     ]
     .spacing(14);
-    container(column![title, ui::scroll(lists).height(Length::Fill)].spacing(12))
-        .padding([10, 12])
-        .width(FACTS_WIDTH)
-        .height(Length::Fill)
-        .into()
+    column![title, ui::scroll(lists).height(Length::Fill)].spacing(12).into()
 }
 
 fn ties<'a>(id: DocId, heading: &'a str, ties: &'a [Tie]) -> Element<'a, Message> {

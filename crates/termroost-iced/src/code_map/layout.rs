@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use iced::{Point, Rectangle, Size};
 use termroost_core::code_map::graph::Note;
-use termroost_core::code_map::scene::{Block, Part, Scene};
+use termroost_core::code_map::scene::{Arrow, Block, Part, Scene};
 
 pub const HEIGHT: f32 = 46.0;
 const MIN_WIDTH: f32 = 110.0;
@@ -59,26 +59,39 @@ fn gap(scene: &Scene) -> f32 {
     tags.map(|tag| tag_width(&tag) + 64.0).fold(COLUMN_GAP, f32::max)
 }
 
+/// How much an arrow stands for.
+pub fn strength(arrow: &Arrow) -> u32 {
+    arrow.uses.calls + arrow.uses.types + arrow.uses.said
+}
+
 /// Uses between parts, each way, by how much.
-struct Ties {
+#[derive(Clone, Debug)]
+pub struct Ties {
     uses: Vec<Vec<(usize, f32)>>,
     used_by: Vec<Vec<(usize, f32)>>,
 }
 
 impl Ties {
     fn of(scene: &Scene) -> Ties {
-        let n = scene.blocks.len();
-        let mut ties = Ties { uses: vec![Vec::new(); n], used_by: vec![Vec::new(); n] };
-        for arrow in &scene.arrows {
-            // One that is gone counts a little: it is still drawn.
-            let weight = (arrow.uses.calls + arrow.uses.types + arrow.uses.said).max(1) as f32;
-            ties.uses[arrow.from].push((arrow.to, weight));
-            ties.used_by[arrow.to].push((arrow.from, weight));
-        }
+        let mut ties = Ties::none(scene.blocks.len());
+        scene.arrows.iter().for_each(|arrow| ties.add(arrow.from, arrow.to, arrow));
         ties
     }
 
-    fn alone(&self, at: usize) -> bool {
+    /// Between so many parts, none yet.
+    pub fn none(parts: usize) -> Ties {
+        Ties { uses: vec![Vec::new(); parts], used_by: vec![Vec::new(); parts] }
+    }
+
+    /// That `from` uses `to` as much as `arrow` says.
+    pub fn add(&mut self, from: usize, to: usize, arrow: &Arrow) {
+        // One that is gone counts a little: it is still drawn.
+        let weight = strength(arrow).max(1) as f32;
+        self.uses[from].push((to, weight));
+        self.used_by[to].push((from, weight));
+    }
+
+    pub fn alone(&self, at: usize) -> bool {
         self.uses[at].is_empty() && self.used_by[at].is_empty()
     }
 }
@@ -200,30 +213,30 @@ fn in_columns(inside: &[usize], ties: &Ties) -> Vec<Vec<usize>> {
 /// time the part that nothing left uses, or that uses nothing left, and
 /// where all go round in circles, the one that uses most for how much it is
 /// used (Eades, Lin and Smyth).
-fn in_order(inside: &[usize], ties: &Ties) -> Vec<usize> {
+pub fn in_order(inside: &[usize], ties: &Ties) -> Vec<usize> {
     let mut left: Vec<usize> = inside.to_vec();
+    let mut is_left = vec![false; ties.uses.len()];
+    inside.iter().for_each(|&i| is_left[i] = true);
+    // How much each uses of what is left, and is used by it.
+    let weigh = |ends: &[(usize, f32)]| ends.iter().filter(|(i, _)| is_left[*i]).map(|(_, w)| w).sum::<f32>();
+    let mut uses: Vec<f32> = ties.uses.iter().map(|ends| weigh(ends)).collect();
+    let mut used: Vec<f32> = ties.used_by.iter().map(|ends| weigh(ends)).collect();
     let (mut first, mut last) = (Vec::new(), Vec::new());
     while !left.is_empty() {
-        let weigh = |ends: &[(usize, f32)], left: &[usize]| -> f32 {
-            ends.iter().filter(|(i, _)| left.contains(i)).map(|(_, w)| w).sum()
+        let (at, to) = if let Some(at) = left.iter().position(|&i| uses[i] == 0.0) {
+            (at, &mut last)
+        } else if let Some(at) = left.iter().position(|&i| used[i] == 0.0) {
+            (at, &mut first)
+        } else {
+            // The first of several alike, so the same project looks the same.
+            let gain = |at: usize| uses[left[at]] - used[left[at]];
+            let best = (1..left.len()).fold(0, |best, at| if gain(at) > gain(best) { at } else { best });
+            (best, &mut first)
         };
-        if let Some(at) = left.iter().position(|&i| weigh(&ties.uses[i], &left) == 0.0) {
-            last.push(left.remove(at));
-            continue;
-        }
-        if let Some(at) = left.iter().position(|&i| weigh(&ties.used_by[i], &left) == 0.0) {
-            first.push(left.remove(at));
-            continue;
-        }
-        let gain = |&i: &usize| weigh(&ties.uses[i], &left) - weigh(&ties.used_by[i], &left);
-        // The first of several alike, so the same project looks the same.
-        let mut best = 0;
-        for at in 1..left.len() {
-            if gain(&left[at]) > gain(&left[best]) {
-                best = at;
-            }
-        }
-        first.push(left.remove(best));
+        let gone = left.remove(at);
+        to.push(gone);
+        ties.used_by[gone].iter().for_each(|(i, w)| uses[*i] -= w);
+        ties.uses[gone].iter().for_each(|(i, w)| used[*i] -= w);
     }
     last.reverse();
     first.extend(last);
@@ -271,7 +284,6 @@ fn untangle(columns: &mut [Vec<usize>], ties: &Ties, n: usize) {
 mod tests {
     use super::*;
     use termroost_core::code_map::graph::Uses;
-    use termroost_core::code_map::scene::Arrow;
 
     /// Parts by name (`(x)`: outside) and what uses what.
     fn scene(blocks: &[&str], arrows: &[(&str, &str)]) -> Scene {

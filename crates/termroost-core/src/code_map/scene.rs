@@ -106,6 +106,39 @@ pub struct Arrow {
     pub notes: Vec<Note>,
 }
 
+/// What is drawn between two parts, as the uses behind it are gone through.
+#[derive(Default)]
+pub(super) struct Strand {
+    uses: Uses,
+    /// How many are as they were, came, and went.
+    changes: [usize; 3],
+    notes: Vec<Note>,
+}
+
+impl Strand {
+    pub fn add(&mut self, uses: Uses, change: Option<Change>, notes: &[Note]) {
+        if change != Some(Change::Removed) {
+            self.uses.add(uses);
+        }
+        self.changes[match change {
+            None | Some(Change::Changed) => 0,
+            Some(Change::Added) => 1,
+            Some(Change::Removed) => 2,
+        }] += 1;
+        self.notes.extend_from_slice(notes);
+    }
+
+    pub fn arrow(self, from: usize, to: usize) -> Arrow {
+        let change = match self.changes {
+            [_, 0, 0] => None,
+            [0, _, 0] => Some(Change::Added),
+            [0, 0, _] => Some(Change::Removed),
+            _ => Some(Change::Changed),
+        };
+        Arrow { from, to, uses: self.uses, change, notes: self.notes }
+    }
+}
+
 /// The most parts a folder is shown as, when some of its folders are passed
 /// over for what is in them.
 const MOST_OPENED: usize = 24;
@@ -130,7 +163,7 @@ pub struct Detail {
 }
 
 /// The folders of the files that are shown.
-struct Tree {
+pub(super) struct Tree {
     /// The folder each file is in.
     folder_of: HashMap<Arc<str>, String>,
     /// What is directly in each folder: folders, and whether files are too.
@@ -159,7 +192,7 @@ impl Tree {
         tree
     }
 
-    fn folder(&self, file: &str) -> &str {
+    pub fn folder(&self, file: &str) -> &str {
         self.folder_of.get(file).map(String::as_str).unwrap_or_default()
     }
 
@@ -169,7 +202,7 @@ impl Tree {
 
     /// `folder`, or the first one down from it that holds more than one
     /// other folder: nobody needs to stop at `src`.
-    fn down(&self, folder: &str) -> String {
+    pub fn down(&self, folder: &str) -> String {
         let mut at = folder.to_owned();
         while let Some((folders, false)) = self.folders.get(&at)
             && folders.len() == 1
@@ -181,7 +214,7 @@ impl Tree {
     }
 
     /// The part directly in `folder` that `file` is in.
-    fn part_in(&self, folder: &str, file: &Arc<str>) -> Part {
+    pub fn part_in(&self, folder: &str, file: &Arc<str>) -> Part {
         let holding = self.folder(file);
         if holding == folder {
             return Part::File(file.clone());
@@ -214,8 +247,11 @@ impl Tree {
     }
 }
 
+/// The places that are shown, with how each changed.
+pub(super) type Shown<'a> = BTreeMap<&'a Place, (&'a About, Option<Change>)>;
+
 /// The folders of the files among `places`.
-fn tree_of(places: &BTreeMap<&Place, (&About, Option<Change>)>) -> Tree {
+pub(super) fn tree_of(places: &Shown<'_>) -> Tree {
     Tree::of(places.keys().filter(|p| p.outside_name().is_none()).map(|p| &p.file))
 }
 
@@ -252,7 +288,7 @@ pub struct Sight<'a> {
 
 impl<'a> Sight<'a> {
     /// Every place that is shown, with how it changed.
-    fn places(&self) -> BTreeMap<&'a Place, (&'a About, Option<Change>)> {
+    pub(super) fn places(&self) -> Shown<'a> {
         let mut places = BTreeMap::new();
         for (place, about) in self.now.places.iter().filter(|(_, about)| self.shows(about)) {
             let change = self.before.and_then(|before| match before.places.get(place) {
@@ -279,7 +315,7 @@ impl<'a> Sight<'a> {
     }
 
     /// Every use that is shown, with how it changed.
-    fn uses(&self, places: &BTreeMap<&'a Place, (&'a About, Option<Change>)>) -> Vec<Detail> {
+    pub(super) fn uses(&self, places: &Shown<'a>) -> Vec<Detail> {
         let shown = |from: &Place, to: &Place| places.contains_key(from) && places.contains_key(to);
         let said = |graph: &Graph, from: &Place, to: &Place| {
             graph.said.get(&(from.clone(), to.clone())).cloned().unwrap_or_default()
@@ -363,8 +399,7 @@ impl<'a> Sight<'a> {
 
         // A part, and whether it is outside; and what is drawn between two.
         type End = (bool, Part);
-        type Drawn = (Uses, [usize; 3], Vec<Note>);
-        let mut arrows: BTreeMap<(End, End), Drawn> = BTreeMap::new();
+        let mut arrows: BTreeMap<(End, End), Strand> = BTreeMap::new();
         for detail in self.uses(&places) {
             let (from, to) = (part_of(&detail.from), part_of(&detail.to));
             let (from, to) = ((from.1, from.0), (to.1, to.0));
@@ -387,16 +422,7 @@ impl<'a> Sight<'a> {
                     });
                 }
             }
-            let (uses, changes, notes) = arrows.entry((from, to)).or_default();
-            notes.extend(detail.notes);
-            if detail.change != Some(Change::Removed) {
-                uses.add(detail.uses);
-            }
-            changes[match detail.change {
-                None | Some(Change::Changed) => 0,
-                Some(Change::Added) => 1,
-                Some(Change::Removed) => 2,
-            }] += 1;
+            arrows.entry((from, to)).or_default().add(detail.uses, detail.change, &detail.notes);
         }
 
         // Outside, only what has to do with what is inside; nor a file's
@@ -408,21 +434,7 @@ impl<'a> Sight<'a> {
             drawn.contains(key) || alone || (!key.0 && (plain || (self.options.types && block.kind.is_some())))
         });
         let index: HashMap<&(bool, Part), usize> = blocks.keys().enumerate().map(|(i, key)| (key, i)).collect();
-        let arrows = arrows
-            .iter()
-            .map(|((from, to), (uses, changes, notes))| Arrow {
-                from: index[from],
-                to: index[to],
-                uses: *uses,
-                change: match changes {
-                    [_, 0, 0] => None,
-                    [0, _, 0] => Some(Change::Added),
-                    [0, 0, _] => Some(Change::Removed),
-                    _ => Some(Change::Changed),
-                },
-                notes: notes.clone(),
-            })
-            .collect();
+        let arrows = arrows.into_iter().map(|((from, to), strand)| strand.arrow(index[&from], index[&to])).collect();
         Scene { blocks: blocks.into_values().collect(), arrows }
     }
 
@@ -441,6 +453,23 @@ impl<'a> Sight<'a> {
         let mut all = self.uses(&places);
         all.retain(|d| inside(from, &d.from) && inside(to, &d.to) && !within(d));
         all
+    }
+
+    /// Of each of `parts` but the last, whether it has to do with the next:
+    /// something in the one uses something in the other, or the one is in the
+    /// other.
+    pub fn joined(&self, parts: &[Part]) -> Vec<bool> {
+        let places = self.places();
+        let tree = tree_of(&places);
+        let mut uses = self.uses(&places);
+        uses.retain(|d| d.change != Some(Change::Removed));
+        let is_joined = |ends: &[Part]| {
+            let (a, b) = (&ends[0], &ends[1]);
+            let ties =
+                |from: &Part, to: &Part| uses.iter().any(|d| from.holds(&d.from, &tree) && to.holds(&d.to, &tree));
+            places.keys().any(|place| a.holds(place, &tree) && b.holds(place, &tree)) || ties(a, b) || ties(b, a)
+        };
+        parts.windows(2).map(is_joined).collect()
     }
 
     /// What changed in what is shown from `scope`: the functions and types,
@@ -538,11 +567,11 @@ pub fn with_folder(file: &str) -> &str {
     folder.map_or(file, |at| &file[at + 1..])
 }
 
-fn name_of(path: &str) -> &str {
+pub(super) fn name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn label(part: &Part, outside: bool, tree: &Tree) -> String {
+pub(super) fn label(part: &Part, outside: bool, tree: &Tree) -> String {
     match part {
         Part::Folder(folder) => tree.label(folder).to_owned(),
         // There may be one called so inside.
@@ -555,12 +584,12 @@ fn label(part: &Part, outside: bool, tree: &Tree) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A map of `file name` places (`file` alone is its top) that use one
     /// another: `from > to`.
-    fn graph(places: &[&str], uses: &[(&str, &str)]) -> Graph {
+    pub fn graph(places: &[&str], uses: &[(&str, &str)]) -> Graph {
         let place = |text: &str| {
             let (file, name) = text.split_once(' ').unwrap_or((text, ""));
             Place { file: file.into(), name: name.into(), nth: 0 }
@@ -593,7 +622,7 @@ mod tests {
         graph
     }
 
-    fn shop() -> Graph {
+    pub fn shop() -> Graph {
         graph(
             &[
                 "app/src/main.rs main",
@@ -771,6 +800,34 @@ mod tests {
         assert_eq!(of(sight.details(Some(&app), Some(&core))), ["main > load", "rows > Cart::total"]);
         assert_eq!(of(sight.details(None, Some(&core))), ["main > load", "rows > Cart::total"], "not its own");
         assert!(sight.details(Some(&core), Some(&app)).is_empty());
+    }
+
+    #[test]
+    fn parts_are_joined_by_what_is_in_them() {
+        let mut now = shop();
+        let place = |file: &str, name: &str| Place { file: file.into(), name: name.into(), nth: 0 };
+        let (main, load) =
+            (Part::Item(place("app/src/main.rs", "main")), Part::Item(place("core/src/store/mod.rs", "load")));
+        let rows = Part::Item(place("app/src/view/list.rs", "rows"));
+        let (app, core) = (Part::Folder("app".into()), Part::Folder("core".into()));
+        let view = Part::File("app/src/view.rs".into());
+        // With tests, `core` is passed over for `core/src` and `core/tests`.
+        for tests in [false, true] {
+            let sight = Sight { options: Options { tests, types: true }, ..sight(&now) };
+            let joined = |a: &Part, b: &Part| {
+                let there = sight.joined(&[a.clone(), b.clone()]);
+                assert_eq!(there, sight.joined(&[b.clone(), a.clone()]));
+                there[0]
+            };
+            assert!(joined(&main, &load) && joined(&app, &core) && joined(&view, &rows));
+            assert!(joined(&core, &load), "it is in there");
+            assert!(!joined(&main, &rows) && !joined(&view, &core));
+        }
+        let before = now.clone();
+        now.uses.retain(|(from, _), _| &*from.name != "main");
+        let sight = Sight { before: Some(&before), ..sight(&now) };
+        assert_eq!(sight.joined(&[main, load]), [false], "not any more");
+        assert!(sight.joined(&[app]).is_empty() && sight.joined(&[]).is_empty());
     }
 
     #[test]

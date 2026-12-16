@@ -28,9 +28,11 @@ const INSTRUCTIONS: &str = "Terminal Rooster is the app whose terminals you may 
                             sessions work in its folder. Remove a worktree with remove_worktree rather than with \
                             git, so its sessions close with it. It has an editor too: open_file shows the user \
                             a file there. Each project has a task list the user keeps: add_task adds to it. \
-                            It draws a map of a project's code too: read_code_map says what uses something, and \
-                            link_code adds a connection that the code itself doesn't show, such as an HTTP \
-                            request and its handler.";
+                            It draws a map of a project's code too, which the user may know better than the \
+                            code itself: show_on_code_map shows them where something happens, step by step, \
+                            when they ask where something is or how it works. search_code_map finds things on \
+                            it, read_code_map says what uses something, and link_code adds a connection that \
+                            the code itself doesn't show, such as an HTTP request and its handler.";
 
 /// Serves MCP on standard input and output until input ends (the agent
 /// is done, or gone), passing tool calls to the app of `data_dir`. Returns
@@ -209,7 +211,7 @@ mod tests {
     #[test]
     fn tools_are_listed_and_called() {
         let reply = now(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
-        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(10));
+        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(12));
         assert_eq!(
             answer(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"close_session","arguments":{"session":9}}}"#

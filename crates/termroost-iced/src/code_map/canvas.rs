@@ -459,7 +459,7 @@ impl Pen<'_> {
 }
 
 /// The line under a part's name.
-fn about(block: &Block) -> String {
+pub fn about(block: &Block) -> String {
     let lines = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
     match (&block.part, block.change) {
         (Part::Outside(_), None | Some(Change::Changed)) => "not code here".into(),
@@ -487,7 +487,7 @@ fn functions(n: usize) -> String {
 }
 
 /// `text` in at most `most` characters.
-fn cut(text: &str, most: usize) -> String {
+pub fn cut(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
         return text.to_owned();
     }

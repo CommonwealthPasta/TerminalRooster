@@ -979,6 +979,17 @@ pub fn toast_mark(category: crate::notify::Category) -> impl Fn(&Theme) -> conta
     }
 }
 
+/// The number of one of the places an agent shows on the code map, as it is
+/// marked there.
+pub fn step_mark(t: &Theme) -> container::Style {
+    container::Style {
+        background: Some(accent(t).into()),
+        text_color: Some(t.extended_palette().primary.base.text),
+        border: border::rounded(PILL),
+        ..container::Style::default()
+    }
+}
+
 /// The mark of a notification in the bell's list: a toast's, or a quiet
 /// one once the user has `seen` it.
 pub fn inbox_mark(category: crate::notify::Category, seen: bool) -> impl Fn(&Theme) -> container::Style {
