@@ -1847,6 +1847,7 @@ impl App {
                 if self.cancel_naming() {
                     return self.focus_active();
                 }
+                self.map_escape();
             }
             Message::Enter => {
                 // A question's field submits itself; Enter must not also
@@ -1910,6 +1911,10 @@ impl App {
                 }
                 // The editor's keys for finding work from its find box too.
                 if let Some(task) = self.find_key(&key, physical_key, modifiers) {
+                    return task;
+                }
+                // And they find things on the code map.
+                if let Some(task) = self.map_key(&key, physical_key, modifiers) {
                     return task;
                 }
                 // Copying from a commit.

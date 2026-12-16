@@ -143,24 +143,90 @@ fn project(path: &Path) -> Result<PathBuf, String> {
 /// Finds the `file#name` an agent gave, with the file's absolute path.
 /// Returns the project it is in too.
 fn find(given: &str) -> Result<(PathBuf, End), String> {
-    let (path, name) = given.split_once('#').map_or((given, ""), |(path, name)| (path, name.trim()));
-    // As the system writes it: `\` all through on Windows.
-    let path: PathBuf = Path::new(path.trim()).components().collect();
+    let (path, name) = split(given);
     if !path.is_file() {
         return Err(format!("There is no file {}.", path.display()));
     }
     let root = project(&path)?;
-    let file = path.strip_prefix(&root).unwrap_or(&path);
-    let file = file.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-    let Some(read) = read_file(&path) else {
+    let end = end_in(&root, &path, name)?;
+    Ok((root, end))
+}
+
+/// The path and the name in what an agent gave.
+fn split(given: &str) -> (PathBuf, &str) {
+    let (path, name) = given.split_once('#').map_or((given, ""), |(path, name)| (path, name.trim()));
+    // As the system writes it: `\` all through on Windows.
+    (Path::new(path.trim()).components().collect(), name)
+}
+
+/// The file at `path` of the project in folder `root`, or what is called
+/// `name` in it.
+fn end_in(root: &Path, path: &Path, name: &str) -> Result<End, String> {
+    let file = below(root, path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let Some(read) = read_file(path) else {
         return Err(format!("{file} is no code that the map reads."));
     };
     if name.is_empty() {
-        return Ok((root, End { name: file, text: read.outline.text }));
+        return Ok(End { name: file, text: read.outline.text });
     }
     let item = item_called(&read.outline, read.language, name).map_err(|why| format!("{file} {why}"))?;
-    let name = format!("{file}#{}", item.full_name(read.language));
-    Ok((root, End { name, text: item.text }))
+    Ok(End { name: format!("{file}#{}", item.full_name(read.language)), text: item.text })
+}
+
+/// `path` as seen from `root`, with `/` between its parts; `None` when it
+/// isn't in there.
+fn below(root: &Path, path: &Path) -> Option<String> {
+    let names = |path: &Path| path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(names(rest));
+    }
+    // Through a link, or written another way.
+    let (path, root) = (path.canonicalize().ok()?, root.canonicalize().ok()?);
+    path.strip_prefix(&root).ok().map(names)
+}
+
+/// Finds the places an agent gave, each a folder, a file or a function
+/// (`absolute path#name`), in one project: that of the `open` map, if they
+/// are in its folder, else their repository, else `folder`. With the open
+/// map's folder comes whether the map has all their files: one that hasn't
+/// is passed over for a repository within it, such as a worktree, whose files
+/// it may leave out. Returns the project's folder, and the places from there
+/// (`file#name`).
+pub fn locate(given: &[String], open: Option<(&Path, bool)>, folder: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    let paths: Vec<(PathBuf, &str)> = given.iter().map(|given| split(given)).collect();
+    for (path, name) in &paths {
+        if !path.exists() {
+            return Err(format!("There is no file or folder {}.", path.display()));
+        }
+        if path.is_dir() && !name.is_empty() {
+            return Err(format!("{} is a folder: {name} has to be given with the file it is in.", path.display()));
+        }
+    }
+    let Some((first, _)) = paths.first() else { return Err("No places were given.".into()) };
+    let holds = |root: &Path| paths.iter().all(|(path, _)| below(root, path).is_some());
+    let own = project(first);
+    let is_nearer =
+        |open: &Path| own.as_ref().is_ok_and(|own| below(open, own).is_some_and(|between| !between.is_empty()));
+    let root = match open.filter(|(open, has_all)| holds(open) && (*has_all || !is_nearer(open))) {
+        Some((open, _)) => open.to_path_buf(),
+        None => own.or_else(|why| {
+            let in_it = below(folder, first).is_some();
+            if in_it { Ok(folder.to_path_buf()) } else { Err(why) }
+        })?,
+    };
+    let ends = paths.iter().map(|(path, name)| {
+        let Some(below) = below(&root, path) else {
+            return Err(format!(
+                "{} is not in {}, where {} is: a map is of one project.",
+                path.display(),
+                root.display(),
+                first.display()
+            ));
+        };
+        if path.is_dir() { Ok(below) } else { end_in(&root, path, name).map(|end| end.name) }
+    });
+    let ends = ends.collect::<Result<_, _>>()?;
+    Ok((root, ends))
 }
 
 /// The item of a file called `name`, with what it belongs to or without
@@ -383,6 +449,42 @@ mod tests {
         assert!(why.contains("nothing was changed"), "{why}");
         assert!(remove(dir.path(), "server.py#main", None, None).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn places_are_located_in_one_project() {
+        let dir = shop();
+        // As the disk has it: the temporary folder may be a link.
+        let root = dir.path().to_path_buf();
+        let at = |place: &str| root.join(place).to_string_lossy().into_owned();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (found, ends) =
+            locate(&[at("web/client.ts#orders"), at("web"), at("web/client.ts")], None, elsewhere.path()).unwrap();
+        assert_eq!((found, ends.join(" ")), (root.clone(), "web/client.ts#orders web web/client.ts".into()));
+        // In the map that is open, though that is of a folder of it.
+        let open = root.join("web");
+        assert_eq!(
+            locate(&[at("web/client.ts#orders")], Some((&open, false)), elsewhere.path()).unwrap(),
+            (open.clone(), vec!["client.ts#orders".to_owned()])
+        );
+        // A repository within it, unless the map has its files too.
+        std::fs::create_dir_all(root.join(".trees/x/.git")).unwrap();
+        std::fs::write(root.join(".trees/x/a.py"), "def a(): pass\n").unwrap();
+        let within = [at(".trees/x/a.py#a")];
+        let located = |has_all: bool| locate(&within, Some((&root, has_all)), elsewhere.path()).unwrap();
+        assert_eq!(located(false), (root.join(".trees/x"), vec!["a.py#a".to_owned()]));
+        assert_eq!(located(true), (root.clone(), vec![".trees/x/a.py#a".to_owned()]));
+        // Not in a repository: the folder the session works in.
+        let file = elsewhere.path().join("a.py");
+        std::fs::write(&file, "def a(): pass\n").unwrap();
+        let loose = format!("{}#a", file.display());
+        assert_eq!(locate(std::slice::from_ref(&loose), Some((&open, true)), elsewhere.path()).unwrap().1, ["a.py#a"]);
+
+        let refused = |given: &[String]| locate(given, None, elsewhere.path()).unwrap_err();
+        assert!(refused(&[at("web/client.ts#order")]).contains("no function or type order. It has: orders."));
+        assert!(refused(&[at("web/none.ts")]).starts_with("There is no file or folder"));
+        assert!(refused(&[at("web#orders")]).contains("is a folder"));
+        assert!(refused(&[at("web/client.ts"), loose]).contains("a map is of one project"));
     }
 
     #[test]

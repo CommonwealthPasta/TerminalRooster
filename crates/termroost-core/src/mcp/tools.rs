@@ -14,6 +14,21 @@ const MAX_TASK_CHARS: usize = 2000;
 /// The most characters said of a piece of code with [`Tool::LinkCode`]: they
 /// show on an arrow of the map.
 const MAX_LABEL_CHARS: usize = 200;
+/// The most places shown at once with [`Tool::ShowOnCodeMap`]: more are no
+/// way to follow.
+const MAX_STOPS: usize = 30;
+const MAX_TITLE_CHARS: usize = 120;
+/// The most characters said of one of them.
+const MAX_NOTE_CHARS: usize = 600;
+
+/// A place that [`Tool::ShowOnCodeMap`] shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    /// A folder, a file, or a function in one (`path#name`).
+    pub place: String,
+    /// What there is to see there.
+    pub note: Option<String>,
+}
 
 /// A tool call, its arguments checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +69,14 @@ pub enum Tool {
         /// A folder, a file, or a function in one (`path#name`).
         place: String,
     },
+    /// The parts of a project's map with these words in their names.
+    SearchCodeMap {
+        /// A file or folder of the project.
+        path: PathBuf,
+        query: String,
+    },
+    /// Show the user places on the map, one after the other.
+    ShowOnCodeMap { title: String, stops: Vec<Stop> },
     /// Say what the code doesn't: what a function has to do with another, or
     /// with something that isn't code of the project.
     LinkCode {
@@ -97,6 +120,10 @@ impl std::fmt::Debug for Logged<'_> {
             Tool::AddTask { title, project } => {
                 f.debug_struct("AddTask").field("chars", &title.chars().count()).field("project", project).finish()
             }
+            Tool::SearchCodeMap { path, query } => {
+                f.debug_struct("SearchCodeMap").field("path", path).field("chars", &query.chars().count()).finish()
+            }
+            Tool::ShowOnCodeMap { stops, .. } => f.debug_struct("ShowOnCodeMap").field("stops", &stops.len()).finish(),
             // Where it is in the code, not what is said of it.
             Tool::LinkCode { from, to, label } => f
                 .debug_struct("LinkCode")
@@ -141,6 +168,8 @@ const OPEN_FILE: &str = "open_file";
 const LIST_PROJECTS: &str = "list_projects";
 const ADD_TASK: &str = "add_task";
 const READ_CODE_MAP: &str = "read_code_map";
+const SEARCH_CODE_MAP: &str = "search_code_map";
+const SHOW_ON_CODE_MAP: &str = "show_on_code_map";
 const LINK_CODE: &str = "link_code";
 const UNLINK_CODE: &str = "unlink_code";
 const LIST_CODE_LINKS: &str = "list_code_links";
@@ -280,9 +309,9 @@ pub(crate) fn list() -> Value {
             "title": "Read code map",
             "description": "Says what uses a part of a project and what it uses, from Terminal Rooster's map of \
                 the project's code, which language servers resolved: useful before changing something others \
-                rely on. It also gives the links and notes added with link_code. The user must have the map \
-                open (the map button of the Files tab). It answers once the map has caught up with the files, \
-                which can take a while when it was just opened.",
+                rely on. It also gives the links and notes added with link_code. The map must be open: the \
+                user opens it with the map button of the Files tab, and show_on_code_map does too. It answers \
+                once the map has caught up with the files, which can take a while when it was just opened.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -297,6 +326,85 @@ pub(crate) fn list() -> Value {
                 "additionalProperties": false,
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
+            "name": SEARCH_CODE_MAP,
+            "title": "Search code map",
+            "description": "Finds functions, types, files and folders by name on Terminal Rooster's map of a \
+                project's code, and what was said of them with link_code. Gives each one's place, as \
+                read_code_map and show_on_code_map take it, its line, and how many others use it and it uses. \
+                The map must be open, as for read_code_map.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Any file or folder of the project, as an absolute path.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Words to look for, in any order. Each must be in a part's name or in \
+                            the path to it: cart total finds Cart::total, and total in cart.rs.",
+                    },
+                },
+                "required": ["path", "query"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
+            "name": SHOW_ON_CODE_MAP,
+            "title": "Show on code map",
+            "description": "Shows the user where something happens in the code, on Terminal Rooster's map of the \
+                whole project: the places are numbered and joined in the order given, with your note on each, \
+                and the user goes from one to the next. Call it when the user asks to see where something is, \
+                how something works, or what a change touches: give the places as what happens goes through \
+                them, such as from a click to what is saved. It opens the map, in the session you run in, \
+                where it takes the place of the terminals until the user goes back to them. The user may not \
+                know the code: in notes, say what happens there rather than how it is written. It answers \
+                with which places the code doesn't join directly. Showing others replaces them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "maxLength": MAX_TITLE_CHARS,
+                        "description": "What the places show together, in a few words: How a session is closed.",
+                    },
+                    "places": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_STOPS,
+                        "description": "In the order to look at them. About 3 to 8 are easy to follow.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "place": {
+                                    "type": "string",
+                                    "description": "A function or type, a file, or a folder, as an absolute \
+                                        path: /src/app/cart.rs#Cart::total. Members are written as in the \
+                                        language: Cart::total in Rust, Cart.total elsewhere.",
+                                },
+                                "note": {
+                                    "type": "string",
+                                    "maxLength": MAX_NOTE_CHARS,
+                                    "description": "What happens there, in a sentence or two.",
+                                },
+                            },
+                            "required": ["place"],
+                            "additionalProperties": false,
+                        },
+                    },
+                },
+                "required": ["title", "places"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
         },
         {
             "name": LINK_CODE,
@@ -406,6 +514,8 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
         LIST_PROJECTS => &[],
         ADD_TASK => &["title", "project"],
         READ_CODE_MAP => &["place"],
+        SEARCH_CODE_MAP => &["path", "query"],
+        SHOW_ON_CODE_MAP => &["title", "places"],
         LINK_CODE => &["from", "to", "label"],
         UNLINK_CODE => &["path", "from", "to", "label"],
         LIST_CODE_LINKS => &["path"],
@@ -432,8 +542,7 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
     };
     let required = |arg: &str| optional(arg)?.ok_or_else(|| wrong(arg, "given"));
     // A place in the code: an absolute path, perhaps with a name after `#`.
-    let place = |arg: &str| {
-        let place = required(arg)?;
+    let absolute = |arg: &str, place: String| {
         let path = place.split('#').next().unwrap_or_default();
         if PathBuf::from(path).is_absolute() {
             Ok(place)
@@ -441,6 +550,7 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             Err(wrong(arg, "an absolute path, with # and the function's name"))
         }
     };
+    let place = |arg: &str| absolute(arg, required(arg)?);
     match name {
         LIST_SESSIONS => Ok(Tool::ListSessions),
         CLOSE_SESSION => {
@@ -480,6 +590,39 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             Ok(Tool::AddTask { title, project })
         }
         READ_CODE_MAP => Ok(Tool::ReadCodeMap { place: place("place")? }),
+        SEARCH_CODE_MAP => Ok(Tool::SearchCodeMap { path: path("a file or folder")?, query: required("query")? }),
+        SHOW_ON_CODE_MAP => {
+            let title = required("title")?;
+            if title.chars().count() > MAX_TITLE_CHARS {
+                return Err(wrong("title", &format!("at most {MAX_TITLE_CHARS} characters")));
+            }
+            let places = args.get("places").and_then(Value::as_array).filter(|places| !places.is_empty());
+            let places = places.ok_or_else(|| wrong("places", "a list with at least one place"))?;
+            if places.len() > MAX_STOPS {
+                return Err(wrong("places", &format!("at most {MAX_STOPS}")));
+            }
+            let stop = |(at, given): (usize, &Value)| {
+                let called = format!("places[{at}]");
+                let text = |key: &str| match given.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(text)) => Ok(Some(text.trim().to_owned()).filter(|text| !text.is_empty())),
+                    Some(_) => Err(wrong(&format!("{called}.{key}"), "a text")),
+                };
+                // A place by itself is one without a note.
+                let given_place = match given {
+                    Value::String(place) => Some(place.trim().to_owned()).filter(|place| !place.is_empty()),
+                    _ => text("place")?,
+                };
+                let place = given_place.ok_or_else(|| wrong(&format!("{called}.place"), "given"))?;
+                let note = text("note")?;
+                if note.as_ref().is_some_and(|note| note.chars().count() > MAX_NOTE_CHARS) {
+                    return Err(wrong(&format!("{called}.note"), &format!("at most {MAX_NOTE_CHARS} characters")));
+                }
+                Ok(Stop { place: absolute(&format!("{called}.place"), place)?, note })
+            };
+            let stops = places.iter().enumerate().map(stop).collect::<Result<_, _>>()?;
+            Ok(Tool::ShowOnCodeMap { title, stops })
+        }
         LINK_CODE => {
             let label = required("label")?;
             if label.chars().count() > MAX_LABEL_CHARS {
@@ -525,7 +668,7 @@ mod tests {
         let tools = list();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         let sessions = [LIST_SESSIONS, CLOSE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK];
-        let code = [READ_CODE_MAP, LINK_CODE, UNLINK_CODE, LIST_CODE_LINKS];
+        let code = [READ_CODE_MAP, SEARCH_CODE_MAP, SHOW_ON_CODE_MAP, LINK_CODE, UNLINK_CODE, LIST_CODE_LINKS];
         assert_eq!(names, [&sessions[..], &code].concat());
         for t in tools.as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
@@ -648,6 +791,45 @@ mod tests {
         // A log gets where, not what.
         let tool = Tool::LinkCode { from: "a#b".into(), to: None, label: "secret".into() };
         assert!(!format!("{:?}", tool.logged()).contains("secret"));
+    }
+
+    #[test]
+    fn places_to_show_on_the_map() {
+        let file = std::env::temp_dir().join("client.ts").to_string_lossy().into_owned();
+        let orders = format!("{file}#orders");
+        let shown = json!({"title": " How orders load ", "places": [
+            {"place": orders, "note": "Asks the server."},
+            {"place": file, "note": null},
+            orders,
+        ]});
+        let stop = |place: &str, note: Option<&str>| Stop { place: place.into(), note: note.map(str::to_owned) };
+        let tool = Tool::ShowOnCodeMap {
+            title: "How orders load".into(),
+            stops: vec![stop(&orders, Some("Asks the server.")), stop(&file, None), stop(&orders, None)],
+        };
+        assert_eq!(parse("show_on_code_map", &args(shown)), Ok(tool.clone()));
+        assert_eq!(serde_json::from_str::<Tool>(&serde_json::to_string(&tool).unwrap()).unwrap(), tool);
+        assert_eq!(format!("{:?}", tool.logged()), "ShowOnCodeMap { stops: 3 }");
+        assert_eq!(
+            parse("search_code_map", &args(json!({"path": file, "query": " order "}))),
+            Ok(Tool::SearchCodeMap { path: file.clone().into(), query: "order".into() })
+        );
+
+        let refused = |a: Value| match parse("show_on_code_map", &args(a)) {
+            Err(ParseError::Arguments(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({"places": [orders]})), "title must be given.");
+        for places in [json!(null), json!([]), json!(orders)] {
+            let why = refused(json!({"title": "x", "places": places}));
+            assert_eq!(why, "places must be a list with at least one place.");
+        }
+        assert_eq!(refused(json!({"title": "x", "places": [orders, {"note": "x"}]})), "places[1].place must be given.");
+        assert_eq!(
+            refused(json!({"title": "x", "places": [{"place": "client.ts#orders"}]})),
+            "places[0].place must be an absolute path, with # and the function's name."
+        );
+        assert_eq!(refused(json!({"title": "x", "places": vec![orders; 31]})), "places must be at most 30.");
     }
 
     #[test]

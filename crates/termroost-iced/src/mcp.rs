@@ -2,7 +2,8 @@
 //! `termroost_core::mcp`), while it is turned on in Settings: they list
 //! the sessions, close one, remove a git worktree with its sessions, as
 //! the Worktrees dialog does, show the user a file as the Files tab
-//! does, or list the projects and add a task to the list of one.
+//! does, or list the projects and add a task to the list of one. What they
+//! do with the code map is in `code_map::trail`.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -134,6 +135,8 @@ impl App {
                 Tool::ListProjects => call.answer(self.list_projects(&call.ancestors, call.host.as_deref())),
                 Tool::AddTask { title, project } => return self.agent_adds_task(&call, title, project),
                 Tool::ReadCodeMap { place } => return self.read_code_map(call, place),
+                Tool::SearchCodeMap { path, query } => return self.search_code_map(call, &path, query),
+                Tool::ShowOnCodeMap { title, stops } => return self.agent_shows(call, title, stops),
                 Tool::LinkCode { from, to, label } => {
                     on_code(call, move || said::add(&from, to.as_deref(), &label));
                 }
@@ -170,6 +173,13 @@ impl App {
         };
         let shells: Vec<(u32, PaneId)> = s.panes.values().filter_map(|p| Some((shell(p.id)?, p.id))).collect();
         ancestors.iter().find_map(|pid| shells.iter().find(|(shell, _)| shell == pid).map(|(_, pane)| *pane))
+    }
+
+    /// What the agent with `ancestors`, on this computer, is called, if it
+    /// is one that is known in one of our terminals.
+    pub(crate) fn callers_agent(&self, ancestors: &[u32]) -> Option<&'static str> {
+        let pane = self.callers_terminal(ancestors, None)?;
+        Some(self.core.state().pane(pane)?.agent.as_ref()?.kind.label())
     }
 
     fn list_sessions(&self, ancestors: &[u32], host: Option<&str>) -> ToolResult {
@@ -415,7 +425,7 @@ impl App {
 
     /// The session a file opens in for the agent with `ancestors`, and the
     /// folder it works in.
-    fn opens_in(&self, ancestors: &[u32], host: Option<&str>) -> Option<(TabId, PathBuf)> {
+    pub(crate) fn opens_in(&self, ancestors: &[u32], host: Option<&str>) -> Option<(TabId, PathBuf)> {
         let s = self.core.state();
         let session = s.tab(self.caller(ancestors, host).or_else(|| self.active_tab_id())?)?;
         Some((session.id, s.tab_working_dir(session)))
@@ -614,7 +624,7 @@ fn as_listed(machine: &Machine, path: &Path, root: &Path) -> PathBuf {
 }
 
 /// "agents (TermRoost)".
-fn session_name(s: &AppState, t: &Tab) -> String {
+pub(crate) fn session_name(s: &AppState, t: &Tab) -> String {
     match s.project(t.project) {
         Some(p) => format!("{} ({})", t.title, p.name),
         None => t.title.clone(),

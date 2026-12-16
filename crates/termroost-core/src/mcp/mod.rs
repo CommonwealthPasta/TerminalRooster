@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::proto::{new_token, token_matches};
 pub use stdio::serve_stdio;
-pub use tools::{BranchChoice, Tool};
+pub use tools::{BranchChoice, Stop, Tool};
 
 /// Longer requests and answers are taken for garbage.
 const MAX_LINE: u64 = 1 << 20;

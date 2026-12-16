@@ -7,6 +7,7 @@
 //! program does rather than what looks alike.
 
 pub mod commits;
+mod find;
 pub mod graph;
 mod language;
 pub mod links;
@@ -14,5 +15,6 @@ pub mod outline;
 pub mod said;
 pub mod scan;
 pub mod scene;
+pub mod whole;
 
 pub use language::Language;

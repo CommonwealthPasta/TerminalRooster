@@ -1,6 +1,9 @@
 //! The map of a project's code: its parts, and what uses what. It opens
-//! from the Files tab among a session's open files, starts at the project's
-//! largest parts, and goes down to single functions.
+//! from the Files tab among a session's open files. It shows the whole
+//! project at once (`whole`), to zoom in on, or one part at a time, from the
+//! project's largest down to single functions (`canvas`). Things on it are
+//! found by name (`search`), and agents show the user places on it, one
+//! after the other (`trail`).
 //!
 //! The project's files are read on a thread, again each time they change
 //! (`termroost_core::code_map::scan`). What their names refer to is asked of
@@ -11,20 +14,27 @@
 mod canvas;
 mod compare;
 mod layout;
+mod loading;
+mod nest;
+mod search;
+mod trail;
 mod view;
+mod whole;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::{Rectangle, Task};
+use iced::{Point, Rectangle, Task};
 use serde_json::{Value, json};
+use termroost_core::TabId;
 use termroost_core::code_map::graph::{Graph, Note, Place};
 use termroost_core::code_map::links::{Links, Progress};
 use termroost_core::code_map::said::{self, Said};
 use termroost_core::code_map::scan::{Batch, Scanner};
-use termroost_core::code_map::scene::{Change, Detail, Options, Part, Scene, Scope, Sight};
+use termroost_core::code_map::scene::{Arrow, Change, Detail, Options, Part, Scene, Scope, Sight};
+use termroost_core::code_map::whole::Whole;
 use termroost_core::git::{Commit, Repo, is_within, same_path};
 use termroost_core::lsp::client::{Answer, RequestId, Status};
 use termroost_core::mcp::{Call, ToolResult};
@@ -34,6 +44,9 @@ use crate::editor::{DocId, DocKind, OpenFile};
 use canvas::{Camera, Did};
 use compare::{Against, Commits, Compared};
 use layout::Plan;
+use nest::Nest;
+use trail::{Asked, Located, Trail};
+use whole::{Aim, Look, Stop};
 
 /// How often a map that isn't complete asks on, and shows what is new.
 pub const TICK: Duration = Duration::from_millis(400);
@@ -49,6 +62,9 @@ const KEPT_UP: Duration = Duration::from_secs(120);
 const MAX_LISTED: usize = 150;
 /// How often, at most, the map is drawn anew while it is first asked about.
 const REDRAW: Duration = Duration::from_millis(1200);
+/// The most arrows between the parts of one part while none is picked. The
+/// rest are there once one of their ends is.
+const MAIN_ARROWS: usize = 12;
 
 #[derive(Clone, Debug)]
 pub enum MapMsg {
@@ -62,10 +78,29 @@ pub enum MapMsg {
     Drawn(DocId, Arc<Graph>),
     /// Time to ask on.
     Tick,
-    /// Something done on the map.
+    /// Something done on the map of one part.
     Did(DocId, Did),
-    /// Stand somewhere else.
+    /// Something done on the map of the whole project.
+    DidOnWhole(DocId, whole::Did),
+    /// Show the whole project at once, or one part at a time.
+    ShowWhole(DocId, bool),
+    /// Go to a part.
     Go(DocId, Scope),
+    /// Show one part by itself, with what uses it and what it uses.
+    Focus(DocId, Scope),
+    /// Nothing is picked any more.
+    Unpick(DocId),
+    /// What is looked for.
+    Query(DocId, String),
+    /// Go to the next thing that was found, or the one before.
+    NextFound(DocId, bool),
+    /// Go to one of the places an agent shows, by its number; `None`: all
+    /// of them.
+    Step(DocId, Option<usize>),
+    /// The places an agent shows are no longer needed.
+    EndTrail(DocId),
+    /// The places an agent wants to show in a session were looked for.
+    Located(Box<Located>),
     /// Show what is there for tests, or don't.
     Tests(DocId, bool),
     /// Show where types are only named, or don't.
@@ -95,7 +130,16 @@ impl MapMsg {
     /// Whether the message may be logged: not what is in people's files,
     /// nor each move of the pointer.
     pub fn loggable(&self) -> bool {
-        matches!(self, MapMsg::Open | MapMsg::Tests(..) | MapMsg::Types(..) | MapMsg::ClearChanges(_))
+        matches!(
+            self,
+            MapMsg::Open
+                | MapMsg::ShowWhole(..)
+                | MapMsg::Step(..)
+                | MapMsg::EndTrail(_)
+                | MapMsg::Tests(..)
+                | MapMsg::Types(..)
+                | MapMsg::ClearChanges(_)
+        )
     }
 }
 
@@ -124,12 +168,90 @@ struct Facts {
     changed_uses: Vec<Detail>,
 }
 
-/// An agent that waits to hear what the map says of a place.
+/// An agent that waits to hear what it asked of the map.
 struct Reader {
     call: Call,
-    /// `absolute path#name`.
-    place: String,
+    asked: Asked,
     since: Instant,
+}
+
+/// What is looked at on the map of the whole project.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Goal {
+    #[default]
+    All,
+    Parts(Vec<Part>),
+    /// Where the user moved it.
+    Free(Look),
+}
+
+/// Where one was on the map, to go back to.
+#[derive(Clone, Debug, PartialEq)]
+enum Spot {
+    /// One part at a time.
+    Part(Scope),
+    /// On the whole, with what was picked and which of an agent's places
+    /// was looked at.
+    Whole(Goal, Option<Part>, Option<usize>),
+}
+
+/// The whole project, as it is arranged and looked at.
+#[derive(Default)]
+struct Overall {
+    parts: Whole,
+    /// The arrows to show with no part picked.
+    main: Vec<Arrow>,
+    nest: Nest,
+    /// How wide the space it gets is for its height, once that is known.
+    shape: Option<f32>,
+    goal: Goal,
+    /// Counts the times the goal changed to something to go to.
+    flights: u64,
+    /// It was arranged before all that uses something was known, or for
+    /// another space.
+    is_unsettled: bool,
+    /// There is far more, or less, to make room for: it is arranged anew the
+    /// next time it is worked out, wherever one is.
+    starts_over: bool,
+}
+
+impl Overall {
+    fn aim(&self) -> Aim {
+        match &self.goal {
+            Goal::All => Aim::All,
+            Goal::Parts(parts) => {
+                // Several functions, with the files they are in.
+                let place = |part: &Part| {
+                    let at = self.parts.nearest(part)?;
+                    let is_one_of = parts.len() > 1 && matches!(part, Part::Item(_));
+                    let shown = if is_one_of { self.parts.nodes[at].up.unwrap_or(at) } else { at };
+                    Some(self.nest.places[shown])
+                };
+                let all = parts.iter().filter_map(place).reduce(|a, b| a.union(&b));
+                all.map_or(Aim::All, Aim::At)
+            }
+            Goal::Free(look) => Aim::Free(*look),
+        }
+    }
+
+    fn fly(&mut self, goal: Goal) {
+        self.goal = goal;
+        self.flights += 1;
+    }
+}
+
+/// The `arrows` between the parts of each part that are there to see with no
+/// part picked: those that stand for most, and all that came or went, or that
+/// something was said of.
+fn main_arrows(whole: &Whole, mut arrows: Vec<Arrow>) -> Vec<Arrow> {
+    arrows.sort_by_key(|arrow| std::cmp::Reverse(layout::strength(arrow)));
+    let mut drawn: HashMap<Option<usize>, usize> = HashMap::new();
+    arrows.retain(|arrow| {
+        let drawn = drawn.entry(whole.nodes[arrow.from].up).or_default();
+        *drawn += 1;
+        *drawn <= MAIN_ARROWS || !arrow.notes.is_empty() || arrow.change.is_some_and(|c| c != Change::Changed)
+    });
+    arrows
 }
 
 /// A project's map, open in place of the terminals.
@@ -149,6 +271,9 @@ pub struct MapDoc {
     progress: Progress,
     /// A thread makes the next map.
     drawing: bool,
+    /// When what is drawn was known, and what the thread is at.
+    drawn_of: Option<Instant>,
+    drawing_of: Option<Instant>,
     /// More is known than what is drawn.
     stale: bool,
     drawn_at: Option<Instant>,
@@ -167,9 +292,22 @@ pub struct MapDoc {
     /// The commits to choose from, while their menu is open.
     commits: Option<Commits>,
 
-    /// Where one stands; `None` until there is something to stand on.
+    /// The whole project is shown, not one part at a time.
+    is_whole: bool,
+    overall: Overall,
+    /// What is looked for by name.
+    query: String,
+    /// What has it, the best first, and where that is on the whole map.
+    found: Vec<Part>,
+    found_at: HashSet<usize>,
+    /// What an agent shows.
+    trail: Option<Trail>,
+    /// Where that is on the whole map.
+    stops: Vec<Stop>,
+    /// Where one stands, with one part at a time; `None` until there is
+    /// something to stand on.
     scope: Option<Scope>,
-    back: Vec<Scope>,
+    back: Vec<Spot>,
     options: Options,
     way: Vec<(String, Scope)>,
     scene: Scene,
@@ -201,6 +339,8 @@ impl MapDoc {
             read: false,
             progress: Progress::default(),
             drawing: false,
+            drawn_of: None,
+            drawing_of: None,
             stale: false,
             drawn_at: None,
             reading: false,
@@ -211,6 +351,13 @@ impl MapDoc {
             since: None,
             compared: None,
             commits: None,
+            is_whole: true,
+            overall: Overall::default(),
+            query: String::new(),
+            found: Vec::new(),
+            found_at: HashSet::new(),
+            trail: None,
+            stops: Vec::new(),
             scope: None,
             back: Vec::new(),
             options: Options::default(),
@@ -267,6 +414,10 @@ impl MapDoc {
                 start
             }
         };
+        if self.is_whole {
+            self.look_at_whole();
+            return;
+        }
         let scene = self.sight().scene(&scope);
         self.way = self.sight().way(&scope);
         self.plan = if afresh {
@@ -281,18 +432,86 @@ impl MapDoc {
         if afresh {
             self.camera = Camera::default();
         }
+        self.look_for();
         self.gather();
+    }
+
+    /// Works out the map of the whole project. What is arranged already
+    /// stays about where it is.
+    fn look_at_whole(&mut self) {
+        let starts_over = std::mem::take(&mut self.overall.starts_over);
+        let afresh = starts_over || (self.overall.is_unsettled && self.is_home());
+        let parts = self.sight().whole();
+        // All of them say what goes left of what, not only those to see.
+        let between = parts.between();
+        let overall = &mut self.overall;
+        overall.is_unsettled &= !afresh;
+        let kept = (!afresh).then_some(&overall.nest);
+        let nest = nest::nest(&parts, &between, overall.shape, kept);
+        let before = std::mem::replace(&mut overall.nest, nest);
+        overall.main = main_arrows(&parts, between);
+        let parts_before = std::mem::replace(&mut overall.parts, parts);
+        // Where the user moved the map, and where they were before: at what
+        // they saw there, wherever that went.
+        let spots = self.back.iter_mut().filter_map(|spot| match spot {
+            Spot::Whole(goal, ..) => Some(goal),
+            Spot::Part(_) => None,
+        });
+        for goal in spots.chain([&mut overall.goal]) {
+            if let Goal::Free(look) = goal {
+                let ends = moved_around(&parts_before, &before, &overall.parts, &overall.nest, look.middle());
+                *look = ends.map_or(*look, |(from, to)| look.moved(from, to));
+            }
+        }
+        self.version += 1;
+        self.look_for();
+        self.find_stops();
+        self.gather();
+    }
+
+    /// How much is known of what there is to know, of 1, while the project is
+    /// first mapped; `None` while that can't be told.
+    fn first_done(&self) -> Option<f32> {
+        let Progress { known, unknown, total } = self.progress;
+        let answered = known + unknown;
+        (self.read && answered > 0).then(|| answered as f32 / total.max(1) as f32)
+    }
+
+    /// All of the project is seen, with nothing picked.
+    fn is_home(&self) -> bool {
+        self.overall.goal == Goal::All && self.picked.is_none()
+    }
+
+    /// Works out what is said of what is picked now. Once one is back at all
+    /// of the project, it is arranged anew if it waits for that.
+    fn picked_another(&mut self) {
+        if self.is_whole && self.overall.is_unsettled && self.is_home() {
+            self.look(false);
+        } else {
+            self.gather();
+        }
+    }
+
+    /// Where one is on the whole map: at the picked part, if one is.
+    fn whole_scope(&self) -> Scope {
+        self.picked.as_ref().map_or_else(|| self.sight().start(), Part::scope)
     }
 
     /// Works out what is said of the picked part, or of the function one
     /// stands at.
     fn gather(&mut self) {
-        let part = match (&self.picked, &self.scope) {
+        let scope = if self.is_whole { Some(self.whole_scope()) } else { self.scope.clone() };
+        if self.is_whole
+            && let Some(scope) = &scope
+        {
+            self.way = self.sight().way(scope);
+        }
+        let part = match (&self.picked, &scope) {
             (Some(part), _) => part.clone(),
             (None, Some(Scope::Item(place))) => Part::of(place.clone()),
             _ => {
                 let (changed, changed_uses) =
-                    self.scope.as_ref().map(|scope| self.sight().changes(scope)).unwrap_or_default();
+                    scope.as_ref().map(|scope| self.sight().changes(scope)).unwrap_or_default();
                 self.facts = Facts { changed, changed_uses, ..Facts::default() };
                 return;
             }
@@ -304,22 +523,48 @@ impl MapDoc {
         self.facts = Facts { notes, used_by, uses, ..Facts::default() };
     }
 
+    /// Where one is, to go back to.
+    fn spot(&self) -> Option<Spot> {
+        if self.is_whole {
+            let step = self.trail.as_ref().and_then(|trail| trail.at);
+            return Some(Spot::Whole(self.overall.goal.clone(), self.picked.clone(), step));
+        }
+        self.scope.clone().map(Spot::Part)
+    }
+
+    /// Shows one part, by itself.
     fn go(&mut self, scope: Scope) {
-        if self.scope.as_ref() == Some(&scope) {
+        if !self.is_whole && self.scope.as_ref() == Some(&scope) {
             return;
         }
-        self.back.extend(self.scope.replace(scope));
+        self.back.extend(self.spot());
+        self.is_whole = false;
+        self.scope = Some(scope);
         self.picked = None;
         self.look(true);
     }
 
-    /// Goes back to where one stood before. Returns whether there was such
-    /// a place.
+    /// Goes back to where one was before. Returns whether there was such a
+    /// place.
     pub fn go_back(&mut self) -> bool {
-        let Some(scope) = self.back.pop() else { return false };
-        self.scope = Some(scope);
-        self.picked = None;
-        self.look(true);
+        match self.back.pop() {
+            None => return false,
+            Some(Spot::Part(scope)) => {
+                self.is_whole = false;
+                self.scope = Some(scope);
+                self.picked = None;
+                self.look(true);
+            }
+            Some(Spot::Whole(goal, picked, step)) => {
+                let was_whole = std::mem::replace(&mut self.is_whole, true);
+                self.picked = picked;
+                if let Some(trail) = &mut self.trail {
+                    trail.at = step.filter(|step| *step < trail.steps.len());
+                }
+                self.overall.fly(goal);
+                if was_whole { self.picked_another() } else { self.look(false) }
+            }
+        }
         true
     }
 
@@ -333,18 +578,102 @@ impl MapDoc {
         true
     }
 
-    /// What it says of `place` (`absolute path#name`), for an agent.
-    fn says_of(&self, place: &str) -> ToolResult {
+    /// Switches between the whole project and one part at a time, staying
+    /// at what is picked.
+    fn show_whole(&mut self, whole: bool) {
+        if whole == self.is_whole {
+            return;
+        }
+        if !whole {
+            let scope = match &self.picked {
+                Some(part) => part.scope(),
+                None => self.scope.clone().unwrap_or_else(|| self.sight().start()),
+            };
+            return self.go(scope);
+        }
+        self.back.extend(self.spot());
+        self.is_whole = true;
+        let at = self.scope.clone().filter(|scope| *scope != self.sight().start());
+        match self.picked.clone().or_else(|| at.map(part_at)).map(on_whole) {
+            Some(part) => {
+                self.picked = Some(part.clone());
+                self.overall.fly(Goal::Parts(vec![part]));
+            }
+            None => self.overall.fly(Goal::All),
+        }
+        self.look(false);
+    }
+
+    /// Goes to a part, on whichever map is shown, and picks it. `false` when
+    /// that is where one is.
+    fn visit(&mut self, part: &Part) -> bool {
+        if !self.is_whole {
+            return self.enter(part);
+        }
+        let part = &on_whole(part.clone());
+        if part.scope() == self.sight().start() {
+            self.go_home();
+            return true;
+        }
+        let goal = Goal::Parts(vec![part.clone()]);
+        if self.picked.as_ref() == Some(part) && self.overall.goal == goal {
+            return false;
+        }
+        // The first click of a double click picked it already: before that
+        // one was at what one had gone to.
+        if self.picked.as_ref() == Some(part) {
+            self.picked = match &self.overall.goal {
+                Goal::Parts(parts) if parts.len() == 1 => parts.first().cloned(),
+                _ => None,
+            };
+        }
+        self.back.extend(self.spot());
+        self.picked = Some(part.clone());
+        self.overall.fly(goal);
+        self.gather();
+        true
+    }
+
+    /// Shows all of the project, with nothing picked.
+    fn go_home(&mut self) {
+        if self.picked.is_some() || self.overall.goal != Goal::All {
+            self.back.extend(self.spot());
+        }
+        self.picked = None;
+        if let Some(trail) = &mut self.trail {
+            trail.at = None;
+        }
+        self.overall.fly(Goal::All);
+        self.picked_another();
+    }
+
+    /// Whether there is code on the map in `folder`.
+    fn has_folder(&self, folder: &str) -> bool {
+        let is_in =
+            |file: &str| file.strip_prefix(folder).is_some_and(|rest| folder.is_empty() || rest.starts_with('/'));
+        self.now.places.keys().any(|place| place.outside_name().is_none() && is_in(&place.file))
+    }
+
+    /// The part an agent calls `place` (`absolute path#name`).
+    fn part_called(&self, place: &str) -> Result<Part, String> {
         let (path, name) = place.split_once('#').unwrap_or((place, ""));
         let path: PathBuf = Path::new(path).components().collect();
         let below = path.components().skip(self.root.components().count());
         let file = below.map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
         let place = Place { file: file.as_str().into(), name: name.trim().into(), nth: 0 };
-        let part = match (place.is_top(), self.now.places.contains_key(&place)) {
-            (false, true) => Part::Item(place),
-            (true, true) => Part::File(place.file),
-            (true, false) if path.is_dir() => Part::Folder(place.file),
-            _ => return ToolResult::error(format!("{} is not on the map.", place.end())),
+        match (place.is_top(), self.now.places.contains_key(&place)) {
+            (false, true) => Ok(Part::Item(place)),
+            (true, true) => Ok(Part::File(place.file)),
+            (true, false) if self.has_folder(&place.file) => Ok(Part::Folder(place.file)),
+            _ => Err(format!("{} is not on the map.", place.end())),
+        }
+    }
+
+    /// What it says of `place` (`absolute path#name`), for an agent.
+    fn says_of(&self, place: &str) -> ToolResult {
+        let part = match self.part_called(place) {
+            Ok(part) => part,
+            Err(why) => return ToolResult::error(why),
         };
         let sight = Sight { before: None, options: Options { tests: true, types: true }, now: &self.now };
         let listed = |ties: Vec<Tie>| -> Vec<Value> {
@@ -369,6 +698,45 @@ impl MapDoc {
             said["incomplete"] = json!("The map is still being made: ask again in a minute for all of it.");
         }
         ToolResult::ok(serde_json::to_string_pretty(&said).expect("serializes"))
+    }
+}
+
+/// What `part` is on the map of the whole project: the top level of a file is
+/// the file there.
+fn on_whole(part: Part) -> Part {
+    match part {
+        Part::Item(place) if place.is_top() => Part::File(place.file),
+        part => part,
+    }
+}
+
+/// Where the smallest file or folder that is around `at` was on the plan, and
+/// where it is now. `None` when nothing was there.
+fn moved_around(before: &Whole, was: &Nest, now: &Whole, is: &Nest, at: Point) -> Option<(Rectangle, Rectangle)> {
+    let mut here = was.places.first().filter(|all| all.contains(at)).map(|_| 0)?;
+    let is_around = |part: &&usize| {
+        matches!(before.nodes[**part].block.part, Part::File(_) | Part::Folder(_)) && was.places[**part].contains(at)
+    };
+    while let Some(inner) = before.nodes[here].parts.iter().find(is_around) {
+        here = *inner;
+    }
+    // One that is gone: what it was in.
+    let still = std::iter::once(here).chain(before.above(here));
+    let mut still = still.filter_map(|part| Some((part, now.find(&before.nodes[part].block.part)?)));
+    still.next().map(|(from, to)| (was.places[from], is.places[to]))
+}
+
+/// Why there is no map of a folder that is [`too_wide`].
+fn no_map_of(root: &Path) -> String {
+    format!("{} is more than one project: there is no map of it.", root.display())
+}
+
+/// The part one stands at.
+fn part_at(scope: Scope) -> Part {
+    match scope {
+        Scope::Folder(folder) => Part::Folder(folder),
+        Scope::File(file) => Part::File(file),
+        Scope::Item(place) => Part::of(place),
     }
 }
 
@@ -465,6 +833,7 @@ impl App {
             MapMsg::Drawn(id, graph) => {
                 let Some(map) = self.map_mut(id) else { return Task::none() };
                 map.drawing = false;
+                map.drawn_of = map.drawing_of.take();
                 map.drawn_at = Some(Instant::now());
                 // The first whole one is arranged afresh, by its arrows; what
                 // changes later leaves what is there in its place.
@@ -473,6 +842,9 @@ impl App {
                 map.now = graph;
                 if whole {
                     map.since = Some(map.now.clone());
+                    // Now it is known what uses what: arranged by that, but
+                    // not while someone is looking around in it.
+                    map.overall.is_unsettled = true;
                 }
                 map.look(whole || first);
                 let next = self.draw_map(id);
@@ -501,14 +873,83 @@ impl App {
                     }
                 }
             }
+            MapMsg::DidOnWhole(id, did) => {
+                let Some(map) = self.map_mut(id) else { return Task::none() };
+                match did {
+                    whole::Did::Looked(aim) => {
+                        if let Aim::Free(look) = aim {
+                            map.overall.goal = Goal::Free(look);
+                        }
+                    }
+                    whole::Did::Shaped(shape) => {
+                        map.overall.shape = Some(shape);
+                        map.overall.is_unsettled = true;
+                        map.look(false);
+                    }
+                    whole::Did::Picked(part) => {
+                        map.picked = part;
+                        map.picked_another();
+                    }
+                    whole::Did::Entered(part) => {
+                        // At the function already: its code.
+                        if !map.visit(&part)
+                            && let Part::Item(place) = part
+                        {
+                            return self.open_place(id, &place);
+                        }
+                    }
+                }
+            }
+            MapMsg::ShowWhole(id, whole) => {
+                if let Some(map) = self.map_mut(id) {
+                    map.show_whole(whole);
+                }
+            }
             MapMsg::Go(id, scope) => {
+                if let Some(map) = self.map_mut(id) {
+                    if map.is_whole {
+                        map.visit(&part_at(scope));
+                    } else {
+                        map.go(scope);
+                    }
+                }
+            }
+            MapMsg::Focus(id, scope) => {
                 if let Some(map) = self.map_mut(id) {
                     map.go(scope);
                 }
             }
+            MapMsg::Unpick(id) => {
+                if let Some(map) = self.map_mut(id) {
+                    map.picked = None;
+                    map.picked_another();
+                }
+            }
+            MapMsg::Query(id, query) => {
+                if let Some(map) = self.map_mut(id) {
+                    map.search(query);
+                }
+            }
+            MapMsg::NextFound(id, back) => {
+                if let Some(map) = self.map_mut(id) {
+                    map.next_found(back);
+                }
+            }
+            MapMsg::Step(id, step) => {
+                if let Some(map) = self.map_mut(id) {
+                    map.step_to(step);
+                }
+            }
+            MapMsg::EndTrail(id) => {
+                if let Some(map) = self.map_mut(id) {
+                    map.end_trail();
+                }
+            }
+            MapMsg::Located(located) => return self.show_located(*located),
             MapMsg::Tests(id, tests) => {
                 if let Some(map) = self.map_mut(id) {
                     map.options.tests = tests;
+                    map.overall.starts_over = true;
                     map.look(true);
                 }
             }
@@ -575,9 +1016,14 @@ impl App {
             return Task::none();
         };
         if too_wide(&root) {
-            self.error = Some(format!("{} is more than one project: there is no map of it.", root.display()));
+            self.error = Some(no_map_of(&root));
             return Task::none();
         }
+        self.show_map_in(tab, root)
+    }
+
+    /// Shows the map of the project in folder `root`, in session `tab`.
+    fn show_map_in(&mut self, tab: TabId, root: PathBuf) -> Task<Message> {
         let open = self.editors.get(&tab).into_iter().flat_map(|f| &f.open);
         let there =
             open.filter(|d| matches!(d.kind, DocKind::Map(_))).map(|d| (d.id, same_path(&d.path, &root))).next();
@@ -636,6 +1082,9 @@ impl App {
         let Some(map) = self.map_mut(id) else { return Task::none() };
         map.links = links;
         map.stale |= map.links.take_news();
+        if map.since.is_none() {
+            map.progress = map.links.progress();
+        }
         let mut tasks = Vec::new();
         if more {
             tasks.push(Task::done(Message::Map(MapMsg::Tick)));
@@ -666,6 +1115,7 @@ impl App {
             return Task::none();
         }
         map.drawing = true;
+        map.drawing_of = Some(Instant::now());
         map.stale = false;
         map.progress = map.links.progress();
         let (files, said, last) = (map.links.files().clone(), map.said.clone(), map.now.clone());
@@ -729,45 +1179,23 @@ impl App {
         self.open_file_at(path, line)
     }
 
-    /// An agent asks what the map of a project says of `place` (`absolute
-    /// path#name`). It is told once the map has caught up with the files: it
-    /// may have written some just now, and the map may not be on screen.
-    pub(crate) fn read_code_map(&mut self, call: Call, place: String) -> Task<Message> {
-        if call.host.is_some() {
-            call.answer(ToolResult::error(crate::mcp::NO_REMOTE_MAP));
-            return Task::none();
+    /// Closes what is open on the map on screen, for Escape: first what is
+    /// picked, then what is looked for. Returns whether there was something.
+    pub(crate) fn map_escape(&mut self) -> bool {
+        let Some((id, _)) = self.shown_map() else { return false };
+        let Some(map) = self.map_mut(id) else { return false };
+        if map.commits.take().is_some() {
+            return true;
         }
-        let path = PathBuf::from(place.split('#').next().unwrap_or_default());
-        let maps = self.editors.values().flat_map(|f| &f.open).filter(|d| matches!(d.kind, DocKind::Map(_)));
-        // The innermost: a repository may hold another.
-        let of = maps.filter(|d| is_within(&path, &d.path)).max_by_key(|d| d.path.as_os_str().len()).map(|d| d.id);
-        let Some((id, map)) = of.and_then(|id| Some((id, self.map_mut(id)?))) else {
-            call.answer(ToolResult::error(
-                "No map of that project is open. The user opens it with the map button of the Files tab, \
-                 or Ctrl+Shift+G.",
-            ));
-            return Task::none();
-        };
-        let now = Instant::now();
-        map.readers.push(Reader { call, place, since: now });
-        map.kept_up = Some(now + KEPT_UP);
-        self.ask_map(id)
-    }
-
-    /// Tells the agents that wait what map `id` says, once it has caught up
-    /// or they waited long enough.
-    fn answer_readers(&mut self, id: DocId) {
-        let Some(map) = self.map_mut(id) else { return };
-        let drawn = map.is_drawn();
-        let due = |r: &Reader| {
-            let waited = r.since.elapsed();
-            (drawn && waited >= READ_AFTER) || waited >= READ_WITHIN
-        };
-        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut map.readers).into_iter().partition(due);
-        map.readers = waiting;
-        for reader in due {
-            reader.call.answer(map.says_of(&reader.place));
+        if map.picked.take().is_some() {
+            map.picked_another();
+            return true;
         }
+        let was_looking = !map.query.is_empty();
+        if was_looking {
+            map.search(String::new());
+        }
+        was_looking
     }
 
     /// What the map waits for, if it does: `None` once it is complete.
@@ -781,7 +1209,7 @@ impl App {
         if map.since.is_some() {
             return Some("Updating…".into());
         }
-        let Progress { known, unknown, total } = map.progress;
+        let Progress { known, unknown, .. } = map.progress;
         let starting = map.links.asking().find_map(|path| match self.lsp.hub.status(path) {
             Status::Starting(name) => Some(format!("Starting {name}…")),
             Status::Busy(name, what) => Some(format!("{name}: {what}…")),
@@ -790,7 +1218,7 @@ impl App {
         if let Some(starting) = starting.filter(|_| known + unknown == 0) {
             return Some(starting);
         }
-        Some(format!("Tracing calls… {}%", (known + unknown) * 100 / total.max(1)))
+        Some("Finding out what uses what…".into())
     }
 }
 

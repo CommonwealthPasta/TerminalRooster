@@ -1,6 +1,6 @@
 # Agents (MCP)
 
-Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at. An agent told to note something for later can add it to a project's tasks. And one that writes a request to another program can put that connection on the project's [code map](features.md#code-map).
+Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at. One asked how something works can walk you through it on the project's [code map](features.md#code-map), place by place. An agent told to note something for later can add it to a project's tasks. And one that writes a request to another program can put that connection on the map.
 
 The server is **off by default**. While it is off, agents can't reach the app.
 
@@ -26,6 +26,8 @@ The server is **off by default**. While it is off, agents can't reach the app.
 | `list_projects` | Lists the projects: id, name, folder, and group. The project of the session the calling agent runs in is marked `"yours": true`. Archived projects aren't listed. |
 | `add_task` | Adds a task to a project's list (see [Tasks](features.md#tasks)). |
 | `read_code_map` | Says what uses a folder, file, or function, and what it uses, from the project's open [code map](features.md#code-map). |
+| `search_code_map` | Finds functions, types, files, and folders on the open code map by name. |
+| `show_on_code_map` | Shows you places on the code map, numbered and with a note on each (see [below](#showing-places-on-the-map)). |
 | `link_code` | Adds a link the code doesn't show, or a note, to the code map. |
 | `unlink_code` | Removes one. |
 | `list_code_links` | Lists them, with whether the code they name changed since. |
@@ -61,7 +63,18 @@ The server is **off by default**. While it is off, agents can't reach the app.
 
 `read_code_map` takes a `place`: a folder, a file, or a function in one. It needs the project's map to be open in Terminal Rooster, on screen or not, and says so when it isn't. It answers once the map has caught up with the files, also with what the agent just wrote, and after 40 seconds with what is known so far (`incomplete`). Uses that no language server confirmed are marked `unconfirmed`.
 
+`search_code_map` takes a `path`, any file or folder of the project, and a `query`: words that each have to be in a part's name or in the path to it. It gives up to 40 places, the best match first, as the other tools take them, with each one's line and how many others use it and it uses. Like `read_code_map`, it needs the map to be open.
+
 To have an agent fill in a project's connections, ask it to, for example: "Find the HTTP requests and their handlers, and add them to the code map."
+
+#### Showing places on the map
+
+Ask your agent, for example: "Show me on the map what happens when I close a session." It calls `show_on_code_map` with a `title` and up to 30 `places`, in the order to look at them. Each is a `place`, written as for `read_code_map`, with a `note` on what happens there.
+
+- **Where:** The map opens, if it isn't open yet, in the session the agent runs in, in place of its terminals, as a file does with `open_file`. It doesn't take the keyboard. In another session than the one on screen, it shows once you select that.
+- **Checked:** A function that isn't there is refused, with the names that are. So are places in more than one project.
+- **What the agent hears:** Which places in a row don't use each other directly in the code. That may mean it left out a step, or that they are connected in a way the code doesn't show, which `link_code` can add.
+- **Kept:** Until you click **✕**, the agent shows others, or the map closes. It isn't saved. Places the code no longer has lose their mark.
 
 Projects on another computer have no code map yet, so these tools refuse agents there.
 
