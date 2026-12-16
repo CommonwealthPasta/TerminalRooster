@@ -4985,6 +4985,7 @@ dependencies = [
  "tauri-winrt-notification",
  "tempfile",
  "termroost-core",
+ "tiny-skia",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

@@ -118,12 +118,12 @@ impl Drop for Spare {
 }
 
 /// The shell on this thread, until dropped.
-struct Com {
+pub struct Com {
     started: bool,
 }
 
 impl Com {
-    fn start() -> Com {
+    pub fn start() -> Com {
         // SAFETY: balanced by `CoUninitialize` in `drop` when it succeeds (it
         // fails on a thread that runs the shell another way, which is fine).
         Com { started: unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok() }

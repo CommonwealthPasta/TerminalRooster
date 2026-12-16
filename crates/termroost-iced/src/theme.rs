@@ -30,11 +30,12 @@ pub const MONO: Font = Font::with_name("JetBrains Mono");
 pub const SYMBOLS: Font = Font::with_name("Noto Sans Symbols 2");
 
 const MONO_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+pub const MONO_BOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-Bold.ttf");
 const SYMBOLS_REGULAR: &[u8] = include_bytes!("../fonts/NotoSansSymbols2-Regular.ttf");
 
 pub const FONTS: [&[u8]; 5] = [
     MONO_REGULAR,
-    include_bytes!("../fonts/JetBrainsMono-Bold.ttf"),
+    MONO_BOLD,
     include_bytes!("../fonts/JetBrainsMono-Italic.ttf"),
     include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf"),
     SYMBOLS_REGULAR,

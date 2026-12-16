@@ -1527,6 +1527,7 @@ impl App {
             self.recent_menu = None;
         }
         self.sync_attention();
+        crate::badge::show(self.inbox.unread());
         // The Run tab lists what the folder on screen has to run.
         let listed = self.follow_run_place();
         let task = Task::batch([task, revived, refocus, listed]);
@@ -1676,12 +1677,16 @@ impl App {
             }
             Message::WindowFound(id) => {
                 self.window_id = self.window_id.or(id);
-                // For where files from other apps are dropped (see `drag_pointer`).
+                // For where files from other apps are dropped (see `drag_pointer`),
+                // and the count on its taskbar button (see `badge`).
                 if let Some(id) = self.window_id {
                     return window::raw_id::<Message>(id).map(Message::WindowRawId);
                 }
             }
-            Message::WindowRawId(raw) => crate::drag_pointer::set_window(raw),
+            Message::WindowRawId(raw) => {
+                crate::drag_pointer::set_window(raw);
+                crate::badge::set_window(raw);
+            }
             Message::ShowNotified(About::Pane(pane)) => return self.show_pane(pane),
             Message::ShowNotified(About::Task { project, task }) => return self.show_task(project, task),
             Message::DismissToast(entry) => {

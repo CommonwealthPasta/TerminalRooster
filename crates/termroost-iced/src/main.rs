@@ -6,6 +6,7 @@ mod all_tasks;
 mod app;
 mod archive;
 mod askpass;
+mod badge;
 mod bell;
 mod branches;
 mod busy;
