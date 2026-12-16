@@ -4999,6 +4999,7 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.101.0",
  "winresource",
+ "zbus 6.6.0",
 ]
 
 [[package]]

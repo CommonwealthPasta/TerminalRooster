@@ -78,6 +78,10 @@ notify-rust = "4.19"
 # The Files tab deletes into the system's bin (the Trash).
 trash = "5.4"
 
+# The count on the dock or taskbar; the version notify-rust brings.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+
 [dev-dependencies]
 # Mouse and keyboard input for widgets, without a window.
 iced_test = "0.14"

@@ -3,7 +3,9 @@
 //! be seen while the window is behind others or minimized.
 //!
 //! On Windows it is the small icon a taskbar button can have over its own,
-//! drawn here. Other systems show nothing.
+//! drawn here. On Linux the dock or taskbar is told the number and draws it
+//! itself; those that know how are KDE Plasma's, Ubuntu's dock and Dash to
+//! Dock. Others show nothing.
 //!
 //! A thread of its own does the telling, as the taskbar may take its time to
 //! answer.
@@ -354,7 +356,105 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::HashMap;
+
+    use iced::futures::StreamExt;
+    use zbus::{Connection, MatchRule, MessageStream, Variant, block_on, message};
+
+    /// The count's way to the dock: an interface Unity's launcher had, and
+    /// others took over.
+    const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
+    /// Docks listen to every path.
+    const PATH: &str = "/io/github/Davenport_Physics/TerminalRooster/LauncherEntry";
+    /// The name on the bus that a dock takes when it starts, after Unity's
+    /// launcher too.
+    const DOCK: &str = "com.canonical.Unity";
+
+    /// Keeps its connection: docks take the number off when it ends.
+    pub struct Icon(Option<Connection>);
+
+    impl Icon {
+        pub fn new() -> Icon {
+            Icon(None)
+        }
+
+        pub fn show(&mut self, _window: u64, count: usize) -> zbus::Result<()> {
+            block_on(async {
+                let bus = match self.0.take() {
+                    Some(bus) => bus,
+                    None => Connection::session().await?,
+                };
+                bus.emit_signal(None::<&str>, PATH, INTERFACE, "Update", &update(crate::app_id(), count)).await?;
+                // One that failed is not kept: the next number connects again.
+                self.0 = Some(bus);
+                Ok(())
+            })
+        }
+    }
+
+    /// The signal's body: which app by its desktop entry, and what about it.
+    fn update(app_id: &str, count: usize) -> (String, HashMap<&'static str, Variant<'static>>) {
+        let count_shown = Variant::from(count > 0);
+        let count = Variant::from(i64::try_from(count).unwrap_or(i64::MAX));
+        (format!("application://{app_id}.desktop"), HashMap::from([("count", count), ("count-visible", count_shown)]))
+    }
+
+    /// Hears when a dock starts, which knows no numbers yet: some also do
+    /// when the screen is unlocked, or on leaving Do Not Disturb.
+    pub fn watch(_window: u64) {
+        let listen = || {
+            if let Err(e) = block_on(hear_docks()) {
+                tracing::warn!(error = %e, "the count on the dock won't come back when that restarts");
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("terminalrooster-docks".into()).spawn(listen) {
+            tracing::warn!(error = %e, "the count on the dock won't come back when that restarts");
+        }
+    }
+
+    /// Shows the number again for each dock that starts, until the bus ends.
+    async fn hear_docks() -> zbus::Result<()> {
+        let bus = Connection::session().await?;
+        let rule = MatchRule::builder()
+            .msg_type(message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .add_arg(DOCK)
+            .build()?;
+        let mut changes = MessageStream::for_match_rule(rule, &bus, None).await?;
+        while let Some(change) = changes.next().await {
+            let body = change?.body();
+            let (_name, _before, now): (&str, &str, &str) = body.deserialize()?;
+            // Empty when the dock went away.
+            if !now.is_empty() {
+                super::again();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use zbus::zvariant::DynamicType;
+
+        use super::*;
+
+        #[test]
+        fn docks_are_told_the_app_and_its_number() {
+            let body = update("io.github.Rooster", 3);
+            assert_eq!(body.signature().to_string(), "(sa{sv})");
+            assert_eq!(body.0, "application://io.github.Rooster.desktop");
+            assert_eq!((&body.1["count"], &body.1["count-visible"]), (&Variant::I64(3), &Variant::Bool(true)));
+            let none = update("io.github.Rooster", 0);
+            assert_eq!((&none.1["count"], &none.1["count-visible"]), (&Variant::I64(0), &Variant::Bool(false)));
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     pub struct Icon;
 
