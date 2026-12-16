@@ -40,7 +40,7 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 
 ## Built-in editor shortcuts
 
-These apply only while a file open in the built-in editor has the keyboard, where they win over the app's shortcuts above. (`Alt+Left` and `Alt+Right` go back and forward only while there is a place to go to; otherwise they move between terminals, as everywhere else.) Change them under **Settings → Keyboard shortcuts → Editor**, or from **Keyboard shortcuts…** in the editor's right-click menu. On macOS, `Cmd` takes the place of `Ctrl` in the editing shortcuts.
+These apply only while a file open in the built-in editor has the keyboard, where they win over the app's shortcuts above. (`Alt+Left` and `Alt+Right` go back and forward only while there is a place to go to; otherwise they move between terminals, as everywhere else. Find, Find next and Find previous also search the [code map](features.md#code-map) while it is on screen.) Change them under **Settings → Keyboard shortcuts → Editor**, or from **Keyboard shortcuts…** in the editor's right-click menu. On macOS, `Cmd` takes the place of `Ctrl` in the editing shortcuts.
 
 | Shortcut | Action |
 | --- | --- |
