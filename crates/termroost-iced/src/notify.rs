@@ -9,7 +9,8 @@
 //! it ("subtle"). "Prominent" alerts also pop up inside the window when the
 //! terminal is out of view, and become desktop notifications with a flashing
 //! taskbar entry when TerminalRooster is in the background. Either way they
-//! go in the list under the bell (an [`Inbox`]), for catching up later.
+//! go in the list under the bell (an [`Inbox`]), for catching up later; how
+//! many are new is also on the app's icon in the taskbar ([`crate::badge`]).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

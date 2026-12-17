@@ -21,6 +21,15 @@ const MAX_HEIGHT: f32 = 440.0;
 /// Space inside an entry. More on the right: the scrollbar is drawn over it.
 const ENTRY_PADDING: Padding = Padding { top: 6.0, right: 10.0, bottom: 6.0, left: 8.0 };
 
+/// What the number on the bell, and on the taskbar, says in words.
+pub fn label(new: usize) -> String {
+    match new {
+        0 => "Notifications".to_owned(),
+        1 => "1 new notification".to_owned(),
+        n => format!("{n} new notifications"),
+    }
+}
+
 impl App {
     /// The bell, and the list under it while it is open.
     pub(crate) fn view_bell(&self) -> Element<'_, Message> {
@@ -32,13 +41,10 @@ impl App {
             padding = padding.left(7.0).right(8.0);
         }
         let bell = button(content).padding(padding).style(theme::bell(new > 0)).on_press(Message::ToggleInbox);
-        let label = match new {
-            0 => "Notifications".to_owned(),
-            1 => "1 new notification".to_owned(),
-            n => format!("{n} new notifications"),
-        };
         let list = self.inbox.is_open().then(|| self.view_inbox());
-        context_menu(tip(bell, label, tooltip::Position::Bottom), list, Message::CloseInbox).content_toggles().into()
+        context_menu(tip(bell, label(new), tooltip::Position::Bottom), list, Message::CloseInbox)
+            .content_toggles()
+            .into()
     }
 
     /// Closes the list under the bell; `false` if it wasn't open.

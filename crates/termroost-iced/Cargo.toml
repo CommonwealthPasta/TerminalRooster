@@ -66,14 +66,21 @@ windows-sys = { version = "0.101", features = [
 ] }
 # The Files tab deletes into the Recycle Bin, through the shell: asked
 # through `trash`, it deletes for good what the bin can't take.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+# And the count on the taskbar.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # What `windows` makes of a type the shell calls back refers to this by name.
 windows-core = "0.62"
+# Draws the count on the taskbar; the version iced draws with.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4.19"
 # The Files tab deletes into the system's bin (the Trash).
 trash = "5.4"
+
+# The count on the dock or taskbar; the version notify-rust brings.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
 # Mouse and keyboard input for widgets, without a window.

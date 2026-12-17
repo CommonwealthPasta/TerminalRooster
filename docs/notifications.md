@@ -22,6 +22,13 @@ The bell beside **Projects** keeps every alert (Subtle or Prominent), so you can
 
 Click the bell to open the list (newest first); seen alerts are dimmed. Click an entry to show its terminal, or **Clear** to empty the list. The list keeps the latest 100 alerts, drops those of closed terminals and of a kind set to **Off**, and is not kept across restarts.
 
+### On the taskbar icon
+
+While there are new alerts, their count is also on Terminal Rooster's icon in the taskbar, so you can see it with the window minimized. It goes away as you see them, or once you open the bell.
+
+- **Windows:** `1` to `9`, then `9+`. Windows can hide these for all apps: **Settings → Personalization → Taskbar → Taskbar behaviors → Show badges on taskbar apps**.
+- **Linux:** In docks and taskbars that take a count from apps: KDE Plasma, Ubuntu's dock and Dash to Dock.
+
 ## Tasks added by agents
 
 A task an agent adds to a project's list through the [MCP server](mcp.md) is an agent alert too, at the level set for agents. It has no terminal to mark:
