@@ -8,6 +8,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Parser, Point};
 
 use super::language::{Language, Opens};
+use super::tauri::{self, Wire};
 use crate::lsp::client::At;
 
 /// A function or a type.
@@ -71,6 +72,9 @@ pub struct Outline {
     pub mentions: Vec<Mention>,
     /// Names the file gives to what it imports: `use a::b as c`.
     pub aliases: Vec<String>,
+    /// Down the file. The names by which the two sides of a Tauri app know
+    /// each other's code.
+    pub wires: Vec<Wire>,
     /// Parts of it could not be read as its language.
     pub broken: bool,
     /// How many lines it has.
@@ -119,6 +123,7 @@ fn walk(language: Language, source: &str, root: Node<'_>) -> Outline {
     };
     // The nodes that name the items, which mention nothing.
     let mut names = std::collections::HashSet::new();
+    let wires = tauri::Reader::of(language, root, source);
     let mut cursor = root.walk();
     // Not by recursion: a long chain of calls or a big list nests deep.
     let mut inside = vec![Inside::default()];
@@ -126,6 +131,9 @@ fn walk(language: Language, source: &str, root: Node<'_>) -> Outline {
         let node = cursor.node();
         let within = inside.last().cloned().unwrap_or_default();
         let here = enter(language, source, node, &within, &mut out, &mut names);
+        if let Some((does, name, sure)) = wires.read(language, node, source) {
+            out.wires.push(Wire { does, name, within: here.item, sure });
+        }
         if cursor.goto_first_child() {
             inside.push(here);
             continue;

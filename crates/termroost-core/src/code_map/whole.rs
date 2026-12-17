@@ -3,12 +3,15 @@
 //! that can be told apart is up to how closely one looks, so arrows are
 //! given for the parts that can ([`Whole::arrows_of`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
+use super::Language;
 use super::graph::Place;
 use super::outline::ItemKind;
 use super::scene::{Arrow, Block, Change, Part, Sight, Strand, label, tree_of};
+use super::tauri::{Apps, Side};
 
 /// A part, the one it is in, and what is in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +20,13 @@ pub struct Node {
     /// Its place among [`Whole::nodes`]; `None` for the project itself.
     pub up: Option<usize>,
     pub parts: Vec<usize>,
+    /// A number it shares with those beside it that it has to do with, if
+    /// only through code elsewhere.
+    pub isle: usize,
+    /// The same, by what the code of one language uses of itself: the two
+    /// sides of a Tauri app, or a request and what is said to answer it, are
+    /// a piece each.
+    pub piece: usize,
 }
 
 /// Everything there is on the map.
@@ -120,8 +130,157 @@ impl Whole {
         self.at.insert(part.clone(), at);
         self.nodes[up].parts.push(at);
         let label = name(&part);
-        self.nodes.push(Node { block: empty(part, label), up: Some(up), parts: Vec::new() });
+        self.nodes.push(Node { block: empty(part, label), up: Some(up), parts: Vec::new(), isle: 0, piece: 0 });
         at
+    }
+
+    /// The file that `node` is in, or is.
+    fn file_of(&self, node: usize) -> Option<usize> {
+        std::iter::once(node).chain(self.above(node)).find(|at| matches!(self.nodes[*at].block.part, Part::File(_)))
+    }
+
+    /// Works out which parts of each folder belong together, by which part
+    /// uses which, and whether it does so in the code.
+    fn tell_apart(&mut self, uses: &[(usize, usize, bool)]) {
+        let language = |file: usize| match &self.nodes[file].block.part {
+            Part::File(path) => Language::of(Path::new(&**path)).map(Language::package),
+            _ => None,
+        };
+        let ends = uses.iter().filter_map(|(from, to, code)| Some((self.file_of(*from)?, self.file_of(*to)?, *code)));
+        let mut ends: Vec<(usize, usize, bool)> = ends.collect();
+        ends.extend(self.sides_unmet(&ends));
+        let files = self.count_files();
+        let isles = self.tied(ends.iter().map(|(from, to, _)| (*from, *to)));
+        let within = ends.iter().filter(|(from, to, code)| *code && language(*from) == language(*to));
+        let pieces = self.tied(within.map(|(from, to, _)| (*from, *to)));
+        for up in 0..self.nodes.len() {
+            for isle in self.gathered(&self.nodes[up].parts, &isles, &files) {
+                for piece in self.gathered(&isle, &pieces, &files) {
+                    for part in &piece {
+                        (self.nodes[*part].isle, self.nodes[*part].piece) = (isle[0], piece[0]);
+                    }
+                }
+            }
+        }
+        // What isn't code stands with the first that has to do with it.
+        for (from, to, _) in uses {
+            let first = std::iter::once(*from).chain(self.above(*from)).find(|at| self.nodes[*at].up == Some(0));
+            if let Some(first) = first.filter(|_| matches!(self.nodes[*to].block.part, Part::Outside(_)))
+                && self.nodes[*to].isle == *to
+            {
+                (self.nodes[*to].isle, self.nodes[*to].piece) = (self.nodes[first].isle, self.nodes[first].piece);
+            }
+        }
+    }
+
+    /// The two sides of each Tauri app in which nothing says where they
+    /// meet, as joined though not by code: its windows may be written in what
+    /// isn't read, such as Vue. `ends` has the files that use each other.
+    fn sides_unmet(&self, ends: &[(usize, usize, bool)]) -> Vec<(usize, usize, bool)> {
+        let path = |at: usize| match &self.nodes[at].block.part {
+            Part::File(path) => Some(&**path),
+            _ => None,
+        };
+        let files = || (0..self.nodes.len()).filter_map(|at| Some((at, path(at)?)));
+        let apps = Apps::of(files().map(|(_, file)| file));
+        let side = |at: usize| apps.side_of(path(at)?);
+        let met: HashSet<&str> = (ends.iter())
+            .filter_map(|(from, to, _)| Some((side(*from)?, side(*to)?)))
+            .filter(|((one, from), (other, to))| one == other && (*from == Side::Window) != (*to == Side::Window))
+            .map(|((app, _), _)| app)
+            .collect();
+        let mut sides: BTreeMap<&str, (Vec<usize>, Option<usize>)> = BTreeMap::new();
+        for (at, file) in files() {
+            let Some((app, side)) = apps.side_of(file).filter(|(app, _)| !met.contains(app)) else { continue };
+            let (windows, shell) = sides.entry(app).or_default();
+            match side {
+                Side::Window => windows.push(at),
+                Side::Shell => *shell = shell.or(Some(at)),
+                Side::Rust => {}
+            }
+        }
+        let tied = sides.into_values().filter_map(|(windows, shell)| Some((windows, shell?)));
+        tied.flat_map(|(windows, shell)| windows.into_iter().map(move |window| (window, shell, false))).collect()
+    }
+
+    /// Of each part, the group it is in with those beside it, where files
+    /// that use one another tie together all that they are in.
+    fn tied(&self, uses: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
+        let mut files = Groups::new(self.nodes.len());
+        uses.for_each(|(from, to)| files.join(from, to));
+        let mut parts = Groups::new(self.nodes.len());
+        let mut first: HashMap<(usize, usize), usize> = HashMap::new();
+        for file in (0..self.nodes.len()).filter(|at| matches!(self.nodes[*at].block.part, Part::File(_))) {
+            let group = files.of(file);
+            for part in std::iter::once(file).chain(self.above(file)) {
+                let Some(up) = self.nodes[part].up else { break };
+                parts.join(*first.entry((up, group)).or_insert(part), part);
+            }
+        }
+        (0..self.nodes.len()).map(|part| parts.of(part)).collect()
+    }
+
+    /// How many files are in each part.
+    fn count_files(&self) -> Vec<usize> {
+        let mut files = vec![0; self.nodes.len()];
+        for (at, node) in self.nodes.iter().enumerate().rev() {
+            files[at] += usize::from(matches!(node.block.part, Part::File(_)));
+            if let Some(up) = node.up {
+                files[up] += files[at];
+            }
+        }
+        files
+    }
+
+    /// `parts`, which are beside one another, by the groups they are in. It
+    /// is folders that are told apart: the files beside them stay together,
+    /// and where those have nothing to do with anything, they go with the
+    /// largest group. That is the one with most `files`, so that writing in
+    /// them doesn't make it another.
+    fn gathered(&self, parts: &[usize], group: &[usize], files: &[usize]) -> Vec<Vec<usize>> {
+        let is_folder = |part: &usize| matches!(self.nodes[*part].block.part, Part::Folder(_));
+        if !parts.iter().any(is_folder) {
+            return if parts.is_empty() { Vec::new() } else { vec![parts.to_vec()] };
+        }
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for part in parts.iter().filter(|part| !matches!(self.nodes[**part].block.part, Part::Outside(_))) {
+            groups.entry(group[*part]).or_default().push(*part);
+        }
+        let (mut apart, loose): (Vec<_>, Vec<_>) =
+            groups.into_values().partition(|group: &Vec<usize>| group.iter().any(is_folder));
+        let has_own = loose.iter().any(|group| group.len() > 1);
+        let loose: Vec<usize> = loose.into_iter().flatten().collect();
+        let count = |group: &Vec<usize>| group.iter().map(|part| files[*part]).sum::<usize>();
+        match apart.iter_mut().min_by_key(|group| std::cmp::Reverse(count(group))) {
+            Some(largest) if !has_own => largest.extend(loose),
+            _ => apart.push(loose),
+        }
+        let outside = parts.iter().filter(|part| matches!(self.nodes[**part].block.part, Part::Outside(_)));
+        apart.extend(outside.map(|part| vec![*part]));
+        apart
+    }
+}
+
+/// Things that are put together two at a time.
+struct Groups(Vec<usize>);
+
+impl Groups {
+    fn new(things: usize) -> Groups {
+        Groups((0..things).collect())
+    }
+
+    /// The group that `thing` is in, by the first thing in it.
+    fn of(&mut self, mut thing: usize) -> usize {
+        while self.0[thing] != thing {
+            self.0[thing] = self.0[self.0[thing]];
+            thing = self.0[thing];
+        }
+        thing
+    }
+
+    fn join(&mut self, one: usize, other: usize) {
+        let (one, other) = (self.of(one), self.of(other));
+        self.0[one.max(other)] = one.min(other);
     }
 }
 
@@ -140,7 +299,7 @@ impl Sight<'_> {
         let project = Part::Folder(top.clone());
         let mut whole = Whole::default();
         whole.at.insert(project.clone(), 0);
-        whole.nodes.push(Node { block: empty(project, String::new()), up: None, parts: Vec::new() });
+        whole.nodes.push(Node { block: empty(project, String::new()), up: None, parts: Vec::new(), isle: 0, piece: 0 });
 
         let mut at: HashMap<&Place, usize> = HashMap::new();
         // How many of what is in each part stayed, and how many didn't.
@@ -214,13 +373,29 @@ impl Sight<'_> {
         let uses =
             uses.map(|d| Arrow { from: at[&d.from], to: at[&d.to], uses: d.uses, change: d.change, notes: d.notes });
         whole.uses = uses.collect();
+        // A type that is named ties the two together, though it isn't drawn.
+        let naming = self.now.uses.iter().filter(|(_, uses)| uses.types > 0);
+        let naming = naming.filter_map(|((from, to), _)| Some((*at.get(from)?, *at.get(to)?, true)));
+        let drawn = whole.uses.iter().map(|one| (one.from, one.to, one.uses.calls + one.uses.types > 0));
+        // So does what may be used, where both ends are shown.
+        let unsure = self.now.unsure.iter().flat_map(|one| {
+            let shown = |places: &BTreeSet<Place>| places.iter().filter_map(|place| at.get(place).copied()).collect();
+            let (by, of): (Vec<usize>, Vec<usize>) = (shown(&one.by), shown(&one.of));
+            let first = by.first().copied().zip(of.first().copied());
+            let all = first.map(|(user, used)| {
+                let of = of.into_iter().map(move |of| (user, of, true));
+                by.into_iter().map(move |by| (by, used, true)).chain(of)
+            });
+            all.into_iter().flatten()
+        });
+        whole.tell_apart(&drawn.chain(naming).chain(unsure).collect::<Vec<_>>());
         whole
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::graph::Graph;
+    use super::super::graph::{Graph, Unsure};
     use super::super::scene::Options;
     use super::super::scene::tests::{graph, shop};
     use super::*;
@@ -345,6 +520,164 @@ mod tests {
         let of = |label: &str| whole.nodes.iter().find(|n| n.block.label == label).unwrap().block.change;
         assert_eq!((of("main.rs"), of("app")), (Some(Change::Changed), Some(Change::Changed)));
         assert_eq!((of("main"), of("core")), (None, None));
+    }
+
+    /// The parts of `up` that belong together: isles, and the pieces of each.
+    fn together(whole: &Whole, up: usize) -> Vec<Vec<Vec<&str>>> {
+        let mut isles: BTreeMap<usize, BTreeMap<usize, Vec<&str>>> = BTreeMap::new();
+        for part in &whole.nodes[up].parts {
+            let node = &whole.nodes[*part];
+            isles.entry(node.isle).or_default().entry(node.piece).or_default().push(&node.block.label);
+        }
+        isles.into_values().map(|pieces| pieces.into_values().collect()).collect()
+    }
+
+    #[test]
+    fn folders_that_have_nothing_to_do_with_each_other_are_told_apart() {
+        let mut now = graph(
+            &[
+                "pack/main.py pack",
+                "pack/sign.py sign",
+                "src/app.ts main",
+                "src/cart.ts Cart",
+                "src/views/list.ts rows",
+                "src/views/old.ts old",
+                "src-tauri/src/lib.rs load",
+                "strip/main.py strip",
+                "vite.config.ts",
+            ],
+            &[
+                ("pack/main.py pack", "pack/sign.py sign"),
+                ("src/app.ts main", "src-tauri/src/lib.rs load"),
+                ("src/app.ts main", "src/views/list.ts rows"),
+            ],
+        );
+        // A file that has to do with nothing is no folder to set apart. The
+        // two sides are in different languages.
+        let wanted =
+            vec![vec![vec!["pack"]], vec![vec!["src-tauri"], vec!["src", "vite.config.ts"]], vec![vec!["strip"]]];
+        assert_eq!(together(&whole(&now), 0), wanted);
+
+        // What isn't code stands with what has to do with it, and joins
+        // nothing.
+        let one = |from: &str, to: &str| super::super::said::Said {
+            from: from.into(),
+            to: Some(to.into()),
+            outside: !to.contains('#'),
+            label: "Asks".into(),
+            seen: String::new(),
+        };
+        now.say(&[one("pack/main.py#pack", "Sentry"), one("strip/main.py#strip", "Sentry")]);
+        assert_eq!(together(&whole(&now), 0)[0], [["Sentry", "pack"]]);
+        assert_eq!(together(&whole(&now), 0).len(), 3);
+        // What was said to join two of them does, as two programs.
+        now.say(&[one("pack/main.py#pack", "strip/main.py#strip")]);
+        assert_eq!(together(&whole(&now), 0)[0], [vec!["Sentry", "pack"], vec!["strip"]]);
+    }
+
+    #[test]
+    fn folders_that_may_have_to_do_with_each_other_are_not_told_apart() {
+        let mut now = graph(&["app/main.go main", "cart/cart.go New", "pack/main.go pack", "user/user.go New"], &[]);
+        assert_eq!(together(&whole(&now), 0).len(), 4);
+        let place =
+            |(file, name): (&str, &str)| now.places.keys().find(|p| &*p.file == file && &*p.name == name).cloned();
+        let by = place(("app/main.go", "main"));
+        let of = [("cart/cart.go", "New"), ("user/user.go", "New")].map(place);
+        now.unsure = [Unsure { by: by.into_iter().collect(), of: of.into_iter().flatten().collect() }].into();
+        assert_eq!(together(&whole(&now), 0), [vec![vec!["app", "cart", "user"]], vec![vec!["pack"]]]);
+
+        // What isn't shown ties nothing to what is.
+        now.places.get_mut(&Place { file: "app/main.go".into(), name: "main".into(), nth: 0 }).unwrap().test = true;
+        assert_eq!(together(&whole(&now), 0).len(), 4);
+        let options = Options { tests: true, ..Options::default() };
+        assert_eq!(together(&Sight { now: &now, before: None, options }.whole(), 0).len(), 2);
+    }
+
+    #[test]
+    fn saying_something_of_two_places_parts_nothing() {
+        let mut now = graph(&["a/x.rs f", "b/y.rs Y", "c/z.rs z"], &[("a/x.rs f", "b/y.rs Y")]);
+        let wanted = [vec![vec!["a", "b"]], vec![vec!["c"]]];
+        assert_eq!(together(&whole(&now), 0), wanted);
+        let said = super::super::said::Said {
+            from: "a/x.rs#f".into(),
+            to: Some("b/y.rs#Y".into()),
+            outside: false,
+            label: "Fills it".into(),
+            seen: String::new(),
+        };
+        now.say(&[said]);
+        let uses = now.uses.values().next().unwrap();
+        assert_eq!((uses.calls, uses.types, uses.said), (0, 1, 1), "it only names the type");
+        assert_eq!(together(&whole(&now), 0), wanted);
+    }
+
+    #[test]
+    fn the_sides_of_a_tauri_app_belong_together_though_nothing_is_known_to_join_them() {
+        // The windows are in files that aren't read, such as Vue's.
+        let places = [
+            "app/pack/main.py pack",
+            "app/src-tauri/src/lib.rs load",
+            "app/src/main.ts start",
+            "app/tools/make.js make",
+            "web/src/main.ts home",
+        ];
+        let isles = |uses: &[(&str, &str)]| {
+            let whole = whole(&graph(&places, uses));
+            let isles = together(&whole, 0).into_iter();
+            let isles = isles.map(|isle| isle.into_iter().map(|piece| piece.join("+")).collect::<Vec<_>>().join(" "));
+            isles.collect::<Vec<_>>()
+        };
+        assert_eq!(isles(&[]), ["pack", "src-tauri src tools", "web"]);
+        // It is known what calls the Rust side: that, and nothing else.
+        let calls = [("app/src/main.ts start", "app/src-tauri/src/lib.rs load")];
+        assert_eq!(isles(&calls), ["pack", "src-tauri src", "tools", "web"]);
+    }
+
+    #[test]
+    fn files_beside_folders_stay_with_the_same_as_code_is_written() {
+        let of = |lines: [usize; 2]| {
+            let mut now = graph(&["api/a.ts a", "eslint.config.ts", "web/b.ts b", "web/c.ts c"], &[]);
+            for (file, lines) in ["api/a.ts", "web/b.ts"].into_iter().zip(lines) {
+                now.places.get_mut(&Place::top(file.into())).unwrap().lines = lines;
+            }
+            let whole = whole(&now);
+            let isles = together(&whole, 0).into_iter().map(|isle| isle.concat().join(" "));
+            isles.collect::<Vec<_>>()
+        };
+        // With those that have most files, whichever has more lines now.
+        let wanted = ["api", "eslint.config.ts web"];
+        assert_eq!(
+            (of([300, 100]), of([100, 300])),
+            (wanted.map(str::to_owned).into(), wanted.map(str::to_owned).into())
+        );
+    }
+
+    #[test]
+    fn what_ties_folders_together_may_be_elsewhere_or_not_drawn() {
+        let places = [
+            "app/main.rs main",
+            "lib/a/one.rs one",
+            "lib/b/two.rs two",
+            "lib/b/two.rs Two",
+            "lib/c/three.rs three",
+            "lib/all.rs",
+        ];
+        let of_lib = |uses: &[(&str, &str)]| {
+            let now = graph(&places, uses);
+            let whole = whole(&now);
+            let lib = whole.find(&Part::Folder("lib".into())).expect("it has a file of its own");
+            let folders = |isle: Vec<Vec<&str>>| {
+                let labels = isle.concat().into_iter().filter(|label| *label != "all.rs");
+                labels.collect::<Vec<_>>().join(" ")
+            };
+            together(&whole, lib).into_iter().map(folders).collect::<Vec<_>>()
+        };
+        assert_eq!(of_lib(&[]), ["a", "b", "c"]);
+        // By `main`, which uses both.
+        let through = [("app/main.rs main", "lib/a/one.rs one"), ("app/main.rs main", "lib/b/two.rs two")];
+        assert_eq!(of_lib(&through), ["a b", "c"]);
+        // A type that is only named.
+        assert_eq!(of_lib(&[("lib/c/three.rs three", "lib/b/two.rs Two")]), ["a", "b c"]);
     }
 
     #[test]

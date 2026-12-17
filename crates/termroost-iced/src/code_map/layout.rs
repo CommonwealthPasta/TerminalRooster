@@ -91,6 +91,21 @@ impl Ties {
         self.used_by[to].push((from, weight));
     }
 
+    /// Those between `groups` of the parts.
+    pub fn between(&self, groups: &[Vec<usize>]) -> Ties {
+        let group_of: HashMap<usize, usize> =
+            groups.iter().enumerate().flat_map(|(at, group)| group.iter().map(move |part| (*part, at))).collect();
+        let mut ties = Ties::none(groups.len());
+        for (at, part) in groups.iter().enumerate().flat_map(|(at, group)| group.iter().map(move |part| (at, part))) {
+            let others = self.uses[*part].iter().filter_map(|(to, weight)| Some((*group_of.get(to)?, *weight)));
+            for (other, weight) in others.filter(|(other, _)| *other != at) {
+                ties.uses[at].push((other, weight));
+                ties.used_by[other].push((at, weight));
+            }
+        }
+        ties
+    }
+
     pub fn alone(&self, at: usize) -> bool {
         self.uses[at].is_empty() && self.used_by[at].is_empty()
     }
