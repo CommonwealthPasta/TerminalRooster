@@ -10,6 +10,7 @@ use iced::futures::StreamExt as _;
 use iced::widget::{column, container, operation, pane_grid, row, stack, text_editor};
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
+use termroost_core::agent::key::Permission;
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim, nvim_themes};
 use termroost_core::{
@@ -36,6 +37,7 @@ use crate::layout_conv;
 use crate::log_menus::{DropStashQuestion, LeaveQuestion, LogMenu, RevertQuestion, leaving_behind};
 use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
+use crate::mythos::{MythosForm, MythosMsg};
 use crate::notes::{Notes, NotesMsg};
 use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::recent::{self, RecentMenu, RecentMsg};
@@ -146,6 +148,8 @@ pub struct Prefs {
     pub shown_notes: BTreeMap<ProjectId, NoteId>,
     /// The branch each project's new worktrees last started from.
     pub worktree_base: BTreeMap<ProjectId, String>,
+    /// What a new Mythos session may do without asking, as last picked.
+    pub mythos_permission: Permission,
     /// The microphone dictation listens to; `None`: the system's default
     /// one.
     pub dictation_microphone: Option<dictation::Microphone>,
@@ -216,6 +220,7 @@ impl Default for Prefs {
             install_languages: InstallMode::Ask,
             shown_notes: BTreeMap::new(),
             worktree_base: BTreeMap::new(),
+            mythos_permission: Permission::default(),
             dictation_microphone: None,
             dictation_model: dictation::Model::default(),
             dictation_stop_after_ms: Some(2000),
@@ -371,6 +376,8 @@ pub enum Dialog {
     Renamed(termroost_core::Renamed),
     /// Switch the session to another git worktree, or make one.
     Worktree(Box<WorktreeForm>),
+    /// Start Claude Code with Mythos in a session of its own.
+    Mythos(Box<MythosForm>),
     /// Ask before removing a worktree, which closes its sessions.
     RemoveWorktree(Box<RemoveForm>),
     /// Add remotes to the Git tab's repository, or change their URLs.
@@ -788,6 +795,7 @@ pub enum Message {
     /// The projects list's Recent section.
     Recent(RecentMsg),
     Worktree(WorktreeMsg),
+    Mythos(MythosMsg),
     RemoveWorktree(RemoveMsg),
     LogRead(Box<LogRead>),
     LogAllBranches(bool),
@@ -1555,6 +1563,9 @@ impl App {
                 s.pane(*pane).is_none()
             }
             Some(Dialog::Worktree(f)) => gone(f.tab),
+            Some(Dialog::Mythos(f)) => {
+                s.project(f.project).is_none() || f.worktree.as_ref().is_some_and(|w| gone(w.tab))
+            }
             Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
             Some(Dialog::Branches(f)) => gone(f.tab),
             Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),
@@ -1599,6 +1610,7 @@ impl App {
             Message::AllTasks(msg) => !msg.loggable(),
             Message::Usages(msg) => !msg.loggable(),
             Message::Search(msg) => !msg.loggable(),
+            Message::Mythos(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -2458,6 +2470,7 @@ impl App {
                 match &self.dialog {
                     // git is making the worktree; the result moves the session.
                     Some(Dialog::Worktree(f)) if f.creating => return Task::none(),
+                    Some(Dialog::Mythos(f)) if f.creating() => return Task::none(),
                     Some(Dialog::Remotes(f)) if f.busy.is_some() => return Task::none(),
                     Some(Dialog::RemoveWorktree(_)) => {
                         self.cancel_remove();
@@ -2780,6 +2793,7 @@ impl App {
             Message::Meter(msg) => return self.update_meter(msg),
             Message::Recent(msg) => self.update_recent(msg),
             Message::Worktree(msg) => return self.update_worktree(msg),
+            Message::Mythos(msg) => return self.update_mythos(msg),
             Message::RemoveWorktree(msg) => return self.update_remove(msg),
             Message::LogRead(read) => return self.log_read(*read),
             Message::GitOp(op) => return self.git_op(op),
@@ -2939,6 +2953,10 @@ impl App {
             Dialog::Worktree(form) => {
                 self.dialog = Some(Dialog::Worktree(form));
                 return self.update_worktree(WorktreeMsg::Submit);
+            }
+            Dialog::Mythos(form) => {
+                self.dialog = Some(Dialog::Mythos(form));
+                return self.update_mythos(MythosMsg::Start);
             }
             Dialog::RemoveWorktree(form) => {
                 self.dialog = Some(Dialog::RemoveWorktree(form));

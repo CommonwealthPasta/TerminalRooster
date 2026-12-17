@@ -488,6 +488,7 @@ impl App {
                 );
             }
             Dialog::Worktree(form) => self.view_worktree(form),
+            Dialog::Mythos(form) => self.view_mythos(form),
             Dialog::RemoveWorktree(form) => self.view_remove(form),
             Dialog::Remotes(form) => self.view_remotes(form),
             Dialog::Branches(form) => self.view_branches(form),
@@ -613,6 +614,7 @@ impl App {
             Dialog::Branches(_) => 680.0,
             _ => 500.0,
         };
-        modal(parts, width, true)
+        // A click beside it would lose a task typed in.
+        modal(parts, width, !matches!(dialog, Dialog::Mythos(_)))
     }
 }

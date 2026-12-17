@@ -241,6 +241,8 @@ impl App {
                 if let Some(listed) = listed {
                     self.settle_removals(&common_dir, &listed);
                 }
+                // The name suggested so far may be taken.
+                return self.suggest_mythos_branch();
             }
             WorktreeMsg::Switch(path) => {
                 let Some(f) = self.worktree_form().filter(|f| !f.creating) else { return Task::none() };
@@ -302,6 +304,9 @@ impl App {
                         if plan == Plan::NewBranch {
                             self.remember_base(project, base);
                         }
+                        if matches!(self.dialog, Some(Dialog::Mythos(_))) {
+                            return self.start_mythos(branch, dir);
+                        }
                         return if move_session {
                             self.move_session(tab, dir)
                         } else {
@@ -321,6 +326,7 @@ impl App {
     fn worktree_form(&mut self) -> Option<&mut WorktreeForm> {
         match &mut self.dialog {
             Some(Dialog::Worktree(f)) => Some(f),
+            Some(Dialog::Mythos(f)) => f.worktree.as_deref_mut(),
             _ => None,
         }
     }
@@ -335,7 +341,9 @@ impl App {
     }
 
     fn worktrees_of_tab(&mut self, tab: TabId) -> Option<&mut WorktreeForm> {
-        self.worktrees_behind().filter(|f| f.tab == tab)
+        let form =
+            if matches!(self.dialog, Some(Dialog::Mythos(_))) { self.worktree_form() } else { self.worktrees_behind() };
+        form.filter(|f| f.tab == tab)
     }
 
     /// The Worktrees dialog (shown or behind) when it lists the worktrees of
@@ -367,6 +375,16 @@ impl App {
         let (form, loaded) = self.worktree_form_in(tab.id, tab.project, from, status);
         self.dialog = Some(Dialog::Worktree(form));
         Task::batch([loaded, operation::focus(DIALOG_FIRST_INPUT)])
+    }
+
+    /// A new worktree for a session opened from `tab`, and reading the
+    /// repository's branches for it; `None` outside a repository.
+    pub(crate) fn new_worktree_form(&self, tab: TabId) -> Option<(Box<WorktreeForm>, Task<Message>)> {
+        let s = self.core.state();
+        let tab = s.tab(tab)?;
+        let from = s.tab_working_dir(tab);
+        let status = git::Status::of(&from)?;
+        Some(self.worktree_form_in(tab.id, tab.project, from, status))
     }
 
     fn worktree_form_in(

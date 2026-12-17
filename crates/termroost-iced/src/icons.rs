@@ -41,10 +41,11 @@ pub enum Icon {
     /// The map of a project's code.
     Map,
     Folder,
+    Shield,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 29] = [
+const SOURCES: [&[u8]; 30] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -74,6 +75,7 @@ const SOURCES: [&[u8]; 29] = [
     include_bytes!("../icons/ui/stop.svg"),
     include_bytes!("../icons/ui/map.svg"),
     include_bytes!("../icons/ui/folder.svg"),
+    include_bytes!("../icons/ui/shield.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized
