@@ -2353,7 +2353,9 @@ impl App {
             }
             Message::PaneSettings(pane) => {
                 if let Some(p) = self.core.state().pane(pane) {
-                    let args = p.agent.as_ref().map(|a| a.args.clone()).unwrap_or_default();
+                    // Those of one with an API key are no good without it.
+                    let agent = p.agent.as_ref().filter(|a| !a.asks_key);
+                    let args = agent.map(|a| a.args.clone()).unwrap_or_default();
                     let resume = p.resume_command.clone().unwrap_or_default();
                     self.dialog = Some(Dialog::Pane { pane, resume, args, keep: p.keep_running });
                     return operation::focus(DIALOG_FIRST_INPUT);
