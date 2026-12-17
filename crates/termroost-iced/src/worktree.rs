@@ -119,7 +119,48 @@ impl WorktreeForm {
         }
     }
 
-    fn can_submit(&self) -> bool {
+    /// What making it would do to the branches, or why it can't be made.
+    /// `listed`: the worktrees there are show above.
+    pub(crate) fn view_hint(&self, listed: bool) -> Element<'_, Message> {
+        let name = self.branch.trim();
+        let (hint, problem) = match (&self.branches, self.plan()) {
+            (None, _) => ("Looking up branches…".to_owned(), false),
+            (Some(Err(_)), _) => ("git could not list the branches.".to_owned(), true),
+            (_, None) => ("A new branch, or one that already exists.".to_owned(), false),
+            (_, Some(Plan::NewBranch)) => (format!("Creates the branch {name} from {}.", self.base_label()), false),
+            (_, Some(Plan::Existing)) => (format!("Checks out the existing branch {name}."), false),
+            (_, Some(Plan::Track(remote))) => (format!("Creates {name} tracking {remote}."), false),
+            (Some(Ok(b)), Some(Plan::CheckedOut(dir))) if b.worktrees.iter().any(|w| w.path == dir && w.prunable) => (
+                format!("{name} is checked out in {}, which is gone. Run git worktree prune first.", display_dir(&dir)),
+                true,
+            ),
+            (_, Some(Plan::CheckedOut(_))) if listed => {
+                (format!("{name} has a worktree already; switch to it above."), true)
+            }
+            (_, Some(Plan::CheckedOut(_))) => (format!("{name} has a worktree already."), true),
+        };
+        if problem { problem_text(hint).into() } else { muted_text(hint).size(12).into() }
+    }
+
+    /// The menu of branches a new one can start from: the local ones, then
+    /// the remotes'.
+    pub(crate) fn view_base(&self) -> Element<'_, Message> {
+        let names: Vec<String> = match &self.branches {
+            Some(Ok(b)) => b.local.iter().chain(&b.remote).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let detached = self.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "HEAD".into());
+        pick_list(names, self.base_picked(), |v| msg(WorktreeMsg::Base(v)))
+            .placeholder(detached)
+            .text_size(TEXT)
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::dropdown)
+            .menu_style(theme::dropdown_menu)
+            .into()
+    }
+
+    pub(crate) fn can_submit(&self) -> bool {
         match self.plan() {
             _ if self.creating => false,
             None | Some(Plan::CheckedOut(_)) => false,
@@ -323,9 +364,20 @@ impl App {
             self.error = Some(format!("{} is not in a git repository.", display_dir(&from)));
             return Task::none();
         };
-        let (tab, project) = (tab.id, tab.project);
+        let (form, loaded) = self.worktree_form_in(tab.id, tab.project, from, status);
+        self.dialog = Some(Dialog::Worktree(form));
+        Task::batch([loaded, operation::focus(DIALOG_FIRST_INPUT)])
+    }
+
+    fn worktree_form_in(
+        &self,
+        tab: TabId,
+        project: ProjectId,
+        from: PathBuf,
+        status: git::Status,
+    ) -> (Box<WorktreeForm>, Task<Message>) {
         let loaded = load_worktrees(tab, status.repo.clone());
-        self.dialog = Some(Dialog::Worktree(Box::new(WorktreeForm {
+        let form = Box::new(WorktreeForm {
             tab,
             project,
             from,
@@ -339,8 +391,8 @@ impl App {
             branches: None,
             creating: false,
             error: None,
-        })));
-        Task::batch([loaded, operation::focus(DIALOG_FIRST_INPUT)])
+        });
+        (form, loaded)
     }
 
     fn submit_worktree(&mut self) -> Task<Message> {
@@ -481,24 +533,7 @@ impl App {
         let s = self.core.state();
         let session = s.tab(f.tab).map(|t| t.title.as_str()).unwrap_or("This session");
         let on = f.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "an unknown commit".into());
-        let name = f.branch.trim();
         let plan = f.plan();
-
-        let (hint, problem) = match (&f.branches, &plan) {
-            (None, _) => ("Looking up branches…".to_owned(), false),
-            (Some(Err(_)), _) => ("git could not list the branches.".to_owned(), true),
-            (_, None) => ("A new branch, or one that already exists.".to_owned(), false),
-            (_, Some(Plan::NewBranch)) => (format!("Creates the branch {name} from {}.", f.base_label()), false),
-            (_, Some(Plan::Existing)) => (format!("Checks out the existing branch {name}."), false),
-            (_, Some(Plan::Track(remote))) => (format!("Creates {name} tracking {remote}."), false),
-            (Some(Ok(b)), Some(Plan::CheckedOut(dir))) if b.worktrees.iter().any(|w| w.path == *dir && w.prunable) => (
-                format!("{name} is checked out in {}, which is gone. Run git worktree prune first.", display_dir(dir)),
-                true,
-            ),
-            (_, Some(Plan::CheckedOut(_))) => (format!("{name} has a worktree already; switch to it above."), true),
-        };
-        let hint: Element<'_, Message> =
-            if problem { problem_text(hint).into() } else { muted_text(hint).size(12).into() };
 
         let mut col = column![
             text(format!("{session} is on {on} in {}.", display_dir(&f.repo.worktree))).size(13),
@@ -512,29 +547,15 @@ impl App {
                         .on_input(|v| msg(WorktreeMsg::Branch(v)))
                         .on_submit(msg(WorktreeMsg::Submit)),
                 ),
-                hint,
+                f.view_hint(true),
             ]
             .spacing(6),
         ]
         .spacing(16);
 
         // Always there, so the start can be picked before the name is typed;
-        // only a new branch uses it. Local branches, then the remotes'.
-        let names: Vec<String> = match &f.branches {
-            Some(Ok(b)) => b.local.iter().chain(&b.remote).cloned().collect(),
-            _ => Vec::new(),
-        };
-        let detached = f.head.as_ref().map(|h| h.to_string()).unwrap_or_else(|| "HEAD".into());
-        col = col.push(field(
-            "Start from",
-            pick_list(names, f.base_picked(), |v| msg(WorktreeMsg::Base(v)))
-                .placeholder(detached)
-                .text_size(TEXT)
-                .padding([6, 10])
-                .width(Length::Fill)
-                .style(theme::dropdown)
-                .menu_style(theme::dropdown_menu),
-        ));
+        // only a new branch uses it.
+        col = col.push(field("Start from", f.view_base()));
         if !matches!(plan, Some(Plan::CheckedOut(_))) {
             let beside = f.repo.worktree.parent().map(display_dir).unwrap_or_default();
             col = col.push(
