@@ -5,9 +5,9 @@
 //! (`OSC 133 ; C`), so programs that can't be seen from outside (Git Bash's
 //! own tools) still show as running.
 //!
-//! Nothing in the user's own startup files changes. TerminalRooster writes two
-//! small scripts into its data directory and starts the shells so that they
-//! run them after their usual startup:
+//! Nothing in the user's own startup files changes. TerminalRooster writes
+//! small scripts into its data directory, two of which the shells are started
+//! so that they run them after their usual startup:
 //!
 //! * **bash** gets `PROMPT_COMMAND` in its environment, which sources the
 //!   script on the first prompt (so it works with `--login` too). If
@@ -26,6 +26,9 @@
 //! `TERMINALROOSTER_HISTFILE`. A new terminal's starts as a copy of the
 //! shell's usual history (`~/.bash_history`, PSReadLine's file), and each
 //! command is added as soon as it ran.
+//!
+//! The scripts that ask for an API key are there too, and only run when a
+//! terminal is told to (see [`crate::agent::key`]).
 
 use std::collections::HashMap;
 use std::io;
@@ -50,13 +53,17 @@ pub(crate) fn install(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = data_dir.join(DIR);
     // The shells create the history files, but not their folder.
     std::fs::create_dir_all(dir.join(HISTORY_DIR))?;
-    for (name, text) in [(BASH_FILE, BASH), (PWSH_FILE, PWSH)] {
-        let path = dir.join(name);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
-            std::fs::write(&path, text)?;
-        }
-    }
+    write_if_changed(&dir.join(BASH_FILE), BASH)?;
+    write_if_changed(&dir.join(PWSH_FILE), PWSH)?;
+    crate::agent::key::install(&dir)?;
     Ok(dir)
+}
+
+pub(crate) fn write_if_changed(path: &Path, text: &str) -> io::Result<()> {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
+        std::fs::write(path, text)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

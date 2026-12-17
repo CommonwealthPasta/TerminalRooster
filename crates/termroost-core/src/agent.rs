@@ -11,6 +11,7 @@
 //!   sessions started from inside an agent (`/clear`, `/new`).
 
 pub mod install;
+pub mod key;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};

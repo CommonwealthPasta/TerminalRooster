@@ -198,7 +198,7 @@ fn program_line(syntax: Syntax, program: &str, args: &[String]) -> String {
 }
 
 /// `s` as one word for `sh`.
-fn sh_word(s: &str) -> String {
+pub(crate) fn sh_word(s: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
     if !s.is_empty() && s.chars().all(plain) { s.to_owned() } else { format!("'{}'", s.replace('\'', r"'\''")) }
 }
@@ -206,7 +206,7 @@ fn sh_word(s: &str) -> String {
 /// `s` as one word for PowerShell. Single quotes take everything as it is
 /// but themselves, which are doubled; PowerShell ends such a string at
 /// typographic single quotes as well, so those are doubled too.
-fn powershell_word(s: &str) -> String {
+pub(crate) fn powershell_word(s: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:\\=+,".contains(c);
     if !s.is_empty() && s.chars().all(plain) && !s.starts_with('-') {
         return format!("'{s}'");
