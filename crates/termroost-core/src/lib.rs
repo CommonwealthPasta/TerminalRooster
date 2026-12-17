@@ -437,9 +437,20 @@ impl Core {
 
     /// Updates a pane's agent from what the detector saw running in it.
     fn record_agent(&mut self, pane: PaneId, observed: Option<&ObservedAgent>) {
+        let handle = self.terminal(pane);
+        if observed.is_none() && handle.as_ref().is_some_and(|h| h.asks_for_key() || h.runs_with_key()) {
+            // That was the one before the terminal started anew. The shell
+            // itself says when the one with the key ends.
+            return;
+        }
         let Some(p) = self.state.panes.get_mut(&pane) else { return };
         let new = observed.map(|obs| {
-            let same_kind = p.agent.as_ref().filter(|a| a.kind == obs.kind);
+            // One the user started instead of giving the key runs with their
+            // login. The one with the key may be in another session by now
+            // (after a /clear).
+            let has_key =
+                |a: &AgentSession| obs.session_id == a.session_id || handle.as_ref().is_some_and(|h| h.runs_with_key());
+            let same_kind = p.agent.as_ref().filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
             AgentSession {
                 kind: obs.kind,
                 // A Codex without a thread yet keeps the session it was resumed into.
@@ -448,12 +459,13 @@ impl Core {
                 asks_key: same_kind.is_some_and(|a| a.asks_key),
             }
         });
+        let has_key = new.as_ref().is_some_and(|a| a.asks_key);
         if p.agent != new {
             p.agent = new;
             self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
         }
-        if let Some(h) = self.terminal(pane) {
-            h.observe_agent(observed, &self.homes);
+        if let Some(h) = handle {
+            h.observe_agent(observed, has_key, &self.homes);
         }
         self.sync_resume(pane);
     }
@@ -1717,6 +1729,7 @@ impl Core {
         Some(NewHost {
             command,
             cwd: dir,
+            asks_key: then_type.is_some() && self.asks_key(pane),
             then_type,
             spec: host::proto::Spec {
                 pane,
@@ -1799,9 +1812,11 @@ impl Core {
     ) -> Result<Outcome> {
         self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
         let handle = self.ensure_session(pane, GridSize::default());
-        let fresh = !handle.is_running();
+        // A shell that asks for an API key would take the line for that.
+        let asks = handle.asks_for_key();
+        let fresh = asks || !handle.is_running();
         if fresh {
-            self.start_process(pane, &handle, false, None);
+            self.start_process(pane, &handle, false, asks.then_some("─── restarted ───"));
         }
         let session = AgentSession::new(kind, args);
         tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
@@ -1824,6 +1839,11 @@ impl Core {
         ops.push(StoreOp::UpsertPane(p.clone()));
         self.sync_resume(pane);
         Ok(Outcome::None)
+    }
+
+    /// Whether the pane's agent gets an API key its terminal asks for.
+    fn asks_key(&self, pane: PaneId) -> bool {
+        self.state.pane(pane).and_then(|p| p.agent.as_ref()).is_some_and(|a| a.asks_key)
     }
 
     /// The shell agents are installed from in `pane`'s terminal on `host`,
@@ -2004,6 +2024,9 @@ impl Core {
         }
         if let Some(line) = line {
             tracing::debug!(%pane, command = %line, "typing resume command");
+            if self.asks_key(pane) {
+                handle.expect_key_question();
+            }
             handle.type_soon(line);
         }
     }

@@ -1,0 +1,163 @@
+//! A terminal whose shell asks for an API key (see [`crate::agent::key`]).
+//!
+//! The line that asks is typed a moment after the shell started, and runs
+//! once the shell has read its startup files. A key typed or pasted before
+//! then would be shown, and could end up in the saved scrollback and in the
+//! shell's history. So what the user types waits here until the shell says
+//! that it asks.
+
+use std::time::{Duration, Instant};
+
+/// How long what is typed waits for a question that doesn't come, should the
+/// shell not get to it: after that, typing goes through again.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// Ctrl+C.
+const INTERRUPT: u8 = 0x03;
+
+#[derive(Debug, Default)]
+pub(crate) struct KeyQuestion {
+    stage: Stage,
+    /// Typed before the question, for it.
+    held: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    /// Nothing is asked.
+    #[default]
+    None,
+    /// The shell will ask; what is typed waits, until then at the latest.
+    Coming(Instant),
+    /// The shell will ask, but the user didn't want to wait.
+    ComingUnheld,
+    Asked,
+    /// Claude Code was given a key, and hasn't ended.
+    Running,
+}
+
+impl KeyQuestion {
+    /// A shell was started that will ask, or (`false`) one that won't.
+    pub fn start(&mut self, asks: bool) {
+        self.held.clear();
+        self.stage = if asks { Stage::Coming(Instant::now() + PATIENCE) } else { Stage::None };
+    }
+
+    /// What to send now of what the user typed.
+    pub fn typed(&mut self, bytes: Vec<u8>, now: Instant) -> Vec<u8> {
+        let interrupt = bytes == [INTERRUPT];
+        match self.stage {
+            Stage::Coming(until) if interrupt || now > until => {
+                // Not sent late: it was meant for the question.
+                self.held.clear();
+                self.stage = Stage::ComingUnheld;
+            }
+            Stage::Coming(_) => {
+                self.held.extend(bytes);
+                return Vec::new();
+            }
+            Stage::Asked if interrupt => self.stage = Stage::None,
+            _ => {}
+        }
+        bytes
+    }
+
+    /// The shell asks now, without showing what is typed: returns what
+    /// waited for that.
+    pub fn asked(&mut self) -> Vec<u8> {
+        if !matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld) {
+            return Vec::new();
+        }
+        self.stage = Stage::Asked;
+        let held = String::from_utf8_lossy(&std::mem::take(&mut self.held)).into_owned();
+        // Pasted at the prompt, which marks the ends; the question doesn't.
+        held.replace("\x1b[200~", "").replace("\x1b[201~", "").replace('\n', "\r").into_bytes()
+    }
+
+    /// The shell has a key, and runs Claude Code with it.
+    pub fn answered(&mut self) {
+        if self.is_open() {
+            self.held.clear();
+            self.stage = Stage::Running;
+        }
+    }
+
+    /// An agent was seen running: the one with the key, or (`false`) another.
+    pub fn agent_seen(&mut self, has_key: bool) {
+        match self.stage {
+            // One from before the shell started anew.
+            Stage::Coming(_) => {}
+            _ if has_key => self.stage = Stage::Running,
+            _ => self.ended(),
+        }
+    }
+
+    /// It is over: there was no key, or Claude Code ended.
+    pub fn ended(&mut self) {
+        self.start(false);
+    }
+
+    /// Whether what is typed is, or will be, the key.
+    pub fn is_open(&self) -> bool {
+        matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld | Stage::Asked)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.stage == Stage::Running
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_waits_for_the_question() {
+        let now = Instant::now();
+        let mut q = KeyQuestion::default();
+        assert_eq!(q.typed(b"ls\r".to_vec(), now), b"ls\r", "a shell that doesn't ask");
+        assert!(q.asked().is_empty() && !q.is_open(), "a program that says so isn't ours");
+
+        q.start(true);
+        assert!(q.typed(b"\x1b[200~key\n\x1b[201~".to_vec(), now).is_empty());
+        assert!(q.typed(b"\r".to_vec(), now).is_empty() && q.is_open());
+        assert_eq!(q.asked(), b"key\r\r");
+        assert_eq!(q.typed(b"x".to_vec(), now), b"x");
+        assert!(q.is_open());
+        q.answered();
+        assert!(q.is_running() && !q.is_open());
+        assert_eq!(q.typed(vec![INTERRUPT], now), [INTERRUPT]);
+        assert!(q.is_running(), "Claude Code's own");
+        q.ended();
+        assert!(!q.is_running());
+        q.answered();
+        assert!(!q.is_running(), "it didn't ask");
+    }
+
+    #[test]
+    fn agents_seen_meanwhile() {
+        let mut q = KeyQuestion::default();
+        q.start(true);
+        q.agent_seen(true);
+        assert!(q.is_open() && q.typed(b"key".to_vec(), Instant::now()).is_empty(), "still held back");
+        q.asked();
+        q.agent_seen(true);
+        assert!(q.is_running());
+        q.agent_seen(false);
+        assert!(!q.is_running());
+    }
+
+    #[test]
+    fn typing_does_not_wait_forever() {
+        for (bytes, later) in [(vec![INTERRUPT], Duration::ZERO), (b"y".to_vec(), PATIENCE * 2)] {
+            let mut q = KeyQuestion::default();
+            q.start(true);
+            assert!(q.typed(b"key".to_vec(), Instant::now()).is_empty());
+            assert_eq!(q.typed(bytes.clone(), Instant::now() + later), bytes);
+            assert_eq!(q.typed(b"z".to_vec(), Instant::now()), b"z");
+            assert!(q.is_open(), "it may still come");
+            assert!(q.asked().is_empty(), "what waited is gone");
+            q.typed(vec![INTERRUPT], Instant::now());
+            assert!(!q.is_open(), "cancelled");
+        }
+    }
+}
