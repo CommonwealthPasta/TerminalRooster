@@ -445,6 +445,7 @@ impl Core {
                 // A Codex without a thread yet keeps the session it was resumed into.
                 session_id: obs.session_id.clone().or_else(|| same_kind.and_then(|a| a.session_id.clone())),
                 args: same_kind.map(|a| a.args.clone()).unwrap_or_default(),
+                asks_key: same_kind.is_some_and(|a| a.asks_key),
             }
         });
         if p.agent != new {

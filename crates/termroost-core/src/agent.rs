@@ -104,13 +104,17 @@ pub struct AgentSession {
     pub session_id: Option<String>,
     /// Extra command-line arguments, reused when resuming (e.g. `--model opus`).
     pub args: String,
+    /// It runs with an API key its terminal asks for each time it starts (see
+    /// [`key`]).
+    #[serde(default)]
+    pub asks_key: bool,
 }
 
 impl AgentSession {
     /// Starts tracking a new session, generating its id when the agent allows it.
     pub fn new(kind: AgentKind, args: String) -> Self {
         let session_id = kind.assigns_id().then(|| uuid::Uuid::new_v4().to_string());
-        Self { kind, session_id, args: args.trim().to_owned() }
+        Self { kind, session_id, args: args.trim().to_owned(), asks_key: false }
     }
 
     /// Command line that starts this session.

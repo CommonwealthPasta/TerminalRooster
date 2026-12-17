@@ -109,6 +109,9 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX run_commands_project ON run_commands(project_id);
     "#,
+    // 11: agents whose terminal asks for an API key before they start. Older
+    // versions start them without one.
+    "ALTER TABLE panes ADD COLUMN agent_asks_key INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Gives notes of no project to the selected project, else the first. They
