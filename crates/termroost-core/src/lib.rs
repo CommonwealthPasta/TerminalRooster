@@ -1813,7 +1813,7 @@ impl Core {
             line = agent::install::install_line(kind, shell, &line);
         }
         if fresh {
-            type_later(&handle, line)
+            handle.type_soon(line)
         } else {
             handle.write(format!("{line}\r"))
         }
@@ -1896,7 +1896,7 @@ impl Core {
         match handle.spawn(&spec) {
             Ok(()) => {
                 if let Some(command) = command {
-                    type_later(&handle, command.to_owned());
+                    handle.type_soon(command.to_owned());
                 }
             }
             Err(e) => handle.print_notice(&format!("failed to start {}: {e}", spec.shell.program)),
@@ -2003,7 +2003,7 @@ impl Core {
         }
         if let Some(line) = line {
             tracing::debug!(%pane, command = %line, "typing resume command");
-            type_later(handle, line);
+            handle.type_soon(line);
         }
     }
 
@@ -2200,15 +2200,6 @@ fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
         env.insert("AGY_CLI_OSC7501".to_owned(), "on".to_owned());
     }
     env
-}
-
-/// Types a line into a freshly started shell once it had a moment to start.
-fn type_later(handle: &TerminalHandle, line: String) {
-    let handle = handle.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        handle.write(format!("{line}\r"));
-    });
 }
 
 /// A command's name, line and folder as kept: trimmed, the folder relative

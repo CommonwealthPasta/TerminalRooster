@@ -862,6 +862,18 @@ impl TerminalHandle {
         self.0.shared.write(Cow::Owned(bytes.into()));
     }
 
+    /// Types `line` into a program that just started, once it had a moment,
+    /// unless another was started by then.
+    pub(crate) fn type_soon(&self, line: String) {
+        let (handle, run) = (self.clone(), self.run_id());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            if handle.run_id() == run {
+                handle.write(format!("{line}\r"));
+            }
+        });
+    }
+
     /// User input: jump back to the live output and drop the selection.
     fn on_user_input(&self) {
         self.0.shared.typed.store(true, Ordering::Relaxed);
@@ -1176,20 +1188,11 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
     }
     tracing::info!(pane = %shared.pane, waits = welcome.is_none(), fresh = fresh.is_some(), "connected to the terminal's helper");
     if let Some(Some(line)) = &fresh {
-        type_soon(session, line.clone());
+        TerminalHandle(session.clone()).type_soon(line.clone());
     }
     if read_host(session, run, reader, link, welcome, fresh.is_some()) == HostEnd::Lost {
         shared.mark_exited(Some(run), None);
     }
-}
-
-/// Types `line` into a program that just started, once it had a moment.
-fn type_soon(session: &Arc<Session>, line: String) {
-    let handle = TerminalHandle(session.clone());
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        handle.write(format!("{line}\r"));
-    });
 }
 
 /// Shows a remote terminal (see [`TerminalHandle::attach_remote`]): opens
@@ -1292,7 +1295,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
         };
         tracing::info!(pane = %shared.pane, host = host.name(), fresh = opened.fresh, "remote terminal connected");
         if let Some(line) = opened.then_type.filter(|_| opened.fresh) {
-            type_soon(session, line);
+            TerminalHandle(session.clone()).type_soon(line);
         }
         if read_host(session, run, reader, link, welcome, opened.fresh) != HostEnd::Lost {
             return;
