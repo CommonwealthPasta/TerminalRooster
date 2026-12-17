@@ -82,7 +82,7 @@ pub(crate) fn claude_working(title: &str) -> Option<bool> {
 /// The program a command line runs: its first word that is not a variable
 /// assignment or a wrapper such as `sudo`, without its folder and `.exe`.
 fn program_of(command: &str) -> Option<String> {
-    const WRAPPERS: &[&str] = &["builtin", "command", "env", "exec", "nice", "nohup", "sudo", "time"];
+    const WRAPPERS: &[&str] = &[".", "builtin", "command", "env", "exec", "nice", "nohup", "source", "sudo", "time"];
     let word = command.split_whitespace().find(|w| !w.contains('=') && !WRAPPERS.contains(w))?;
     let path = word.trim_matches(['\'', '"']);
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);

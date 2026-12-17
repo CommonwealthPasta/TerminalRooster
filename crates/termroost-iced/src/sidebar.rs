@@ -18,6 +18,7 @@ use crate::context_menu::context_menu;
 use crate::groups::{self, Row};
 use crate::icons::{Icon, icon};
 use crate::keymap::Action;
+use crate::mythos::MythosMsg;
 use crate::notify::{Category, Notice};
 use crate::on_escape::on_escape;
 use crate::reorder::reorder;
@@ -554,6 +555,9 @@ impl App {
                 Message::Worktree(WorktreeMsg::Open),
                 "New worktree\nIn a session of its own, or open an existing one",
             ));
+        }
+        if project.host.is_none() {
+            header = header.push(icon_button(Icon::Shield, Message::Mythos(MythosMsg::Open), "New Mythos session"));
         }
         let header = header.spacing(2).align_y(Alignment::Center).padding(HEADER_PADDING);
         let ids: Vec<TabId> = s.tabs_of(project.id).map(|t| t.id).collect();

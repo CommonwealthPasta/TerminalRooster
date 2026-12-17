@@ -28,6 +28,7 @@ use crate::remote::RemoteHost;
 use crate::remote::client::OpenError;
 use crate::remote::wire::{OpenMode, OpenTerminal, Resume};
 use crate::session::input::{self, KeyInput, MouseInput};
+use crate::session::key_question::KeyQuestion;
 use crate::session::osc::{Cwd, OscScanner, Signal};
 use crate::session::render::{RenderContent, SharedPalette};
 use crate::session::shell::ShellCommand;
@@ -38,6 +39,9 @@ use std::time::{Duration, Instant};
 
 /// How long a remote terminal's helper gets to answer once found.
 const REMOTE_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long after a shell says that it asks for a key it surely hides what is
+/// typed (it says so first).
+const KEY_HIDDEN_AFTER: Duration = Duration::from_millis(150);
 /// The longest wait between attempts to reach a host again.
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
@@ -188,6 +192,8 @@ pub(crate) struct NewHost {
     pub cwd: PathBuf,
     /// Typed into the program once it runs (a restored agent's resume command).
     pub then_type: Option<String>,
+    /// That line asks for an API key (see [`TerminalHandle::expect_key_question`]).
+    pub asks_key: bool,
 }
 
 /// State shared between the handle, the term's event proxy and the PTY thread.
@@ -245,6 +251,8 @@ pub(crate) struct Shared {
     /// Sees the program's output (a command's run looks for what it says).
     /// Called on the PTY thread: it must not take the term lock.
     output_hook: Mutex<Option<OutputHook>>,
+    /// Holds back what the user types until the shell asks for an API key.
+    key_question: Mutex<KeyQuestion>,
 }
 
 impl Shared {
@@ -285,7 +293,7 @@ impl Shared {
 
     /// A sequence found in the output by the PTY tap. Runs while the PTY
     /// thread may hold the term lock, so it must not take it.
-    pub(crate) fn on_signal(&self, signal: Signal) {
+    pub(crate) fn on_signal(self: &Arc<Self>, signal: Signal) {
         match signal {
             Signal::Cwd(cwd) => self.shell_is_in(cwd),
             Signal::Cleared => self.pin.lock().unwrap().screen_cleared(),
@@ -294,15 +302,43 @@ impl Shared {
                 // know this terminal reads their status sequences.
                 self.write(Cow::Borrowed(crate::session::osc::STATUS_QUERY_REPLY));
             }
-            Signal::UserVar { name, .. } => {
-                if name == crate::lsp::usages::USER_VAR {
-                    self.send(Event::UsagesListed(self.pane));
-                }
-            }
+            Signal::UserVar { name, value } => match name.as_str() {
+                crate::lsp::usages::USER_VAR => self.send(Event::UsagesListed(self.pane)),
+                crate::agent::key::USER_VAR => self.on_key_question(&value),
+                _ => {}
+            },
             signal => {
                 let alert = self.track(|t| t.signal(signal));
                 self.alert(alert);
             }
+        }
+    }
+
+    /// The terminal shows a shell that ran on under its helper, and asked
+    /// before: what waited goes there now.
+    fn asked_before(&self) {
+        let mut question = self.key_question.lock().unwrap();
+        self.write(Cow::Owned(question.asked()));
+        question.ended();
+    }
+
+    /// How far the shell is with asking for an API key (see [`KeyQuestion`]).
+    fn on_key_question(self: &Arc<Self>, stage: &str) {
+        match stage {
+            "ask" => {
+                let (shared, run) = (self.clone(), self.run_counter.load(Ordering::Acquire));
+                std::thread::spawn(move || {
+                    std::thread::sleep(KEY_HIDDEN_AFTER);
+                    // Locked until it is written, so what is typed now comes after it.
+                    let mut question = shared.key_question.lock().unwrap();
+                    if shared.is_run(run) {
+                        shared.write(Cow::Owned(question.asked()));
+                    }
+                });
+            }
+            "run" => self.key_question.lock().unwrap().answered(),
+            "end" => self.key_question.lock().unwrap().ended(),
+            _ => {}
         }
     }
 
@@ -532,6 +568,7 @@ impl TerminalHandle {
             remote: std::sync::OnceLock::new(),
             resume: Mutex::new(Resume::default()),
             output_hook: Mutex::new(None),
+            key_question: Mutex::new(KeyQuestion::default()),
         });
         let config = term::Config { scrolling_history: scrollback_lines, ..Default::default() };
         let term = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
@@ -586,6 +623,7 @@ impl TerminalHandle {
         let size = *shared.size.lock().unwrap();
         // The new shell reports its directory afresh.
         *shared.cwd.lock().unwrap() = None;
+        shared.key_question.lock().unwrap().start(false);
         if cfg!(windows) {
             self.make_room_for_conpty();
         }
@@ -608,6 +646,9 @@ impl TerminalHandle {
     /// needed, in place of what ran here (which ends). Connects on a thread
     /// of its own; what is typed meanwhile waits for the connection.
     pub(crate) fn attach_host(&self, plan: HostPlan) {
+        // Before it connects, and what is typed meanwhile goes there.
+        let asks = plan.start.as_ref().is_some_and(|new| new.asks_key);
+        self.0.shared.key_question.lock().unwrap().start(asks);
         self.attach_with(move |session, run, link, queue| run_host_link(session, run, plan, link, queue));
     }
 
@@ -622,6 +663,22 @@ impl TerminalHandle {
     /// The host of a remote terminal.
     pub fn remote(&self) -> Option<&RemoteHost> {
         self.0.shared.remote.get()
+    }
+
+    /// The shell that just started will be told to ask for an API key: what
+    /// the user types waits for that.
+    pub(crate) fn expect_key_question(&self) {
+        self.0.shared.key_question.lock().unwrap().start(true);
+    }
+
+    /// Whether the shell asks for an API key, or is about to.
+    pub(crate) fn asks_for_key(&self) -> bool {
+        self.0.shared.key_question.lock().unwrap().is_open()
+    }
+
+    /// Whether Claude Code runs with a key given here.
+    pub(crate) fn runs_with_key(&self) -> bool {
+        self.0.shared.key_question.lock().unwrap().is_running()
     }
 
     /// Marks this as a terminal of `host` before it is shown (see [`Self::attach_remote`]).
@@ -801,7 +858,9 @@ impl TerminalHandle {
 
     /// Records the agent the background scan saw running in the terminal (see
     /// [`Self::set_agent`]), whose sub-agents are looked up when its turn ends.
-    pub(crate) fn observe_agent(&self, agent: Option<&ObservedAgent>, homes: &AgentHomes) {
+    /// `has_key`: it has the API key the terminal asked for.
+    pub(crate) fn observe_agent(&self, agent: Option<&ObservedAgent>, has_key: bool, homes: &AgentHomes) {
+        self.0.shared.key_question.lock().unwrap().agent_seen(has_key);
         self.set_agent(agent.map(|a| a.kind));
         let mut watch = self.0.shared.subagents.lock().unwrap();
         if !matches!((watch.as_deref(), agent), (Some(w), Some(a)) if w.is_for(a)) {
@@ -862,6 +921,24 @@ impl TerminalHandle {
         self.0.shared.write(Cow::Owned(bytes.into()));
     }
 
+    /// Sends what the user typed, now or once the shell asks for a key.
+    fn write_typed(&self, bytes: Vec<u8>) {
+        let mut question = self.0.shared.key_question.lock().unwrap();
+        self.write(question.typed(bytes, Instant::now()));
+    }
+
+    /// Types `line` into a program that just started, once it had a moment,
+    /// unless another was started by then.
+    pub(crate) fn type_soon(&self, line: String) {
+        let (handle, run) = (self.clone(), self.run_id());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            if handle.run_id() == run {
+                handle.write(format!("{line}\r"));
+            }
+        });
+    }
+
     /// User input: jump back to the live output and drop the selection.
     fn on_user_input(&self) {
         self.0.shared.typed.store(true, Ordering::Relaxed);
@@ -900,7 +977,7 @@ impl TerminalHandle {
                     submits.push_back(std::time::SystemTime::now());
                 }
                 self.on_user_input();
-                self.write(bytes);
+                self.write_typed(bytes);
                 true
             }
             None => false,
@@ -911,7 +988,7 @@ impl TerminalHandle {
     pub fn text(&self, text: &str) {
         if !text.is_empty() {
             self.on_user_input();
-            self.write(text.as_bytes().to_vec());
+            self.write_typed(text.as_bytes().to_vec());
         }
     }
 
@@ -919,7 +996,7 @@ impl TerminalHandle {
     pub fn paste(&self, text: &str) {
         let bytes = input::encode_paste(text, self.mode());
         self.on_user_input();
-        self.write(bytes);
+        self.write_typed(bytes);
     }
 
     /// Reports focus changes to programs that asked for them.
@@ -1175,21 +1252,14 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
         return;
     }
     tracing::info!(pane = %shared.pane, waits = welcome.is_none(), fresh = fresh.is_some(), "connected to the terminal's helper");
-    if let Some(Some(line)) = &fresh {
-        type_soon(session, line.clone());
+    match &fresh {
+        Some(Some(line)) => TerminalHandle(session.clone()).type_soon(line.clone()),
+        Some(None) => {}
+        None => shared.asked_before(),
     }
     if read_host(session, run, reader, link, welcome, fresh.is_some()) == HostEnd::Lost {
         shared.mark_exited(Some(run), None);
     }
-}
-
-/// Types `line` into a program that just started, once it had a moment.
-fn type_soon(session: &Arc<Session>, line: String) {
-    let handle = TerminalHandle(session.clone());
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        handle.write(format!("{line}\r"));
-    });
 }
 
 /// Shows a remote terminal (see [`TerminalHandle::attach_remote`]): opens
@@ -1292,7 +1362,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
         };
         tracing::info!(pane = %shared.pane, host = host.name(), fresh = opened.fresh, "remote terminal connected");
         if let Some(line) = opened.then_type.filter(|_| opened.fresh) {
-            type_soon(session, line);
+            TerminalHandle(session.clone()).type_soon(line);
         }
         if read_host(session, run, reader, link, welcome, opened.fresh) != HostEnd::Lost {
             return;

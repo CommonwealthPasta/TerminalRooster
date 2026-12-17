@@ -242,12 +242,14 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         StoreOp::UpsertPane(p) => {
             let agent = p.agent.as_ref();
             c.execute(
-                "INSERT INTO panes (id, tab_id, resume_command, agent_kind, agent_session, agent_args, cwd, created_at, keep_running, run)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO panes (id, tab_id, resume_command, agent_kind, agent_session, agent_args, cwd, created_at, keep_running, run,
+                   agent_asks_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET tab_id = excluded.tab_id,
                    resume_command = excluded.resume_command, agent_kind = excluded.agent_kind,
                    agent_session = excluded.agent_session, agent_args = excluded.agent_args,
-                   cwd = excluded.cwd, keep_running = excluded.keep_running, run = excluded.run",
+                   cwd = excluded.cwd, keep_running = excluded.keep_running, run = excluded.run,
+                   agent_asks_key = excluded.agent_asks_key",
                 params![
                     p.id.0,
                     p.tab.0,
@@ -258,7 +260,8 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
                     p.cwd.as_deref().map(path_str),
                     p.created_at,
                     p.keep_running,
-                    p.run.as_ref().map(|r| serde_json::to_string(r).expect("a run serializes"))
+                    p.run.as_ref().map(|r| serde_json::to_string(r).expect("a run serializes")),
+                    agent.is_some_and(|a| a.asks_key)
                 ],
             )?;
         }
@@ -418,8 +421,8 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
         .collect();
 
     let mut stmt = c.prepare(
-        "SELECT id, tab_id, resume_command, agent_kind, agent_session, agent_args, created_at, cwd, keep_running, run \
-         FROM panes",
+        "SELECT id, tab_id, resume_command, agent_kind, agent_session, agent_args, created_at, cwd, keep_running, run, \
+         agent_asks_key FROM panes",
     )?;
     state.panes = stmt
         .query_map([], |r| {
@@ -428,6 +431,7 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 kind,
                 session_id: r.get(4).ok().flatten(),
                 args: r.get::<_, Option<String>>(5).ok().flatten().unwrap_or_default(),
+                asks_key: r.get(10).unwrap_or_default(),
             });
             Ok(Pane {
                 id: PaneId(r.get(0)?),
@@ -552,6 +556,7 @@ mod tests {
                 kind: AgentKind::Claude,
                 session_id: Some("0b7e0c4e-1d8f-4a43-9a43-1f0c3f9b2a11".into()),
                 args: "--model opus".into(),
+                asks_key: true,
             }),
             cwd: Some("/tmp/api/src".into()),
             keep_running: true,

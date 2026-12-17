@@ -76,6 +76,11 @@ code-map = [
 [dev-dependencies]
 tempfile = "3"
 
+# Stands in for Claude Code as well, so it has a `main` of its own.
+[[test]]
+name = "mythos"
+harness = false
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Wdk_System_Threading",

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentKind;
+use crate::agent::key::Permission;
 use crate::alert::Alert;
 use crate::detect::ObservedAgent;
 use crate::layout::{Axis, Layout};
@@ -157,6 +158,17 @@ pub enum Command {
         pane: PaneId,
         kind: AgentKind,
         args: String,
+    },
+    /// Starts Claude Code with Mythos in the pane's new shell, which asks
+    /// for an API key first (see [`crate::agent::key`]): now, and each time
+    /// the session is resumed after a restart. Only where
+    /// [`Core::key_shell`](crate::Core::key_shell) finds a shell that can.
+    StartMythos {
+        pane: PaneId,
+        permission: Permission,
+        /// What to tell it first, up to [`MAX_TASK`](crate::agent::key::MAX_TASK);
+        /// may be empty. Not said again once there is a conversation to resume.
+        task: String,
     },
     /// Stops tracking the pane's agent (it will not be resumed).
     ClearAgent(PaneId),

@@ -215,6 +215,12 @@ impl Core {
                 state.panes.contains_key(&pane) || archived.contains(&pane)
             });
         }
+        let panes = state.panes.values().chain(state.archived.iter().flat_map(|a| &a.panes));
+        let waiting: HashSet<&str> = panes
+            .filter_map(|p| p.agent.as_ref().filter(|a| a.asks_key)?.session_id.as_deref())
+            .filter(|id| !config.agent_homes.claude_has_saved(id))
+            .collect();
+        agent::key::forget_tasks(&data_dir, |id| waiting.contains(id));
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let instance = client_id(&data_dir);
@@ -437,22 +443,35 @@ impl Core {
 
     /// Updates a pane's agent from what the detector saw running in it.
     fn record_agent(&mut self, pane: PaneId, observed: Option<&ObservedAgent>) {
+        let handle = self.terminal(pane);
+        if observed.is_none() && handle.as_ref().is_some_and(|h| h.asks_for_key() || h.runs_with_key()) {
+            // That was the one before the terminal started anew. The shell
+            // itself says when the one with the key ends.
+            return;
+        }
         let Some(p) = self.state.panes.get_mut(&pane) else { return };
         let new = observed.map(|obs| {
-            let same_kind = p.agent.as_ref().filter(|a| a.kind == obs.kind);
+            // One the user started instead of giving the key runs with their
+            // login. The one with the key may be in another session by now
+            // (after a /clear).
+            let has_key =
+                |a: &AgentSession| obs.session_id == a.session_id || handle.as_ref().is_some_and(|h| h.runs_with_key());
+            let same_kind = p.agent.as_ref().filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
             AgentSession {
                 kind: obs.kind,
                 // A Codex without a thread yet keeps the session it was resumed into.
                 session_id: obs.session_id.clone().or_else(|| same_kind.and_then(|a| a.session_id.clone())),
                 args: same_kind.map(|a| a.args.clone()).unwrap_or_default(),
+                asks_key: same_kind.is_some_and(|a| a.asks_key),
             }
         });
+        let has_key = new.as_ref().is_some_and(|a| a.asks_key);
         if p.agent != new {
             p.agent = new;
             self.store.write(vec![StoreOp::UpsertPane(p.clone())]);
         }
-        if let Some(h) = self.terminal(pane) {
-            h.observe_agent(observed, &self.homes);
+        if let Some(h) = handle {
+            h.observe_agent(observed, has_key, &self.homes);
         }
         self.sync_resume(pane);
     }
@@ -632,6 +651,9 @@ impl Core {
         match &cmd {
             // Not the text: people paste passwords and keys into notes.
             Command::SetNoteText { note, text } => tracing::debug!(%note, bytes = text.len(), "dispatch SetNoteText"),
+            Command::StartMythos { pane, permission, task } => {
+                tracing::debug!(%pane, ?permission, bytes = task.len(), "dispatch StartMythos");
+            }
             _ => tracing::debug!(?cmd, "dispatch"),
         }
         let mut ops = Vec::new();
@@ -1048,6 +1070,7 @@ impl Core {
             }
             C::StartAgent { pane, kind, args } => self.start_agent(pane, kind, args, false, ops),
             C::InstallAgent { pane, kind, args } => self.start_agent(pane, kind, args, true, ops),
+            C::StartMythos { pane, permission, task } => self.start_mythos(pane, permission, &task, ops),
             C::ClearAgent(pane) => {
                 let p = self.state.panes.get_mut(&pane).ok_or(Error::NotFound("pane"))?;
                 p.agent = None;
@@ -1716,6 +1739,7 @@ impl Core {
         Some(NewHost {
             command,
             cwd: dir,
+            asks_key: then_type.is_some() && self.asks_key(pane),
             then_type,
             spec: host::proto::Spec {
                 pane,
@@ -1798,9 +1822,11 @@ impl Core {
     ) -> Result<Outcome> {
         self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
         let handle = self.ensure_session(pane, GridSize::default());
-        let fresh = !handle.is_running();
+        // A shell that asks for an API key would take the line for that.
+        let asks = handle.asks_for_key();
+        let fresh = asks || !handle.is_running();
         if fresh {
-            self.start_process(pane, &handle, false, None);
+            self.start_process(pane, &handle, false, asks.then_some("─── restarted ───"));
         }
         let session = AgentSession::new(kind, args);
         tracing::info!(%pane, agent = kind.as_str(), session = ?session.session_id, install, "starting agent");
@@ -1813,7 +1839,7 @@ impl Core {
             line = agent::install::install_line(kind, shell, &line);
         }
         if fresh {
-            type_later(&handle, line)
+            handle.type_soon(line)
         } else {
             handle.write(format!("{line}\r"))
         }
@@ -1823,6 +1849,59 @@ impl Core {
         ops.push(StoreOp::UpsertPane(p.clone()));
         self.sync_resume(pane);
         Ok(Outcome::None)
+    }
+
+    /// [`Command::StartMythos`].
+    fn start_mythos(
+        &mut self,
+        pane: PaneId,
+        permission: agent::key::Permission,
+        task: &str,
+        ops: &mut Vec<StoreOp>,
+    ) -> Result<Outcome> {
+        self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
+        if agent::key::too_long(task) {
+            return Err(Error::Invalid(format!("the task is longer than {} characters", agent::key::MAX_TASK)));
+        }
+        let args = agent::key::mythos_args(permission);
+        let session = AgentSession { asks_key: true, ..AgentSession::new(AgentKind::Claude, args) };
+        tracing::info!(%pane, ?permission, session = ?session.session_id, "starting Mythos");
+        let file = session.session_id.as_deref().map(|id| agent::key::keep_task(&self.data_dir, id, task));
+        let file = file.transpose()?.flatten();
+        let line = self.ask_line(pane, &session.launch_command(), file.as_deref()).ok_or_else(|| {
+            Error::Invalid("this project's shell can't ask for an API key; use bash or PowerShell".into())
+        })?;
+        let handle = self.ensure_session(pane, GridSize::default());
+        if !handle.is_running() {
+            self.start_process(pane, &handle, false, None);
+        }
+        // Its session was made for it, so the shell has only just started.
+        handle.expect_key_question();
+        handle.type_soon(line);
+        handle.set_agent(Some(AgentKind::Claude));
+        let p = self.state.panes.get_mut(&pane).expect("checked");
+        p.agent = Some(session);
+        ops.push(StoreOp::UpsertPane(p.clone()));
+        Ok(Outcome::None)
+    }
+
+    /// The line that has the pane's shell ask for an API key and then run
+    /// `launch` (see [`agent::key::KeyShell::ask`]); `None` if it can't.
+    fn ask_line(&self, pane: PaneId, launch: &str, task: Option<&std::path::Path>) -> Option<String> {
+        let shell = self.key_shell(self.state.tab(self.state.pane(pane)?.tab)?.project)?;
+        Some(shell.ask(launch, self.integration.as_ref()?, task))
+    }
+
+    /// Whether the pane's agent gets an API key its terminal asks for.
+    fn asks_key(&self, pane: PaneId) -> bool {
+        self.state.pane(pane).and_then(|p| p.agent.as_ref()).is_some_and(|a| a.asks_key)
+    }
+
+    /// How the shell of a project's terminals asks for an API key; `None`
+    /// when it can't, or the project is on another computer.
+    pub fn key_shell(&self, project: ProjectId) -> Option<agent::key::KeyShell> {
+        self.state.project(project).filter(|p| p.host.is_none())?;
+        agent::key::KeyShell::of(&self.project_shell(project))
     }
 
     /// The shell agents are installed from in `pane`'s terminal on `host`,
@@ -1896,7 +1975,7 @@ impl Core {
         match handle.spawn(&spec) {
             Ok(()) => {
                 if let Some(command) = command {
-                    type_later(&handle, command.to_owned());
+                    handle.type_soon(command.to_owned());
                 }
             }
             Err(e) => handle.print_notice(&format!("failed to start {}: {e}", spec.shell.program)),
@@ -2003,7 +2082,10 @@ impl Core {
         }
         if let Some(line) = line {
             tracing::debug!(%pane, command = %line, "typing resume command");
-            type_later(handle, line);
+            if self.asks_key(pane) {
+                handle.expect_key_question();
+            }
+            handle.type_soon(line);
         }
     }
 
@@ -2028,10 +2110,25 @@ impl Core {
     fn resume_line(&self, pane: PaneId) -> Option<String> {
         let p = self.state.pane(pane)?;
         match &p.agent {
-            Some(a) => Some(match &a.session_id {
-                Some(id) if self.homes.session_exists(a.kind, id) => a.resume_command()?,
-                _ => AgentSession { session_id: None, ..a.clone() }.launch_command(),
-            }),
+            Some(a) => {
+                let id = a.session_id.as_deref();
+                if a.asks_key {
+                    // Never without its key, should the shell have changed to
+                    // one that can't ask: that would be the user's login.
+                    // Under its own id, which tells it from a Claude Code the
+                    // user starts here themselves (see `Core::record_agent`).
+                    let (line, task) = if id.is_some_and(|id| self.homes.claude_has_saved(id)) {
+                        (a.resume_command()?, None)
+                    } else {
+                        (a.launch_command(), id.and_then(|id| agent::key::task_file(&self.data_dir, id)))
+                    };
+                    return self.ask_line(pane, &line, task.as_deref());
+                }
+                Some(match id {
+                    Some(id) if self.homes.session_exists(a.kind, id) => a.resume_command()?,
+                    _ => AgentSession { session_id: None, ..a.clone() }.launch_command(),
+                })
+            }
             None => p.resume_command.clone(),
         }
     }
@@ -2200,15 +2297,6 @@ fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
         env.insert("AGY_CLI_OSC7501".to_owned(), "on".to_owned());
     }
     env
-}
-
-/// Types a line into a freshly started shell once it had a moment to start.
-fn type_later(handle: &TerminalHandle, line: String) {
-    let handle = handle.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        handle.write(format!("{line}\r"));
-    });
 }
 
 /// A command's name, line and folder as kept: trimmed, the folder relative
