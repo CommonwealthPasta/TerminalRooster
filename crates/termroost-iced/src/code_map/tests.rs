@@ -643,20 +643,24 @@ fn the_whole_project_is_shown_at_once() {
 /// No language server tells of a call from the window to the Rust side, or
 /// of an event that comes back.
 #[test]
-fn the_two_sides_of_a_tauri_app_are_joined() {
+fn the_two_sides_of_a_tauri_app_are_joined_and_apart_from_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let calls = "import { invoke } from '@tauri-apps/api/core';\nimport { listen } from '@tauri-apps/api/event';\n\
                  export function open() { invoke('load_cart'); }\nexport function hear() { listen('saved', open); }\n";
     write(dir.path(), "src/cart.ts", calls);
     let answers = "#[tauri::command]\nfn load_cart(app: AppHandle) {\n    app.emit(\"saved\", ()).unwrap();\n}\n";
     write(dir.path(), "src-tauri/src/lib.rs", answers);
+    write(dir.path(), "pack/main.py", "def pack():\n    pass\n");
     let mut app = open_whole(dir.path());
     let (id, map) = shown(&app);
     let load = item("src-tauri/src/lib.rs", "load_cart");
-    let parts = ["src", "src-tauri/src"].map(|folder| map.overall.parts.find(&Part::Folder(folder.into())).unwrap());
+    let parts =
+        ["src", "src-tauri/src", "pack"].map(|folder| map.overall.parts.find(&Part::Folder(folder.into())).unwrap());
     let arrows: Vec<(usize, usize)> = map.overall.main.iter().map(|arrow| (arrow.from, arrow.to)).collect();
     assert!(arrows.contains(&(parts[0], parts[1])) && arrows.contains(&(parts[1], parts[0])), "{arrows:?}");
     assert!(map.overall.main.iter().all(|arrow| !arrow.uses.is_guess()));
+    let isle = |at: usize| map.overall.parts.nodes[at].isle;
+    assert!(isle(parts[0]) == isle(parts[1]) && isle(parts[1]) != isle(parts[2]));
 
     send(&mut app, MapMsg::Go(id, load.scope()));
     let facts = &shown(&app).1.facts;
@@ -667,6 +671,87 @@ fn the_two_sides_of_a_tauri_app_are_joined() {
     write(dir.path(), "src/cart.ts", &calls.replace("load_cart", "load_list"));
     settle_after_a_change(&mut app);
     assert!(shown(&app).1.facts.used_by.iter().all(|tie| tie.change == Some(Change::Removed)));
+}
+
+/// Which of these folders belong together, each by the first of those.
+fn isles<const N: usize>(app: &App, folders: [&'static str; N]) -> [&'static str; N] {
+    let parts = &shown(app).1.overall.parts;
+    let isle = |folder: &str| parts.nodes[parts.find(&Part::Folder(folder.into())).expect(folder)].isle;
+    folders.map(|folder| *folders.iter().find(|first| isle(first) == isle(folder)).unwrap())
+}
+
+/// With no server for a language, it isn't known what uses what: folders that
+/// may well have to do with each other don't look as if they didn't.
+#[test]
+fn folders_are_not_set_apart_for_want_of_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["cart", "user"] {
+        let text = format!("package {name}\n\ntype Item struct{{ n int }}\n\nfunc New() Item {{ return Item{{}} }}\n");
+        write(dir.path(), &format!("{name}/{name}.go"), &text);
+    }
+    let uses =
+        "package main\n\nfunc main() { show(cart.New(), user.New()) }\n\nfunc show(c cart.Item, u user.Item) {}\n";
+    write(dir.path(), "app/main.go", uses);
+    write(dir.path(), "pack/pack.go", "package pack\n\nfunc pack() { pack() }\n");
+    let mut app = open_whole(dir.path());
+    let folders = ["app", "cart", "user", "pack"];
+    assert_eq!(isles(&app, folders), ["app", "app", "app", "pack"]);
+
+    // Nor once one of them was read again.
+    write(dir.path(), "app/main.go", &format!("{uses}\nfunc more() {{}}\n"));
+    settle_after_a_change(&mut app);
+    assert_eq!(isles(&app, folders), ["app", "app", "app", "pack"]);
+}
+
+/// Nor do scripts with no server look as if they were one program, for what
+/// any of them has: a `main`, the same libraries, and tests.
+#[test]
+fn scripts_are_set_apart_without_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "import argparse\nimport numpy as np\n\ndef load(path):\n    return np.load(path)\n\n\
+                  def main() -> None:\n    load(argparse.ArgumentParser().parse_args().path)\n\n\
+                  if __name__ == '__main__':\n    main()\n";
+    for folder in ["pack", "splash", "strip"] {
+        write(dir.path(), &format!("{folder}/main.py"), script);
+    }
+    write(dir.path(), "tests/test_all.py", "def test_it():\n    load('a')\n    main()\n");
+    let mut app = open_whole(dir.path());
+    let folders = ["pack", "splash", "strip"];
+    assert_eq!(isles(&app, folders), folders);
+    // With the test shown, it may be of any of them.
+    let (id, _) = shown(&app);
+    send(&mut app, MapMsg::Tests(id, true));
+    assert_eq!(isles(&app, folders), ["pack"; 3]);
+}
+
+/// A folder written while the map is open goes where it belongs, though the
+/// map is drawn before its server says what uses it.
+#[test]
+fn a_new_folder_has_a_place_for_now_until_all_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path());
+    let mut app = open_whole(dir.path());
+    let (id, _) = shown(&app);
+    write(dir.path(), "net/src/lib.rs", "pub fn fetch() {}\n");
+    write(dir.path(), "app/src/view.rs", "pub fn draw() {\n    fetch();\n}\n");
+    // Both read, and nothing asked yet.
+    let map = app.map_mut(id).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while map.links.is_done() {
+        assert!(Instant::now() < until, "they were never read");
+        let Ok(batch) = map.batches.try_recv() else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        map.links.update(batch.read, &batch.gone, &mut Hub::default());
+    }
+    let before = map.overall.nest.clone();
+    map.now = Arc::new(Graph::of(map.links.files(), &map.said, &map.now));
+    map.look(false);
+    let net = Part::Folder("net/src".into());
+    assert!(map.overall.parts.find(&net).is_some() && map.overall.nest.is_as_kept_in(&before));
+    settle(&mut app, Duration::from_secs(10));
+    assert!(!shown(&app).1.overall.nest.is_as_kept_in(&before), "now it has a place to keep");
 }
 
 #[test]
@@ -1069,6 +1154,12 @@ fn pictures_of_a_real_project() {
     settle(&mut app, Duration::from_secs(600));
     println!("complete after {:?}: {:?}", start.elapsed(), shown(&app).1.progress);
     let (id, _) = shown(&app);
+    // The map takes the shape of the space the window has for it.
+    let mut ui = iced_test::Simulator::with_size(iced::Settings::default(), WINDOW, app.view());
+    let _ = ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()))]);
+    for message in ui.into_messages().collect::<Vec<_>>() {
+        let _ = app.update(message);
+    }
     let shot = |app: &App, name: &str| {
         let fonts = crate::theme::FONTS.iter().map(|f| (*f).into()).collect();
         let settings = iced::Settings { fonts, ..iced::Settings::default() };

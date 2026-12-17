@@ -5,6 +5,7 @@
 //! names are text like any other, so they are read here.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use tree_sitter::Node;
@@ -356,6 +357,17 @@ fn given(arguments: Node<'_>, nth: usize, source: &str) -> Option<String> {
 /// `src-tauri`, and is all that is in the folder which that is in.
 pub(super) struct Apps<'a>(BTreeSet<&'a str>);
 
+/// What a file of an app is part of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    /// Its windows, or what is beside them.
+    Window,
+    /// The `src-tauri`.
+    Shell,
+    /// Rust beside that, which it may be made of.
+    Rust,
+}
+
 impl<'a> Apps<'a> {
     pub fn of(files: impl Iterator<Item = &'a str>) -> Apps<'a> {
         let folders = files.flat_map(|file| file.match_indices(SHELL).map(move |(at, _)| &file[..at]));
@@ -366,6 +378,19 @@ impl<'a> Apps<'a> {
     /// which they may share.
     fn app_of(&self, file: &str) -> Option<&'a str> {
         self.0.iter().filter(|app| file.starts_with(**app)).max_by_key(|app| app.len()).copied()
+    }
+
+    /// The same, and the side of it that `file` is on.
+    pub fn side_of(&self, file: &str) -> Option<(&'a str, Side)> {
+        let app = self.app_of(file)?;
+        let in_shell = file[app.len()..].starts_with(SHELL);
+        let side = match Language::of(Path::new(file))? {
+            Language::Rust if in_shell => Side::Shell,
+            Language::Rust => Side::Rust,
+            Language::JavaScript | Language::TypeScript | Language::Tsx if !in_shell => Side::Window,
+            _ => return None,
+        };
+        Some((app, side))
     }
 }
 

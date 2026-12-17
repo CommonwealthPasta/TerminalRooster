@@ -44,7 +44,7 @@ use crate::editor::{DocId, DocKind, OpenFile};
 use canvas::{Camera, Did};
 use compare::{Against, Commits, Compared};
 use layout::Plan;
-use nest::Nest;
+use nest::{Known, Nest};
 use trail::{Asked, Located, Trail};
 use whole::{Aim, Look, Stop};
 
@@ -441,13 +441,18 @@ impl MapDoc {
     fn look_at_whole(&mut self) {
         let starts_over = std::mem::take(&mut self.overall.starts_over);
         let afresh = starts_over || (self.overall.is_unsettled && self.is_home());
+        let known = match self.since {
+            None => Known::Little,
+            Some(_) if self.is_done() => Known::All,
+            Some(_) => Known::Most,
+        };
         let parts = self.sight().whole();
         // All of them say what goes left of what, not only those to see.
         let between = parts.between();
         let overall = &mut self.overall;
         overall.is_unsettled &= !afresh;
         let kept = (!afresh).then_some(&overall.nest);
-        let nest = nest::nest(&parts, &between, overall.shape, kept);
+        let nest = nest::nest(&parts, &between, overall.shape, kept, known);
         let before = std::mem::replace(&mut overall.nest, nest);
         overall.main = main_arrows(&parts, between);
         let parts_before = std::mem::replace(&mut overall.parts, parts);

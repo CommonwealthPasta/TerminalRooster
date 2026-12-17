@@ -3,7 +3,7 @@
 //! servers, or of where in a file a name stands, so two of them can be
 //! compared: the map now with the map a while ago, or of another commit.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Language;
@@ -11,6 +11,7 @@ use super::links::{Files, ItemId, Refers};
 use super::outline::ItemKind;
 use super::said::Said;
 use super::tauri;
+use crate::lsp::Package;
 
 /// Where something is used, or what is: a function, a type, or a file's own
 /// top level.
@@ -119,6 +120,15 @@ pub struct Note {
     pub stale: bool,
 }
 
+/// Places that may use others, for all that is known: they name something,
+/// and there was no server to say what that is.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unsure {
+    pub by: BTreeSet<Place>,
+    /// Everything that is called so: at least one.
+    pub of: BTreeSet<Place>,
+}
+
 /// The map at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
@@ -126,6 +136,8 @@ pub struct Graph {
     pub uses: BTreeMap<(Place, Place), Uses>,
     /// How many names in each file no server could place.
     pub unknown: BTreeMap<Arc<str>, usize>,
+    /// What may use what beside [`Graph::uses`].
+    pub unsure: BTreeSet<Unsure>,
     /// What is said of those [`Graph::uses`] that were said.
     pub said: BTreeMap<(Place, Place), Vec<Note>>,
     /// What is said of single places.
@@ -173,6 +185,7 @@ impl Graph {
             graph.places.insert(Place::top(name.clone()), top);
             called.insert(name.clone(), places);
         }
+        graph.unsure = unsure(files, &called, last);
         for (from, to, sure) in tauri::joined(files) {
             let place = |(file, item): tauri::End<'_>| match item.and_then(|at| called[file].get(at)) {
                 Some(place) => place.clone(),
@@ -287,6 +300,63 @@ impl Graph {
     }
 }
 
+/// What each name may mean that no server could say anything of. `called` has
+/// the items of each file. Files still being asked about are as they were in
+/// `last`.
+fn unsure(files: &Files, called: &HashMap<Arc<str>, Vec<Place>>, last: &Graph) -> BTreeSet<Unsure> {
+    let were: HashSet<&Arc<str>> = last.unsure.iter().flat_map(|one| &one.by).map(|place| &place.file).collect();
+    let mut placed: HashMap<Package, (usize, usize)> = HashMap::new();
+    let mut bearers: HashMap<(Package, &str), Vec<&Place>> = HashMap::new();
+    for (name, file) in files {
+        let package = file.language.package();
+        let (known, unknown) = placed.entry(package).or_default();
+        for link in &file.links {
+            match link.refers {
+                Refers::To(_) | Refers::Likely(_) | Refers::Elsewhere => *known += 1,
+                Refers::Unknown | Refers::Unserved => *unknown += 1,
+                Refers::Unasked => {}
+            }
+        }
+        for (item, place) in file.outline.items.iter().zip(&called[name]) {
+            bearers.entry((package, &item.name)).or_default().push(place);
+        }
+    }
+    let mut named: HashMap<(Package, &str), BTreeSet<Place>> = HashMap::new();
+    for (name, file) in files {
+        let package = file.language.package();
+        // One that isn't installed, or doesn't get along with the project,
+        // places hardly any name.
+        let (known, unknown) = placed[&package];
+        let is_served = known > 0 && known >= unknown;
+        let own: HashSet<&str> = file.outline.items.iter().map(|item| item.name.as_str()).collect();
+        for link in &file.links {
+            let is_unsure = match link.refers {
+                Refers::Unserved => true,
+                Refers::Unknown => !is_served,
+                Refers::Unasked => were.contains(name),
+                Refers::To(_) | Refers::Likely(_) | Refers::Elsewhere => false,
+            };
+            let mention = &file.outline.mentions[link.mention];
+            let called_so = (package, mention.name.as_str());
+            // What a file has itself is what it means: each script has a
+            // `main` of its own.
+            let Some(meant) = bearers.get(&called_so).filter(|_| is_unsure && !own.contains(called_so.1)) else {
+                continue;
+            };
+            // Where all else is known, a single name that many things bear
+            // says nothing.
+            if is_served && meant.iter().any(|place| place.file != meant[0].file) {
+                continue;
+            }
+            let place = mention.within.and_then(|at| called[name].get(at));
+            let place = place.cloned().unwrap_or_else(|| Place::top(name.clone()));
+            named.entry(called_so).or_default().insert(place);
+        }
+    }
+    let all = |name: &(Package, &str)| bearers[name].iter().map(|place| (*place).clone()).collect();
+    named.into_iter().map(|(name, by)| Unsure { of: all(&name), by }).collect()
+}
+
 /// Whether a file is there for tests, as the languages name those, or is an
 /// example: no part of the program itself.
 pub fn is_test_file(file: &str) -> bool {
@@ -330,6 +400,77 @@ mod tests {
         assert_eq!(known.uses.len(), 1);
         // `cart.py` comes before `main.py`, whose top level calls it.
         assert_eq!(Graph::of(&files(Refers::Unasked), &[], &known).uses, known.uses);
+    }
+
+    /// The map of files with these texts, each name in them as `refers` says
+    /// for the file and the name.
+    fn graph(texts: &[(&str, &str)], refers: impl Fn(&str, &str) -> Refers, last: &Graph) -> Graph {
+        use super::super::links::{File, Link};
+        let paths: Vec<_> = texts.iter().map(|(name, text)| (std::path::PathBuf::from(name), *text)).collect();
+        let reads = super::super::scan::read_texts(&paths);
+        let files = texts.iter().map(|(name, _)| {
+            let read = reads.iter().find(|read| read.path == std::path::Path::new(name)).unwrap();
+            let link = |(mention, one): (usize, &super::super::outline::Mention)| Link {
+                mention,
+                refers: refers(name, &one.name),
+            };
+            ((*name).into(), File::known(read, read.outline.mentions.iter().enumerate().map(link).collect()))
+        });
+        Graph::of(&files.collect(), &[], last)
+    }
+
+    /// What may use what: `user, other > used`.
+    fn unsure(graph: &Graph) -> Vec<String> {
+        let ends = |places: &BTreeSet<Place>| places.iter().map(Place::end).collect::<Vec<_>>().join(", ");
+        graph.unsure.iter().map(|one| format!("{} > {}", ends(&one.by), ends(&one.of))).collect()
+    }
+
+    #[test]
+    fn what_no_server_can_tell_may_be_all_that_is_called_so() {
+        let texts = [
+            ("app/main.py", "from cart import add\nadd()\n"),
+            ("cart/cart.py", "def add(): pass\n"),
+            ("old/cart.py", "def add(): pass\n"),
+            ("pack/pack.py", "def pack(): pass\npack()\n"),
+            ("web/cart.js", "function add() {}\n"),
+        ];
+        let graph = |refers: Refers, last: &Graph| graph(&texts, |_, _| refers.clone(), last);
+        // That of another language it isn't.
+        let wanted = ["app/main.py > cart/cart.py#add, old/cart.py#add"];
+        let unserved = graph(Refers::Unserved, &Graph::default());
+        assert_eq!(unsure(&unserved), wanted);
+        // A server that can't make anything of the project is as none.
+        assert_eq!(unsure(&graph(Refers::Unknown, &Graph::default())), wanted);
+        assert!(graph(Refers::Elsewhere, &unserved).unsure.is_empty());
+        // Saved just now.
+        assert_eq!(unsure(&graph(Refers::Unasked, &unserved)), wanted);
+        assert!(graph(Refers::Unasked, &Graph::default()).unsure.is_empty());
+    }
+
+    #[test]
+    fn programs_that_only_look_alike_have_nothing_to_do_with_each_other() {
+        // Each has a `main` of its own, and both use a library.
+        let python = "import numpy as np\ndef main():\n    np.zeros(1)\nmain()\n";
+        let script = "import React from 'react';\nimport { join as put } from 'path';\n\
+                      function main() { React.use(); put('a'); }\nmain();\n";
+        let texts = [("pack/a.py", python), ("strip/b.py", python), ("pack/a.ts", script), ("strip/b.ts", script)];
+        assert!(graph(&texts, |_, _| Refers::Unserved, &Graph::default()).unsure.is_empty());
+    }
+
+    #[test]
+    fn a_name_that_one_file_left_open_ties_no_others_together() {
+        let texts = [
+            ("app/a.rs", "fn go() { Cart::new(); Cart::fill(); }\n"),
+            ("cart/b.rs", "impl Cart { fn new() {} fn fill() {} }\n"),
+            ("xtask/c.rs", "impl Task { fn new() {} }\nfn run() { Task::new(); }\n"),
+        ];
+        // It had changes that weren't saved. Many things have a `new`, but
+        // one has a `fill`.
+        let open = |file: &str, name: &str| match (file, name) {
+            ("app/a.rs", "new" | "fill") => Refers::Unserved,
+            _ => Refers::Elsewhere,
+        };
+        assert_eq!(unsure(&graph(&texts, open, &Graph::default())), ["app/a.rs#go > cart/b.rs#Cart::fill"]);
     }
 
     #[test]
