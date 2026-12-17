@@ -196,7 +196,7 @@ fn child_of_kind<'t>(node: Node<'t>, kinds: &[&str]) -> Option<Node<'t>> {
     node.named_children(&mut cursor).find(|child| kinds.contains(&child.kind()))
 }
 
-fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+pub(super) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
     source.get(node.byte_range()).unwrap_or_default()
 }
 
@@ -219,19 +219,18 @@ fn rust<'t>(node: Node<'t>, source: &str) -> Option<Opens<'t>> {
 /// Whether a Rust item has `#[test]` (or a runtime's, such as
 /// `#[tokio::test]`), or is only there for tests.
 fn for_tests(node: Node<'_>, source: &str) -> bool {
-    let mut before = node.prev_named_sibling();
-    while let Some(sibling) = before.filter(|s| matches!(s.kind(), "attribute_item" | "line_comment" | "block_comment"))
-    {
-        if sibling.kind() == "attribute_item" {
-            let inside = text(sibling, source).trim_start_matches("#[").trim_end_matches(']').trim();
-            let name = inside.split('(').next().unwrap_or_default().trim();
-            if name == "test" || name.ends_with("::test") || inside.replace(' ', "").starts_with("cfg(test)") {
-                return true;
-            }
-        }
-        before = sibling.prev_named_sibling();
-    }
-    false
+    attributes(node, source).any(|inside| {
+        let name = inside.split('(').next().unwrap_or_default().trim();
+        name == "test" || name.ends_with("::test") || inside.replace(' ', "").starts_with("cfg(test)")
+    })
+}
+
+/// What is in each `#[…]` over a Rust item, the nearest first.
+pub(super) fn attributes<'s>(node: Node<'_>, source: &'s str) -> impl Iterator<Item = &'s str> {
+    let is_over = |s: &Node<'_>| matches!(s.kind(), "attribute_item" | "line_comment" | "block_comment");
+    let over = std::iter::successors(node.prev_named_sibling(), |s| s.prev_named_sibling()).take_while(is_over);
+    let attributes = over.filter(|s| s.kind() == "attribute_item");
+    attributes.map(|s| text(s, source).trim_start_matches("#[").trim_end_matches(']').trim())
 }
 
 /// The name of a type without what it is generic over, or where it is.

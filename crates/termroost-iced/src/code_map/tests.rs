@@ -640,6 +640,35 @@ fn the_whole_project_is_shown_at_once() {
     assert_eq!(shown(&app).1.overall.goal, Goal::All);
 }
 
+/// No language server tells of a call from the window to the Rust side, or
+/// of an event that comes back.
+#[test]
+fn the_two_sides_of_a_tauri_app_are_joined() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = "import { invoke } from '@tauri-apps/api/core';\nimport { listen } from '@tauri-apps/api/event';\n\
+                 export function open() { invoke('load_cart'); }\nexport function hear() { listen('saved', open); }\n";
+    write(dir.path(), "src/cart.ts", calls);
+    let answers = "#[tauri::command]\nfn load_cart(app: AppHandle) {\n    app.emit(\"saved\", ()).unwrap();\n}\n";
+    write(dir.path(), "src-tauri/src/lib.rs", answers);
+    let mut app = open_whole(dir.path());
+    let (id, map) = shown(&app);
+    let load = item("src-tauri/src/lib.rs", "load_cart");
+    let parts = ["src", "src-tauri/src"].map(|folder| map.overall.parts.find(&Part::Folder(folder.into())).unwrap());
+    let arrows: Vec<(usize, usize)> = map.overall.main.iter().map(|arrow| (arrow.from, arrow.to)).collect();
+    assert!(arrows.contains(&(parts[0], parts[1])) && arrows.contains(&(parts[1], parts[0])), "{arrows:?}");
+    assert!(map.overall.main.iter().all(|arrow| !arrow.uses.is_guess()));
+
+    send(&mut app, MapMsg::Go(id, load.scope()));
+    let facts = &shown(&app).1.facts;
+    let names = |ties: &[Tie]| ties.iter().map(|tie| tie.place.name.to_string()).collect::<Vec<_>>();
+    assert_eq!((names(&facts.used_by), names(&facts.uses)), (vec!["open".into()], vec!["hear".into()]));
+
+    // The window calls something else now.
+    write(dir.path(), "src/cart.ts", &calls.replace("load_cart", "load_list"));
+    settle_after_a_change(&mut app);
+    assert!(shown(&app).1.facts.used_by.iter().all(|tie| tie.change == Some(Change::Removed)));
+}
+
 #[test]
 fn both_ways_to_look_at_it_stay_at_what_is_picked() {
     let dir = tempfile::tempdir().unwrap();

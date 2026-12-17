@@ -10,6 +10,7 @@ use super::Language;
 use super::links::{Files, ItemId, Refers};
 use super::outline::ItemKind;
 use super::said::Said;
+use super::tauri;
 
 /// Where something is used, or what is: a function, a type, or a file's own
 /// top level.
@@ -171,6 +172,17 @@ impl Graph {
             let top = About { kind: None, line: 0, lines, test: in_tests, text: file.outline.text };
             graph.places.insert(Place::top(name.clone()), top);
             called.insert(name.clone(), places);
+        }
+        for (from, to, sure) in tauri::joined(files) {
+            let place = |(file, item): tauri::End<'_>| match item.and_then(|at| called[file].get(at)) {
+                Some(place) => place.clone(),
+                None => Place::top(file.clone()),
+            };
+            let (from, to) = (place(from), place(to));
+            if from != to {
+                let uses = Uses { calls: 1, guessed: u32::from(!sure), ..Uses::default() };
+                graph.uses.entry((from, to)).or_default().add(uses);
+            }
         }
         for (name, file) in files {
             let mut waits = false;
