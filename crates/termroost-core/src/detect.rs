@@ -83,6 +83,13 @@ impl AgentHomes {
             AgentKind::Antigravity => antigravity_session_exists(&self.antigravity, id),
         }
     }
+
+    /// Whether Claude Code has saved the conversation `id`. Not when it has
+    /// no folder for them, which [`Self::session_exists`] can't tell from
+    /// one that is elsewhere: there the first of all conversations is to come.
+    pub(crate) fn claude_has_saved(&self, id: &str) -> bool {
+        self.claude.join("projects").is_dir() && self.session_exists(AgentKind::Claude, id)
+    }
 }
 
 /// Looks for `conversations/<id>.db` or `conversations/<id>.pb`.
