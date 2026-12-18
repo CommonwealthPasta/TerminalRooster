@@ -1563,9 +1563,8 @@ impl App {
                 s.pane(*pane).is_none()
             }
             Some(Dialog::Worktree(f)) => gone(f.tab),
-            Some(Dialog::Mythos(f)) => {
-                s.project(f.project).is_none() || f.worktree.as_ref().is_some_and(|w| gone(w.tab))
-            }
+            // The session it was opened from isn't needed.
+            Some(Dialog::Mythos(f)) => s.project(f.project).is_none(),
             Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
             Some(Dialog::Branches(f)) => gone(f.tab),
             Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),

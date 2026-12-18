@@ -478,6 +478,40 @@ mod tests {
         assert!(termroost_core::git::same_path(&s.tab_working_dir(s.active_tab().unwrap()), &path));
     }
 
+    #[test]
+    fn the_dialog_outlives_the_session_it_was_opened_from() {
+        let dir = tempfile::tempdir().unwrap();
+        if !repo_in(dir.path()) {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        let mut app = app_in(dir.path());
+        send(&mut app, MythosMsg::Open);
+        type_task(&mut app, "Research X");
+        let w = form(&app).worktree.as_ref().unwrap();
+        let (tab, project, repo) = (w.tab, w.project, w.repo.clone());
+        // An agent closes it, before the branches are read and the worktree is made.
+        app.core.dispatch(Command::DeleteTab(tab)).unwrap();
+        let _ = app.update(Message::Tick);
+        assert_eq!(form(&app).task.text().trim(), "Research X");
+        load(&mut app);
+        assert!(form(&app).can_start());
+        let path = PathBuf::from(&form(&app).worktree.as_ref().unwrap().path);
+        repo.add_worktree(&path, "research-x", &Plan::NewBranch, None).unwrap();
+        let (branch, plan) = ("research-x".to_owned(), Plan::NewBranch);
+        let created = WorktreeMsg::Created { tab, branch, path, plan, base: None, result: Ok(()) };
+        let _ = app.update(Message::Worktree(created));
+        assert!(app.dialog.is_none());
+        let auto = "--model claude-mythos-5-2 --permission-mode auto";
+        assert_eq!(sessions(&app), [("research-x".into(), Some(auto.into()))]);
+
+        // Without its project it has nowhere to start.
+        send(&mut app, MythosMsg::Open);
+        app.core.dispatch(Command::DeleteProject(project)).unwrap();
+        let _ = app.update(Message::Tick);
+        assert!(app.dialog.is_none());
+    }
+
     fn w_repo(app: &App) -> termroost_core::git::Repo {
         form(app).worktree.as_ref().unwrap().repo.clone()
     }
