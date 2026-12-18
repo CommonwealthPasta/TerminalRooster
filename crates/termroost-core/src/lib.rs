@@ -1710,7 +1710,8 @@ impl Core {
         tracing::info!(%pane, helper = existing.1.pid, "showing a terminal that kept running");
         let line = if restored { self.resume_line(pane) } else { None };
         let start = self.process_spec(pane, handle).and_then(|spec| self.new_host(pane, &spec, handle, line));
-        handle.attach_host(HostPlan { existing: Some(existing), steal: false, start });
+        let asks_key = self.agent_asks_key(pane);
+        handle.attach_host(HostPlan { existing: Some(existing), steal: false, start, asks_key });
     }
 
     /// How to start a helper for the pane's program, if it keeps running when
@@ -1786,7 +1787,8 @@ impl Core {
         let file = host::proto::conn_file(&self.data_dir, pane);
         let existing = host::proto::read_conn(&file).map(|info| (file, info));
         tracing::info!(%pane, found = existing.is_some(), "bringing a terminal back");
-        handle.attach_host(HostPlan { existing, steal: true, start: None });
+        let asks_key = self.agent_asks_key(pane);
+        handle.attach_host(HostPlan { existing, steal: true, start: None, asks_key });
     }
 
     /// Ends the helpers of terminals that no longer keep running (their
@@ -1892,9 +1894,14 @@ impl Core {
         Some(shell.ask(launch, self.integration.as_ref()?, task))
     }
 
-    /// Whether the pane's agent gets an API key its terminal asks for.
+    /// Whether the pane's agent gets an API key its terminal asks for; `None`
+    /// without an agent.
+    fn agent_asks_key(&self, pane: PaneId) -> Option<bool> {
+        Some(self.state.pane(pane)?.agent.as_ref()?.asks_key)
+    }
+
     fn asks_key(&self, pane: PaneId) -> bool {
-        self.state.pane(pane).and_then(|p| p.agent.as_ref()).is_some_and(|a| a.asks_key)
+        self.agent_asks_key(pane) == Some(true)
     }
 
     /// How the shell of a project's terminals asks for an API key; `None`
@@ -2071,7 +2078,8 @@ impl Core {
         if let Some(new) = self.new_host(pane, &spec, handle, line.clone()) {
             tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell under a helper");
             handle.shutdown();
-            handle.attach_host(HostPlan { existing: None, steal: false, start: Some(new) });
+            let asks_key = self.agent_asks_key(pane);
+            handle.attach_host(HostPlan { existing: None, steal: false, start: Some(new), asks_key });
             return;
         }
         tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell");

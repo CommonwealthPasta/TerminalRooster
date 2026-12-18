@@ -8,11 +8,41 @@
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// How long what is typed waits for a question that doesn't come, should the
 /// shell not get to it: after that, typing goes through again.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// Ctrl+C.
 const INTERRUPT: u8 = 0x03;
+
+/// How far the shell says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Said {
+    /// It asks.
+    Asks,
+    /// It runs Claude Code with a key.
+    Runs,
+    /// Claude Code ended, or there was no key.
+    Ended,
+}
+
+impl Said {
+    /// From the value of [`crate::agent::key::USER_VAR`].
+    pub fn parse(value: &str) -> Option<Said> {
+        match value {
+            "ask" => Some(Said::Asks),
+            "run" => Some(Said::Runs),
+            "end" => Some(Said::Ended),
+            _ => None,
+        }
+    }
+
+    /// Whether `typed` ends the question: the shell says nothing then.
+    pub fn is_ended_by(self, typed: &[u8]) -> bool {
+        self == Said::Asks && typed == [INTERRUPT]
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct KeyQuestion {
@@ -79,6 +109,24 @@ impl KeyQuestion {
             Some((key, _)) => format!("{key}\r").into_bytes(),
             None => held.as_bytes().to_vec(),
         }
+    }
+
+    /// The shell ran on under its helper, and said `said` last (`None`:
+    /// nothing, or the helper is of a version that doesn't tell).
+    /// `asks_key`: whether the terminal's agent gets a key; `None` without an
+    /// agent. Returns what waited, which goes there now.
+    pub fn ran_on(&mut self, said: Option<Said>, asks_key: Option<bool>, now: Instant) -> Vec<u8> {
+        self.stage = match said.filter(|_| asks_key != Some(false)) {
+            Some(Said::Asks) => {
+                self.stage = Stage::Coming(now);
+                return self.asked();
+            }
+            Some(Said::Runs) => Stage::Running,
+            // It may not have got to the line that asks yet.
+            None if asks_key == Some(true) => Stage::ComingUnheld(now + PATIENCE),
+            Some(Said::Ended) | None => Stage::None,
+        };
+        std::mem::take(&mut self.held)
     }
 
     /// The shell has a key, and runs Claude Code with it.
@@ -160,6 +208,28 @@ mod tests {
             assert!(q.typed(typed.into(), Instant::now()).is_empty());
             assert_eq!(String::from_utf8(q.asked()).unwrap(), key, "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_shell_that_ran_on_is_where_it_says() {
+        let now = Instant::now();
+        let ran_on = |said, asks_key| {
+            let mut q = KeyQuestion::default();
+            q.start(true);
+            q.typed(b"a\nb\n".to_vec(), now);
+            let held = String::from_utf8(q.ran_on(said, asks_key, now)).unwrap();
+            (q.is_open(now), q.is_running(), held)
+        };
+        let typed = "a\nb\n".to_owned();
+        // Without an agent too: its settings can have it forgotten while it asks.
+        for asks_key in [Some(true), None] {
+            assert_eq!(ran_on(Some(Said::Asks), asks_key), (true, false, "a\r".into()));
+            assert_eq!(ran_on(Some(Said::Runs), asks_key), (false, true, typed.clone()));
+            assert_eq!(ran_on(Some(Said::Ended), asks_key), (false, false, typed.clone()));
+        }
+        assert_eq!(ran_on(None, Some(true)), (true, false, typed.clone()), "it may still ask");
+        assert_eq!(ran_on(None, None), (false, false, typed.clone()));
+        assert_eq!(ran_on(Some(Said::Asks), Some(false)), (false, false, typed), "some other program's word");
     }
 
     #[test]

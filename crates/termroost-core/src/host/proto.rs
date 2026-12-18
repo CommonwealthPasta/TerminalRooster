@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::PaneId;
 use crate::session::GridSize;
+use crate::session::key_question::Said;
 use crate::session::osc::Cwd;
 
 /// Changes whenever a message changes. A helper only talks to clients of its
@@ -78,6 +79,10 @@ pub(crate) struct Welcome {
     /// of a version that doesn't tell.
     #[serde(default)]
     pub cwd: Option<Cwd>,
+    /// How far the shell last said it is with asking for an API key.
+    /// `None`: it didn't, or the helper is of a version that doesn't tell.
+    #[serde(default)]
+    pub key: Option<Said>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -325,7 +330,7 @@ mod tests {
     fn welcomes_of_older_helpers_are_understood() {
         let old: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":"bash"}"#).unwrap();
         assert!(!old.status_busy);
-        assert_eq!(old.cwd, None);
+        assert_eq!((old.cwd, old.key), (None, None));
         assert_eq!(old.title.as_deref(), Some("bash"));
 
         let new: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":null,"status_busy":true}"#).unwrap();
