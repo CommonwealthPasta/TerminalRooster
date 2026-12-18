@@ -3,7 +3,7 @@
 //! new session's terminal asks for the API key (see
 //! `termroost_core::agent::key`), then starts Claude Code on it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::Task;
 use iced::keyboard::{Key, key::Named};
@@ -11,7 +11,7 @@ use iced::widget::text_editor::{Action, Binding, Content, KeyPress, Status};
 use iced::widget::{column, operation, text, text_editor};
 use termroost_core::agent::key::{self, Permission};
 use termroost_core::git::Plan;
-use termroost_core::{Command, Outcome, ProjectId};
+use termroost_core::{Command, Error, Outcome, ProjectId};
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message};
 use crate::dialogs::DialogParts;
@@ -29,6 +29,8 @@ const BRANCH_LEN: usize = 40;
 #[derive(Clone, Debug)]
 pub struct MythosForm {
     pub project: ProjectId,
+    /// What the session is called, when it works in `dir`.
+    title: String,
     /// The folder of the session on screen, else the project's.
     pub dir: PathBuf,
     pub task: Content,
@@ -179,8 +181,8 @@ impl App {
     fn open_mythos(&mut self) -> Task<Message> {
         let s = self.core.state();
         let Some(project) = s.selected_project.and_then(|p| s.project(p)) else { return Task::none() };
-        if self.core.key_shell(project.id).is_none() {
-            self.error = Some("Mythos needs a project on this computer whose shell is bash, zsh or PowerShell.".into());
+        if let Err(e) = self.core.key_shell(project.id) {
+            self.error = Some(e.to_string());
             return Task::none();
         }
         let (project, home) = (project.id, project.working_dir.clone());
@@ -191,6 +193,7 @@ impl App {
         };
         self.dialog = Some(Dialog::Mythos(Box::new(MythosForm {
             project,
+            title: "Mythos".into(),
             dir: tab.map_or(home, |(_, dir)| dir),
             task: Content::new(),
             in_worktree: worktree.is_some(),
@@ -230,21 +233,47 @@ impl App {
             // Once git has made it, the session opens there: see `WorktreeMsg::Created`.
             return self.update_worktree(WorktreeMsg::Submit);
         }
-        let dir = f.dir.clone();
-        self.start_mythos("Mythos".into(), dir)
+        let (title, dir) = (f.title.clone(), f.dir.clone());
+        // Its terminal would start in another folder.
+        if !dir.is_dir() {
+            f.error = Some(format!("{} is gone.", short_dir(&dir, 60)));
+            return Task::none();
+        }
+        self.start_mythos(title, dir)
     }
 
     /// Opens the session in `dir` and starts Claude Code there, closing the
-    /// dialog.
+    /// dialog. When that fails the dialog stays, with the task, and says why.
     pub(crate) fn start_mythos(&mut self, title: String, dir: PathBuf) -> Task<Message> {
-        let Some(Dialog::Mythos(f)) = self.dialog.take() else { return Task::none() };
-        let new = Command::CreateTab { project: f.project, title: Some(title), working_dir: Some(dir) };
-        let Some(Outcome::Tab(tab)) = self.dispatch(new) else { return Task::none() };
-        if let Some(pane) = self.core.state().tab(tab).map(|t| t.layout.first_pane()) {
-            let permission = self.prefs.mythos_permission;
-            self.dispatch(Command::StartMythos { pane, permission, task: f.task.text() });
+        let Some(Dialog::Mythos(mut f)) = self.dialog.take() else { return Task::none() };
+        if let Err(e) = self.open_mythos_session(&f, &title, &dir) {
+            tracing::warn!(error = %e, "starting a Mythos session failed");
+            if f.new_worktree().is_some() {
+                // That is made: trying again goes there.
+                (f.title, f.dir) = (title, dir);
+                (f.worktree, f.in_worktree) = (None, false);
+            }
+            f.error = Some(e.to_string());
+            self.dialog = Some(Dialog::Mythos(f));
         }
         self.after_select()
+    }
+
+    /// Leaves no session behind when it fails.
+    fn open_mythos_session(&mut self, f: &MythosForm, title: &str, dir: &Path) -> Result<(), Error> {
+        let before = self.active_tab_id();
+        let new = Command::CreateTab { project: f.project, title: Some(title.into()), working_dir: Some(dir.into()) };
+        let Outcome::Tab(tab) = self.core.dispatch(new)? else { return Ok(()) };
+        let Some(pane) = self.core.state().tab(tab).map(|t| t.layout.first_pane()) else { return Ok(()) };
+        let start = Command::StartMythos { pane, permission: self.prefs.mythos_permission, task: f.task.text() };
+        let started = self.core.dispatch(start).map(|_| ());
+        if started.is_err() {
+            self.dispatch(Command::DeleteTab(tab));
+            if let Some(tab) = before {
+                self.dispatch(Command::SelectTab(tab));
+            }
+        }
+        started
     }
 
     pub(crate) fn view_mythos<'a>(&'a self, f: &'a MythosForm) -> DialogParts<'a> {
@@ -311,7 +340,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::Arc;
 
     use iced::widget::text_editor::Edit;
@@ -510,6 +538,74 @@ mod tests {
         app.core.dispatch(Command::DeleteProject(project)).unwrap();
         let _ = app.update(Message::Tick);
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn one_that_does_not_start_stays_in_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let has_git = repo_in(dir.path());
+        let mut app = app_in(dir.path());
+        // Its task can't be kept: a file is where the folder for it goes.
+        let in_the_way = dir.path().join("data/agent-tasks");
+        let block = || std::fs::write(&in_the_way, "").unwrap();
+        let before = app.active_tab_id();
+        let stays = |app: &App, task: &str| {
+            assert!(form(app).error.is_some() && app.error.is_none());
+            assert_eq!(form(app).task.text().trim(), task);
+            assert_eq!(app.active_tab_id(), before);
+            assert_eq!(sessions(app), [("Session 1".into(), None)], "no empty session is left");
+        };
+        block();
+        send(&mut app, MythosMsg::Open);
+        send(&mut app, MythosMsg::InWorktree(false));
+        type_task(&mut app, "Research Y");
+        send(&mut app, MythosMsg::Start);
+        stays(&app, "Research Y");
+        assert_eq!(form(&app).worktree.is_some(), has_git, "it can still be made");
+
+        if !has_git {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        // The worktree is made, then it fails: the next try is in that one.
+        send(&mut app, MythosMsg::InWorktree(true));
+        let tab = load(&mut app);
+        let path = PathBuf::from(&form(&app).worktree.as_ref().unwrap().path);
+        w_repo(&app).add_worktree(&path, "research-y", &Plan::NewBranch, None).unwrap();
+        let (branch, plan) = ("research-y".to_owned(), Plan::NewBranch);
+        let created = WorktreeMsg::Created { tab, branch, path: path.clone(), plan, base: None, result: Ok(()) };
+        let _ = app.update(Message::Worktree(created));
+        stays(&app, "Research Y");
+        std::fs::remove_file(&in_the_way).unwrap();
+        send(&mut app, MythosMsg::Start);
+        assert!(app.dialog.is_none());
+        let s = app.core.state();
+        let tab = s.active_tab().unwrap();
+        assert_eq!((tab.title.as_str(), s.tabs.len()), ("research-y", 2));
+        assert!(termroost_core::git::same_path(&s.tab_working_dir(tab), &path));
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_not_started_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        send(&mut app, MythosMsg::Open);
+        let Some(Dialog::Mythos(f)) = &mut app.dialog else { panic!() };
+        f.dir = dir.path().join("removed");
+        send(&mut app, MythosMsg::Start);
+        assert!(form(&app).error.as_ref().is_some_and(|e| e.ends_with("is gone.")), "{:?}", form(&app).error);
+        assert_eq!(sessions(&app).len(), 1);
+    }
+
+    #[test]
+    fn says_so_when_its_script_could_not_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/shell-integration"), "").unwrap();
+        let mut app = app_in(dir.path());
+        send(&mut app, MythosMsg::Open);
+        assert!(app.dialog.is_none());
+        assert!(app.error.as_ref().is_some_and(|e| e.contains("could not be written")), "{:?}", app.error);
     }
 
     fn w_repo(app: &App) -> termroost_core::git::Repo {

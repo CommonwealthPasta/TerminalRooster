@@ -484,7 +484,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 fn refuses_a_shell_that_cannot_ask(dir: &Path) {
     let mut core = open(dir);
     let project = new_project(&mut core, dir, "cmd.exe");
-    assert!(core.key_shell(project).is_none());
+    assert!(core.key_shell(project).is_err());
     let pane = new_pane(&mut core, project);
     let start = Command::StartMythos { pane, permission: Permission::Plan, task: String::new() };
     assert!(core.dispatch(start).is_err());

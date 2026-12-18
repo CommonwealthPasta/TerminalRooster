@@ -1880,9 +1880,7 @@ impl Core {
         tracing::info!(%pane, ?permission, session = ?session.session_id, "starting Mythos");
         let file = session.session_id.as_deref().map(|id| agent::key::keep_task(&self.data_dir, id, task));
         let file = file.transpose()?.flatten();
-        let line = self.ask_line(pane, &session.launch_command(), file.as_deref()).ok_or_else(|| {
-            Error::Invalid("this project's shell can't ask for an API key; use bash or PowerShell".into())
-        })?;
+        let line = self.ask_line(pane, &session.launch_command(), file.as_deref())?;
         let handle = self.ensure_session(pane, GridSize::default());
         if !handle.is_running() {
             self.start_process(pane, &handle, false, None);
@@ -1898,10 +1896,11 @@ impl Core {
     }
 
     /// The line that has the pane's shell ask for an API key and then run
-    /// `launch` (see [`agent::key::KeyShell::ask`]); `None` if it can't.
-    fn ask_line(&self, pane: PaneId, launch: &str, task: Option<&std::path::Path>) -> Option<String> {
-        let shell = self.key_shell(self.state.tab(self.state.pane(pane)?.tab)?.project)?;
-        Some(shell.ask(launch, self.integration.as_ref()?, task))
+    /// `launch` (see [`agent::key::KeyShell::ask`]), or why it can't.
+    fn ask_line(&self, pane: PaneId, launch: &str, task: Option<&std::path::Path>) -> Result<String> {
+        let tab = self.state.pane(pane).and_then(|p| self.state.tab(p.tab)).ok_or(Error::NotFound("pane"))?;
+        let shell = self.key_shell(tab.project)?;
+        Ok(shell.ask(launch, self.key_scripts()?, task))
     }
 
     /// Whether the pane's agent gets an API key its terminal asks for; `None`
@@ -1914,11 +1913,26 @@ impl Core {
         self.agent_asks_key(pane) == Some(true)
     }
 
-    /// How the shell of a project's terminals asks for an API key; `None`
-    /// when it can't, or the project is on another computer.
-    pub fn key_shell(&self, project: ProjectId) -> Option<agent::key::KeyShell> {
-        self.state.project(project).filter(|p| p.host.is_none())?;
-        agent::key::KeyShell::of(&self.project_shell(project))
+    /// How the shell of a project's terminals asks for an API key, or why it
+    /// can't (that of a project on another computer can't).
+    pub fn key_shell(&self, project: ProjectId) -> Result<agent::key::KeyShell> {
+        let here = self.state.project(project).is_some_and(|p| p.host.is_none());
+        let shell = here.then(|| agent::key::KeyShell::of(&self.project_shell(project))).flatten();
+        let shell = shell.ok_or_else(|| {
+            let needs = "Mythos needs a project on this computer whose shell is bash, zsh or PowerShell.";
+            Error::Invalid(needs.into())
+        })?;
+        self.key_scripts()?;
+        Ok(shell)
+    }
+
+    /// Where the scripts that ask for an API key are.
+    fn key_scripts(&self) -> Result<&std::path::Path> {
+        self.integration.as_deref().ok_or_else(|| {
+            let failed = "The script that asks for the API key could not be written to the data folder. Restart \
+                          Terminal Rooster to try again.";
+            Error::Invalid(failed.into())
+        })
     }
 
     /// The shell agents are installed from in `pane`'s terminal on `host`,
@@ -2140,7 +2154,8 @@ impl Core {
                     } else {
                         (a.launch_command(), id.and_then(|id| agent::key::task_file(&self.data_dir, id)))
                     };
-                    return self.ask_line(pane, &line, task.as_deref());
+                    let line = self.ask_line(pane, &line, task.as_deref());
+                    return line.inspect_err(|e| tracing::warn!(%pane, error = %e, "not resuming Mythos")).ok();
                 }
                 Some(match id {
                     Some(id) if self.homes.session_exists(a.kind, id) => a.resume_command()?,
