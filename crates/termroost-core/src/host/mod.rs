@@ -205,6 +205,32 @@ mod tests {
         let h = show(Some(true));
         assert!(!h.asks_for_key() && !h.runs_with_key());
 
+        // Another window shows it, and the rest happens there.
+        say(&h, "ask");
+        h.detach();
+        let h = show(Some(true));
+        let size = GridSize::default();
+        let Connected::Attached(mut other) = client::connect(&info, true, false, size).unwrap() else { panic!() };
+        wait("the terminal here to pause", || h.is_shown_elsewhere());
+        assert!(h.asks_for_key());
+        proto::write_frame(&mut other.writer, proto::INPUT, b"run\r").unwrap();
+        wait("the key given there", || h.runs_with_key());
+        proto::write_frame(&mut other.writer, proto::INPUT, b"end\r").unwrap();
+        wait("its end there", || !h.runs_with_key());
+        assert!(h.is_shown_elsewhere() && !h.asks_for_key());
+        drop(other);
+        wait("the terminal back here", || !h.is_shown_elsewhere());
+
+        // One that has to wait from the start knows too. Ctrl+C ends the
+        // question, which bash says nothing about.
+        say(&h, "ask");
+        let late = handle(pane);
+        late.attach_host(plan(&file, &info, Some(true)));
+        wait("the other terminal to pause", || late.is_shown_elsewhere());
+        assert!(late.asks_for_key());
+        h.write([3]);
+        wait("the question to be over", || !late.asks_for_key());
+
         h.shutdown();
         wait("the helper to end", || !file.exists());
     }

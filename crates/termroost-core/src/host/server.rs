@@ -22,7 +22,7 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Pt
 use alacritty_terminal::vte::ansi::{Processor, Rgb as ARgb};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
-use super::proto::{self, ConnInfo, Exited, Hello, Refusal, Spec, Welcome};
+use super::proto::{self, ConnInfo, Exited, Hello, Paused, Refusal, Spec, Welcome};
 use crate::session::key_question::Said;
 use crate::session::osc::{self, Cwd, OscScanner, Signal};
 use crate::session::render::Palette;
@@ -465,9 +465,13 @@ fn read_output(
 }
 
 /// Records how far the shell is with asking for an API key, for clients
-/// that come later.
+/// that come later, and tells those that wait.
 fn key_is(hub: &Hub, said: Said) {
+    let clients = hub.clients.lock().unwrap();
     *hub.shared.key.lock().unwrap() = Some(said);
+    for client in &clients.waiting {
+        client.send(proto::KEY, serde_json::to_vec(&said).unwrap_or_default());
+    }
 }
 
 fn write_input(pty: &mut Pty, pending: &mut VecDeque<u8>) -> io::Result<()> {
@@ -635,7 +639,8 @@ fn attach(hub: &Hub, client: Client, steal: bool) -> bool {
             clients.active = Some(active);
             if client.stay {
                 tracing::info!(client = client.id, "client waits for its turn");
-                client.send(proto::PAUSED, Vec::new());
+                let paused = Paused { key: *hub.shared.key.lock().unwrap() };
+                client.send(proto::PAUSED, serde_json::to_vec(&paused).unwrap_or_default());
                 clients.waiting.push(client);
                 return true;
             }

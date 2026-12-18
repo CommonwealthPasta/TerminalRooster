@@ -51,7 +51,11 @@ pub(crate) const REFUSED: u8 = 0x85;
 /// Another client shows the terminal now. This one stays connected, without
 /// output, until it leaves, sends `TAKE`, or gets a `WELCOME` (its turn came
 /// back as the other client left).
+/// [`Paused`] for a client that has yet to show it.
 pub(crate) const PAUSED: u8 = 0x86;
+/// [`Said`]: how far the shell is with asking for an API key now, for the
+/// clients that are paused: they don't get the output that says so.
+pub(crate) const KEY: u8 = 0x87;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Hello {
@@ -81,6 +85,13 @@ pub(crate) struct Welcome {
     pub cwd: Option<Cwd>,
     /// How far the shell last said it is with asking for an API key.
     /// `None`: it didn't, or the helper is of a version that doesn't tell.
+    #[serde(default)]
+    pub key: Option<Said>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Paused {
+    /// As in [`Welcome`].
     #[serde(default)]
     pub key: Option<Said>,
 }

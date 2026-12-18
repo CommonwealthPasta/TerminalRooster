@@ -1245,7 +1245,7 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
             return;
         }
     };
-    let Connection { welcome, reader, writer } = conn;
+    let Connection { welcome, key, reader, writer } = conn;
     // What was queued goes out (an `END` too, should the terminal have been
     // closed meanwhile).
     std::thread::Builder::new()
@@ -1261,7 +1261,7 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
     match &fresh {
         Some(Some(line)) => TerminalHandle(session.clone()).type_soon(line.clone()),
         Some(None) => shared.ran_on(None, None),
-        None => shared.ran_on(welcome.as_ref().and_then(|w| w.key), plan.asks_key),
+        None => shared.ran_on(key, plan.asks_key),
     }
     if read_host(session, run, reader, link, welcome, fresh.is_some()) == HostEnd::Lost {
         shared.mark_exited(Some(run), None);
@@ -1354,7 +1354,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
         };
         wait = Duration::from_secs(2);
         lost_wait = Duration::from_millis(200);
-        let Connection { welcome, reader, writer } = conn;
+        let Connection { welcome, reader, writer, .. } = conn;
         // What was typed while the connection was down goes out now, unless
         // the program it was typed for is gone (the host restarted).
         if !queue.recover(broke && opened.fresh) {
@@ -1532,6 +1532,11 @@ fn read_host(
                 shared.wake();
             }
             proto::PAUSED => shared.shown_elsewhere(run, true),
+            proto::KEY => {
+                if let Ok(said) = proto::parse(&frame.payload) {
+                    shared.on_key_question(said);
+                }
+            }
             proto::EXITED => {
                 let code = proto::parse::<Exited>(&frame.payload).ok().and_then(|e| e.code);
                 shared.mark_exited(Some(run), code);
