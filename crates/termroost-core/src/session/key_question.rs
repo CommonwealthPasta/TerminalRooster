@@ -62,7 +62,8 @@ impl KeyQuestion {
     }
 
     /// The shell asks now, without showing what is typed: returns what
-    /// waited for that.
+    /// waited for that. One line, the key: an Enter more would go to Claude
+    /// Code, which asks whether to use the key, with "No" picked.
     pub fn asked(&mut self) -> Vec<u8> {
         if !matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld) {
             return Vec::new();
@@ -70,7 +71,12 @@ impl KeyQuestion {
         self.stage = Stage::Asked;
         let held = String::from_utf8_lossy(&std::mem::take(&mut self.held)).into_owned();
         // Pasted at the prompt, which marks the ends; the question doesn't.
-        held.replace("\x1b[200~", "").replace("\x1b[201~", "").replace('\n', "\r").into_bytes()
+        let held = held.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        let held = held.trim_start_matches(['\r', '\n']);
+        match held.split_once(['\r', '\n']) {
+            Some((key, _)) => format!("{key}\r").into_bytes(),
+            None => held.as_bytes().to_vec(),
+        }
     }
 
     /// The shell has a key, and runs Claude Code with it.
@@ -120,7 +126,7 @@ mod tests {
         q.start(true);
         assert!(q.typed(b"\x1b[200~key\n\x1b[201~".to_vec(), now).is_empty());
         assert!(q.typed(b"\r".to_vec(), now).is_empty() && q.is_open());
-        assert_eq!(q.asked(), b"key\r\r");
+        assert_eq!(q.asked(), b"key\r", "one Enter");
         assert_eq!(q.typed(b"x".to_vec(), now), b"x");
         assert!(q.is_open());
         q.answered();
@@ -131,6 +137,23 @@ mod tests {
         assert!(!q.is_running());
         q.answered();
         assert!(!q.is_running(), "it didn't ask");
+    }
+
+    #[test]
+    fn only_the_key_goes_to_the_question() {
+        for (typed, key) in [
+            ("key", "key"),
+            ("key\r", "key\r"),
+            ("\x1b[200~key\r\n\x1b[201~\r", "key\r"),
+            ("\rkey\r", "key\r"),
+            ("key\n\nmore\n", "key\r"),
+            ("\r\r", ""),
+        ] {
+            let mut q = KeyQuestion::default();
+            q.start(true);
+            assert!(q.typed(typed.into(), Instant::now()).is_empty());
+            assert_eq!(String::from_utf8(q.asked()).unwrap(), key, "{typed:?}");
+        }
     }
 
     #[test]
