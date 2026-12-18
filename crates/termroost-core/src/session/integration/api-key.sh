@@ -10,7 +10,8 @@
 # in base64: ask (YXNr) as it asks, run (cnVu) with a key, end (ZW5k).
 
 __terminalrooster_api_key() {
-    local key= task= status=0
+    # (Not `status`, which zsh keeps for itself.)
+    local key= task= code=0
     # Aliases and functions count too.
     if command -v claude >/dev/null 2>&1; then
         printf '@PROMPT@\033]1337;SetUserVar=terminalrooster_key=YXNr\007'
@@ -26,13 +27,13 @@ __terminalrooster_api_key() {
             else
                 eval "ANTHROPIC_API_KEY=\$key $1"
             fi
-            status=$?
+            code=$?
         fi
     else
         echo '@MISSING@'
-        status=127
+        code=127
     fi
     printf '\033]1337;SetUserVar=terminalrooster_key=ZW5k\007'
-    return $status
+    return $code
 }
 __terminalrooster_api_key "$@"

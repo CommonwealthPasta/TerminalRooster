@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::PaneId;
 use crate::session::GridSize;
+use crate::session::key_question::Said;
 use crate::session::osc::Cwd;
 
 /// Changes whenever a message changes. A helper only talks to clients of its
@@ -50,7 +51,11 @@ pub(crate) const REFUSED: u8 = 0x85;
 /// Another client shows the terminal now. This one stays connected, without
 /// output, until it leaves, sends `TAKE`, or gets a `WELCOME` (its turn came
 /// back as the other client left).
+/// [`Paused`] for a client that has yet to show it.
 pub(crate) const PAUSED: u8 = 0x86;
+/// [`Said`]: how far the shell is with asking for an API key now, for the
+/// clients that are paused: they don't get the output that says so.
+pub(crate) const KEY: u8 = 0x87;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Hello {
@@ -78,6 +83,17 @@ pub(crate) struct Welcome {
     /// of a version that doesn't tell.
     #[serde(default)]
     pub cwd: Option<Cwd>,
+    /// How far the shell last said it is with asking for an API key.
+    /// `None`: it didn't, or the helper is of a version that doesn't tell.
+    #[serde(default)]
+    pub key: Option<Said>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Paused {
+    /// As in [`Welcome`].
+    #[serde(default)]
+    pub key: Option<Said>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -325,7 +341,7 @@ mod tests {
     fn welcomes_of_older_helpers_are_understood() {
         let old: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":"bash"}"#).unwrap();
         assert!(!old.status_busy);
-        assert_eq!(old.cwd, None);
+        assert_eq!((old.cwd, old.key), (None, None));
         assert_eq!(old.title.as_deref(), Some("bash"));
 
         let new: Welcome = parse(br#"{"version":1,"shell_pid":42,"title":null,"status_busy":true}"#).unwrap();

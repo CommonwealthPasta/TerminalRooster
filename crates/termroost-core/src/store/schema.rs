@@ -112,6 +112,13 @@ const MIGRATIONS: &[&str] = &[
     // 11: agents whose terminal asks for an API key before they start. Older
     // versions start them without one.
     "ALTER TABLE panes ADD COLUMN agent_asks_key INTEGER NOT NULL DEFAULT 0;",
+    // 12: the session that key is for. Versions before 11 put another agent
+    // in a pane without a word about the key, which isn't for that one then.
+    // NULL where version 11 recorded the agent.
+    r#"
+    ALTER TABLE panes ADD COLUMN agent_key_session TEXT;
+    UPDATE panes SET agent_key_session = agent_session WHERE agent_asks_key <> 0;
+    "#,
 ];
 
 /// Gives notes of no project to the selected project, else the first. They

@@ -22,7 +22,8 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Pt
 use alacritty_terminal::vte::ansi::{Processor, Rgb as ARgb};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
-use super::proto::{self, ConnInfo, Exited, Hello, Refusal, Spec, Welcome};
+use super::proto::{self, ConnInfo, Exited, Hello, Paused, Refusal, Spec, Welcome};
+use crate::session::key_question::Said;
 use crate::session::osc::{self, Cwd, OscScanner, Signal};
 use crate::session::render::Palette;
 use crate::session::{GridSize, snapshot};
@@ -140,6 +141,8 @@ struct Shared {
     title: Mutex<Option<String>>,
     /// Where the shell last said it is.
     cwd: Mutex<Option<Cwd>>,
+    /// How far the shell last said it is with asking for an API key.
+    key: Mutex<Option<Said>>,
     size: Mutex<GridSize>,
 }
 
@@ -188,6 +191,7 @@ fn run(spec: Spec) -> io::Result<()> {
         poller: poller.clone(),
         title: Mutex::new(None),
         cwd: Mutex::new(None),
+        key: Mutex::new(None),
         size: Mutex::new(spec.size),
     });
     let config = term::Config { scrolling_history: spec.scrollback_lines, ..Default::default() };
@@ -306,6 +310,7 @@ fn show(hub: &Hub, term: &mut Term<Listener>, clients: &mut Clients, client: Cli
         title: hub.shared.title.lock().unwrap().clone(),
         status_busy: hub.shared.status_busy.load(Ordering::Acquire),
         cwd: hub.shared.cwd.lock().unwrap().clone(),
+        key: *hub.shared.key.lock().unwrap(),
     };
     client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
     client.send(proto::OUTPUT, snapshot::serialize_state(term));
@@ -442,6 +447,11 @@ fn read_output(
                 }
                 Signal::StatusQuery => hub.shared.reply(osc::STATUS_QUERY_REPLY.to_vec()),
                 Signal::Cwd(cwd) => *hub.shared.cwd.lock().unwrap() = Some(cwd),
+                Signal::UserVar { name, value } if name == crate::agent::key::USER_VAR => {
+                    if let Some(said) = Said::parse(&value) {
+                        key_is(hub, said);
+                    }
+                }
                 _ => {}
             }
         }
@@ -451,6 +461,16 @@ fn read_output(
         if let Some(c) = &hub.clients.lock().unwrap().active {
             c.send(proto::OUTPUT, buf[..n].to_vec());
         }
+    }
+}
+
+/// Records how far the shell is with asking for an API key, for clients
+/// that come later, and tells those that wait.
+fn key_is(hub: &Hub, said: Said) {
+    let clients = hub.clients.lock().unwrap();
+    *hub.shared.key.lock().unwrap() = Some(said);
+    for client in &clients.waiting {
+        client.send(proto::KEY, serde_json::to_vec(&said).unwrap_or_default());
     }
 }
 
@@ -546,7 +566,13 @@ fn serve_client(stream: TcpStream, hub: &Hub) -> io::Result<()> {
             }
         };
         let cmd = match frame.kind {
-            proto::INPUT if is_active(hub, id) => Command::Input(frame.payload),
+            proto::INPUT if is_active(hub, id) => {
+                let key = *hub.shared.key.lock().unwrap();
+                if key.is_some_and(|said| said.is_ended_by(&frame.payload)) {
+                    key_is(hub, Said::Ended);
+                }
+                Command::Input(frame.payload)
+            }
             proto::RESIZE => {
                 let size = proto::parse(&frame.payload)?;
                 if !resized(hub, id, size) {
@@ -601,6 +627,7 @@ fn attach(hub: &Hub, client: Client, steal: bool) -> bool {
             title: None,
             status_busy: false,
             cwd: hub.shared.cwd.lock().unwrap().clone(),
+            key: None,
         };
         client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
         client.send(proto::OUTPUT, snapshot::serialize_state(&term));
@@ -612,7 +639,8 @@ fn attach(hub: &Hub, client: Client, steal: bool) -> bool {
             clients.active = Some(active);
             if client.stay {
                 tracing::info!(client = client.id, "client waits for its turn");
-                client.send(proto::PAUSED, Vec::new());
+                let paused = Paused { key: *hub.shared.key.lock().unwrap() };
+                client.send(proto::PAUSED, serde_json::to_vec(&paused).unwrap_or_default());
                 clients.waiting.push(client);
                 return true;
             }

@@ -20,6 +20,9 @@ const CALLS: &str = "claude-calls";
 const STAY: &str = "stay";
 const SESSION: &str = "claude-session";
 const LEAVE: &str = "claude-leave";
+/// Set to the name of a shell, to test only that one: each takes a while, and
+/// they can run at the same time.
+const ONLY: &str = "MYTHOS_TEST_SHELL";
 /// Where Claude Code's folder is for the stand-in.
 const HOME: &str = "claude-home";
 
@@ -58,7 +61,11 @@ fn main() {
         std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
-    let shells = shells();
+    let mut shells = shells();
+    if let Ok(only) = std::env::var(ONLY) {
+        shells.retain(|s| s.name == only);
+        assert!(!shells.is_empty(), "no {only} here");
+    }
     assert!(!shells.is_empty() || !cfg!(windows), "Windows has PowerShell");
     for shell in shells {
         eprintln!("mythos in {}", shell.name);
@@ -68,6 +75,7 @@ fn main() {
         a_key_typed_too_early_waits(&shell, bin.path());
         other_agents_do_not_get_the_key(&shell, bin.path());
         ones_own_claude_is_not_mythos(&shell, bin.path());
+        one_not_to_be_resumed_keeps_its_key(&shell, bin.path());
         says_when_claude_is_missing(&shell, &claude);
     }
     let dir = tempfile::tempdir().unwrap();
@@ -149,6 +157,14 @@ fn shells() -> Vec<Shell> {
             found.push(Shell { name: "bash", line, history: "bash_history", _rc: rc });
         }
         None => eprintln!("no bash installed; skipping it"),
+    }
+    let zsh = shell::detect_shells().into_iter().find(|o| o.name == "zsh");
+    match zsh.and_then(|o| shell::split_command_line(&o.command)) {
+        Some(zsh) => {
+            let line = shell::join_command_line(&[zsh.program.as_str(), "-f", "-i"]);
+            found.push(Shell { name: "zsh", line, history: "zsh_history", _rc: tempfile::tempdir().unwrap() });
+        }
+        None => eprintln!("no zsh installed; skipping it"),
     }
     found
 }
@@ -417,13 +433,36 @@ fn ones_own_claude_is_not_mythos(shell: &Shell, bin: &Path) {
     leave(&mut core, pane);
 }
 
+/// Taken out of the terminal's settings while it asks, then given the key
+/// after all: it runs, and is never taken for one with the user's login.
+fn one_not_to_be_resumed_keeps_its_key(shell: &Shell, bin: &Path) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(bin.join(HOME), dir.path().join("agent-homes/claude").display().to_string()).unwrap();
+    let mut core = open(dir.path());
+    let project = new_project(&mut core, dir.path(), &shell.line);
+    let pane = new_pane(&mut core, project);
+    core.dispatch(Command::StartMythos { pane, permission: Permission::Auto, task: STAY.into() }).unwrap();
+    wait_for(&mut core, pane, "the question", |c| asked(c, pane));
+    let agent = |c: &Core| c.state().pane(pane).unwrap().agent.clone();
+    let mythos = agent(&core);
+    core.dispatch(Command::ClearAgent(pane)).unwrap();
+    assert_eq!(agent(&core), None, "{}", shell.name);
+    core.terminal(pane).unwrap().text(&format!("{KEY}\r"));
+    wait_for(&mut core, pane, "the agent to be seen", |c| agent(c).is_some());
+    assert_eq!(agent(&core), mythos, "{}: with its arguments and its key", shell.name);
+    std::fs::write(bin.join(LEAVE), "").unwrap();
+    wait_for(&mut core, pane, "Claude Code to be gone", |c| agent(c).is_none());
+    std::fs::remove_file(bin.join(LEAVE)).unwrap();
+}
+
 /// The shell's own `PATH` counts, not Terminal Rooster's.
 fn says_when_claude_is_missing(shell: &Shell, claude: &Path) {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path());
     let project = new_project(&mut core, dir.path(), &shell.line);
     let pane = new_pane(&mut core, project);
-    let none = if shell.name == "bash" { "PATH=/usr/bin:/bin" } else { "$env:PATH = $env:SystemRoot" };
+    let posix = matches!(shell.name, "bash" | "zsh");
+    let none = if posix { "PATH=/usr/bin:/bin" } else { "$env:PATH = $env:SystemRoot" };
     core.terminal(pane).unwrap().text(&format!("{none}\r"));
     std::thread::sleep(Duration::from_secs(2));
     core.dispatch(Command::StartMythos { pane, permission: Permission::Auto, task: String::new() }).unwrap();
@@ -445,7 +484,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 fn refuses_a_shell_that_cannot_ask(dir: &Path) {
     let mut core = open(dir);
     let project = new_project(&mut core, dir, "cmd.exe");
-    assert!(core.key_shell(project).is_none());
+    assert!(core.key_shell(project).is_err());
     let pane = new_pane(&mut core, project);
     let start = Command::StartMythos { pane, permission: Permission::Plan, task: String::new() };
     assert!(core.dispatch(start).is_err());

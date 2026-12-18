@@ -5,7 +5,7 @@ pub mod bundled_bash;
 pub mod bundled_nvim;
 pub mod input;
 pub mod integration;
-mod key_question;
+pub(crate) mod key_question;
 pub mod nvim_themes;
 pub(crate) mod osc;
 pub mod render;

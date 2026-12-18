@@ -243,13 +243,13 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
             let agent = p.agent.as_ref();
             c.execute(
                 "INSERT INTO panes (id, tab_id, resume_command, agent_kind, agent_session, agent_args, cwd, created_at, keep_running, run,
-                   agent_asks_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                   agent_asks_key, agent_key_session)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET tab_id = excluded.tab_id,
                    resume_command = excluded.resume_command, agent_kind = excluded.agent_kind,
                    agent_session = excluded.agent_session, agent_args = excluded.agent_args,
                    cwd = excluded.cwd, keep_running = excluded.keep_running, run = excluded.run,
-                   agent_asks_key = excluded.agent_asks_key",
+                   agent_asks_key = excluded.agent_asks_key, agent_key_session = excluded.agent_key_session",
                 params![
                     p.id.0,
                     p.tab.0,
@@ -261,7 +261,8 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
                     p.created_at,
                     p.keep_running,
                     p.run.as_ref().map(|r| serde_json::to_string(r).expect("a run serializes")),
-                    agent.is_some_and(|a| a.asks_key)
+                    agent.is_some_and(|a| a.asks_key),
+                    agent.filter(|a| a.asks_key).and_then(|a| a.session_id.clone())
                 ],
             )?;
         }
@@ -422,16 +423,18 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
 
     let mut stmt = c.prepare(
         "SELECT id, tab_id, resume_command, agent_kind, agent_session, agent_args, created_at, cwd, keep_running, run, \
-         agent_asks_key FROM panes",
+         agent_asks_key, agent_key_session FROM panes",
     )?;
     state.panes = stmt
         .query_map([], |r| {
             let kind: Option<String> = r.get(3)?;
+            let session_id: Option<String> = r.get(4).ok().flatten();
+            let key_session: Option<String> = r.get(11).ok().flatten();
             let agent = kind.and_then(|k| AgentKind::parse(&k)).map(|kind| AgentSession {
                 kind,
-                session_id: r.get(4).ok().flatten(),
                 args: r.get::<_, Option<String>>(5).ok().flatten().unwrap_or_default(),
-                asks_key: r.get(10).unwrap_or_default(),
+                asks_key: r.get(10).unwrap_or_default() && (key_session.is_none() || key_session == session_id),
+                session_id,
             });
             Ok(Pane {
                 id: PaneId(r.get(0)?),
@@ -608,6 +611,28 @@ mod tests {
         assert_eq!(state.tasks[0].tab, Some(TabId(10)));
         assert_eq!(state.selected_project, Some(ProjectId(1)));
         assert_eq!(state.gui_value("window"), Some("{}"));
+    }
+
+    #[test]
+    fn a_key_is_for_the_session_it_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        // What another version does with the pane, and whether it asks then.
+        let asks_after = |sql: &str| {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(sql).unwrap();
+            drop(conn);
+            let (_store, state) = Store::open(&db).unwrap();
+            state.panes[&PaneId(100)].agent.as_ref().unwrap().asks_key
+        };
+        drop(sample(dir.path()));
+        assert!(asks_after(""));
+        // One that doesn't know of keys saves the pane, then another agent.
+        assert!(asks_after("UPDATE panes SET cwd = '/tmp', agent_args = ''"));
+        assert!(!asks_after("UPDATE panes SET agent_session = 'own'"));
+        // Version 11 doesn't say which session the key is for.
+        assert!(asks_after("UPDATE panes SET agent_asks_key = 1, agent_key_session = NULL"));
+        assert!(!asks_after("UPDATE panes SET agent_asks_key = 0"));
     }
 
     #[test]

@@ -69,6 +69,11 @@ mod tests {
         (TerminalHandle::new(pane, events, palette, 1000, GridSize::default(), Default::default()), rx)
     }
 
+    /// Shows the terminal of a running helper. `asks_key`: see [`HostPlan`].
+    fn plan(file: &Path, info: &proto::ConnInfo, asks_key: Option<bool>) -> HostPlan {
+        HostPlan { existing: Some((file.to_owned(), info.clone())), steal: false, start: None, asks_key }
+    }
+
     fn wait(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done() {
@@ -95,7 +100,7 @@ mod tests {
         let file = proto::conn_file(dir.path(), pane);
 
         let here = handle(pane);
-        here.attach_host(HostPlan { existing: Some((file.clone(), info.clone())), steal: false, start: None });
+        here.attach_host(plan(&file, &info, None));
         wait("the program's output here", || text(&here).contains("ready-1"));
         assert!(!here.is_shown_elsewhere());
         // An idle connection stays (the helper's wait for a hello is over).
@@ -145,6 +150,91 @@ mod tests {
         wait("the helper to end", || !file.exists());
     }
 
+    /// Says the word typed as a shell that asks for an API key does.
+    fn key_sayer() -> (&'static str, &'static [&'static str]) {
+        const POWERSHELL: &str = "Write-Host ready-1; while ($true) { $s = [Console]::ReadLine(); \
+            $b = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($s)); \
+            [Console]::Write([char]27 + ']1337;SetUserVar=terminalrooster_key=' + $b + [char]7); \
+            Write-Host said-$s }";
+        const SH: &str = r#"echo ready-1; while read -r s; do b=$(printf %s "$s" | base64);
+            printf '\033]1337;SetUserVar=terminalrooster_key=%s\007said-%s\n' "$b" "$s"; done"#;
+        if cfg!(windows) {
+            ("powershell", &["-NoLogo", "-NoProfile", "-Command", POWERSHELL])
+        } else {
+            ("sh", &["-c", SH])
+        }
+    }
+
+    #[test]
+    fn a_terminal_comes_back_where_its_question_for_a_key_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let pane = PaneId(11);
+        let (program, args) = key_sayer();
+        let info = start_helper(dir.path(), pane, program, args);
+        let file = proto::conn_file(dir.path(), pane);
+        // Terminal Rooster is started, and shows the terminal. (It takes it
+        // over: the helper may not know yet that the one before is gone.)
+        let show = |asks_key| {
+            let h = handle(pane);
+            h.attach_host(HostPlan { steal: true, ..plan(&file, &info, asks_key) });
+            wait("the program's output", || text(&h).contains("ready-1"));
+            h
+        };
+        let say = |h: &TerminalHandle, word: &str| {
+            let times = || text(h).matches(&format!("said-{word}")).count();
+            let before = times();
+            h.write(format!("{word}\r"));
+            wait("the program to say it", || times() > before);
+        };
+
+        let h = show(None);
+        assert!(!h.asks_for_key() && !h.runs_with_key(), "nothing said yet");
+        say(&h, "ask");
+        h.detach();
+        let h = show(Some(false));
+        assert!(!h.asks_for_key(), "not what another agent's terminal goes by");
+        h.detach();
+        let h = show(Some(true));
+        assert!(h.asks_for_key() && !h.runs_with_key());
+        say(&h, "run");
+        h.detach();
+        let h = show(Some(true));
+        assert!(!h.asks_for_key() && h.runs_with_key());
+        say(&h, "end");
+        h.detach();
+        let h = show(Some(true));
+        assert!(!h.asks_for_key() && !h.runs_with_key());
+
+        // Another window shows it, and the rest happens there.
+        say(&h, "ask");
+        h.detach();
+        let h = show(Some(true));
+        let size = GridSize::default();
+        let Connected::Attached(mut other) = client::connect(&info, true, false, size).unwrap() else { panic!() };
+        wait("the terminal here to pause", || h.is_shown_elsewhere());
+        assert!(h.asks_for_key());
+        proto::write_frame(&mut other.writer, proto::INPUT, b"run\r").unwrap();
+        wait("the key given there", || h.runs_with_key());
+        proto::write_frame(&mut other.writer, proto::INPUT, b"end\r").unwrap();
+        wait("its end there", || !h.runs_with_key());
+        assert!(h.is_shown_elsewhere() && !h.asks_for_key());
+        drop(other);
+        wait("the terminal back here", || !h.is_shown_elsewhere());
+
+        // One that has to wait from the start knows too. Ctrl+C ends the
+        // question, which bash says nothing about.
+        say(&h, "ask");
+        let late = handle(pane);
+        late.attach_host(plan(&file, &info, Some(true)));
+        wait("the other terminal to pause", || late.is_shown_elsewhere());
+        assert!(late.asks_for_key());
+        h.write([3]);
+        wait("the question to be over", || !late.asks_for_key());
+
+        h.shutdown();
+        wait("the helper to end", || !file.exists());
+    }
+
     #[test]
     fn a_terminal_comes_back_with_the_folder_its_shell_went_to() {
         let dir = tempfile::tempdir().unwrap();
@@ -162,7 +252,7 @@ mod tests {
         let info = start_helper(dir.path(), pane, program, args);
         let file = proto::conn_file(dir.path(), pane);
         let (here, events) = handle_with_events(pane);
-        here.attach_host(HostPlan { existing: Some((file.clone(), info.clone())), steal: false, start: None });
+        here.attach_host(plan(&file, &info, None));
         wait("the program's output here", || text(&here).contains("ready-1"));
 
         // It goes there while another window shows it.

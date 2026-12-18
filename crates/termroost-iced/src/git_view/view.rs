@@ -10,7 +10,7 @@ use iced::widget::{Column, Row, button, center, column, container, row, space, t
 use iced::{Alignment, Element, Font, Length};
 use termroost_core::git::{CommitDetails, FileDiff, FileStatus, Hunk, Signature, Version};
 
-use super::changes_view::hunk_items;
+use super::changes_view::{copy_items, hunk_items};
 use super::{COMMIT_SCROLL, CommitDoc, GitViewMsg, LineAt, MessagePart, Place, Selection, Spot};
 use crate::app::{App, Message};
 use crate::context_menu::context_menu;
@@ -78,8 +78,8 @@ impl App {
     }
 
     /// The menu of a line of a hunk: it opens the file there, copies the
-    /// text selected or the line, and among the changes stages, unstages or
-    /// reverts the hunk (or the lines chosen in it).
+    /// text selected or the line (among the changes, the lines chosen), and
+    /// there stages, unstages or reverts the hunk (or the lines chosen in it).
     fn line_menu<'a>(&'a self, at: &LineAt) -> Element<'a, Message> {
         let item = |label: String, press: Option<Message>| {
             button(text(label).size(13))
@@ -94,14 +94,16 @@ impl App {
             items.push(item("Open at this line".into(), Some(Message::GitView(GitViewMsg::OpenLine(at.clone())))));
         }
         let doc = self.editors.values().flat_map(|f| &f.open).find(|d| d.id == at.place.doc);
-        if let Some(DocKind::Commit(c)) = doc.map(|d| &d.kind)
-            && c.selection.as_ref().is_some_and(|s| !s.is_empty())
-        {
-            items.push(item("Copy".into(), Some(Message::GitView(GitViewMsg::CopySelected(at.place.doc)))));
-        }
-        items.push(item("Copy line".into(), Some(Message::GitView(GitViewMsg::CopyLine(at.clone())))));
         if let Some(DocKind::Changes(c)) = doc.map(|d| &d.kind) {
+            items.extend(copy_items(c, at).into_iter().map(|(label, m)| item(label, Some(Message::GitView(m)))));
             items.extend(hunk_items(c, at).into_iter().map(|(label, press)| item(label, press)));
+        } else {
+            if let Some(DocKind::Commit(c)) = doc.map(|d| &d.kind)
+                && c.selection.as_ref().is_some_and(|s| !s.is_empty())
+            {
+                items.push(item("Copy".into(), Some(Message::GitView(GitViewMsg::CopySelected(at.place.doc)))));
+            }
+            items.push(item("Copy line".into(), Some(Message::GitView(GitViewMsg::CopyLine(at.clone())))));
         }
         container(column(items)).padding(4).width(180).style(theme::menu).into()
     }

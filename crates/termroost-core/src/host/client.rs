@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use super::proto::{self, ConnInfo, FrameReader, Hello, Refusal, Spec, Welcome};
+use super::proto::{self, ConnInfo, FrameReader, Hello, Paused, Refusal, Spec, Welcome};
 use crate::session::GridSize;
+use crate::session::key_question::Said;
 
 /// How long a new helper gets to start its program and listen.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -374,6 +375,8 @@ pub(crate) struct Connection {
     /// `None` while another client shows the terminal: this one waits
     /// (a `WELCOME` comes when its turn does).
     pub welcome: Option<Welcome>,
+    /// How far the shell last said it is with asking for an API key.
+    pub key: Option<Said>,
     pub reader: FrameReader<Box<dyn Duplex>>,
     pub writer: Box<dyn LinkWriter>,
 }
@@ -401,14 +404,19 @@ pub(crate) fn connect(info: &ConnInfo, steal: bool, stay: bool, size: GridSize) 
 /// helper gets to answer, which `reader` must be set to already.
 pub(crate) fn answer(reader: Box<dyn Duplex>, writer: Box<dyn LinkWriter>) -> io::Result<Connected> {
     let mut reader = FrameReader::new(reader);
-    let welcome = match reader.next()? {
-        Some(f) if f.kind == proto::WELCOME => Some(proto::parse(&f.payload)?),
-        Some(f) if f.kind == proto::PAUSED => None,
+    let (welcome, key) = match reader.next()? {
+        Some(f) if f.kind == proto::WELCOME => {
+            let welcome: Welcome = proto::parse(&f.payload)?;
+            let key = welcome.key;
+            (Some(welcome), key)
+        }
+        // (Empty from helpers of older versions.)
+        Some(f) if f.kind == proto::PAUSED => (None, proto::parse::<Paused>(&f.payload).unwrap_or_default().key),
         Some(f) if f.kind == proto::REFUSED => return Ok(Connected::Refused(proto::parse(&f.payload)?)),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "not a terminal helper")),
     };
     reader.get_ref().set_read_timeout(None)?;
-    Ok(Connected::Attached(Connection { welcome, reader, writer }))
+    Ok(Connected::Attached(Connection { welcome, key, reader, writer }))
 }
 
 /// Asks the helper of `info` to end its program, without attaching.

@@ -147,9 +147,10 @@ pub(crate) fn install(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether `task` is longer than fits (see [`MAX_TASK`]).
+/// Whether `task` is longer than fits (see [`MAX_TASK`]), as it is kept:
+/// with spaces for its tabs.
 pub fn too_long(task: &str) -> bool {
-    task.encode_utf16().count() > MAX_TASK
+    plain_text(task).encode_utf16().count() > MAX_TASK
 }
 
 /// The file that keeps the task of the session `id`. It is there as long as
@@ -213,6 +214,15 @@ mod tests {
             let root = std::env::var("SystemRoot").unwrap();
             assert_eq!(shell(&format!(r"{root}\System32\bash.exe")), None, "WSL's");
         }
+    }
+
+    #[test]
+    fn a_task_is_measured_as_claude_code_gets_it() {
+        assert!(!too_long(&"x".repeat(MAX_TASK)));
+        assert!(!too_long(&format!("{}\r\n\n", "x".repeat(MAX_TASK))), "without the blank lines at its end");
+        assert!(too_long(&"x".repeat(MAX_TASK + 1)));
+        let tabs = "\tx".repeat(MAX_TASK / 4);
+        assert!(tabs.len() < MAX_TASK && too_long(&tabs), "each tab is four spaces");
     }
 
     #[test]

@@ -168,6 +168,9 @@ pub struct Core {
     remotes: Arc<Remotes>,
     /// What the terminals that run commands are doing.
     runs: run::Runs,
+    /// The agents with an API key taken out of their terminals' settings: one
+    /// may run on, or get its key after all.
+    cleared: HashMap<PaneId, AgentSession>,
     _lock: InstanceLock,
 }
 
@@ -270,6 +273,7 @@ impl Core {
             integration,
             remotes,
             runs: run::Runs::default(),
+            cleared: HashMap::new(),
             _lock: lock,
         };
         core.refresh_remote_terminals();
@@ -449,20 +453,23 @@ impl Core {
             // itself says when the one with the key ends.
             return;
         }
+        let runs_with_key = handle.as_ref().is_some_and(|h| h.runs_with_key());
         let Some(p) = self.state.panes.get_mut(&pane) else { return };
+        let old = p.agent.as_ref().or_else(|| self.cleared.get(&pane));
         let new = observed.map(|obs| {
             // One the user started instead of giving the key runs with their
             // login. The one with the key may be in another session by now
             // (after a /clear).
-            let has_key =
-                |a: &AgentSession| obs.session_id == a.session_id || handle.as_ref().is_some_and(|h| h.runs_with_key());
-            let same_kind = p.agent.as_ref().filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
+            let has_key = |a: &AgentSession| obs.session_id == a.session_id || runs_with_key;
+            let same_kind = old.filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
             AgentSession {
                 kind: obs.kind,
                 // A Codex without a thread yet keeps the session it was resumed into.
                 session_id: obs.session_id.clone().or_else(|| same_kind.and_then(|a| a.session_id.clone())),
                 args: same_kind.map(|a| a.args.clone()).unwrap_or_default(),
-                asks_key: same_kind.is_some_and(|a| a.asks_key),
+                // Or else it would be resumed with the user's login.
+                asks_key: same_kind.is_some_and(|a| a.asks_key)
+                    || (old.is_none() && runs_with_key && obs.kind == AgentKind::Claude),
             }
         });
         let has_key = new.as_ref().is_some_and(|a| a.asks_key);
@@ -1073,8 +1080,11 @@ impl Core {
             C::StartMythos { pane, permission, task } => self.start_mythos(pane, permission, &task, ops),
             C::ClearAgent(pane) => {
                 let p = self.state.panes.get_mut(&pane).ok_or(Error::NotFound("pane"))?;
-                p.agent = None;
+                let agent = p.agent.take();
                 ops.push(StoreOp::UpsertPane(p.clone()));
+                if let Some(agent) = agent.filter(|a| a.asks_key) {
+                    self.cleared.insert(pane, agent);
+                }
                 if let Some(h) = self.terminal(pane) {
                     h.set_agent(None);
                 }
@@ -1710,7 +1720,8 @@ impl Core {
         tracing::info!(%pane, helper = existing.1.pid, "showing a terminal that kept running");
         let line = if restored { self.resume_line(pane) } else { None };
         let start = self.process_spec(pane, handle).and_then(|spec| self.new_host(pane, &spec, handle, line));
-        handle.attach_host(HostPlan { existing: Some(existing), steal: false, start });
+        let asks_key = self.agent_asks_key(pane);
+        handle.attach_host(HostPlan { existing: Some(existing), steal: false, start, asks_key });
     }
 
     /// How to start a helper for the pane's program, if it keeps running when
@@ -1786,7 +1797,8 @@ impl Core {
         let file = host::proto::conn_file(&self.data_dir, pane);
         let existing = host::proto::read_conn(&file).map(|info| (file, info));
         tracing::info!(%pane, found = existing.is_some(), "bringing a terminal back");
-        handle.attach_host(HostPlan { existing, steal: true, start: None });
+        let asks_key = self.agent_asks_key(pane);
+        handle.attach_host(HostPlan { existing, steal: true, start: None, asks_key });
     }
 
     /// Ends the helpers of terminals that no longer keep running (their
@@ -1868,9 +1880,7 @@ impl Core {
         tracing::info!(%pane, ?permission, session = ?session.session_id, "starting Mythos");
         let file = session.session_id.as_deref().map(|id| agent::key::keep_task(&self.data_dir, id, task));
         let file = file.transpose()?.flatten();
-        let line = self.ask_line(pane, &session.launch_command(), file.as_deref()).ok_or_else(|| {
-            Error::Invalid("this project's shell can't ask for an API key; use bash or PowerShell".into())
-        })?;
+        let line = self.ask_line(pane, &session.launch_command(), file.as_deref())?;
         let handle = self.ensure_session(pane, GridSize::default());
         if !handle.is_running() {
             self.start_process(pane, &handle, false, None);
@@ -1886,22 +1896,43 @@ impl Core {
     }
 
     /// The line that has the pane's shell ask for an API key and then run
-    /// `launch` (see [`agent::key::KeyShell::ask`]); `None` if it can't.
-    fn ask_line(&self, pane: PaneId, launch: &str, task: Option<&std::path::Path>) -> Option<String> {
-        let shell = self.key_shell(self.state.tab(self.state.pane(pane)?.tab)?.project)?;
-        Some(shell.ask(launch, self.integration.as_ref()?, task))
+    /// `launch` (see [`agent::key::KeyShell::ask`]), or why it can't.
+    fn ask_line(&self, pane: PaneId, launch: &str, task: Option<&std::path::Path>) -> Result<String> {
+        let tab = self.state.pane(pane).and_then(|p| self.state.tab(p.tab)).ok_or(Error::NotFound("pane"))?;
+        let shell = self.key_shell(tab.project)?;
+        Ok(shell.ask(launch, self.key_scripts()?, task))
     }
 
-    /// Whether the pane's agent gets an API key its terminal asks for.
+    /// Whether the pane's agent gets an API key its terminal asks for; `None`
+    /// without an agent.
+    fn agent_asks_key(&self, pane: PaneId) -> Option<bool> {
+        Some(self.state.pane(pane)?.agent.as_ref()?.asks_key)
+    }
+
     fn asks_key(&self, pane: PaneId) -> bool {
-        self.state.pane(pane).and_then(|p| p.agent.as_ref()).is_some_and(|a| a.asks_key)
+        self.agent_asks_key(pane) == Some(true)
     }
 
-    /// How the shell of a project's terminals asks for an API key; `None`
-    /// when it can't, or the project is on another computer.
-    pub fn key_shell(&self, project: ProjectId) -> Option<agent::key::KeyShell> {
-        self.state.project(project).filter(|p| p.host.is_none())?;
-        agent::key::KeyShell::of(&self.project_shell(project))
+    /// How the shell of a project's terminals asks for an API key, or why it
+    /// can't (that of a project on another computer can't).
+    pub fn key_shell(&self, project: ProjectId) -> Result<agent::key::KeyShell> {
+        let here = self.state.project(project).is_some_and(|p| p.host.is_none());
+        let shell = here.then(|| agent::key::KeyShell::of(&self.project_shell(project))).flatten();
+        let shell = shell.ok_or_else(|| {
+            let needs = "Mythos needs a project on this computer whose shell is bash, zsh or PowerShell.";
+            Error::Invalid(needs.into())
+        })?;
+        self.key_scripts()?;
+        Ok(shell)
+    }
+
+    /// Where the scripts that ask for an API key are.
+    fn key_scripts(&self) -> Result<&std::path::Path> {
+        self.integration.as_deref().ok_or_else(|| {
+            let failed = "The script that asks for the API key could not be written to the data folder. Restart \
+                          Terminal Rooster to try again.";
+            Error::Invalid(failed.into())
+        })
     }
 
     /// The shell agents are installed from in `pane`'s terminal on `host`,
@@ -2071,7 +2102,8 @@ impl Core {
         if let Some(new) = self.new_host(pane, &spec, handle, line.clone()) {
             tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell under a helper");
             handle.shutdown();
-            handle.attach_host(HostPlan { existing: None, steal: false, start: Some(new) });
+            let asks_key = self.agent_asks_key(pane);
+            handle.attach_host(HostPlan { existing: None, steal: false, start: Some(new), asks_key });
             return;
         }
         tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell");
@@ -2122,7 +2154,8 @@ impl Core {
                     } else {
                         (a.launch_command(), id.and_then(|id| agent::key::task_file(&self.data_dir, id)))
                     };
-                    return self.ask_line(pane, &line, task.as_deref());
+                    let line = self.ask_line(pane, &line, task.as_deref());
+                    return line.inspect_err(|e| tracing::warn!(%pane, error = %e, "not resuming Mythos")).ok();
                 }
                 Some(match id {
                     Some(id) if self.homes.session_exists(a.kind, id) => a.resume_command()?,

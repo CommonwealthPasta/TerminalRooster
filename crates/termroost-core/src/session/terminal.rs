@@ -28,7 +28,7 @@ use crate::remote::RemoteHost;
 use crate::remote::client::OpenError;
 use crate::remote::wire::{OpenMode, OpenTerminal, Resume};
 use crate::session::input::{self, KeyInput, MouseInput};
-use crate::session::key_question::KeyQuestion;
+use crate::session::key_question::{KeyQuestion, Said};
 use crate::session::osc::{Cwd, OscScanner, Signal};
 use crate::session::render::{RenderContent, SharedPalette};
 use crate::session::shell::ShellCommand;
@@ -173,6 +173,9 @@ pub(crate) struct HostPlan {
     pub steal: bool,
     /// Starts a helper if none runs.
     pub start: Option<NewHost>,
+    /// Whether the terminal's agent gets an API key its shell asks for (see
+    /// [`TerminalHandle::expect_key_question`]); `None` without an agent.
+    pub asks_key: Option<bool>,
 }
 
 /// How a terminal of a remote host is shown (see [`TerminalHandle::attach_remote`]).
@@ -304,7 +307,11 @@ impl Shared {
             }
             Signal::UserVar { name, value } => match name.as_str() {
                 crate::lsp::usages::USER_VAR => self.send(Event::UsagesListed(self.pane)),
-                crate::agent::key::USER_VAR => self.on_key_question(&value),
+                crate::agent::key::USER_VAR => {
+                    if let Some(said) = Said::parse(&value) {
+                        self.on_key_question(said);
+                    }
+                }
                 _ => {}
             },
             signal => {
@@ -314,18 +321,17 @@ impl Shared {
         }
     }
 
-    /// The terminal shows a shell that ran on under its helper, and asked
-    /// before: what waited goes there now.
-    fn asked_before(&self) {
+    /// The terminal shows a shell that ran on under its helper (see
+    /// [`KeyQuestion::ran_on`]).
+    fn ran_on(&self, said: Option<Said>, asks_key: Option<bool>) {
         let mut question = self.key_question.lock().unwrap();
-        self.write(Cow::Owned(question.asked()));
-        question.ended();
+        self.write(Cow::Owned(question.ran_on(said, asks_key, Instant::now())));
     }
 
     /// How far the shell is with asking for an API key (see [`KeyQuestion`]).
-    fn on_key_question(self: &Arc<Self>, stage: &str) {
-        match stage {
-            "ask" => {
+    fn on_key_question(self: &Arc<Self>, said: Said) {
+        match said {
+            Said::Asks => {
                 let (shared, run) = (self.clone(), self.run_counter.load(Ordering::Acquire));
                 std::thread::spawn(move || {
                     std::thread::sleep(KEY_HIDDEN_AFTER);
@@ -336,9 +342,8 @@ impl Shared {
                     }
                 });
             }
-            "run" => self.key_question.lock().unwrap().answered(),
-            "end" => self.key_question.lock().unwrap().ended(),
-            _ => {}
+            Said::Runs => self.key_question.lock().unwrap().answered(),
+            Said::Ended => self.key_question.lock().unwrap().ended(),
         }
     }
 
@@ -647,7 +652,8 @@ impl TerminalHandle {
     /// of its own; what is typed meanwhile waits for the connection.
     pub(crate) fn attach_host(&self, plan: HostPlan) {
         // Before it connects, and what is typed meanwhile goes there.
-        let asks = plan.start.as_ref().is_some_and(|new| new.asks_key);
+        let asks = plan.start.as_ref().is_some_and(|new| new.asks_key)
+            || (plan.existing.is_some() && plan.asks_key == Some(true));
         self.0.shared.key_question.lock().unwrap().start(asks);
         self.attach_with(move |session, run, link, queue| run_host_link(session, run, plan, link, queue));
     }
@@ -673,7 +679,7 @@ impl TerminalHandle {
 
     /// Whether the shell asks for an API key, or is about to.
     pub(crate) fn asks_for_key(&self) -> bool {
-        self.0.shared.key_question.lock().unwrap().is_open()
+        self.0.shared.key_question.lock().unwrap().is_open(Instant::now())
     }
 
     /// Whether Claude Code runs with a key given here.
@@ -1239,7 +1245,7 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
             return;
         }
     };
-    let Connection { welcome, reader, writer } = conn;
+    let Connection { welcome, key, reader, writer } = conn;
     // What was queued goes out (an `END` too, should the terminal have been
     // closed meanwhile).
     std::thread::Builder::new()
@@ -1254,8 +1260,8 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
     tracing::info!(pane = %shared.pane, waits = welcome.is_none(), fresh = fresh.is_some(), "connected to the terminal's helper");
     match &fresh {
         Some(Some(line)) => TerminalHandle(session.clone()).type_soon(line.clone()),
-        Some(None) => {}
-        None => shared.asked_before(),
+        Some(None) => shared.ran_on(None, None),
+        None => shared.ran_on(key, plan.asks_key),
     }
     if read_host(session, run, reader, link, welcome, fresh.is_some()) == HostEnd::Lost {
         shared.mark_exited(Some(run), None);
@@ -1348,7 +1354,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
         };
         wait = Duration::from_secs(2);
         lost_wait = Duration::from_millis(200);
-        let Connection { welcome, reader, writer } = conn;
+        let Connection { welcome, reader, writer, .. } = conn;
         // What was typed while the connection was down goes out now, unless
         // the program it was typed for is gone (the host restarted).
         if !queue.recover(broke && opened.fresh) {
@@ -1526,6 +1532,11 @@ fn read_host(
                 shared.wake();
             }
             proto::PAUSED => shared.shown_elsewhere(run, true),
+            proto::KEY => {
+                if let Ok(said) = proto::parse(&frame.payload) {
+                    shared.on_key_question(said);
+                }
+            }
             proto::EXITED => {
                 let code = proto::parse::<Exited>(&frame.payload).ok().and_then(|e| e.code);
                 shared.mark_exited(Some(run), code);
