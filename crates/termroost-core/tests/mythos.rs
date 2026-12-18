@@ -20,6 +20,9 @@ const CALLS: &str = "claude-calls";
 const STAY: &str = "stay";
 const SESSION: &str = "claude-session";
 const LEAVE: &str = "claude-leave";
+/// Set to the name of a shell, to test only that one: each takes a while, and
+/// they can run at the same time.
+const ONLY: &str = "MYTHOS_TEST_SHELL";
 /// Where Claude Code's folder is for the stand-in.
 const HOME: &str = "claude-home";
 
@@ -58,7 +61,11 @@ fn main() {
         std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
-    let shells = shells();
+    let mut shells = shells();
+    if let Ok(only) = std::env::var(ONLY) {
+        shells.retain(|s| s.name == only);
+        assert!(!shells.is_empty(), "no {only} here");
+    }
     assert!(!shells.is_empty() || !cfg!(windows), "Windows has PowerShell");
     for shell in shells {
         eprintln!("mythos in {}", shell.name);
@@ -149,6 +156,14 @@ fn shells() -> Vec<Shell> {
             found.push(Shell { name: "bash", line, history: "bash_history", _rc: rc });
         }
         None => eprintln!("no bash installed; skipping it"),
+    }
+    let zsh = shell::detect_shells().into_iter().find(|o| o.name == "zsh");
+    match zsh.and_then(|o| shell::split_command_line(&o.command)) {
+        Some(zsh) => {
+            let line = shell::join_command_line(&[zsh.program.as_str(), "-f", "-i"]);
+            found.push(Shell { name: "zsh", line, history: "zsh_history", _rc: tempfile::tempdir().unwrap() });
+        }
+        None => eprintln!("no zsh installed; skipping it"),
     }
     found
 }
@@ -423,7 +438,8 @@ fn says_when_claude_is_missing(shell: &Shell, claude: &Path) {
     let mut core = open(dir.path());
     let project = new_project(&mut core, dir.path(), &shell.line);
     let pane = new_pane(&mut core, project);
-    let none = if shell.name == "bash" { "PATH=/usr/bin:/bin" } else { "$env:PATH = $env:SystemRoot" };
+    let posix = matches!(shell.name, "bash" | "zsh");
+    let none = if posix { "PATH=/usr/bin:/bin" } else { "$env:PATH = $env:SystemRoot" };
     core.terminal(pane).unwrap().text(&format!("{none}\r"));
     std::thread::sleep(Duration::from_secs(2));
     core.dispatch(Command::StartMythos { pane, permission: Permission::Auto, task: String::new() }).unwrap();
