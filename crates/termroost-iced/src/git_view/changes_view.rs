@@ -288,6 +288,21 @@ fn message_keys(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<
     Binding::from_key_press(press)
 }
 
+/// The items of a line's menu that copy, among the changes: the lines
+/// chosen in its hunk (and those unchanged in between), when there are
+/// several, and the line itself, unless it is one of them.
+pub(super) fn copy_items(c: &ChangesDoc, at: &LineAt) -> Vec<(String, GitViewMsg)> {
+    let lines = c.copied_by(at).filter(|lines| lines.len() > 1);
+    let mut items = Vec::new();
+    if lines.is_some() {
+        items.push((format!("Copy {}", amount(lines)), GitViewMsg::CopyChosen(at.place.doc)));
+    }
+    if !lines.is_some_and(|lines| lines.contains(&at.index)) {
+        items.push(("Copy line".to_owned(), GitViewMsg::CopyLine(at.clone())));
+    }
+    items
+}
+
 /// The items of a line's menu for its hunk, among the changes: stage or
 /// unstage it (or the lines chosen in it), and revert it when not staged.
 /// None for a file that only goes whole.
@@ -297,7 +312,7 @@ pub(super) fn hunk_items(c: &ChangesDoc, at: &LineAt) -> Vec<(String, Option<Mes
     if !section.files(changes).any(|f| f.path == at.path && f.splittable() && at.hunk < f.hunks.len()) {
         return Vec::new();
     }
-    let lines = c.chosen.as_ref().filter(|ch| ch.is(section, &at.path, at.hunk)).map(|ch| &ch.lines);
+    let lines = c.lines_by(at);
     let (what, picked) = (amount(lines), picked(section, &at.path, at.hunk, lines));
     let unless_busy = |m| (!c.busy).then_some(Message::GitView(m));
     let mut items =

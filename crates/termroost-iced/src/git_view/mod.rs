@@ -267,6 +267,8 @@ pub enum GitViewMsg {
     CopySelected(DocId),
     /// Copy the text of a line of a hunk.
     CopyLine(LineAt),
+    /// Copy the text of the lines chosen among the changes.
+    CopyChosen(DocId),
     /// Show the uncommitted changes of the session's repository.
     OpenChanges,
     /// The changes were read (the read's number, for the changes view of `DocId`).
@@ -464,6 +466,12 @@ impl App {
             GitViewMsg::CopyLine(at) => {
                 self.line_menu = None;
                 if let Some(text) = self.line_text(&at) {
+                    return iced::clipboard::write(text);
+                }
+            }
+            GitViewMsg::CopyChosen(doc) => {
+                self.line_menu = None;
+                if let Some(text) = self.changes_doc_mut(doc).and_then(|c| c.chosen_text()) {
                     return iced::clipboard::write(text);
                 }
             }

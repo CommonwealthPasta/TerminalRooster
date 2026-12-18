@@ -136,7 +136,7 @@ impl Selection {
 }
 
 /// A line's text, without the `\r` of a CRLF ending.
-fn text(line: &str) -> &str {
+pub(super) fn text(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 

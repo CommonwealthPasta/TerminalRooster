@@ -3,6 +3,7 @@
 //! and new files. Whole files, single hunks or all of a section are staged
 //! and unstaged from here, and so are lines chosen in a hunk: pressed one
 //! by one, dragged over, or with Shift for a range and Ctrl for one more.
+//! Their text can be copied too, from a line's menu.
 //! A hunk not staged, or lines of it, can be reverted instead: taken out of
 //! the file, which the note that says so can undo. What is staged is then
 //! committed with a message written above it (or added to the last commit,
@@ -19,7 +20,8 @@ use iced::widget::text_editor;
 use iced::{Task, keyboard};
 use termroost_core::git::{FileDiff, FileStatus, Hunk, LineKind, Repo, WorkingChanges};
 
-use super::{CHANGES_SCROLL, GitViewMsg, starts_folded};
+use super::select::text;
+use super::{CHANGES_SCROLL, GitViewMsg, LineAt, starts_folded};
 use crate::app::{App, Message};
 use crate::editor::{DocId, DocKind, OpenFile};
 
@@ -91,7 +93,7 @@ impl Pick {
     }
 }
 
-/// Lines chosen in a hunk, to stage or unstage only those.
+/// Lines chosen in a hunk, to stage, unstage, revert or copy only those.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chosen {
     pub section: Section,
@@ -99,6 +101,9 @@ pub struct Chosen {
     pub hunk: usize,
     /// Changed lines only (indexes into the hunk's lines).
     pub lines: BTreeSet<usize>,
+    /// What copying takes: those, and the unchanged lines of a range, which
+    /// the text would have gaps without.
+    copied: BTreeSet<usize>,
     /// Where a range starts: the line pressed last without Shift.
     anchor: usize,
 }
@@ -106,6 +111,13 @@ pub struct Chosen {
 impl Chosen {
     pub fn is(&self, section: Section, path: &str, hunk: usize) -> bool {
         self.section == section && self.path == path && self.hunk == hunk
+    }
+
+    /// Chooses the range of `hunk` (the one it is in) from where one starts
+    /// to `line`.
+    fn take_to(&mut self, hunk: &Hunk, line: usize) {
+        self.lines = changed_between(hunk, self.anchor, line);
+        self.copied = (self.anchor.min(line)..=self.anchor.max(line)).collect();
     }
 }
 
@@ -302,10 +314,15 @@ impl ChangesDoc {
         let changed = h.lines.get(line).is_some_and(|l| l.kind != LineKind::Context);
         let same = self.chosen.as_mut().filter(|c| c.is(section, &path, hunk));
         match same {
-            Some(c) if mods.shift() => c.lines = changed_between(h, c.anchor, line),
+            Some(c) if mods.shift() => c.take_to(h, line),
             Some(c) if mods.command() => {
-                if changed && !c.lines.remove(&line) {
-                    c.lines.insert(line);
+                if changed {
+                    if c.lines.remove(&line) {
+                        c.copied.remove(&line);
+                    } else {
+                        c.lines.insert(line);
+                        c.copied.insert(line);
+                    }
                 }
                 c.anchor = line;
                 if c.lines.is_empty() {
@@ -314,7 +331,10 @@ impl ChangesDoc {
             }
             Some(c) if c.lines.len() == 1 && c.lines.contains(&line) => self.chosen = None,
             _ if !changed => self.chosen = None,
-            _ => self.chosen = Some(Chosen { section, path, hunk, lines: BTreeSet::from([line]), anchor: line }),
+            _ => {
+                let lines = BTreeSet::from([line]);
+                self.chosen = Some(Chosen { section, path, hunk, copied: lines.clone(), lines, anchor: line });
+            }
         }
     }
 
@@ -323,8 +343,33 @@ impl ChangesDoc {
     fn drag_to(&mut self, line: usize) {
         let (Some(Ok(changes)), Some(c)) = (&self.changes, &mut self.chosen) else { return };
         if let Some(h) = find_hunk(changes, c.section, &c.path, c.hunk) {
-            c.lines = changed_between(h, c.anchor, line);
+            c.take_to(h, line);
         }
+    }
+
+    /// What is chosen, if it is in the hunk of line `at`.
+    fn chosen_by(&self, at: &LineAt) -> Option<&Chosen> {
+        let section = at.place.section?;
+        self.chosen.as_ref().filter(|c| c.is(section, &at.path, at.hunk))
+    }
+
+    /// The changed lines chosen in the hunk of line `at`, if some are.
+    pub(super) fn lines_by(&self, at: &LineAt) -> Option<&BTreeSet<usize>> {
+        self.chosen_by(at).map(|c| &c.lines)
+    }
+
+    /// What copying the lines chosen in the hunk of line `at` takes.
+    pub(super) fn copied_by(&self, at: &LineAt) -> Option<&BTreeSet<usize>> {
+        self.chosen_by(at).map(|c| &c.copied)
+    }
+
+    /// The text of the lines chosen, from the top down, unless none are:
+    /// all of a range, changed or not.
+    pub(super) fn chosen_text(&self) -> Option<String> {
+        let (Some(Ok(changes)), Some(c)) = (&self.changes, &self.chosen) else { return None };
+        let hunk = find_hunk(changes, c.section, &c.path, c.hunk)?;
+        let lines: Vec<&str> = c.copied.iter().filter_map(|i| hunk.lines.get(*i)).map(|l| text(&l.text)).collect();
+        Some(lines.join("\n"))
     }
 }
 
@@ -963,6 +1008,67 @@ mod tests {
         let Some(Ok(changes)) = &mut d.changes else { unreachable!() };
         changes.staged[0].status = FileStatus::Added;
         assert!(items(&d, Some(Section::Staged)).is_empty());
+    }
+
+    #[test]
+    fn a_lines_menu_copies_the_lines_chosen_around_it() {
+        use termroost_core::git::Version;
+
+        use super::super::Place;
+        use super::super::changes_view::copy_items;
+
+        let at = |section, hunk, index| LineAt {
+            place: Place { doc: DocId::of(1), section: Some(section), version: Version::WorkTree },
+            path: "f.txt".into(),
+            hunk,
+            index,
+            line: Some(1),
+        };
+        let labels = |d: &ChangesDoc, at: &LineAt| copy_items(d, at).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        let press = |d: &mut ChangesDoc, line, mods| d.choose(Section::Unstaged, "f.txt".into(), 0, line, mods);
+        let (none, shift) = (keyboard::Modifiers::empty(), keyboard::Modifiers::SHIFT);
+        let mut d = doc();
+        let line = at(Section::Unstaged, 0, 2);
+        assert_eq!(labels(&d, &line), ["Copy line"]);
+        assert_eq!(d.chosen_text(), None);
+
+        // One line chosen is a line like any other.
+        press(&mut d, 2, none);
+        assert_eq!(labels(&d, &line), ["Copy line"]);
+
+        // Several: all of them, from any of them.
+        press(&mut d, 5, shift);
+        assert!(matches!(
+            &copy_items(&d, &line)[..],
+            [(label, GitViewMsg::CopyChosen(doc))] if label == "Copy 4 lines" && *doc == DocId::of(1)
+        ));
+        // The unchanged line between them too, which isn't staged.
+        assert_eq!(chosen(&d), [2, 4, 5]);
+        assert_eq!(d.chosen_text().as_deref(), Some("B\nc\nd\nD"));
+        assert_eq!(labels(&d, &at(Section::Unstaged, 0, 3)), ["Copy 4 lines"]);
+        // From another line of the hunk, that line alone too.
+        assert_eq!(labels(&d, &at(Section::Unstaged, 0, 1)), ["Copy 4 lines", "Copy line"]);
+        // Not from another hunk, or the same one of another section.
+        assert_eq!(labels(&d, &at(Section::Unstaged, 1, 2)), ["Copy line"]);
+        assert_eq!(labels(&d, &at(Section::Staged, 0, 2)), ["Copy line"]);
+
+        // Without the `\r` of CRLF endings.
+        let Some(Ok(changes)) = &mut d.changes else { unreachable!() };
+        for line in &mut changes.unstaged[0].hunks[0].lines {
+            line.text.push('\r');
+        }
+        assert_eq!(d.chosen_text().as_deref(), Some("B\nc\nd\nD"));
+
+        // Dragged up over an unchanged line; Ctrl takes a line out.
+        press(&mut d, 2, none);
+        d.drag_to(0);
+        assert_eq!(d.chosen_text().as_deref(), Some("a\nb\nB"));
+        press(&mut d, 1, keyboard::Modifiers::CTRL);
+        assert_eq!(d.chosen_text().as_deref(), Some("a\nB"));
+        // Pressed one by one, only those.
+        press(&mut d, 1, none);
+        press(&mut d, 4, keyboard::Modifiers::CTRL);
+        assert_eq!(d.chosen_text().as_deref(), Some("b\nd"));
     }
 
     #[test]
