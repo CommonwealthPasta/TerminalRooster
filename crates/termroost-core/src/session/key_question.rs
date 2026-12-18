@@ -28,8 +28,10 @@ enum Stage {
     None,
     /// The shell will ask; what is typed waits, until then at the latest.
     Coming(Instant),
-    /// The shell will ask, but the user didn't want to wait.
-    ComingUnheld,
+    /// The shell may still ask, but the user didn't want to wait. After
+    /// that time it no longer counts as about to: the line that asks is
+    /// gone, as with a Ctrl+C while the shell starts.
+    ComingUnheld(Instant),
     Asked,
     /// Claude Code was given a key, and hasn't ended.
     Running,
@@ -49,7 +51,7 @@ impl KeyQuestion {
             Stage::Coming(until) if interrupt || now > until => {
                 // Not sent late: it was meant for the question.
                 self.held.clear();
-                self.stage = Stage::ComingUnheld;
+                self.stage = Stage::ComingUnheld(now + PATIENCE);
             }
             Stage::Coming(_) => {
                 self.held.extend(bytes);
@@ -65,7 +67,7 @@ impl KeyQuestion {
     /// waited for that. One line, the key: an Enter more would go to Claude
     /// Code, which asks whether to use the key, with "No" picked.
     pub fn asked(&mut self) -> Vec<u8> {
-        if !matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld) {
+        if !matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld(_)) {
             return Vec::new();
         }
         self.stage = Stage::Asked;
@@ -81,7 +83,7 @@ impl KeyQuestion {
 
     /// The shell has a key, and runs Claude Code with it.
     pub fn answered(&mut self) {
-        if self.is_open() {
+        if matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld(_) | Stage::Asked) {
             self.held.clear();
             self.stage = Stage::Running;
         }
@@ -103,8 +105,12 @@ impl KeyQuestion {
     }
 
     /// Whether what is typed is, or will be, the key.
-    pub fn is_open(&self) -> bool {
-        matches!(self.stage, Stage::Coming(_) | Stage::ComingUnheld | Stage::Asked)
+    pub fn is_open(&self, now: Instant) -> bool {
+        match self.stage {
+            Stage::Coming(_) | Stage::Asked => true,
+            Stage::ComingUnheld(until) => now <= until,
+            Stage::None | Stage::Running => false,
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -121,16 +127,16 @@ mod tests {
         let now = Instant::now();
         let mut q = KeyQuestion::default();
         assert_eq!(q.typed(b"ls\r".to_vec(), now), b"ls\r", "a shell that doesn't ask");
-        assert!(q.asked().is_empty() && !q.is_open(), "a program that says so isn't ours");
+        assert!(q.asked().is_empty() && !q.is_open(now), "a program that says so isn't ours");
 
         q.start(true);
         assert!(q.typed(b"\x1b[200~key\n\x1b[201~".to_vec(), now).is_empty());
-        assert!(q.typed(b"\r".to_vec(), now).is_empty() && q.is_open());
+        assert!(q.typed(b"\r".to_vec(), now).is_empty() && q.is_open(now));
         assert_eq!(q.asked(), b"key\r", "one Enter");
         assert_eq!(q.typed(b"x".to_vec(), now), b"x");
-        assert!(q.is_open());
+        assert!(q.is_open(now));
         q.answered();
-        assert!(q.is_running() && !q.is_open());
+        assert!(q.is_running() && !q.is_open(now));
         assert_eq!(q.typed(vec![INTERRUPT], now), [INTERRUPT]);
         assert!(q.is_running(), "Claude Code's own");
         q.ended();
@@ -161,7 +167,8 @@ mod tests {
         let mut q = KeyQuestion::default();
         q.start(true);
         q.agent_seen(true);
-        assert!(q.is_open() && q.typed(b"key".to_vec(), Instant::now()).is_empty(), "still held back");
+        let now = Instant::now();
+        assert!(q.is_open(now) && q.typed(b"key".to_vec(), now).is_empty(), "still held back");
         q.asked();
         q.agent_seen(true);
         assert!(q.is_running());
@@ -175,12 +182,15 @@ mod tests {
             let mut q = KeyQuestion::default();
             q.start(true);
             assert!(q.typed(b"key".to_vec(), Instant::now()).is_empty());
-            assert_eq!(q.typed(bytes.clone(), Instant::now() + later), bytes);
-            assert_eq!(q.typed(b"z".to_vec(), Instant::now()), b"z");
-            assert!(q.is_open(), "it may still come");
+            let now = Instant::now() + later;
+            assert_eq!(q.typed(bytes.clone(), now), bytes);
+            assert_eq!(q.typed(b"z".to_vec(), now), b"z");
+            assert!(q.is_open(now), "it may still come");
+            assert!(!q.is_open(now + PATIENCE * 2), "the line that asks is gone");
             assert!(q.asked().is_empty(), "what waited is gone");
-            q.typed(vec![INTERRUPT], Instant::now());
-            assert!(!q.is_open(), "cancelled");
+            assert!(q.is_open(now + PATIENCE * 2), "it came after all");
+            q.typed(vec![INTERRUPT], now);
+            assert!(!q.is_open(now), "cancelled");
         }
     }
 }

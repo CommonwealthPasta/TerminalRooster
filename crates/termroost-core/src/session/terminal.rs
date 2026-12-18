@@ -673,7 +673,7 @@ impl TerminalHandle {
 
     /// Whether the shell asks for an API key, or is about to.
     pub(crate) fn asks_for_key(&self) -> bool {
-        self.0.shared.key_question.lock().unwrap().is_open()
+        self.0.shared.key_question.lock().unwrap().is_open(Instant::now())
     }
 
     /// Whether Claude Code runs with a key given here.
