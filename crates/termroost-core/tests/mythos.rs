@@ -75,6 +75,7 @@ fn main() {
         a_key_typed_too_early_waits(&shell, bin.path());
         other_agents_do_not_get_the_key(&shell, bin.path());
         ones_own_claude_is_not_mythos(&shell, bin.path());
+        one_not_to_be_resumed_keeps_its_key(&shell, bin.path());
         says_when_claude_is_missing(&shell, &claude);
     }
     let dir = tempfile::tempdir().unwrap();
@@ -430,6 +431,28 @@ fn ones_own_claude_is_not_mythos(shell: &Shell, bin: &Path) {
     wait_for(&mut core, pane, "Mythos", |c| c.terminal(pane).is_some_and(|h| !h.activity().programs.is_empty()));
     std::thread::sleep(Duration::from_secs(1));
     leave(&mut core, pane);
+}
+
+/// Taken out of the terminal's settings while it asks, then given the key
+/// after all: it runs, and is never taken for one with the user's login.
+fn one_not_to_be_resumed_keeps_its_key(shell: &Shell, bin: &Path) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(bin.join(HOME), dir.path().join("agent-homes/claude").display().to_string()).unwrap();
+    let mut core = open(dir.path());
+    let project = new_project(&mut core, dir.path(), &shell.line);
+    let pane = new_pane(&mut core, project);
+    core.dispatch(Command::StartMythos { pane, permission: Permission::Auto, task: STAY.into() }).unwrap();
+    wait_for(&mut core, pane, "the question", |c| asked(c, pane));
+    let agent = |c: &Core| c.state().pane(pane).unwrap().agent.clone();
+    let mythos = agent(&core);
+    core.dispatch(Command::ClearAgent(pane)).unwrap();
+    assert_eq!(agent(&core), None, "{}", shell.name);
+    core.terminal(pane).unwrap().text(&format!("{KEY}\r"));
+    wait_for(&mut core, pane, "the agent to be seen", |c| agent(c).is_some());
+    assert_eq!(agent(&core), mythos, "{}: with its arguments and its key", shell.name);
+    std::fs::write(bin.join(LEAVE), "").unwrap();
+    wait_for(&mut core, pane, "Claude Code to be gone", |c| agent(c).is_none());
+    std::fs::remove_file(bin.join(LEAVE)).unwrap();
 }
 
 /// The shell's own `PATH` counts, not Terminal Rooster's.

@@ -168,6 +168,9 @@ pub struct Core {
     remotes: Arc<Remotes>,
     /// What the terminals that run commands are doing.
     runs: run::Runs,
+    /// The agents with an API key taken out of their terminals' settings: one
+    /// may run on, or get its key after all.
+    cleared: HashMap<PaneId, AgentSession>,
     _lock: InstanceLock,
 }
 
@@ -270,6 +273,7 @@ impl Core {
             integration,
             remotes,
             runs: run::Runs::default(),
+            cleared: HashMap::new(),
             _lock: lock,
         };
         core.refresh_remote_terminals();
@@ -449,20 +453,23 @@ impl Core {
             // itself says when the one with the key ends.
             return;
         }
+        let runs_with_key = handle.as_ref().is_some_and(|h| h.runs_with_key());
         let Some(p) = self.state.panes.get_mut(&pane) else { return };
+        let old = p.agent.as_ref().or_else(|| self.cleared.get(&pane));
         let new = observed.map(|obs| {
             // One the user started instead of giving the key runs with their
             // login. The one with the key may be in another session by now
             // (after a /clear).
-            let has_key =
-                |a: &AgentSession| obs.session_id == a.session_id || handle.as_ref().is_some_and(|h| h.runs_with_key());
-            let same_kind = p.agent.as_ref().filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
+            let has_key = |a: &AgentSession| obs.session_id == a.session_id || runs_with_key;
+            let same_kind = old.filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
             AgentSession {
                 kind: obs.kind,
                 // A Codex without a thread yet keeps the session it was resumed into.
                 session_id: obs.session_id.clone().or_else(|| same_kind.and_then(|a| a.session_id.clone())),
                 args: same_kind.map(|a| a.args.clone()).unwrap_or_default(),
-                asks_key: same_kind.is_some_and(|a| a.asks_key),
+                // Or else it would be resumed with the user's login.
+                asks_key: same_kind.is_some_and(|a| a.asks_key)
+                    || (old.is_none() && runs_with_key && obs.kind == AgentKind::Claude),
             }
         });
         let has_key = new.as_ref().is_some_and(|a| a.asks_key);
@@ -1073,8 +1080,11 @@ impl Core {
             C::StartMythos { pane, permission, task } => self.start_mythos(pane, permission, &task, ops),
             C::ClearAgent(pane) => {
                 let p = self.state.panes.get_mut(&pane).ok_or(Error::NotFound("pane"))?;
-                p.agent = None;
+                let agent = p.agent.take();
                 ops.push(StoreOp::UpsertPane(p.clone()));
+                if let Some(agent) = agent.filter(|a| a.asks_key) {
+                    self.cleared.insert(pane, agent);
+                }
                 if let Some(h) = self.terminal(pane) {
                     h.set_agent(None);
                 }
