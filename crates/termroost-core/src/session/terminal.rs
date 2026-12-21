@@ -265,6 +265,7 @@ pub(crate) struct Shared {
 /// See [`TerminalHandle::start_following`].
 struct Following {
     run: u64,
+    agent: AgentKind,
     shown: Vec<Followed>,
 }
 
@@ -616,10 +617,10 @@ impl TerminalHandle {
     /// [`Self::show_followed`] (see [`crate::follow`]). It runs nothing, and
     /// stops this when something is started in it. Returns what the other
     /// thread names it by.
-    pub(crate) fn start_following(&self) -> u64 {
+    pub(crate) fn start_following(&self, agent: AgentKind) -> u64 {
         let shared = &self.0.shared;
         let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        *shared.following.lock().unwrap() = Some(Following { run, shown: Vec::new() });
+        *shared.following.lock().unwrap() = Some(Following { run, agent, shown: Vec::new() });
         self.set_ended();
         // There is nothing to type into.
         self.replay(b"\x1b[?25l");
@@ -955,13 +956,15 @@ impl TerminalHandle {
     /// What runs in the terminal now. [`Event::ActivityChanged`] tells when
     /// this changes.
     pub fn activity(&self) -> Activity {
-        if let Some(shown) = self.following() {
-            let working = shown.iter().filter(|f| f.stage == Stage::Working);
-            let agent = Some(AgentKind::Claude);
+        let following = self.0.shared.following.lock().unwrap();
+        if let Some(following) = following.as_ref() {
+            let working = following.shown.iter().filter(|f| f.stage == Stage::Working);
+            let agent = Some(following.agent);
             let programs = working.map(|f| Program { name: f.name.clone(), agent, started_by: agent });
             let programs: Vec<Program> = programs.collect();
             return Activity { agent_working: !programs.is_empty(), programs };
         }
+        drop(following);
         if !self.is_running() {
             return Activity::default();
         }

@@ -56,13 +56,31 @@ impl Names {
         })
     }
 
-    /// `command` without the `cd` to the folder it starts with: a sub-agent
-    /// whose agent works elsewhere starts each one so.
+    /// `command` without the `cd` (or PowerShell `Set-Location`) to the folder
+    /// it starts with: a sub-agent whose agent works elsewhere starts each one so.
     pub fn run_there<'a>(&self, command: &'a str) -> &'a str {
-        let rest = command.trim_start().strip_prefix("cd ").and_then(|c| c.split_once("&&"));
-        let Some((path, rest)) = rest else { return command };
-        let path = plain(path.trim().trim_matches(['"', '\'']));
-        if self.full.iter().any(|name| path.trim_end_matches('/') == name) { rest.trim_start() } else { command }
+        let trimmed = command.trim_start();
+        let after_cmd = if let Some(rest) = trimmed.strip_prefix("cd ").or_else(|| trimmed.strip_prefix("CD ")) {
+            rest.trim_start().strip_prefix("/d ").or_else(|| rest.trim_start().strip_prefix("/D ")).unwrap_or(rest)
+        } else if trimmed.len() > 13
+            && trimmed[..12].eq_ignore_ascii_case("set-location")
+            && trimmed.as_bytes()[12].is_ascii_whitespace()
+        {
+            &trimmed[13..]
+        } else {
+            return command;
+        };
+        let split = [after_cmd.find("&&").map(|i| (i, 2)), after_cmd.find(';').map(|i| (i, 1))]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(i, _)| *i);
+        let Some((at, sep_len)) = split else { return command };
+        let path = plain(after_cmd[..at].trim().trim_matches(['"', '\'']));
+        if self.full.iter().any(|name| path.trim_end_matches('/') == name) {
+            after_cmd[at + sep_len..].trim_start()
+        } else {
+            command
+        }
     }
 
     /// `path` from the folder, if it is in it.
@@ -175,7 +193,17 @@ mod tests {
         assert_eq!(names.within(folder), folder);
         assert_eq!(names.within("notes.md"), "notes.md");
         assert_eq!(names.run_there(&format!("cd \"{folder}\" && make && ls")), "make && ls");
-        for command in ["make", "cd .. && make", &format!("cd {folder}-2 && make"), &format!("cd {folder}")] {
+        assert_eq!(names.run_there(&format!("cd '{folder}'; make")), "make");
+        assert_eq!(names.run_there(&format!("cd /d \"{folder}\" && make")), "make");
+        assert_eq!(names.run_there(&format!("Set-Location \"{folder}\"; cargo test")), "cargo test");
+        assert_eq!(names.run_there(&format!("set-location '{folder}'; cargo test")), "cargo test");
+        for command in [
+            "make",
+            "cd .. && make",
+            &format!("cd {folder}-2 && make"),
+            &format!("cd {folder}"),
+            &format!("Set-Location {folder}-2; make"),
+        ] {
             assert_eq!(names.run_there(command), command);
         }
     }

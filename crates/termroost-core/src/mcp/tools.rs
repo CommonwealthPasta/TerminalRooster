@@ -229,13 +229,13 @@ pub(crate) fn list() -> Value {
             "name": OPEN_WORKTREE_SESSION,
             "title": "Open worktree session",
             "description": "Opens a Terminal Rooster session in a linked git worktree, for the user to follow the \
-                work done there. Its terminal shows what Claude Code sub-agents do in the worktree, as they do it: \
-                what they say, the commands they run and the files they change. The sessions list shows its branch, \
-                its uncommitted changes and its commits that no main branch has, and its files and Git tab are a \
-                click away. Call it when you start a sub-agent that works in a worktree of its own, or when you are \
-                such a sub-agent, once the worktree is there; once per worktree. The session goes right after the \
-                one you run in, without taking the user away from what they look at, and a pop-up tells them. When \
-                the work there is merged or dropped, remove the worktree with \
+                work done there. Its terminal shows what Claude Code and Antigravity sub-agents do in the worktree, \
+                as they do it: what they say, the commands they run and the files they change. The sessions list \
+                shows its branch, its uncommitted changes and its commits that no main branch has, and its files \
+                and Git tab are a click away. Call it when you start a sub-agent that works in a worktree of its \
+                own, or when you are such a sub-agent, once the worktree is there; once per worktree. The session \
+                goes right after the one you run in, without taking the user away from what they look at, and a \
+                pop-up tells them. When the work there is merged or dropped, remove the worktree with \
                 remove_worktree, which closes its sessions too. If a session of the project works in that \
                 folder already, nothing is opened and the answer names that one.",
             "inputSchema": {

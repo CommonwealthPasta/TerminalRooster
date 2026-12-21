@@ -529,6 +529,195 @@ fn a_session_shows_what_sub_agents_do() {
     assert_eq!(core.state().pane(pane).unwrap().follow, None);
 }
 
+/// Writes what Antigravity keeps of a sub-agent of `session` (`conversation_summaries.db`,
+/// parent `invoke_subagent` `Role`, and sub-agent `transcript_full.jsonl`).
+fn write_antigravity_sub_agent(
+    dir: &Path,
+    project_dir: &Path,
+    session: &str,
+    sub_id: &str,
+    role: &str,
+    command: &str,
+    finished: bool,
+) {
+    let agy = test_homes(dir).antigravity;
+    std::fs::create_dir_all(&agy).unwrap();
+    let uri = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = if s.starts_with('/') { s } else { format!("/{s}") };
+        serde_json::json!([format!("file://{s}")]).to_string()
+    };
+    let conn = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            last_modified_time datetime NOT NULL DEFAULT '0001-01-01 00:00:00+00:00',
+            workspace_uris text NOT NULL DEFAULT '[]',
+            status text NOT NULL DEFAULT 'CASCADE_RUN_STATUS_RUNNING',
+            agent_name text NOT NULL DEFAULT '',
+            parent_conversation_id text NOT NULL DEFAULT '',
+            not_fully_idle integer NOT NULL DEFAULT 1,
+            killed integer NOT NULL DEFAULT 0
+        );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_summaries \
+         (conversation_id, title, workspace_uris, status, agent_name, parent_conversation_id, not_fully_idle, killed) \
+         VALUES (?1, 'Main', ?2, 'CASCADE_RUN_STATUS_RUNNING', '', '', 1, 0)",
+        rusqlite::params![session, uri(project_dir)],
+    )
+    .unwrap();
+    let (status, not_fully_idle) =
+        if finished { ("CASCADE_RUN_STATUS_IDLE", 0) } else { ("CASCADE_RUN_STATUS_RUNNING", 1) };
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_summaries \
+         (conversation_id, title, workspace_uris, status, agent_name, parent_conversation_id, not_fully_idle, killed) \
+         VALUES (?1, '', ?2, ?3, 'self', ?4, ?5, 0)",
+        rusqlite::params![sub_id, uri(project_dir), status, session, not_fully_idle],
+    )
+    .unwrap();
+
+    let parent_logs = agy.join("brain").join(session).join(".system_generated").join("logs");
+    std::fs::create_dir_all(&parent_logs).unwrap();
+    let spawn = serde_json::json!({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-21T20:03:00Z",
+        "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "self", "Role": role, "Prompt": "go"}}],
+    });
+    let spawned = serde_json::json!({
+        "step_index": 2,
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-21T20:03:00Z",
+        "content": format!("Created At: ...\nCreated the following subagent:\n{{\"conversationId\": \"{sub_id}\"}}"),
+    });
+    std::fs::write(parent_logs.join("transcript_full.jsonl"), format!("{spawn}\n{spawned}\n")).unwrap();
+
+    let sub_logs = agy.join("brain").join(sub_id).join(".system_generated").join("logs");
+    std::fs::create_dir_all(&sub_logs).unwrap();
+    let sub_path = sub_logs.join("transcript_full.jsonl");
+    if !sub_path.exists() {
+        let task = serde_json::json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-21T20:03:01Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T20:03:01Z sender={session} priority=HIGH content=Fix the login bug\n</SYSTEM_MESSAGE>"),
+        });
+        let run = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-21T20:03:02Z",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": command, "toolSummary": "Run tests"}}],
+        });
+        let out = serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2026-12-21T20:03:03Z",
+            "content": "Created At: ...\nCompleted At: ...\nCommand exited with code 0.\n\nCommand output:\nall green\n",
+        });
+        let report = serde_json::json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-21T20:03:04Z",
+            "tool_calls": [{"name": "send_message", "args": {"Recipient": session, "Message": "Login fixed."}}],
+        });
+        std::fs::write(&sub_path, format!("{task}\n{run}\n{out}\n{report}\n")).unwrap();
+    }
+}
+
+#[test]
+fn a_session_shows_what_antigravity_sub_agents_do() {
+    const SESSION: &str = "6f641129-ea90-4277-82e1-8061aa6db358";
+    const SUB: &str = "07e2cfb5-c9ce-447b-af7a-35e12a42c6b0";
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    let worktree = dir.path().join("app-fix");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::create_dir(&worktree).unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("a-shell", None)))).unwrap();
+    let project = create_project(&mut core, "app", &project_dir);
+    let own = only_pane(&core);
+    core.apply_event(&Event::AgentObserved {
+        pane: own,
+        agent: Some(ObservedAgent { kind: AgentKind::Antigravity, session_id: Some(SESSION.into()), pid: 0 }),
+    });
+    let follow = core.sub_agents_of(own, &worktree).expect("Antigravity");
+    assert_eq!(follow.agent, AgentKind::Antigravity);
+    assert_eq!(follow.folder, worktree);
+    assert_eq!(follow.session, SESSION);
+
+    let added = Command::AddTab {
+        project,
+        title: Some("fix".into()),
+        working_dir: Some(worktree.clone()),
+        after: None,
+        follow: Some(Box::new(follow)),
+    };
+    let Outcome::Tab(tab) = core.dispatch(added).unwrap() else { panic!() };
+    let pane = core.state().tab(tab).unwrap().layout.first_pane();
+    assert_eq!(only_pane(&core), own, "not gone to");
+    let handle = core.terminal(pane).expect("shows them though nobody looks");
+    assert_eq!((handle.following(), handle.is_running()), (Some(vec![]), false));
+    assert!(handle.activity().is_idle());
+
+    // One comes and works in the worktree.
+    let cmd = format!("Set-Location \"{}\"; make it", worktree.display());
+    write_antigravity_sub_agent(dir.path(), &project_dir, SESSION, SUB, "Fix the login", &cmd, false);
+    wait_for_text(&mut core, pane, "Login fixed.");
+    let shown = screen_text(&core, pane);
+    assert!(shown.contains("Fix the login") && shown.contains("make it") && shown.contains("all green"), "{shown}");
+    assert!(!shown.contains("Set-Location"), "cd/Set-Location stripped: {shown}");
+    assert_eq!(handle.title().as_deref(), Some("Fix the login"));
+    let activity = handle.activity();
+    assert!(activity.agent_working);
+    assert_eq!(
+        activity.programs,
+        [Program {
+            name: "Fix the login".into(),
+            agent: Some(AgentKind::Antigravity),
+            started_by: Some(AgentKind::Antigravity),
+        }]
+    );
+
+    // Finishes -> activity becomes idle.
+    write_antigravity_sub_agent(dir.path(), &project_dir, SESSION, SUB, "Fix the login", &cmd, true);
+    wait_for(&mut core, Duration::from_secs(10), |_, _| handle.activity().is_idle());
+
+    // Restores across a restart.
+    drop(handle);
+    drop(core);
+    let mut core = open(dir.path());
+    assert!(core.terminal(pane).is_none());
+    core.dispatch(Command::SelectTab(tab)).unwrap();
+    wait_for_text(&mut core, pane, "Login fixed.");
+
+    // Splitting opens a shell beside it; RestartPane turns it into a shell for good.
+    let Outcome::Pane(shell) = core.dispatch(Command::SplitPane { pane, axis: Axis::Horizontal }).unwrap() else {
+        panic!()
+    };
+    wait_for_text(&mut core, shell, "a-shell");
+    let handle = core.terminal(pane).unwrap();
+    assert!(handle.following().is_some_and(|shown| shown.len() == 1));
+    core.dispatch(Command::RestartPane(pane)).unwrap();
+    wait_for_text(&mut core, pane, "a-shell");
+    assert!(handle.following().is_none() && handle.is_running());
+    assert_eq!(core.state().pane(pane).unwrap().follow, None);
+}
+
 #[test]
 fn groups_keep_their_projects_together() {
     let dir = tempfile::tempdir().unwrap();

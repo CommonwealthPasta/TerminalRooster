@@ -1640,12 +1640,81 @@ fn pick_antigravity_conversation(agy_home: &Path, ids: Vec<String>) -> Option<St
     ids.into_iter().max_by_key(|id| antigravity_file_time(agy_home, id).unwrap_or(UNIX_EPOCH))
 }
 
-fn open_antigravity_summaries(agy_home: &Path) -> Option<rusqlite::Connection> {
+pub(crate) fn open_antigravity_summaries(agy_home: &Path) -> Option<rusqlite::Connection> {
     let db = agy_home.join("conversation_summaries.db");
     if !db.is_file() {
         return None;
     }
-    rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+    let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    Some(conn)
+}
+
+/// When a running Antigravity (`agy`) process that could own conversation `id`
+/// started, in milliseconds since the epoch; `None` if none runs.
+pub(crate) fn antigravity_session_started(agy_home: &Path, id: &str) -> Option<i64> {
+    let mut sys = System::new().ok()?;
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks().with_cmd(UpdateKind::Always),
+    );
+    let agy_pids: Vec<Pid> = sys.processes().iter().filter(|(_, p)| runs(p, "agy")).map(|(pid, _)| *pid).collect();
+    if agy_pids.is_empty() {
+        return None;
+    }
+    // Check explicit `--resume <id>` / `--conversation <id>` / Linux open fds first.
+    let mut earliest: Option<i64> = None;
+    let record = |earliest: &mut Option<i64>, secs: u64| {
+        if secs > 0 {
+            let ms = secs as i64 * 1000;
+            *earliest = Some(earliest.map_or(ms, |old| old.min(ms)));
+        }
+    };
+    for &pid in &agy_pids {
+        let Some(p) = sys.process(pid) else { continue };
+        let cmd: Vec<String> = p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if resumed_antigravity_conversation(&cmd).as_deref() == Some(id) {
+            record(&mut earliest, p.start_time());
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if linux_antigravity_conversations(agy_home, pid.as_u32()).iter().any(|c| c == id) {
+            record(&mut earliest, p.start_time());
+        }
+    }
+    if earliest.is_some() {
+        return earliest;
+    }
+    // Otherwise match by the conversation's workspace directory against running `agy` cwds.
+    let workspaces = antigravity_workspaces(agy_home, id);
+    if !workspaces.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&agy_pids),
+            false,
+            ProcessRefreshKind::nothing().without_tasks().with_cwd(UpdateKind::Always),
+        );
+        for &pid in &agy_pids {
+            let Some(p) = sys.process(pid) else { continue };
+            if p.cwd().is_some_and(|cwd| workspaces.iter().any(|w| agent::same_dir(cwd, w))) {
+                record(&mut earliest, p.start_time());
+            }
+        }
+    }
+    earliest
+}
+
+fn antigravity_workspaces(agy_home: &Path, id: &str) -> Vec<PathBuf> {
+    let Some(conn) = open_antigravity_summaries(agy_home) else { return Vec::new() };
+    let Ok(uris_json) =
+        conn.query_row("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+    else {
+        return Vec::new();
+    };
+    let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+    uris.iter().filter_map(|u| crate::session::osc::file_url_to_path(u)).collect()
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1716,7 +1785,9 @@ fn antigravity_file_time(agy_home: &Path, id: &str) -> Option<SystemTime> {
     [
         agy_home.join("presence").join(format!("{id}.lock")),
         agy_home.join("conversations").join(format!("{id}.db")),
+        agy_home.join("conversations").join(format!("{id}.db-wal")),
         agy_home.join("conversations").join(format!("{id}.pb")),
+        agy_home.join("brain").join(id).join(".system_generated").join("logs").join("transcript_full.jsonl"),
     ]
     .into_iter()
     .filter_map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().or_else(|_| m.created()).ok()))
@@ -2086,6 +2157,9 @@ mod tests {
         let claimed: HashSet<String> = [new_b.clone()].into();
         assert_eq!(antigravity_conversation(&home, &proc, &claimed), Some(new_a.clone()));
         assert_eq!(newest_main_antigravity_conversation(&home, &[sub.clone(), new_a.clone()]), Some(new_a.clone()));
+        // No `agy` runs in this temporary folder.
+        assert_eq!(antigravity_session_started(&home, &new_a), None);
+        assert_eq!(antigravity_session_started(&home, "00000000-0000-4000-8000-000000000000"), None);
     }
 
     #[test]
