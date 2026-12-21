@@ -43,8 +43,11 @@ pub struct RemoveForm {
     pub head: Option<Head>,
     /// The sessions working in it, which get closed.
     pub sessions: Vec<TabId>,
-    /// Terminals of those sessions running a program.
+    /// Terminals of those sessions running a program, and the terminal
+    /// editors open in them.
     pub running: Vec<RunningTerminal>,
+    /// Files open in those sessions with unsaved changes, which are lost.
+    pub unsaved: usize,
     /// Terminals of other sessions in the folder running a program: they
     /// stay, and can keep git from deleting the folder.
     pub blocking: Vec<RunningTerminal>,
@@ -292,11 +295,13 @@ impl App {
         let host = repo.machine.host();
         let sessions = self.sessions_working_in(host, &path);
         let in_folder = |pane| self.stays_in(pane, host, &path);
-        let (running, blocking) = self
+        let (mut running, blocking): (Vec<_>, _) = self
             .running_terminals()
             .into_iter()
             .filter(|t| s.pane(t.pane).is_some_and(|p| sessions.contains(&p.tab)) || in_folder(t.pane))
             .partition(|t| s.pane(t.pane).is_some_and(|p| sessions.contains(&p.tab)));
+        running.extend(self.running_editors(|t| sessions.contains(&t)));
+        let unsaved = sessions.iter().map(|t| self.unsaved_in(*t)).sum();
         let head = head.or_else(|| earlier.as_ref().and_then(|r| r.head.clone()));
         RemoveForm {
             back,
@@ -306,6 +311,7 @@ impl App {
             head,
             sessions,
             running,
+            unsaved,
             blocking,
             others: None,
             end_others: false,
@@ -632,6 +638,9 @@ impl App {
             })
             .size(13),
         );
+        if f.unsaved > 0 {
+            col = col.push(ui::note_text(Tone::Warning, crate::dialogs::unsaved_note(f.unsaved).trim().to_owned()));
+        }
         if !f.running.is_empty() {
             let lines = f.running.iter().map(|t| muted_text(format!("{}: {}", t.place, t.programs)).size(12).into());
             col = col.push(column![text("These stop:").size(13), column(lines).spacing(2).padding([0, 12])].spacing(4));
@@ -788,6 +797,7 @@ mod tests {
             head,
             sessions: Vec::new(),
             running: Vec::new(),
+            unsaved: 0,
             blocking: Vec::new(),
             others: Some(Vec::new()),
             end_others: false,
