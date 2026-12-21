@@ -100,6 +100,16 @@ pub enum Command {
         title: Option<String>,
         working_dir: Option<PathBuf>,
     },
+    /// Creates a tab as [`Command::CreateTab`] does, but leaves the user
+    /// where they are: it is not selected, and its terminals start when it
+    /// is. It goes right after `after` (a tab of the same project), else
+    /// last.
+    AddTab {
+        project: ProjectId,
+        title: Option<String>,
+        working_dir: Option<PathBuf>,
+        after: Option<TabId>,
+    },
     RenameTab {
         tab: TabId,
         title: String,

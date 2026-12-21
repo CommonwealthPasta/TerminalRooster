@@ -301,6 +301,9 @@ pub struct RunningTerminal {
     pub programs: String,
     /// One of them is a coding agent.
     pub agent: bool,
+    /// One of them is the user's: neither a coding agent nor started by
+    /// one, such as an editor or a dev server.
+    pub users: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -923,6 +926,9 @@ pub struct App {
     pub(crate) gone: HashSet<Place>,
     /// Worktrees git is removing in the background, and ones it failed to.
     pub(crate) removals: Vec<Removal>,
+    /// Worktrees a session's quick remove button is looking over, before
+    /// they go.
+    pub(crate) looking_over: Vec<PathBuf>,
     /// Branches git is deleting in the background.
     pub(crate) branch_deletes: Vec<BranchDelete>,
     /// How many times the Branches dialog's list was read, ever: each read
@@ -998,6 +1004,9 @@ pub struct App {
     pub(crate) mcp_runs: u64,
     /// The files agents asked to open that are still being read.
     pub(crate) mcp_opening: Vec<McpOpening>,
+    /// Sessions agents opened in worktrees, each with the session of the
+    /// agent that opened it, which the next one it opens follows too.
+    pub(crate) opened_from: HashMap<TabId, TabId>,
     closing: bool,
 }
 
@@ -1113,6 +1122,7 @@ impl App {
             git_polling: false,
             gone: HashSet::new(),
             removals: Vec::new(),
+            looking_over: Vec::new(),
             branch_deletes: Vec::new(),
             branch_reads: 0,
             git_logs: HashMap::new(),
@@ -1153,6 +1163,7 @@ impl App {
             mcp_exe: None,
             mcp_runs: 0,
             mcp_opening: Vec::new(),
+            opened_from: HashMap::new(),
             closing: false,
         };
         notify::init(app.core.data_dir());
@@ -1565,7 +1576,7 @@ impl App {
             Some(Dialog::Worktree(f)) => gone(f.tab),
             // The session it was opened from isn't needed.
             Some(Dialog::Mythos(f)) => s.project(f.project).is_none(),
-            Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
+            Some(Dialog::RemoveWorktree(f)) => gone(f.tab),
             Some(Dialog::Branches(f)) => gone(f.tab),
             Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),
             Some(Dialog::ConfirmDropStash(q)) => removing(&q.repo),
@@ -3073,7 +3084,8 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let agent = found.iter().any(|p| p.agent.is_some());
-                Some((rank, RunningTerminal { pane, place: self.place_of(pane)?, programs, agent }))
+                let users = found.iter().any(|p| p.agent.is_none() && p.started_by.is_none());
+                Some((rank, RunningTerminal { pane, place: self.place_of(pane)?, programs, agent, users }))
             })
             .collect();
         out.sort_by_key(|(rank, t)| (*rank, t.pane));
@@ -3171,6 +3183,24 @@ impl App {
         let Some(place) = self.place(about).filter(|_| level != Level::Off) else { return Task::none() };
         let notice = Notice::task_added(agent, text);
         tracing::debug!(%project, headline = %notice.headline, "notification");
+        let entry = self.inbox.push(about, notice.clone(), chrono::Local::now().timestamp());
+        if level != Level::Prominent {
+            return Task::none();
+        }
+        self.pop_up(Toast { about, entry, notice, place, shown: Instant::now() }, false)
+    }
+
+    /// A session an agent (`agent`: its name, when known) opened in the
+    /// worktree folder `folder`: says so as loudly as the user chose for
+    /// what agents do, as of a task added (see `task_added`). It was
+    /// opened out of view, so the pop-up's Show goes there.
+    pub(crate) fn session_opened(&mut self, tab: TabId, agent: Option<&str>, folder: &str) -> Task<Message> {
+        let level = self.prefs.level(Category::Agent);
+        let Some(pane) = self.core.state().tab(tab).map(|t| t.layout.first_pane()) else { return Task::none() };
+        let about = About::Pane(pane);
+        let Some(place) = self.place(about).filter(|_| level != Level::Off) else { return Task::none() };
+        let notice = Notice::session_opened(agent, folder);
+        tracing::debug!(%tab, headline = %notice.headline, "notification");
         let entry = self.inbox.push(about, notice.clone(), chrono::Local::now().timestamp());
         if level != Level::Prominent {
             return Task::none();

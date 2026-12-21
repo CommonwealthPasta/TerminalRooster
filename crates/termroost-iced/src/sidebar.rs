@@ -6,7 +6,7 @@ use std::path::Path;
 
 use iced::widget::{Column, MouseArea, button, column, container, hover, mouse_area, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding};
-use termroost_core::git::Head;
+use termroost_core::git::{self, Head};
 use termroost_core::{AgentKind, Machine, PaneId, Project, ProjectGroup, RemoteStatus, Tab, TabId};
 
 use crate::agent_icon::{agent_icon, terminal_icon};
@@ -24,8 +24,9 @@ use crate::on_escape::on_escape;
 use crate::reorder::reorder;
 use crate::standing::{count_text, uncommitted_label};
 use crate::theme::{self, BOLD, SEMIBOLD, Tone};
-use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
+use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, icon_button_maybe, tip};
 use crate::worktree::WorktreeMsg;
+use crate::worktree_remove::RemoveMsg;
 
 /// Width of the edit/delete buttons in the selected list item.
 pub(crate) const ACTIONS_WIDTH: f32 = 26.0;
@@ -663,11 +664,23 @@ impl App {
         let body = mouse_area(container(label).padding(ITEM_PADDING).width(Length::Fill))
             .on_press(Message::SelectTab(tab.id))
             .on_double_click(Message::StartRename(RenameTarget::Tab(tab.id)));
-        let actions = item_actions(
-            selected,
-            (Message::StartRename(RenameTarget::Tab(tab.id)), "Rename session"),
-            (Message::AskDeleteTab(tab.id), "Delete session"),
-        );
+        let rename = (Message::StartRename(RenameTarget::Tab(tab.id)), "Rename session");
+        let delete = (Message::AskDeleteTab(tab.id), "Delete session");
+        // In a linked worktree, removing that too, without the Worktrees dialog.
+        let actions = match self.worktree_of(tab).filter(|_| selected) {
+            Some(status) => {
+                let looking = self.looking_over.iter().any(|p| git::same_path(p, &status.repo.worktree));
+                let remove = icon_button_maybe(
+                    Icon::RemoveWorktree,
+                    (!looking).then_some(Message::RemoveWorktree(RemoveMsg::Quick(tab.id))),
+                    "Remove worktree\nWith its sessions; asks first if work would be lost",
+                );
+                let (edit, trash) =
+                    (icon_button(Icon::Edit, rename.0, rename.1), icon_button(Icon::Trash, delete.0, delete.1));
+                column![edit, trash, remove].into()
+            }
+            None => item_actions(selected, rename, delete),
+        };
         // A task dragged from the task panel can be dropped here to link it to this session.
         let mut item = mouse_area(list_item(body, actions, selected, self.is_drop_target(target)));
         if self.task_drag.is_some() {

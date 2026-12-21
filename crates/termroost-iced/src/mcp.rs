@@ -1,9 +1,10 @@
 //! Coding agents acting on the app through its MCP server (see
 //! `termroost_core::mcp`), while it is turned on in Settings: they list
-//! the sessions, close one, remove a git worktree with its sessions, as
-//! the Worktrees dialog does, show the user a file as the Files tab
-//! does, or list the projects and add a task to the list of one. What they
-//! do with the code map is in `code_map::trail`.
+//! the sessions, close one, open one in a git worktree (such as a
+//! sub-agent's) for the user to follow, remove a worktree with its
+//! sessions, as the Worktrees dialog does, show the user a file as the
+//! Files tab does, or list the projects and add a task to the list of one.
+//! What they do with the code map is in `code_map::trail`.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -58,12 +59,25 @@ pub enum McpMsg {
     Enable(bool),
     /// An agent calls a tool.
     Call(Call),
-    /// A worktree an agent asked to remove, as looked over on a thread.
-    Checked(Call, PathBuf, Result<Box<Checked>, String>),
+    /// A worktree an agent asked to remove, as looked over on a thread
+    /// (`None`: its folder was deleted already).
+    Checked(Call, PathBuf, Result<Option<Box<Checked>>, String>),
     /// A file an agent asked to open in a session, at a line if given, as
     /// looked for on a thread: the file as the session names it, or why it
     /// can't be opened.
     Found(Call, TabId, Option<u32>, Result<PathBuf, String>),
+    /// A folder an agent asked a session for, as looked over on a thread:
+    /// what its worktree has checked out, or why it gets no session.
+    Looked(Box<SessionAsk>, Result<Option<Head>, String>),
+}
+
+/// An agent's request for a session in a worktree.
+#[derive(Clone, Debug)]
+pub struct SessionAsk {
+    call: Call,
+    project: ProjectId,
+    path: PathBuf,
+    title: Option<String>,
 }
 
 /// A worktree an agent may remove, and what goes with it.
@@ -128,6 +142,9 @@ impl App {
             McpMsg::Call(call) => match call.tool.clone() {
                 Tool::ListSessions => call.answer(self.list_sessions(&call.ancestors, call.host.as_deref())),
                 Tool::CloseSession { session } => return self.agent_closes(&call, session),
+                Tool::OpenWorktreeSession { path, title, project } => {
+                    return self.look_at_worktree(call, path, title, project);
+                }
                 Tool::RemoveWorktree { path, discard_changes, branch } => {
                     return self.check_worktree(call, path, discard_changes, branch);
                 }
@@ -149,6 +166,7 @@ impl App {
             },
             McpMsg::Checked(call, path, checked) => return self.agent_removes(call, path, checked),
             McpMsg::Found(call, tab, line, found) => return self.agent_opens(call, tab, line, found),
+            McpMsg::Looked(ask, looked) => return self.agent_opens_session(*ask, looked),
         }
         Task::none()
     }
@@ -260,9 +278,15 @@ impl App {
     }
 
     /// Removes the worktree an agent asked to remove, once it passed.
-    fn agent_removes(&mut self, call: Call, path: PathBuf, checked: Result<Box<Checked>, String>) -> Task<Message> {
+    fn agent_removes(
+        &mut self,
+        call: Call,
+        path: PathBuf,
+        checked: Result<Option<Box<Checked>>, String>,
+    ) -> Task<Message> {
         let checked = match checked {
-            Ok(c) => *c,
+            Ok(Some(c)) => *c,
+            Ok(None) => return self.agent_closes_gone(call, &path),
             Err(why) => {
                 call.answer(ToolResult::error(why));
                 return Task::none();
@@ -277,15 +301,7 @@ impl App {
         if self.remove_form().is_some_and(|f| git::same_path(&f.path, &path)) {
             self.cancel_remove();
         }
-        let s = self.core.state();
-        let host = checked.repo.machine.host();
-        let closed: Vec<String> = s
-            .tabs
-            .iter()
-            .filter(|t| s.project(t.project).is_some_and(|p| p.host.as_deref() == host))
-            .filter(|t| git::is_within(&s.tab_working_dir(t), &path))
-            .map(|t| session_name(s, t))
-            .collect();
+        let closed = self.sessions_in(checked.repo.machine.host(), &path);
         tracing::info!(path = %path.display(), sessions = closed.len(), "an agent removes a worktree");
         let name = path.file_name().map_or_else(|| display_dir(&path), |n| n.to_string_lossy().into_owned());
         self.notice = Some(match closed.as_slice() {
@@ -306,6 +322,43 @@ impl App {
         // as the update ends (see `App::update`).
         let removed = self.start_removal(plan, Some(McpRemoval { call, closed, kept: checked.kept }));
         Task::batch([removed, self.after_select()])
+    }
+
+    /// The worktree an agent asked to remove was deleted already, such as
+    /// by the agent itself: the sessions that worked there are closed, as
+    /// removing it would have.
+    fn agent_closes_gone(&mut self, call: Call, path: &Path) -> Task<Message> {
+        let host = call.host.clone();
+        let closed = self.sessions_in(host.as_deref(), path);
+        if closed.is_empty() {
+            call.answer(ToolResult::error(format!("There is no folder {}.", path.display())));
+            return Task::none();
+        }
+        tracing::info!(path = %path.display(), sessions = closed.len(), "an agent closes the sessions of a deleted worktree");
+        self.leave_folder(host.as_deref(), path);
+        let name = path.file_name().map_or_else(|| display_dir(path), |n| n.to_string_lossy().into_owned());
+        let (sessions, list) = match closed.as_slice() {
+            [one] => ("session", one.clone()),
+            many => ("sessions", many.join(", ")),
+        };
+        self.notice = Some(format!("An agent closed the {sessions} of the deleted worktree {name}: {list}."));
+        call.answer(ToolResult::ok(format!(
+            "The folder {} was deleted already. Closed its {sessions} {list}.",
+            path.display()
+        )));
+        self.after_select()
+    }
+
+    /// The sessions working in `path` (or below it), on the computer `host`
+    /// (`None`: this one), as an agent is told of them.
+    fn sessions_in(&self, host: Option<&str>, path: &Path) -> Vec<String> {
+        let s = self.core.state();
+        s.tabs
+            .iter()
+            .filter(|t| s.project(t.project).is_some_and(|p| p.host.as_deref() == host))
+            .filter(|t| git::is_within(&s.tab_working_dir(t), path))
+            .map(|t| session_name(s, t))
+            .collect()
     }
 }
 
@@ -388,6 +441,148 @@ impl App {
         tracing::info!(%project, "an agent added a task");
         call.answer(ToolResult::ok(format!("Added the task to the project {name}.")));
         self.task_added(project, task, agent, &shown)
+    }
+}
+
+impl App {
+    /// Looks the folder an agent asked a session for over, on a thread: it
+    /// is to be in a linked worktree of the repository of the project the
+    /// session is for, the one named, else the one of the agent's session.
+    fn look_at_worktree(
+        &mut self,
+        call: Call,
+        path: PathBuf,
+        title: Option<String>,
+        project: Option<ProjectId>,
+    ) -> Task<Message> {
+        let (project, machine, root, name) = match self.project_for_session(&call, project) {
+            Ok(found) => found,
+            Err(why) => {
+                call.answer(ToolResult::error(why));
+                return Task::none();
+            }
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let dir = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(look(&machine, &dir, &root, &name));
+        });
+        let ask = SessionAsk { call, project, path, title };
+        Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |looked| {
+            Message::Mcp(McpMsg::Looked(Box::new(ask.clone()), looked))
+        })
+    }
+
+    /// The project of the session an agent asks for: the one named, else
+    /// the one of the agent's own session. With the computer its folder is
+    /// on, that folder, and its name.
+    fn project_for_session(
+        &self,
+        call: &Call,
+        project: Option<ProjectId>,
+    ) -> Result<(ProjectId, Machine, PathBuf, String), String> {
+        let own = self.callers_session(&call.ancestors, call.host.as_deref());
+        let Some(project) = project.or(own.map(|(_, project)| project)) else {
+            return Err("Terminal Rooster can't tell which session you run in, so it doesn't know which project the \
+                        session is for. Give project: list_projects gives the ids."
+                .to_owned());
+        };
+        let s = self.core.state();
+        let Some(p) = s.project(project) else {
+            return Err(match s.archived(project) {
+                Some(a) => {
+                    format!(
+                        "The project {} is archived: it gets sessions again once the user restores it.",
+                        a.project.name
+                    )
+                }
+                None => format!("There is no project {project}. list_projects gives their ids."),
+            });
+        };
+        // The folder is on the computer the agent runs on.
+        if p.host.as_deref() != call.host.as_deref() {
+            let on = |host: Option<&str>| host.map_or_else(|| "this computer".to_owned(), str::to_owned);
+            return Err(format!(
+                "The project {} is on {}, and you run on {}: its sessions work in folders of its own computer.",
+                p.name,
+                on(p.host.as_deref()),
+                on(call.host.as_deref()),
+            ));
+        }
+        Ok((project, self.core.project_machine(project), p.working_dir.clone(), p.name.clone()))
+    }
+
+    /// Opens the session an agent asked for, once its folder passed. It
+    /// goes after the agent's own session and the ones the agent opened
+    /// from there before, and leaves the user where they are: they are told
+    /// as of a task added.
+    fn agent_opens_session(&mut self, ask: SessionAsk, looked: Result<Option<Head>, String>) -> Task<Message> {
+        let SessionAsk { call, project, path, title } = ask;
+        let refused = |why: String| {
+            call.answer(ToolResult::error(why));
+            Task::none()
+        };
+        let head = match looked {
+            Ok(head) => head,
+            Err(why) => return refused(why),
+        };
+        let s = self.core.state();
+        if s.project(project).is_none() {
+            return refused(format!("The project {project} was closed meanwhile."));
+        }
+        // One session in a folder is enough to follow it.
+        if let Some(t) = s.tabs_of(project).find(|t| git::same_path(&s.tab_working_dir(t), &path)) {
+            call.answer(ToolResult::ok(format!(
+                "The session {} (id {}) works in {} already. Nothing was opened.",
+                session_name(s, t),
+                t.id.0,
+                path.display()
+            )));
+            return Task::none();
+        }
+        let title = title
+            .or(match head {
+                Some(Head::Branch(branch)) => Some(branch),
+                _ => None,
+            })
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let terminal = self.callers_terminal(&call.ancestors, call.host.as_deref());
+        let own = terminal.and_then(|pane| s.pane(pane)).map(|p| p.tab).filter(|t| {
+            // A session of another project has no place in this one's list.
+            s.tab(*t).is_some_and(|t| t.project == project)
+        });
+        let after = own.map(|own| {
+            let ids: Vec<TabId> = s.tabs_of(project).map(|t| t.id).collect();
+            let at = ids.iter().position(|t| *t == own).unwrap_or_default();
+            let opened_here = |t: &&TabId| **t == own || self.opened_from.get(*t) == Some(&own);
+            ids[at..].iter().take_while(opened_here).last().copied().unwrap_or(own)
+        });
+        let agent = terminal.and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()));
+        let added = Command::AddTab { project, title, working_dir: Some(path.clone()), after };
+        let Some(Outcome::Tab(tab)) = self.dispatch(added) else {
+            let why = self.error.clone().unwrap_or_default();
+            return refused(format!("Could not open a session in {}: {why}", path.display()));
+        };
+        tracing::info!(%tab, "an agent opened a session in a worktree");
+        let s = self.core.state();
+        self.opened_from.retain(|t, _| s.tab(*t).is_some());
+        if let Some(own) = own {
+            self.opened_from.insert(tab, own);
+        }
+        let named = s.tab(tab).map(|t| session_name(s, t)).unwrap_or_default();
+        let where_ = if own.is_some() { ", after yours" } else { "" };
+        call.answer(ToolResult::ok(format!(
+            "Opened the session {named} (id {}) in {}{where_}. The user sees it in the sessions list, and was told. \
+             When the work there is merged or dropped, remove the worktree with remove_worktree: that closes the \
+             session too.",
+            tab.0,
+            path.display()
+        )));
+        let folder = path.file_name().map_or_else(|| display_dir(&path), |n| n.to_string_lossy().into_owned());
+        // The project on screen had no session: this one shows now.
+        let shown = if self.active_tab_id() == Some(tab) { self.after_select() } else { Task::none() };
+        // Its branch and changes show in the list.
+        Task::batch([self.session_opened(tab, agent, &folder), self.read_git(), shown])
     }
 }
 
@@ -631,20 +826,47 @@ pub(crate) fn session_name(s: &AppState, t: &Tab) -> String {
     }
 }
 
+/// Whether `path` is a folder of a linked worktree of the repository the
+/// project `name` is in (its folder: `root`), and what that worktree has
+/// checked out. Blocks on git.
+fn look(machine: &Machine, path: &Path, root: &Path, name: &str) -> Result<Option<Head>, String> {
+    let shown = path.display();
+    match machine.are_dirs(&[path.to_path_buf()]).as_deref() {
+        Some([true]) => {}
+        Some(_) => return Err(format!("There is no folder {shown}.")),
+        None => return Err(format!("Terminal Rooster isn't connected to the computer {shown} is on.")),
+    }
+    let repo = machine.repo_of(path).ok_or_else(|| format!("{shown} is not in a git repository."))?;
+    if !repo.is_linked() {
+        return Err(format!(
+            "{shown} is in the repository's main working tree, not in a linked worktree. The project's own sessions \
+             work there."
+        ));
+    }
+    let Some(projects) = machine.repo_of(root) else {
+        return Err(format!("The project {name} is not in a git repository, so it has no worktrees."));
+    };
+    if !git::same_path(&projects.common_dir, &repo.common_dir) {
+        return Err(format!("{shown} is a worktree of another repository than the project {name}'s."));
+    }
+    Ok(repo.head())
+}
+
 /// Whether the worktree at `path` may go, as the Remove dialog would let it,
-/// and what goes with it. `shells`: the terminals' shells, whose programs
-/// stop with their sessions. Blocks on git.
+/// and what goes with it; `None` when its folder was deleted already.
+/// `shells`: the terminals' shells, whose programs stop with their
+/// sessions. Blocks on git.
 fn check(
     machine: &Machine,
     path: &Path,
     discard: bool,
     choice: BranchChoice,
     shells: &[u32],
-) -> Result<Box<Checked>, String> {
+) -> Result<Option<Box<Checked>>, String> {
     let shown = path.display();
     match machine.are_dirs(&[path.to_path_buf()]).as_deref() {
         Some([true]) => {}
-        Some(_) => return Err(format!("There is no folder {shown}.")),
+        Some(_) => return deleted(machine, path).map(|()| None),
         None => return Err(format!("Terminal Rooster isn't connected to the computer {shown} is on.")),
     }
     let repo = machine.repo_of(path).ok_or_else(|| format!("{shown} is not in a git repository."))?;
@@ -679,7 +901,27 @@ fn check(
         Some(Head::Branch(name)) => branch_fate(name, repo.branch_standing(name), choice),
         _ => (None, None),
     };
-    Ok(Box::new(Checked { repo, head, discard, branch, kept }))
+    Ok(Some(Box::new(Checked { repo, head, discard, branch, kept })))
+}
+
+/// Whether `path`, which is no folder, was deleted, rather than out of
+/// reach for now: a drive or share that dropped out, a folder that can't be
+/// read. The folder it was in must be there to tell. Blocks on the disk.
+fn deleted(machine: &Machine, path: &Path) -> Result<(), String> {
+    let shown = path.display();
+    let Some(parent) = path.parent() else { return Err(format!("There is no folder {shown}.")) };
+    if !matches!(machine.are_dirs(&[parent.to_path_buf()]).as_deref(), Some([true])) {
+        return Err(format!("There is no folder {shown}, nor {}.", parent.display()));
+    }
+    // A host says only whether it is a folder.
+    if machine.is_remote() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Can't read {shown}: {e}")),
+        Ok(_) => Err(format!("{shown} is not a folder.")),
+    }
 }
 
 /// Whether the worktree's branch `name` goes too (at the commit it was
@@ -1316,9 +1558,201 @@ mod tests {
     fn only_linked_worktrees_go() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nothing-here");
-        let refused = |p: &Path| check(&Machine::Local, p, false, BranchChoice::Keep, &[]).unwrap_err();
-        assert!(refused(&missing).starts_with("There is no folder"));
-        assert!(refused(dir.path()).ends_with("is not in a git repository."), "{}", refused(dir.path()));
+        let checked = |p: &Path| check(&Machine::Local, p, false, BranchChoice::Keep, &[]);
+        assert!(matches!(checked(&missing), Ok(None)), "deleted already");
+        // Not when the folder it was in is gone too, as with a drive that
+        // dropped out: then nothing tells it was deleted.
+        let offline = dir.path().join("offline").join("app-feature");
+        let refused = checked(&offline).unwrap_err();
+        assert!(refused.starts_with("There is no folder") && refused.contains(", nor "), "{refused}");
+        // Nor a file.
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(checked(&file).unwrap_err().ends_with("is not a folder."));
+        let refused = checked(dir.path()).unwrap_err();
+        assert!(refused.ends_with("is not in a git repository."), "{refused}");
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]);
+        git.arg("-C").arg(dir).args(args).output().is_ok_and(|o| o.status.success())
+    }
+
+    /// Makes `root` a repository with a commit, and a worktree beside it
+    /// for each of `branches`, named `app-<branch>`; `false` without git.
+    fn repo_with_worktrees(root: &Path, branches: &[&str]) -> bool {
+        git(root, &["init", "-q", "-b", "main"])
+            && git(root, &["commit", "-q", "--allow-empty", "-m", "first"])
+            && branches.iter().all(|b| git(root, &["worktree", "add", "-q", "-b", b, &format!("../app-{b}")]))
+    }
+
+    /// An agent with `ancestors` asks for a session in `path`, which is
+    /// looked over as the thread would. Returns its answer.
+    fn opens_session(
+        app: &mut App,
+        path: &Path,
+        title: Option<&str>,
+        project: Option<ProjectId>,
+        ancestors: &[u32],
+    ) -> ToolResult {
+        let title = title.map(str::to_owned);
+        let tool = Tool::OpenWorktreeSession { path: path.into(), title: title.clone(), project };
+        let (call, answered) = Call::new(tool, ancestors.to_vec());
+        let msg = match app.project_for_session(&call, project) {
+            Ok((project, machine, root, name)) => {
+                let looked = look(&machine, path, &root, &name);
+                McpMsg::Looked(Box::new(SessionAsk { call, project, path: path.into(), title }), looked)
+            }
+            // Answered at once.
+            Err(_) => McpMsg::Call(call),
+        };
+        let _ = app.update(Message::Mcp(msg));
+        answered.try_recv().expect("answered")
+    }
+
+    fn titles(app: &App, project: ProjectId) -> Vec<String> {
+        app.core.state().tabs_of(project).map(|t| t.title.clone()).collect()
+    }
+
+    fn tab_called(app: &App, title: &str) -> TabId {
+        app.core.state().tabs.iter().find(|t| t.title == title).expect("a session").id
+    }
+
+    #[test]
+    fn an_agent_opens_a_session_in_a_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app", "other"]);
+        let [ours, other] = projects[..] else { unreachable!() };
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature", "fix", "docs"]) {
+            return eprintln!("git not available; skipping");
+        }
+        app.prefs.notify_agents = Level::Prominent;
+        let (own, from) = session_of(&app, ours);
+        let own_title = app.core.state().tab(own).unwrap().title.clone();
+        let later = Command::CreateTab { project: ours, title: Some("later".into()), working_dir: None };
+        let Some(Outcome::Tab(later)) = app.dispatch(later) else { panic!("no session") };
+        let _ = app.update(Message::SelectProject(other));
+        let worktree = |name: &str| dir.path().join(format!("app-{name}"));
+
+        // After the agent's own session, called after its branch. The user
+        // stays where they are, and is told; its terminal waits for them.
+        let opened = opens_session(&mut app, &worktree("feature"), None, None, &from);
+        let feature = tab_called(&app, "feature");
+        let said = format!(
+            "Opened the session feature (app) (id {}) in {}, after yours.",
+            feature.0,
+            worktree("feature").display()
+        );
+        assert!(opened.text.starts_with(&said) && !opened.is_error, "{opened:?}");
+        assert_eq!(titles(&app, ours), [own_title.as_str(), "feature", "later"]);
+        let s = app.core.state();
+        assert_eq!((s.selected_project, s.project(ours).unwrap().active_tab), (Some(other), Some(later)));
+        let pane = s.tab(feature).unwrap().layout.first_pane();
+        assert!(app.core.terminal(pane).is_none(), "not started");
+        assert_eq!(popped_up(&app), ["An agent opened a session: In app-feature (feature · app)"]);
+
+        // The next one goes after that one, called as asked.
+        let opened = opens_session(&mut app, &worktree("fix"), Some("Fix the login"), None, &from);
+        assert!(!opened.is_error, "{opened:?}");
+        assert_eq!(titles(&app, ours), [own_title.as_str(), "feature", "Fix the login", "later"]);
+
+        // One session in a folder is enough.
+        let again = opens_session(&mut app, &worktree("feature"), Some("Again"), None, &from);
+        let said = format!(
+            "The session feature (app) (id {}) works in {} already. Nothing was opened.",
+            feature.0,
+            worktree("feature").display()
+        );
+        assert_eq!(again, ToolResult::ok(said));
+        assert_eq!(titles(&app, ours).len(), 4);
+
+        // Not the main working tree, another project's worktree, or no folder.
+        let refused = opens_session(&mut app, &dir.path().join("app"), None, None, &from);
+        assert!(refused.is_error && refused.text.contains("main working tree"), "{refused:?}");
+        let refused = opens_session(&mut app, &worktree("docs"), None, Some(other), &from);
+        assert_eq!(refused, ToolResult::error("The project other is not in a git repository, so it has no worktrees."));
+        let missing = worktree("gone");
+        let refused = opens_session(&mut app, &missing, None, None, &from);
+        assert_eq!(refused, ToolResult::error(format!("There is no folder {}.", missing.display())));
+        assert_eq!(titles(&app, ours).len(), 4);
+
+        // From outside the terminals, the project is named, and it goes last.
+        let refused = opens_session(&mut app, &worktree("docs"), None, None, &[u32::MAX]);
+        assert!(refused.is_error && refused.text.contains("can't tell which session"), "{refused:?}");
+        let opened = opens_session(&mut app, &worktree("docs"), None, Some(ours), &[u32::MAX]);
+        assert!(!opened.is_error && !opened.text.contains("after yours"), "{opened:?}");
+        assert_eq!(titles(&app, ours).last().map(String::as_str), Some("docs"));
+
+        // Show in its pop-up goes there.
+        let shown = app.toasts.iter().find(|t| t.place == "feature · app").expect("a pop-up").about;
+        let _ = app.update(Message::ShowNotified(shown));
+        assert_eq!(app.active_tab_id(), Some(feature));
+    }
+
+    #[test]
+    fn removing_a_worktree_closes_the_sessions_agents_opened_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        let root = dir.path().join("app");
+        if !repo_with_worktrees(&root, &["feature", "fix"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, from) = session_of(&app, projects[0]);
+        let own_title = app.core.state().tab(own).unwrap().title.clone();
+        let (feature, fix) = (dir.path().join("app-feature"), dir.path().join("app-fix"));
+        for path in [&feature, &fix] {
+            assert!(!opens_session(&mut app, path, None, None, &from).is_error);
+        }
+        let removes = |app: &mut App, path: &Path| {
+            let tool =
+                Tool::RemoveWorktree { path: path.into(), discard_changes: false, branch: BranchChoice::default() };
+            let (call, answered) = Call::new(tool, from.clone());
+            let checked = check(&Machine::Local, path, false, BranchChoice::default(), &app.core.shell_pids());
+            let _ = app.update(Message::Mcp(McpMsg::Checked(call, path.into(), checked)));
+            answered
+        };
+
+        // Its session closes at once; the agent's own stays.
+        let _answered_once_git_is_done = removes(&mut app, &feature);
+        assert_eq!(titles(&app, projects[0]), [own_title.as_str(), "fix"]);
+        let said = "An agent is removing the worktree app-feature, and closed its session feature (app).";
+        assert_eq!(app.notice.take().as_deref(), Some(said));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while feature.exists() {
+            assert!(std::time::Instant::now() < deadline, "git did not remove the worktree");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // Deleted already, as by the agent itself: its session closes all the same.
+        assert!(git(&root, &["worktree", "remove", "--force", "../app-fix"]));
+        let answered = removes(&mut app, &fix);
+        let said = format!("The folder {} was deleted already. Closed its session fix (app).", fix.display());
+        assert_eq!(answered.try_recv().unwrap(), ToolResult::ok(said));
+        assert_eq!(titles(&app, projects[0]), [own_title.as_str()]);
+        let said = "An agent closed the session of the deleted worktree app-fix: fix (app).";
+        assert_eq!(app.notice.as_deref(), Some(said));
+        // With none left there, it says so as before.
+        let refused = removes(&mut app, &fix).try_recv().unwrap();
+        assert_eq!(refused, ToolResult::error(format!("There is no folder {}.", fix.display())));
+    }
+
+    #[test]
+    fn a_session_opened_in_the_project_on_screen_shows_if_it_had_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, _) = session_of(&app, projects[0]);
+        app.dispatch(Command::DeleteTab(own));
+        let _ = app.update(Message::SelectProject(projects[0]));
+        assert_eq!(app.active_tab_id(), None);
+        let opened = opens_session(&mut app, &dir.path().join("app-feature"), None, Some(projects[0]), &[u32::MAX]);
+        assert!(!opened.is_error, "{opened:?}");
+        let tab = tab_called(&app, "feature");
+        assert_eq!(app.active_tab_id(), Some(tab));
+        assert!(app.grids.contains_key(&tab), "its terminals are laid out, not a placeholder");
     }
 
     /// What the agent hears once git is done.

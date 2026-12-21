@@ -1,7 +1,8 @@
 //! Notifications about terminals: failed commands and coding agents that
 //! finished or need the user, as quiet or as loud as chosen in Settings.
 //! A task an agent added to a project's list is told the same way (it has
-//! no terminal to mark).
+//! no terminal to mark), and so is a session an agent opened (its terminal
+//! has nothing to look at yet).
 //!
 //! The core turns what programs send into [`Alert`]s; this decides how to
 //! show them. Every alert for a terminal the user isn't looking at leaves a
@@ -128,6 +129,17 @@ impl Notice {
             category: Category::Agent,
             headline: format!("{} added a task", agent.unwrap_or("An agent")),
             detail: Some(task.to_owned()),
+            at: Instant::now(),
+        }
+    }
+
+    /// An agent (`agent`: its name, when known) opened a session in the
+    /// worktree folder `folder`.
+    pub fn session_opened(agent: Option<&str>, folder: &str) -> Notice {
+        Notice {
+            category: Category::Agent,
+            headline: format!("{} opened a session", agent.unwrap_or("An agent")),
+            detail: Some(format!("In {folder}")),
             at: Instant::now(),
         }
     }

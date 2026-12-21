@@ -858,6 +858,32 @@ impl Core {
                 let tab = self.create_tab(project, title, working_dir, None, ops)?;
                 Ok(Outcome::Tab(tab))
             }
+            C::AddTab { project, title, working_dir, after } => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                let tab = self.insert_tab(project, title, working_dir, None, ops)?;
+                let mut ids: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+                if let Some(at) = after.and_then(|a| ids.iter().position(|t| *t == a)) {
+                    reorder(&mut ids, tab, at + 1).expect("just added");
+                    for (i, id) in ids.iter().enumerate() {
+                        let t = self.state.tab_mut(*id).expect("exists");
+                        if t.sort_order != i as i64 {
+                            t.sort_order = i as i64;
+                            ops.push(StoreOp::UpsertTab(t.clone()));
+                        }
+                    }
+                    self.state.sort();
+                }
+                // A project with no session shows the new one.
+                let p = self.state.project_mut(project).expect("checked");
+                if p.active_tab.is_none() {
+                    p.active_tab = Some(tab);
+                    ops.push(StoreOp::UpsertProject(p.clone()));
+                    if self.state.selected_project == Some(project) {
+                        self.activate_tab(tab);
+                    }
+                }
+                Ok(Outcome::Tab(tab))
+            }
             C::RenameTab { tab, title } => {
                 let title = non_empty(&title, "session name")?;
                 let t = self.state.tab_mut(tab).ok_or(Error::NotFound("session"))?;
@@ -1392,6 +1418,28 @@ impl Core {
         run: Option<Box<RunSpec>>,
         ops: &mut Vec<StoreOp>,
     ) -> Result<TabId> {
+        let tab_id = self.insert_tab(project, title, working_dir, run, ops)?;
+        let p = self.state.project_mut(project).ok_or(Error::NotFound("project"))?;
+        p.active_tab = Some(tab_id);
+        ops.push(StoreOp::UpsertProject(p.clone()));
+        if self.state.selected_project != Some(project) {
+            self.state.selected_project = Some(project);
+            ops.push(StoreOp::SelectedProject(Some(project)));
+        }
+        self.activate_tab(tab_id);
+        Ok(tab_id)
+    }
+
+    /// A new tab at the end of `project`'s, with one terminal, which runs
+    /// `run` if given (else a shell). Nothing is selected or started.
+    fn insert_tab(
+        &mut self,
+        project: ProjectId,
+        title: Option<String>,
+        working_dir: Option<PathBuf>,
+        run: Option<Box<RunSpec>>,
+        ops: &mut Vec<StoreOp>,
+    ) -> Result<TabId> {
         let project_dir = &self.state.project(project).ok_or(Error::NotFound("project"))?.working_dir;
         // The project's own directory is stored as "follow the project".
         let working_dir = working_dir.filter(|d| !d.as_os_str().is_empty() && d != project_dir);
@@ -1428,15 +1476,6 @@ impl Core {
         self.state.tabs.push(tab);
         self.state.panes.insert(pane_id, pane);
         self.state.sort();
-
-        let p = self.state.project_mut(project).ok_or(Error::NotFound("project"))?;
-        p.active_tab = Some(tab_id);
-        ops.push(StoreOp::UpsertProject(p.clone()));
-        if self.state.selected_project != Some(project) {
-            self.state.selected_project = Some(project);
-            ops.push(StoreOp::SelectedProject(Some(project)));
-        }
-        self.activate_tab(tab_id);
         Ok(tab_id)
     }
 

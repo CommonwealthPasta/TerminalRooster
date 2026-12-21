@@ -682,6 +682,8 @@ impl App {
                             place: format!("{} · {project}", t.title),
                             programs: format!("{name} ({})", self.file_label(Some(t.id), &d.path)),
                             agent: false,
+                            // Its buffers may not be saved.
+                            users: true,
                         })
                     }
                     _ => None,
