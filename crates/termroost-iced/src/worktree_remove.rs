@@ -4,6 +4,10 @@
 //! That goes on in the background: the dialog goes back to the list, which
 //! marks the worktree until git is done.
 //!
+//! A session working in a linked worktree has a quick button for the same:
+//! it removes the worktree at once when nothing would be lost, and else
+//! asks the same question by itself, with no list to go back to.
+//!
 //! The branch it has checked out goes with it, unless it is marked main or
 //! Keep. When it has commits in no main branch (or there is no main branch
 //! to tell), it only goes when asked to.
@@ -108,10 +112,44 @@ pub(crate) struct RemovalPlan {
     pub branch: Option<(Branch, String)>,
 }
 
+/// A worktree looked over in the background for a session's quick remove
+/// button, as the question whether to remove it looks it over.
+#[derive(Clone, Debug)]
+pub struct LookedOver {
+    repo: Repo,
+    head: Option<Head>,
+    changes: Result<usize, String>,
+    others: Vec<FolderProcess>,
+    /// How its branch stands, when it has one checked out.
+    branch: Option<Result<BranchStanding, String>>,
+    /// It has no branch checked out, and its commits may be in no main
+    /// branch either.
+    loose: bool,
+}
+
+/// Why a session's quick remove button asks rather than removes, besides
+/// what the question's form says (see [`RemoveForm::loses_nothing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// What it has checked out may be in no main branch.
+    Loose,
+    /// An agent is at work in one of its sessions, or in the session of the
+    /// agent that opened one of them (perhaps for a sub-agent working there).
+    AgentWorking,
+    /// Another project's own folder is in it.
+    ProjectFolder,
+}
+
 #[derive(Clone, Debug)]
 pub enum RemoveMsg {
     /// Ask before removing this worktree (from the Worktrees dialog).
     Ask(PathBuf),
+    /// Remove the worktree this session works in, at once if nothing would
+    /// be lost, else after asking (its quick button).
+    Quick(TabId),
+    /// The worktree at the path, as the quick button of the session looked
+    /// it over; `None` if that failed.
+    LookedOver(TabId, PathBuf, Option<Box<LookedOver>>),
     Changes(PathBuf, Result<usize, String>),
     Others(PathBuf, Vec<FolderProcess>),
     Branch(PathBuf, Result<BranchStanding, String>),
@@ -168,6 +206,30 @@ impl RemoveForm {
         }
     }
 
+    /// Removing it as the form stands loses nothing: it has no uncommitted
+    /// changes, nothing else works in its folder, its branch, when it goes,
+    /// has all its commits in a main branch (a kept one stays), and its
+    /// sessions have no unsaved file, editor or program of the user's open.
+    fn loses_nothing(&self) -> bool {
+        let branch = match (self.branch_name(), &self.branch) {
+            (None, _) => true,
+            (Some(_), Some(Ok(s))) => s.kept || s.unmerged == Some(0),
+            (Some(_), _) => false,
+        };
+        let others = self.others.as_ref().is_some_and(Vec::is_empty);
+        // An editor's buffers, a dev server the user started: idle agents and
+        // what they left running stop without asking.
+        let users = self.running.iter().any(|t| t.users);
+        !self.leftover
+            && self.error.is_none()
+            && self.changes == Some(Ok(0))
+            && others
+            && self.blocking.is_empty()
+            && branch
+            && self.unsaved == 0
+            && !users
+    }
+
     fn can_remove(&self) -> bool {
         // Whether the branch goes too is known before anything goes.
         let branch = self.branch_name().is_none() || self.branch.is_some();
@@ -192,6 +254,8 @@ impl App {
     pub(crate) fn update_remove(&mut self, m: RemoveMsg) -> Task<Message> {
         match m {
             RemoveMsg::Ask(path) => return self.ask_remove(path),
+            RemoveMsg::Quick(tab) => return self.quick_remove(tab),
+            RemoveMsg::LookedOver(tab, path, looked) => return self.looked_over(tab, path, looked),
             RemoveMsg::Changes(path, changes) => {
                 if let Some(f) = self.remove_form().filter(|f| f.path == path) {
                     f.changes = Some(changes);
@@ -395,6 +459,128 @@ impl App {
         Task::batch([changes, others, branch])
     }
 
+    /// The linked worktree session `tab` works in, as the last git read
+    /// found it, unless its folder was deleted. Not the one the project's
+    /// own folder is in: that goes with the project.
+    pub(crate) fn worktree_of(&self, tab: &termroost_core::Tab) -> Option<&git::Status> {
+        if self.gone.contains(&self.tab_place(tab)) {
+            return None;
+        }
+        let status = self.git_of(tab).filter(|g| g.repo.is_linked())?;
+        let project = self.core.state().project(tab.project)?;
+        (!git::is_within(&project.working_dir, &status.repo.worktree)).then_some(status)
+    }
+
+    /// The session's quick remove button: looks the worktree it works in
+    /// over in the background, as the question whether to remove it would,
+    /// then removes it at once or asks (see `looked_over`).
+    fn quick_remove(&mut self, tab: TabId) -> Task<Message> {
+        let s = self.core.state();
+        let Some(status) = s.tab(tab).and_then(|t| self.worktree_of(t)) else { return Task::none() };
+        let (repo, head) = (status.repo.clone(), status.head.clone());
+        let path = repo.worktree.clone();
+        if self.looking_over.iter().any(|p| git::same_path(p, &path)) {
+            return Task::none();
+        }
+        match self.removal(&path) {
+            // git is at it already.
+            Some(r) if r.failed.is_none() => return Task::none(),
+            // It failed before: the question says why, and tries again.
+            Some(_) => return self.ask_remove_alone(repo, tab, head),
+            None => {}
+        }
+        self.looking_over.push(path.clone());
+        let shells = self.shells_leaving(repo.machine.host(), &path);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(look_over(repo, &shells));
+        });
+        Task::perform(async move { rx.recv().await.ok() }, move |looked| {
+            msg(RemoveMsg::LookedOver(tab, path.clone(), looked.map(Box::new)))
+        })
+    }
+
+    /// The worktree of session `tab` at `path`, looked over: it goes at
+    /// once, with its sessions and its merged branch, when nothing would be
+    /// lost, nor an agent's work in progress in one of its sessions. Else
+    /// the question whether to remove it says what would be.
+    fn looked_over(&mut self, tab: TabId, path: PathBuf, looked: Option<Box<LookedOver>>) -> Task<Message> {
+        self.looking_over.retain(|p| !git::same_path(p, &path));
+        // Closed meanwhile, or removed from the Worktrees dialog.
+        if self.core.state().tab(tab).is_none() || self.removal(&path).is_some_and(|r| r.failed.is_none()) {
+            return Task::none();
+        }
+        let Some(looked) = looked else {
+            let s = self.core.state();
+            let Some(status) = s.tab(tab).and_then(|t| self.worktree_of(t)) else { return Task::none() };
+            let (repo, head) = (status.repo.clone(), status.head.clone());
+            return self.ask_remove_alone(repo, tab, head);
+        };
+        let LookedOver { repo, head, changes, others, branch, loose } = *looked;
+        let mut form = self.remove_form_for(repo, tab, path, head, None);
+        form.changes = Some(changes);
+        form.others = Some(others);
+        if let Some(standing) = branch {
+            form.took_branch(standing);
+        }
+        let asks = self.quick_asks(&form, loose);
+        let same = |f: &RemoveForm| git::same_path(&f.path, &form.path);
+        if form.loses_nothing() && asks.is_empty() {
+            tracing::info!(path = %form.path.display(), "removing a worktree from its session's button");
+            // Asked about from the Worktrees dialog meanwhile: answered now.
+            if self.remove_form_ref().is_some_and(same) {
+                self.cancel_remove();
+            }
+            let removed = self.start_removal(form.plan(), None);
+            return Task::batch([removed, self.after_select()]);
+        }
+        tracing::info!(path = %form.path.display(), ?asks, "a session's quick remove button asks first");
+        // Asked about already.
+        if self.remove_form_ref().is_some_and(same) {
+            return Task::none();
+        }
+        // Not in place of another question.
+        if self.dialog.is_some() {
+            let name = form.path.file_name().map_or_else(|| display_dir(&form.path), |n| n.to_string_lossy().into());
+            self.notice = Some(format!(
+                "The worktree {name} wasn't removed: close the dialog, then click its remove button again to see why."
+            ));
+            return Task::none();
+        }
+        self.dialog = Some(Dialog::RemoveWorktree(Box::new(form)));
+        Task::none()
+    }
+
+    /// Why the quick button asks about the worktree of `form` beyond what
+    /// the form says. `loose`: as in [`LookedOver`].
+    fn quick_asks(&self, form: &RemoveForm, loose: bool) -> Vec<Asks> {
+        let s = self.core.state();
+        // The agents that opened its sessions may have a sub-agent at work there.
+        let openers: Vec<TabId> = form.sessions.iter().filter_map(|t| self.opened_from.get(t).copied()).collect();
+        let mut panes = s.panes.values().filter(|p| form.sessions.contains(&p.tab) || openers.contains(&p.tab));
+        let working = panes.any(|p| self.core.terminal(p.id).is_some_and(|h| h.agent_working()));
+        let host = form.repo.machine.host();
+        let projects =
+            s.projects.iter().any(|p| p.host.as_deref() == host && git::is_within(&p.working_dir, &form.path));
+        [(loose, Asks::Loose), (working, Asks::AgentWorking), (projects, Asks::ProjectFolder)]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, a)| a)
+            .collect()
+    }
+
+    /// Asks whether to remove the worktree of `repo` that session `tab`
+    /// works in, with no Worktrees dialog to go back to.
+    fn ask_remove_alone(&mut self, repo: Repo, tab: TabId, head: Option<Head>) -> Task<Message> {
+        if self.dialog.is_some() {
+            return Task::none();
+        }
+        let path = repo.worktree.clone();
+        let form = self.remove_form_for(repo, tab, path, head, None);
+        self.dialog = Some(Dialog::RemoveWorktree(Box::new(form)));
+        self.look_over_removal()
+    }
+
     /// Looks for programs working in the folder other than the terminals'.
     fn look_for_others(&self, path: PathBuf) -> Task<Message> {
         // Only Windows keeps a folder that programs work in from being
@@ -428,6 +614,11 @@ impl App {
     /// dialog it was asked from is back, unless its own session closed.
     fn confirm_remove(&mut self) -> Task<Message> {
         if !self.remove_form().is_some_and(|f| f.can_remove()) {
+            return Task::none();
+        }
+        // Removed meanwhile from elsewhere, such as a session's quick button.
+        if self.remove_form_ref().is_some_and(|f| self.removal(&f.path).is_some_and(|r| r.failed.is_none())) {
+            self.cancel_remove();
             return Task::none();
         }
         let Some(Dialog::RemoveWorktree(f)) = self.dialog.take() else { return Task::none() };
@@ -715,6 +906,24 @@ impl App {
     }
 }
 
+/// Looks the worktree of `repo` over for a session's quick remove button.
+/// `shells`: those whose programs leave the folder another way (see
+/// `App::shells_leaving`). Blocks on git.
+pub(crate) fn look_over(repo: Repo, shells: &[u32]) -> LookedOver {
+    let dir = repo.worktree.clone();
+    // As it is now: the last read may be from before a checkout.
+    let head = repo.head();
+    let changes = repo.changes(&dir);
+    // As `look_for_others`: only Windows keeps a folder programs work in.
+    let others = if repo.machine.is_remote() { Vec::new() } else { detect::processes_in(&dir, shells) };
+    let branch = match &head {
+        Some(Head::Branch(name)) => Some(repo.branch_standing(name)),
+        _ => None,
+    };
+    let loose = branch.is_none() && !matches!(repo.unmerged(), Ok(Some(u)) if u.commits == 0);
+    LookedOver { repo, head, changes, others, branch, loose }
+}
+
 /// Whether the worktree's branch `b` goes too: ticked for a merged one, a
 /// warning to tick through for one that may hold work found nowhere else.
 /// Nothing for one that is kept, which the dialog says.
@@ -851,6 +1060,52 @@ mod tests {
         assert!(left.can_remove() && left.branch_name().is_none());
     }
 
+    #[test]
+    fn nothing_is_lost_when_the_work_is_elsewhere_too() {
+        let mut f = form(Some(Head::Branch("feature".into())));
+        f.took_branch(standing(false, Some(0)));
+        assert!(f.loses_nothing());
+        f.took_branch(standing(true, Some(4)));
+        assert!(f.loses_nothing(), "a kept branch stays");
+        for unmerged in [Some(2), None] {
+            f.took_branch(standing(false, unmerged));
+            assert!(!f.loses_nothing(), "{unmerged:?}");
+        }
+        f.took_branch(Err("broken marks".into()));
+        assert!(!f.loses_nothing());
+
+        let lost = |change: fn(&mut RemoveForm)| {
+            let mut f = form(Some(Head::Branch("feature".into())));
+            f.took_branch(standing(false, Some(0)));
+            change(&mut f);
+            !f.loses_nothing()
+        };
+        assert!(lost(|f| f.changes = Some(Ok(1))));
+        assert!(lost(|f| f.changes = Some(Err("no git".into()))));
+        assert!(lost(|f| f.changes = None));
+        assert!(lost(|f| f.others = None));
+        assert!(lost(|f| {
+            let pane = termroost_core::PaneId(9);
+            let place = "logs · app".into();
+            f.blocking = vec![RunningTerminal { pane, place, programs: "vim".into(), agent: false, users: true }];
+        }));
+        // In a session that closes: a program of the user's, an editor
+        // included, or a file not saved. An idle agent stops without asking.
+        assert!(lost(|f| {
+            let pane = termroost_core::PaneId(9);
+            let place = "feature · app".into();
+            f.running = vec![RunningTerminal { pane, place, programs: "vim".into(), agent: false, users: true }];
+        }));
+        assert!(lost(|f| f.unsaved = 1));
+        assert!(!lost(|f| {
+            let pane = termroost_core::PaneId(9);
+            let (place, programs) = ("feature · app".into(), "Claude Code".into());
+            f.running = vec![RunningTerminal { pane, place, programs, agent: true, users: false }];
+        }));
+        assert!(lost(|f| f.leftover = true));
+        assert!(lost(|f| f.error = Some("Permission denied".into())));
+    }
+
     fn git(dir: &Path, args: &[&str]) -> bool {
         let mut git = std::process::Command::new("git");
         git.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]);
@@ -913,5 +1168,192 @@ mod tests {
         let main = app.core.state().tabs.iter().find(|t| t.id != tab).unwrap().id;
         assert_eq!(app.shells_leaving(None, &worktree), [shell(tab)]);
         assert_ne!(shell(main), shell(tab));
+    }
+
+    /// Clicks the quick remove button of session `tab`, and has the
+    /// worktree looked over as the thread would.
+    fn quick_remove(app: &mut App, tab: TabId, worktree: &Path) {
+        let _ = app.update(msg(RemoveMsg::Quick(tab)));
+        assert_eq!(app.looking_over, [worktree.to_path_buf()], "looked over in the background");
+        let s = app.core.state();
+        let status = s.tab(tab).and_then(|t| app.worktree_of(t)).expect("in a worktree");
+        let looked = look_over(status.repo.clone(), &app.shells_leaving(None, worktree));
+        let _ = app.update(msg(RemoveMsg::LookedOver(tab, worktree.to_path_buf(), Some(Box::new(looked)))));
+        assert!(app.looking_over.is_empty());
+    }
+
+    fn shown_form(app: &App) -> &RemoveForm {
+        match &app.dialog {
+            Some(Dialog::RemoveWorktree(f)) => f,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_quick_button_removes_a_worktree_at_once_when_nothing_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        // Only sessions in a linked worktree have the button.
+        let s = app.core.state();
+        let main = s.tabs.iter().find(|t| t.id != tab).unwrap();
+        assert!(app.worktree_of(main).is_none());
+
+        quick_remove(&mut app, tab, &worktree);
+        assert!(app.dialog.is_none(), "nothing asked");
+        assert!(app.core.state().tab(tab).is_none(), "its session closed at once");
+        assert!(app.removal(&worktree).is_some_and(|r| r.failed.is_none()));
+        // git removes it in the background, then its merged branch.
+        let root = dir.path().join("app");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while worktree.exists() || git(&root, &["rev-parse", "--verify", "-q", "refs/heads/feature"]) {
+            assert!(std::time::Instant::now() < deadline, "the worktree or its branch is still there");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn the_quick_button_asks_when_work_would_be_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+
+        // An uncommitted change: asked, with no Worktrees dialog to go back
+        // to. Cancelled, nothing happens.
+        std::fs::write(worktree.join("notes.txt"), "x\n").unwrap();
+        quick_remove(&mut app, tab, &worktree);
+        let f = shown_form(&app);
+        assert!(f.back.is_none() && f.sessions == [tab]);
+        assert_eq!(f.changes, Some(Ok(1)), "looked over already");
+        assert!(!f.can_remove(), "until the changes are to go too");
+        let _ = app.update(Message::DialogCancel);
+        assert!(app.dialog.is_none() && app.core.state().tab(tab).is_some() && app.removals.is_empty());
+
+        // Committed, on the branch only: asked, the branch unticked.
+        assert!(git(&worktree, &["add", "-A"]) && git(&worktree, &["commit", "-q", "-m", "notes"]));
+        quick_remove(&mut app, tab, &worktree);
+        let f = shown_form(&app);
+        assert_eq!(f.branch.as_ref().and_then(|b| b.as_ref().ok()).and_then(|b| b.unmerged), Some(1));
+        assert!(f.can_remove() && !f.delete_branch);
+
+        // Removed from there, the branch stays.
+        let _ = app.update(msg(RemoveMsg::Confirm));
+        assert!(app.dialog.is_none() && app.core.state().tab(tab).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while worktree.exists() {
+            assert!(std::time::Instant::now() < deadline, "git did not remove the worktree");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(git(&dir.path().join("app"), &["rev-parse", "--verify", "-q", "refs/heads/feature"]));
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn the_quick_button_looks_at_what_is_checked_out_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        // Since the last read, a commit on no branch, as a rebase stopped
+        // halfway leaves one.
+        assert!(git(&worktree, &["checkout", "-q", "--detach"]));
+        assert!(git(&worktree, &["commit", "-q", "--allow-empty", "-m", "loose"]));
+        quick_remove(&mut app, tab, &worktree);
+        let f = shown_form(&app);
+        assert!(matches!(f.head, Some(Head::Detached(_))), "{:?}", f.head);
+        assert!(app.core.state().tab(tab).is_some() && app.removals.is_empty());
+    }
+
+    #[test]
+    fn programs_another_terminal_runs_in_the_worktree_are_asked_about() {
+        use termroost_core::{Command, Outcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        // A sub-agent's build in the worktree, started from its agent's
+        // terminal elsewhere.
+        let elsewhere = dir.path().join("agents");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let builds = if cfg!(windows) {
+            format!("cmd /c \"cd /d {} && ping -n 60 127.0.0.1 > nul\"", worktree.display())
+        } else {
+            format!("sh -c \"cd '{}' && exec sleep 60\"", worktree.display())
+        };
+        let agents =
+            Command::CreateProject { name: "agents".into(), working_dir: elsewhere, shell: Some(builds), host: None };
+        let Some(Outcome::Project(agents)) = app.dispatch(agents) else { panic!("no project") };
+        let agents = app.core.state().tabs_of(agents).next().unwrap().id;
+        wait_for("the build starts", || !detect::processes_in(&worktree, &[]).is_empty());
+
+        quick_remove(&mut app, tab, &worktree);
+        let f = shown_form(&app);
+        assert!(f.others.as_ref().is_some_and(|o| !o.is_empty()), "{:?}", f.others);
+        assert!(app.core.state().tab(tab).is_some() && app.removals.is_empty());
+        let _ = app.update(Message::DialogCancel);
+        app.dispatch(Command::DeleteTab(agents));
+    }
+
+    #[test]
+    fn a_worktree_with_a_projects_folder_in_it_is_asked_about() {
+        use termroost_core::{Command, Outcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let own =
+            Command::CreateProject { name: "feature".into(), working_dir: worktree.clone(), shell: None, host: None };
+        let Some(Outcome::Project(own)) = app.dispatch(own) else { panic!("no project") };
+        // Its own sessions have no button: the folder goes with the project.
+        let s = app.core.state();
+        assert!(app.worktree_of(s.tabs_of(own).next().unwrap()).is_none());
+        // Another project's session there asks before it goes.
+        quick_remove(&mut app, tab, &worktree);
+        assert!(shown_form(&app).sessions.len() == 2 && app.removals.is_empty());
+    }
+
+    #[test]
+    fn a_worktree_asked_about_meanwhile_is_removed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let s = app.core.state();
+        let main = s.tabs.iter().find(|t| t.id != tab).unwrap().id;
+        let status = s.tab(tab).and_then(|t| app.worktree_of(t)).unwrap();
+        let (repo, head) = (status.repo.clone(), status.head.clone());
+        // Ready to confirm, as from the Worktrees dialog.
+        let asked = |app: &App| {
+            let mut f = app.remove_form_for(repo.clone(), main, worktree.clone(), head.clone(), None);
+            (f.changes, f.others) = (Some(Ok(0)), Some(Vec::new()));
+            f.took_branch(standing(false, Some(0)));
+            Some(Dialog::RemoveWorktree(Box::new(f)))
+        };
+
+        // Asked about while the quick button looks it over: that question
+        // is answered when it goes.
+        let _ = app.update(msg(RemoveMsg::Quick(tab)));
+        app.dialog = asked(&app);
+        let looked = look_over(repo.clone(), &app.shells_leaving(None, &worktree));
+        let _ = app.update(msg(RemoveMsg::LookedOver(tab, worktree.clone(), Some(Box::new(looked)))));
+        assert!(app.dialog.is_none());
+        assert!(app.core.state().tab(tab).is_none() && app.removals.len() == 1);
+
+        // A question still open can't start it again.
+        app.dialog = asked(&app);
+        let _ = app.update(msg(RemoveMsg::Confirm));
+        assert!(app.dialog.is_none() && app.removals.len() == 1);
+        wait_for("git removes the worktree", || !worktree.exists());
     }
 }

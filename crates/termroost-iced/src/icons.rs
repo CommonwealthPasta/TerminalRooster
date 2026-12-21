@@ -42,10 +42,12 @@ pub enum Icon {
     Map,
     Folder,
     Shield,
+    /// Removing a git worktree.
+    RemoveWorktree,
 }
 
 /// The files, in the order of [`Icon`].
-const SOURCES: [&[u8]; 30] = [
+const SOURCES: [&[u8]; 31] = [
     include_bytes!("../icons/ui/plus.svg"),
     include_bytes!("../icons/ui/close.svg"),
     include_bytes!("../icons/ui/edit.svg"),
@@ -76,6 +78,7 @@ const SOURCES: [&[u8]; 30] = [
     include_bytes!("../icons/ui/map.svg"),
     include_bytes!("../icons/ui/folder.svg"),
     include_bytes!("../icons/ui/shield.svg"),
+    include_bytes!("../icons/ui/remove_worktree.svg"),
 ];
 
 // Built once so every view hands iced the same handles, and their rasterized

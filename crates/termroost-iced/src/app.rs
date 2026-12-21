@@ -301,6 +301,9 @@ pub struct RunningTerminal {
     pub programs: String,
     /// One of them is a coding agent.
     pub agent: bool,
+    /// One of them is the user's: neither a coding agent nor started by
+    /// one, such as an editor or a dev server.
+    pub users: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -923,6 +926,9 @@ pub struct App {
     pub(crate) gone: HashSet<Place>,
     /// Worktrees git is removing in the background, and ones it failed to.
     pub(crate) removals: Vec<Removal>,
+    /// Worktrees a session's quick remove button is looking over, before
+    /// they go.
+    pub(crate) looking_over: Vec<PathBuf>,
     /// Branches git is deleting in the background.
     pub(crate) branch_deletes: Vec<BranchDelete>,
     /// How many times the Branches dialog's list was read, ever: each read
@@ -1116,6 +1122,7 @@ impl App {
             git_polling: false,
             gone: HashSet::new(),
             removals: Vec::new(),
+            looking_over: Vec::new(),
             branch_deletes: Vec::new(),
             branch_reads: 0,
             git_logs: HashMap::new(),
@@ -3077,7 +3084,8 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let agent = found.iter().any(|p| p.agent.is_some());
-                Some((rank, RunningTerminal { pane, place: self.place_of(pane)?, programs, agent }))
+                let users = found.iter().any(|p| p.agent.is_none() && p.started_by.is_none());
+                Some((rank, RunningTerminal { pane, place: self.place_of(pane)?, programs, agent, users }))
             })
             .collect();
         out.sort_by_key(|(rank, t)| (*rank, t.pane));

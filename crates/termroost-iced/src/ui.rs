@@ -37,9 +37,14 @@ pub fn tip<'a>(
 
 /// A small borderless button showing `glyph`, with a tooltip.
 pub fn icon_button<'a>(glyph: Icon, msg: Message, label: impl Into<String>) -> Element<'a, Message> {
+    icon_button_maybe(glyph, Some(msg), label)
+}
+
+/// An [`icon_button`] that is disabled without `msg`.
+pub fn icon_button_maybe<'a>(glyph: Icon, msg: Option<Message>, label: impl Into<String>) -> Element<'a, Message> {
     let ink = |t: &Theme| theme::ink(t).scale_alpha(0.78);
     tip(
-        button(icon(glyph, ICON_SIZE, ink)).padding(ICON_PADDING).style(theme::button_ghost).on_press(msg),
+        button(icon(glyph, ICON_SIZE, ink)).padding(ICON_PADDING).style(theme::button_ghost).on_press_maybe(msg),
         label,
         tooltip::Position::Bottom,
     )
