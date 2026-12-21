@@ -418,7 +418,12 @@ impl App {
             KeyCode::PageDown if only(KeyModifiers::SHIFT) => h.scroll_page(false),
             _ if !h.is_running() => {
                 if k.code == KeyCode::Enter {
-                    self.dispatch(Command::RestartPane(pane));
+                    if h.following().is_some() {
+                        // What it shows stays, above the shell.
+                        self.split(Axis::Horizontal);
+                    } else {
+                        self.dispatch(Command::RestartPane(pane));
+                    }
                 }
             }
             _ => {

@@ -347,7 +347,10 @@ impl App {
         let exited = handle.as_ref().and_then(|h| h.exit_status());
 
         let mut right: Vec<(String, Style)> = Vec::new();
-        if let Some(code) = exited {
+        if let Some(shown) = handle.as_ref().and_then(|h| h.following()) {
+            right.push((termroost_core::follow::summary(&shown), ui::dim()));
+            right.push((" · ↵ shell".into(), ui::dim()));
+        } else if let Some(code) = exited {
             let code = code.filter(|c| *c != 0).map(|c| format!(" {c}")).unwrap_or_default();
             right.push((format!("exited{code}"), ui::bad()));
             right.push((" · ↵ restart".into(), ui::dim()));
