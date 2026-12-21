@@ -981,6 +981,7 @@ impl App {
             let commands = [
                 ("Claude Code", format!("claude mcp add --scope user terminalrooster -- \"{exe}\" mcp")),
                 ("Codex", format!("codex mcp add terminalrooster -- \"{exe}\" mcp")),
+                ("Antigravity", format!("agy mcp add terminalrooster -- \"{exe}\" mcp")),
             ];
             let mut lines = column![text("Run once to add it to an agent:").size(TEXT_SM).style(ui::muted)].spacing(6);
             for (agent, command) in commands {

@@ -557,9 +557,11 @@ impl App {
             let opened_here = |t: &&TabId| **t == own || self.opened_from.get(*t) == Some(&own);
             ids[at..].iter().take_while(opened_here).last().copied().unwrap_or(own)
         });
-        let agent = terminal.and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()));
         // What its sub-agents do there shows, rather than a shell.
         let follow = terminal.and_then(|pane| self.core.sub_agents_of(pane, &path)).map(Box::new);
+        let agent = terminal
+            .and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()))
+            .or_else(|| follow.as_ref().map(|f| f.agent.label()));
         let follows = follow.is_some();
         let added = Command::AddTab { project, title, working_dir: Some(path.clone()), after, follow };
         let Some(Outcome::Tab(tab)) = self.dispatch(added) else {
@@ -1717,6 +1719,7 @@ mod tests {
         let tab = tab_called(&app, "feature");
         let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
         let follow = app.core.state().pane(pane).unwrap().follow.clone().expect("shows them");
+        assert_eq!(follow.agent, termroost_core::AgentKind::Claude);
         assert_eq!(follow.folder, worktree);
         let handle = app.core.terminal(pane).expect("at once");
         assert_eq!(handle.following(), Some(vec![]));
@@ -1727,6 +1730,48 @@ mod tests {
         assert!(ui.find("Start agent").is_err());
         drop(ui);
         // Enter: a shell below, and it still shows them.
+        let _ = app.update(Message::Split(pane, termroost_core::Axis::Horizontal));
+        assert_eq!(app.core.state().tab(tab).unwrap().layout.panes().len(), 2);
+        assert_eq!(handle.following(), Some(vec![]));
+    }
+
+    #[test]
+    fn a_session_antigravity_opens_shows_its_sub_agents() {
+        const CONV: &str = "6f641129-ea90-4277-82e1-8061aa6db358";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        app.prefs.notify_agents = Level::Prominent;
+        let (own, from) = session_of(&app, projects[0]);
+        let pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Antigravity,
+                session_id: Some(CONV.into()),
+                pid: 0,
+            }),
+        });
+        let worktree = dir.path().join("app-feature");
+        let opened = opens_session(&mut app, &worktree, None, None, &from);
+        assert!(!opened.is_error && opened.text.contains("shows what your sub-agents do there"), "{opened:?}");
+        assert_eq!(popped_up(&app), ["Antigravity opened a session: In app-feature (feature · app)"]);
+
+        let tab = tab_called(&app, "feature");
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        let follow = app.core.state().pane(pane).unwrap().follow.clone().expect("shows them");
+        assert_eq!(follow.agent, termroost_core::AgentKind::Antigravity);
+        assert_eq!(follow.folder, worktree);
+        assert_eq!(follow.session, CONV);
+        let handle = app.core.terminal(pane).expect("at once");
+        assert_eq!(handle.following(), Some(vec![]));
+
+        let _ = app.update(Message::SelectTab(tab));
+        let mut ui = iced_test::simulator(app.view());
+        assert!(ui.find("Start agent").is_err());
+        drop(ui);
         let _ = app.update(Message::Split(pane, termroost_core::Axis::Horizontal));
         assert_eq!(app.core.state().tab(tab).unwrap().layout.panes().len(), 2);
         assert_eq!(handle.following(), Some(vec![]));

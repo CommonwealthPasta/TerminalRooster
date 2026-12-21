@@ -1682,7 +1682,11 @@ impl Core {
         let restored = self.restored.remove(&pane);
         // All of what they did so far shows again, too.
         if let Some(follow) = self.state.pane(pane).and_then(|p| p.follow.as_deref()) {
-            follow::start(follow.clone(), self.homes.claude.clone(), &handle);
+            let home = match follow.agent {
+                AgentKind::Antigravity => self.homes.antigravity.clone(),
+                _ => self.homes.claude.clone(),
+            };
+            follow::start(follow.clone(), home, &handle);
             self.bg.sessions.lock().unwrap().insert(pane, handle.clone());
             return handle;
         }
@@ -1768,11 +1772,36 @@ impl Core {
 
     /// What a terminal is to follow to show the work that the sub-agents of
     /// the agent in `pane` do in `folder`. `None` when there is no telling:
-    /// for other agents than Claude Code, and on a remote host.
+    /// for other agents than Claude Code or Antigravity, and on a remote host.
     pub fn sub_agents_of(&self, pane: PaneId, folder: &std::path::Path) -> Option<Follow> {
-        let agent = self.state.pane(pane)?.agent.as_ref().filter(|a| a.kind == AgentKind::Claude)?;
-        let session = agent.session_id.clone()?;
-        self.remote_of(pane).is_none().then(|| Follow { folder: folder.to_path_buf(), session })
+        if self.remote_of(pane).is_some() {
+            return None;
+        }
+        let recorded = self.state.pane(pane)?.agent.as_ref();
+        if let Some(agent) = recorded {
+            if !matches!(agent.kind, AgentKind::Claude | AgentKind::Antigravity) {
+                return None;
+            }
+            if let Some(session) = agent.session_id.clone() {
+                return Some(Follow { agent: agent.kind, folder: folder.to_path_buf(), session });
+            }
+        }
+        // Antigravity's conversation id (and agents started by hand) are
+        // discovered on periodic scans; if the agent calls before the next
+        // tick, inspect live terminals right away.
+        let shells: Vec<(PaneId, u32)> =
+            self.bg.sessions.lock().unwrap().values().filter_map(|h| Some((h.pane(), h.shell_pid()?))).collect();
+        if !shells.iter().any(|(p, _)| *p == pane) {
+            return None;
+        }
+        let found = detect::Detector::new(self.homes.clone()).scan(&shells);
+        let obs = found.into_iter().find_map(|(p, a)| (p == pane).then_some(a).flatten())?;
+        if matches!(obs.kind, AgentKind::Claude | AgentKind::Antigravity)
+            && let Some(session) = obs.session_id
+        {
+            return Some(Follow { agent: obs.kind, folder: folder.to_path_buf(), session });
+        }
+        None
     }
 
     /// Has the pane run a shell again, once one is started, instead of

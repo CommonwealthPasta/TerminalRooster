@@ -7,9 +7,10 @@ The server is **off by default**. While it is off, agents can't reach the app.
 ## Turning it on
 
 1. Open **Settings → Integrations** and switch on **MCP server**.
-2. Add it to your agent once. Settings shows both commands with this computer's path to `terminalrooster` filled in, each with a copy button:
+2. Add it to your agent once. Settings shows the commands with this computer's path to `terminalrooster` filled in, each with a copy button:
    - **Claude Code:** `claude mcp add --scope user terminalrooster -- "<path to terminalrooster>" mcp`
    - **Codex:** `codex mcp add terminalrooster -- "<path to terminalrooster>" mcp`
+   - **Antigravity:** `agy mcp add terminalrooster -- "<path to terminalrooster>" mcp`
 
    Any other agent that runs stdio MCP servers can start `terminalrooster mcp` the same way.
 
@@ -59,10 +60,10 @@ The server is **off by default**. While it is off, agents can't reach the app.
 An agent can have sub-agents work in git worktrees of their own. A sub-agent has no terminal: it runs inside the agent's process. `open_worktree_session` opens a session for you to follow one in. It takes the worktree's folder as an absolute `path`, and optionally a `title` and a `project` (an id from `list_projects`). The session goes right after the agent's own, you stay where you are, and a pop-up tells you.
 
 - **What you see:** What the sub-agent was told, what it says, the commands it runs with the start and end of their output, the edits it makes, and its report. It is a view: you can scroll and copy, but not type to the sub-agent. The bar at the bottom says whether it works, finished, or was stopped, and the sessions list shows a spinner while it works.
-- **Which sub-agents:** Those that do something in that folder. Each shows from its start as soon as it runs a command there or opens a file, so there may be a short wait. Several in one folder are shown together, each under its name.
+- **Which sub-agents:** Those that do something in that folder. Each shows from its start as soon as it runs a command there or opens a file, so there may be a short wait; Antigravity sub-agents started directly in the worktree (`Workspace: "branch"` or `"share"`) show from the start. Several in one folder are shown together, each under its name.
 - **A shell:** Press **Enter** to open one in the worktree, below the view.
-- **After a restart:** The view shows again, for as long as Claude Code keeps the conversation (30 days, unless you changed its `cleanupPeriodDays`).
-- **Only Claude Code, on this computer:** The view reads the conversations Claude Code saves as it works. Their format is Claude Code's own and may change with a version, and then things may be missing from the view until Terminal Rooster is updated. For other agents, and for agents on another computer, the session has a shell.
+- **After a restart:** The view shows again, for as long as the agent keeps the conversation (30 days in Claude Code unless you changed its `cleanupPeriodDays`, and while Antigravity keeps the conversation in its data folder).
+- **Claude Code and Antigravity, on this computer:** The view reads the conversations Claude Code and Antigravity save as they work. Their formats are their own and may change with a version, and then things may be missing from the view until Terminal Rooster is updated. For other agents, and for agents on another computer, the session has a shell.
 - **Refusals:** It refuses the repository's main working tree, and a folder that isn't a worktree of the project's repository. If a session works in the folder already, nothing is opened, and the agent is told which one it is.
 
 ### The code map

@@ -12,7 +12,7 @@ use super::names::Names;
 use crate::subagents::parse_time_ms;
 
 /// The most lines shown of a command, or of each side of an edit.
-const MAX_BODY: usize = 8;
+pub(super) const MAX_BODY: usize = 8;
 /// The most lines shown of what a tool answered: its first ones and its
 /// last ones (a build says how it went at the end).
 const ANSWER_HEAD: usize = 3;
@@ -267,7 +267,7 @@ fn about(tool: &str, input: &Value, names: &Names) -> (String, Vec<Line>) {
 }
 
 /// `mcp__server__tool` reads "server: tool"; other tools go by their name.
-fn tool_label(name: &str) -> String {
+pub(super) fn tool_label(name: &str) -> String {
     match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
         Some((server, tool)) => clean(&format!("{server}: {tool}")),
         None => clean(name),
@@ -286,12 +286,12 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-fn told(text: &str) -> Vec<Line> {
+pub(super) fn told(text: &str) -> Vec<Line> {
     start(clean(text).trim(), MAX_TOLD, Line::Plain)
 }
 
 /// The first `max` lines of `text`, and how many more there are.
-fn start(text: &str, max: usize, line: impl Fn(String) -> Line) -> Vec<Line> {
+pub(super) fn start(text: &str, max: usize, line: impl Fn(String) -> Line) -> Vec<Line> {
     let all: Vec<&str> = text.lines().collect();
     // One left out would take the line that says so.
     let shown = if all.len() <= max + 1 { all.len() } else { max };
@@ -303,7 +303,7 @@ fn start(text: &str, max: usize, line: impl Fn(String) -> Line) -> Vec<Line> {
 }
 
 /// The first and last lines of `text`, and how many are left out between.
-fn excerpt(text: &str) -> Vec<Line> {
+pub(super) fn excerpt(text: &str) -> Vec<Line> {
     let all: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
     if all.is_empty() {
         return vec![Line::Plain("no output".to_owned())];
@@ -329,7 +329,7 @@ fn cut(line: &str) -> String {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     cut(&words.join(" "))
 }

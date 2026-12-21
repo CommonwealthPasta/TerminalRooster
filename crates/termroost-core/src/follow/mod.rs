@@ -1,34 +1,41 @@
 //! Terminals that show what an agent's sub-agents do in a folder, instead
 //! of running a shell ([`Follow`]).
 //!
-//! A sub-agent has no terminal to look at: Claude Code runs it in its own
-//! process, and offers no way to watch it from another. It does write the
-//! sub-agent's conversation down as it goes, in
-//! `<claude home>/projects/<folder>/<session>/subagents/agent-<id>.jsonl`.
-//! Beside that, `agent-<id>.meta.json` says what the sub-agent is called,
-//! and has `finished` while it doesn't work (a finished one can be sent on;
-//! seen with 2.1.354). A terminal follows these files.
+//! A sub-agent has no terminal to look at: the coding agent runs it inside its
+//! own process, and offers no way to watch it from another. Both Claude Code
+//! and Antigravity write each sub-agent's conversation down as it goes:
 //!
-//! Nothing says which folder a sub-agent works in. It can be another than
-//! its agent's without a trace at its start: the agent makes the worktree,
-//! opens a session there, and then starts a sub-agent in its own folder,
-//! told to work in the other. So a sub-agent is shown once it did something
-//! there (see [`transcript::was_there`]), and then from its start.
+//! * **Claude Code** writes `<claude home>/projects/<folder>/<session>/subagents/agent-<id>.jsonl`
+//!   and `agent-<id>.meta.json` (which says what the sub-agent is called and
+//!   has `finished` while it doesn't work; seen with 2.1.354).
+//! * **Antigravity** (`agy`) records sub-agents in `<agy home>/conversation_summaries.db`
+//!   (`parent_conversation_id`, `workspace_uris`, `agent_name`, `status`,
+//!   `not_fully_idle`, `killed`), and appends their steps to
+//!   `<agy home>/brain/<id>/.system_generated/logs/transcript_full.jsonl`
+//!   (and `transcript.jsonl`; seen with `cli-1.6.0`).
+//!
+//! A sub-agent may be started in the worktree directly (Antigravity's
+//! `Workspace: "branch"` / `"share"`), or in its parent's folder and told to
+//! work in the worktree. The latter is shown once it runs a command or opens a
+//! file there, and then from its start.
 
+mod antigravity;
 mod names;
 mod page;
 mod transcript;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agent::AgentKind;
 use crate::detect;
 use crate::session::TerminalHandle;
 use crate::subagents::{find_claude_transcript, millis, read_added};
+use antigravity::{AgyReader, Roles};
 use names::Names;
 use page::Page;
 use transcript::Reader;
@@ -42,13 +49,20 @@ const LIST_TICKS: u32 = 5;
 /// known of its agent: that can go on under another session id (`/clear`).
 const FRESH: Duration = Duration::from_secs(60);
 
-/// What a terminal follows: the sub-agents Claude Code runs in a folder.
+fn default_agent() -> AgentKind {
+    AgentKind::Claude
+}
+
+/// What a terminal follows: the sub-agents an agent runs in a folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Follow {
+    /// Which agent runs them (Claude Code when saved by an earlier version).
+    #[serde(default = "default_agent")]
+    pub agent: AgentKind,
     /// Where the sub-agents work: a git worktree.
     pub folder: PathBuf,
-    /// The session of the Claude Code that runs them. Those of its other
-    /// sessions in the same project are shown too.
+    /// The session (or conversation) of the agent that runs them. Those of its
+    /// other sessions in the same project are shown too.
     pub session: String,
 }
 
@@ -82,12 +96,12 @@ pub fn summary(shown: &[Followed]) -> String {
 
 /// Has `terminal`, which runs nothing, show what `follow` says, on a thread
 /// of its own, until something is started in it or it is gone.
-pub(crate) fn start(follow: Follow, claude_home: PathBuf, terminal: &TerminalHandle) {
-    let run = terminal.start_following();
+pub(crate) fn start(follow: Follow, home: PathBuf, terminal: &TerminalHandle) {
+    let run = terminal.start_following(follow.agent);
     let weak = terminal.downgrade();
     let pane = terminal.pane();
     let spawned = std::thread::Builder::new().name("terminalrooster-follow".into()).spawn(move || {
-        let mut view = View::new(&follow, claude_home);
+        let mut view = View::new(&follow, home);
         loop {
             let Some(terminal) = weak.upgrade() else { return };
             view.look();
@@ -106,6 +120,7 @@ pub(crate) fn start(follow: Follow, claude_home: PathBuf, terminal: &TerminalHan
 
 /// The sub-agents of one folder, as their transcripts have them.
 struct View {
+    agent: AgentKind,
     names: Names,
     session: String,
     home: PathBuf,
@@ -114,31 +129,44 @@ struct View {
     since: SystemTime,
     /// Claude Code's folder for the project, once found.
     project: Option<PathBuf>,
+    /// Antigravity parent transcripts read so far for sub-agent `Role` names.
+    roles: Roles,
     known: HashSet<PathBuf>,
     agents: Vec<Agent>,
     ticks: u32,
     page: Page,
 }
 
+enum TranscriptReader {
+    Claude(Reader),
+    Antigravity(AgyReader),
+}
+
 struct Agent {
+    /// Sub-agent conversation id (Antigravity) or empty (Claude Code).
+    id: String,
     transcript: PathBuf,
+    /// Sub-agent's own workspace directory, for relative-path matching.
+    workspace: Option<PathBuf>,
     name: String,
     stage: Stage,
     /// It was in the folder, so it is shown.
     shown: bool,
     offset: u64,
-    reader: Reader,
+    reader: TranscriptReader,
 }
 
 impl View {
     fn new(follow: &Follow, home: PathBuf) -> View {
         let made = std::fs::metadata(&follow.folder).and_then(|m| m.created());
         View {
+            agent: follow.agent,
             names: Names::new(&follow.folder),
             session: follow.session.clone(),
             home,
             since: made.unwrap_or(SystemTime::UNIX_EPOCH),
             project: None,
+            roles: Roles::default(),
             known: HashSet::new(),
             agents: Vec::new(),
             ticks: 0,
@@ -149,9 +177,14 @@ impl View {
     /// Reads what the sub-agents did since the last look.
     fn look(&mut self) {
         if self.ticks.is_multiple_of(LIST_TICKS) {
-            self.list();
-            for agent in &mut self.agents {
-                agent.stage = stage(&agent.transcript, &self.home);
+            match self.agent {
+                AgentKind::Antigravity => self.list_antigravity(),
+                _ => {
+                    self.list_claude();
+                    for agent in &mut self.agents {
+                        agent.stage = claude_stage(&agent.transcript, &self.home);
+                    }
+                }
             }
         }
         self.ticks = self.ticks.wrapping_add(1);
@@ -166,8 +199,8 @@ impl View {
         }
     }
 
-    /// Looks for transcripts written since the folder was made.
-    fn list(&mut self) {
+    /// Looks for Claude Code transcripts written since the folder was made.
+    fn list_claude(&mut self) {
         if self.project.is_none() {
             let session = find_claude_transcript(&self.home, &self.session);
             self.project = session.and_then(|file| Some(file.parent()?.to_path_buf()));
@@ -190,12 +223,62 @@ impl View {
             tracing::debug!(transcript = %path.display(), "a sub-agent's transcript");
             self.known.insert(path.clone());
             self.agents.push(Agent {
-                name: name(&path),
+                id: String::new(),
+                name: claude_name(&path),
                 stage: Stage::Working,
                 shown: false,
                 offset: 0,
-                reader: Reader::default(),
+                reader: TranscriptReader::Claude(Reader::default()),
+                workspace: None,
                 transcript: path,
+            });
+        }
+    }
+
+    /// Looks for Antigravity sub-agents written since the folder was made,
+    /// refreshing their stages and `Role` names.
+    fn list_antigravity(&mut self) {
+        self.roles.scan_parent(&self.home, &self.session);
+        let Some(listed) = antigravity::list_subagents(&self.home, &self.session, &self.names, self.since) else {
+            return;
+        };
+        let mut parents: HashSet<String> = HashSet::new();
+        for info in &listed {
+            if info.parent_id != self.session && parents.insert(info.parent_id.clone()) {
+                self.roles.scan_parent(&self.home, &info.parent_id);
+            }
+        }
+        let mut stages: HashMap<&str, (&antigravity::SubagentInfo, String)> = HashMap::new();
+        for info in &listed {
+            let name = antigravity::pick_name(self.roles.get(&info.id), &info.title, &info.agent_name);
+            stages.insert(info.id.as_str(), (info, name));
+        }
+        for agent in &mut self.agents {
+            if let Some((info, name)) = stages.get(agent.id.as_str()) {
+                agent.stage = info.stage;
+                if !name.is_empty() {
+                    agent.name = name.clone();
+                }
+            } else {
+                agent.stage = Stage::Stopped;
+            }
+        }
+        for info in listed {
+            if self.agents.iter().any(|a| a.id == info.id) {
+                continue;
+            }
+            tracing::debug!(transcript = %info.transcript.display(), "an Antigravity sub-agent's transcript");
+            let name = antigravity::pick_name(self.roles.get(&info.id), &info.title, &info.agent_name);
+            let compact = antigravity::is_compact(&info.transcript);
+            self.agents.push(Agent {
+                id: info.id,
+                name,
+                stage: info.stage,
+                shown: info.in_folder_workspace,
+                offset: 0,
+                reader: TranscriptReader::Antigravity(AgyReader::new(info.parent_id, compact)),
+                workspace: info.workspace,
+                transcript: info.transcript,
             });
         }
     }
@@ -212,8 +295,16 @@ impl Agent {
     fn read(&mut self, names: &Names, mut add: impl FnMut(transcript::Entry)) {
         if !self.shown {
             let mut there = false;
+            let compact = antigravity::is_compact(&self.transcript);
+            let cwd = self.workspace.as_deref();
+            let is_agy = matches!(self.reader, TranscriptReader::Antigravity(_));
             let read = read_added(&self.transcript, &mut self.offset, |line| {
-                there = there || transcript::was_there(line, names);
+                there = there
+                    || if is_agy {
+                        antigravity::was_there(line, names, cwd, compact)
+                    } else {
+                        transcript::was_there(line, names)
+                    };
             });
             if read.is_err() || !there {
                 return;
@@ -222,7 +313,11 @@ impl Agent {
             self.offset = 0;
         }
         let mut new = Vec::new();
-        match read_added(&self.transcript, &mut self.offset, |line| self.reader.read(line, names, &mut new)) {
+        let read = read_added(&self.transcript, &mut self.offset, |line| match &mut self.reader {
+            TranscriptReader::Claude(r) => r.read(line, names, &mut new),
+            TranscriptReader::Antigravity(r) => r.read(line, names, &mut new),
+        });
+        match read {
             Ok(true) => {}
             // Written anew: what it says is shown already, up to here.
             Ok(false) => {
@@ -235,20 +330,20 @@ impl Agent {
 }
 
 /// What Claude Code keeps on a sub-agent beside its transcript.
-fn meta(transcript: &Path) -> Value {
+fn claude_meta(transcript: &Path) -> Value {
     let file = transcript.with_extension("meta.json");
     std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-fn name(transcript: &Path) -> String {
-    let meta = meta(transcript);
+fn claude_name(transcript: &Path) -> String {
+    let meta = claude_meta(transcript);
     let said = ["description", "agentType"].iter().filter_map(|key| meta[*key].as_str());
     let mut said = said.map(|s| transcript::clean(s).split_whitespace().collect::<Vec<_>>().join(" "));
     said.find(|s| !s.is_empty()).unwrap_or_else(|| "Sub-agent".to_owned())
 }
 
-fn stage(transcript: &Path, claude_home: &Path) -> Stage {
-    let meta = meta(transcript);
+fn claude_stage(transcript: &Path, claude_home: &Path) -> Stage {
+    let meta = claude_meta(transcript);
     if meta["finished"] == true {
         return Stage::Finished;
     }
@@ -302,7 +397,7 @@ mod tests {
         }
 
         fn view(&self) -> View {
-            View::new(&Follow { folder: self.folder(), session: SESSION.into() }, self.home())
+            View::new(&Follow { agent: AgentKind::Claude, folder: self.folder(), session: SESSION.into() }, self.home())
         }
 
         fn meta(&self, id: &str, meta: Value) {
@@ -394,16 +489,16 @@ mod tests {
         let setup = Setup::new();
         setup.write("a", 1, "Hi", false);
         let transcript = setup.subagents().join("agent-a.jsonl");
-        assert_eq!(stage(&transcript, &setup.home()), Stage::Working, "it just wrote");
+        assert_eq!(claude_stage(&transcript, &setup.home()), Stage::Working, "it just wrote");
         let quiet = SystemTime::now() - FRESH * 2;
         std::fs::File::options().write(true).open(&transcript).unwrap().set_modified(quiet).unwrap();
-        assert_eq!(stage(&transcript, &setup.home()), Stage::Stopped);
+        assert_eq!(claude_stage(&transcript, &setup.home()), Stage::Stopped);
         // This process stands in for the agent; it started after that.
         let pid = std::process::id();
         std::fs::create_dir(setup.home().join("sessions")).unwrap();
         let registered = json!({"pid": pid, "sessionId": SESSION});
         std::fs::write(setup.home().join(format!("sessions/{pid}.json")), registered.to_string()).unwrap();
-        assert_eq!(stage(&transcript, &setup.home()), Stage::Stopped);
+        assert_eq!(claude_stage(&transcript, &setup.home()), Stage::Stopped);
         let started = detect::claude_session_started(&setup.home(), SESSION).expect("runs");
         assert!(started > millis(quiet) && started <= millis(SystemTime::now()));
         assert_eq!(detect::claude_session_started(&setup.home(), "another"), None);
@@ -417,5 +512,254 @@ mod tests {
         assert_eq!(summary(&[one("Fix", Stage::Working), one("Review", Stage::Working)]), "2 sub-agents working");
         assert_eq!(summary(&[one("Fix", Stage::Stopped), one("Review", Stage::Finished)]), "Review: finished");
         assert_eq!(summary(&[one("Fix", Stage::Stopped)]), "Fix: stopped");
+    }
+
+    #[test]
+    fn follow_defaults_agent_to_claude_and_round_trips_antigravity() {
+        let legacy: Follow = serde_json::from_str(r#"{"folder":"/work/app-fix","session":"abc"}"#).expect("old format");
+        assert_eq!(
+            legacy,
+            Follow { agent: AgentKind::Claude, folder: PathBuf::from("/work/app-fix"), session: "abc".into() }
+        );
+        let agy =
+            Follow { agent: AgentKind::Antigravity, folder: PathBuf::from("/work/app-fix"), session: "xyz".into() };
+        let round: Follow = serde_json::from_str(&serde_json::to_string(&agy).unwrap()).unwrap();
+        assert_eq!(round, agy);
+    }
+
+    /// An Antigravity home with `conversation_summaries.db`, a main session,
+    /// and a worktree folder its sub-agents work in.
+    struct AgySetup {
+        dir: tempfile::TempDir,
+    }
+
+    const AGY_PARENT: &str = "6f641129-ea90-4277-82e1-8061aa6db358";
+    const AGY_SIBLING: &str = "7a741129-ea90-4277-82e1-8061aa6db359";
+
+    impl AgySetup {
+        fn new() -> AgySetup {
+            let dir = tempfile::tempdir().unwrap();
+            let setup = AgySetup { dir };
+            std::fs::create_dir(setup.project()).unwrap();
+            std::fs::create_dir(setup.folder()).unwrap();
+            std::fs::create_dir_all(setup.home()).unwrap();
+            let conn = rusqlite::Connection::open(setup.home().join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id text PRIMARY KEY,
+                    title text NOT NULL DEFAULT '',
+                    last_modified_time datetime NOT NULL DEFAULT '0001-01-01 00:00:00+00:00',
+                    workspace_uris text NOT NULL DEFAULT '[]',
+                    status text NOT NULL DEFAULT 'CASCADE_RUN_STATUS_RUNNING',
+                    agent_name text NOT NULL DEFAULT '',
+                    parent_conversation_id text NOT NULL DEFAULT '',
+                    not_fully_idle integer NOT NULL DEFAULT 1,
+                    killed integer NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+            setup.upsert_row(AGY_PARENT, "Main", &setup.project(), "CASCADE_RUN_STATUS_RUNNING", "", "", 1, 0);
+            setup
+        }
+
+        fn home(&self) -> PathBuf {
+            self.dir.path().join("agy")
+        }
+
+        fn project(&self) -> PathBuf {
+            self.dir.path().join("app")
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.dir.path().join("app-fix")
+        }
+
+        fn view(&self) -> View {
+            View::new(
+                &Follow { agent: AgentKind::Antigravity, folder: self.folder(), session: AGY_PARENT.into() },
+                self.home(),
+            )
+        }
+
+        fn uri(path: &Path) -> String {
+            let s = path.to_string_lossy().replace('\\', "/");
+            let s = if s.starts_with('/') { s } else { format!("/{s}") };
+            json!([format!("file://{s}")]).to_string()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn upsert_row(
+            &self,
+            id: &str,
+            title: &str,
+            workspace: &Path,
+            status: &str,
+            agent_name: &str,
+            parent_id: &str,
+            not_fully_idle: i64,
+            killed: i64,
+        ) {
+            let conn = rusqlite::Connection::open(self.home().join("conversation_summaries.db")).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_summaries \
+                 (conversation_id, title, workspace_uris, status, agent_name, parent_conversation_id, not_fully_idle, killed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![id, title, Self::uri(workspace), status, agent_name, parent_id, not_fully_idle, killed],
+            )
+            .unwrap();
+        }
+
+        fn transcript(&self, id: &str) -> PathBuf {
+            let logs = self.home().join("brain").join(id).join(".system_generated").join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            logs.join("transcript_full.jsonl")
+        }
+
+        fn append(&self, id: &str, entry: Value) {
+            use std::io::Write;
+            let mut file = std::fs::File::options().create(true).append(true).open(self.transcript(id)).unwrap();
+            writeln!(file, "{entry}").unwrap();
+        }
+
+        fn record_spawn(&self, parent: &str, step_index: i64, sub_id: &str, role: &str) {
+            self.append(
+                parent,
+                json!({
+                    "step_index": step_index,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-21T20:03:00Z",
+                    "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "self", "Role": role, "Prompt": "go"}}],
+                }),
+            );
+            self.append(
+                parent,
+                json!({
+                    "step_index": step_index + 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-21T20:03:00Z",
+                    "content": format!("Created At: ...\nCreated the following subagent:\n{{\"conversationId\": \"{sub_id}\"}}"),
+                }),
+            );
+        }
+
+        fn say(&self, id: &str, step_index: i64, at: u32, text: &str) {
+            self.append(
+                id,
+                json!({
+                    "step_index": step_index,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": format!("2026-12-21T20:03:{at:02}Z"),
+                    "content": text,
+                }),
+            );
+        }
+
+        fn run(&self, id: &str, step_index: i64, at: u32, cmd: &str) {
+            self.append(
+                id,
+                json!({
+                    "step_index": step_index,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": format!("2026-12-21T20:03:{at:02}Z"),
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd, "toolSummary": "Run cmd"}}],
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_sub_agents_show_once_they_work_in_the_folder() {
+        let setup = AgySetup::new();
+        let mut view = setup.view();
+        assert_eq!((look(&mut view), view.shown()), (String::new(), vec![]));
+
+        let (sub_a, sub_b) = ("aaaaaaaa-1111-4000-8000-000000000001", "bbbbbbbb-2222-4000-8000-000000000002");
+        setup.record_spawn(AGY_PARENT, 1, sub_a, "Fix the login");
+        setup.record_spawn(AGY_PARENT, 3, sub_b, "Something else");
+        setup.upsert_row(sub_a, "", &setup.project(), "CASCADE_RUN_STATUS_RUNNING", "self", AGY_PARENT, 1, 0);
+        setup.upsert_row(sub_b, "", &setup.project(), "CASCADE_RUN_STATUS_RUNNING", "self", AGY_PARENT, 1, 0);
+        setup.say(sub_a, 1, 1, "Let me look");
+        setup.say(sub_b, 1, 1, "Elsewhere");
+        assert_eq!((look(&mut view), view.shown()), (String::new(), vec![]));
+
+        // One runs a command in the worktree: it shows from its start, with Set-Location stripped.
+        setup.run(sub_a, 2, 2, &format!("Set-Location \"{}\"; cargo test", setup.folder().display()));
+        setup.run(sub_b, 2, 2, "ls");
+        let drawn = look(&mut view);
+        assert!(
+            drawn.contains("Fix the login") && drawn.contains("Let me look") && drawn.contains("cargo test"),
+            "{drawn}"
+        );
+        assert!(!drawn.contains("Set-Location"), "{drawn}");
+        assert!(!drawn.contains("Elsewhere"), "{drawn}");
+        assert_eq!(view.shown(), [working("Fix the login")]);
+
+        // Second sub-agent touches the worktree via relative path from project workspace: interleaves in order.
+        setup.run(sub_b, 3, 5, "ls ../app-fix/src");
+        setup.say(sub_a, 3, 4, "Found it");
+        setup.say(sub_a, 4, 6, "Fixed it");
+        let drawn = look(&mut view);
+        let at = |text: &str| drawn.find(text).unwrap_or_else(|| panic!("no {text} in {drawn}"));
+        assert!(!drawn.contains("Let me look"), "drawn before");
+        assert!(at("Elsewhere") < at("Found it") && at("Found it") < at("ls ../app-fix/src"));
+        assert!(at("ls ../app-fix/src") < at("Fixed it"));
+        assert_eq!(view.shown(), [working("Fix the login"), working("Something else")]);
+
+        // Status transitions: IDLE + !not_fully_idle -> Finished; killed -> Stopped.
+        setup.upsert_row(sub_a, "", &setup.project(), "CASCADE_RUN_STATUS_IDLE", "self", AGY_PARENT, 0, 0);
+        setup.upsert_row(sub_b, "", &setup.project(), "CASCADE_RUN_STATUS_RUNNING", "self", AGY_PARENT, 1, 1);
+        look(&mut view);
+        let stages: Vec<Stage> = view.shown().iter().map(|f| f.stage).collect();
+        assert_eq!(stages, [Stage::Finished, Stage::Stopped]);
+    }
+
+    #[test]
+    fn antigravity_isolated_workspace_sub_agent_shows_immediately() {
+        let setup = AgySetup::new();
+        let mut view = setup.view();
+        let sub = "cccccccc-3333-4000-8000-000000000003";
+        setup.record_spawn(AGY_PARENT, 1, sub, "Branch Worker");
+        // Sub-agent's own workspace IS the worktree (Workspace: "branch" / "share").
+        setup.upsert_row(sub, "", &setup.folder(), "CASCADE_RUN_STATUS_RUNNING", "self", AGY_PARENT, 1, 0);
+        setup.append(
+            sub,
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-21T20:03:01Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T20:03:01Z sender={AGY_PARENT} priority=HIGH content=Implement feature\n</SYSTEM_MESSAGE>"),
+            }),
+        );
+        // No tool call naming the folder yet — still shown immediately from step 0.
+        let drawn = look(&mut view);
+        assert!(drawn.contains("Branch Worker") && drawn.contains("Implement feature"), "{drawn}");
+        assert_eq!(view.shown(), [working("Branch Worker")]);
+    }
+
+    #[test]
+    fn antigravity_earlier_folder_stays_away_and_sibling_sessions_show() {
+        let setup = AgySetup::new();
+        let old = "dddddddd-4444-4000-8000-000000000004";
+        setup.upsert_row(old, "", &setup.folder(), "CASCADE_RUN_STATUS_RUNNING", "research", AGY_PARENT, 1, 0);
+        setup.say(old, 1, 1, "Old work");
+        let mut view = setup.view();
+        view.since = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!((look(&mut view), view.shown()), (String::new(), vec![]));
+
+        // Another Antigravity session in the same project spawns a sub-agent working in the folder.
+        view.since = SystemTime::UNIX_EPOCH;
+        let sibling_sub = "eeeeeeee-5555-4000-8000-000000000005";
+        setup.upsert_row(AGY_SIBLING, "Second", &setup.project(), "CASCADE_RUN_STATUS_RUNNING", "", "", 1, 0);
+        setup.record_spawn(AGY_SIBLING, 1, sibling_sub, "Reviewer");
+        setup.upsert_row(sibling_sub, "", &setup.project(), "CASCADE_RUN_STATUS_RUNNING", "self", AGY_SIBLING, 1, 0);
+        setup.run(sibling_sub, 1, 2, &format!("cd {} && git status", setup.folder().display()));
+        let drawn = look(&mut view);
+        assert!(drawn.contains("Reviewer") && drawn.contains("git status"), "{drawn}");
+        assert!(view.shown().iter().any(|f| f.name == "Reviewer"));
     }
 }
