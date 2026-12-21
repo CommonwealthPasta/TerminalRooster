@@ -33,8 +33,12 @@ const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// State of the "Remove worktree?" dialog.
 #[derive(Clone, Debug)]
 pub struct RemoveForm {
-    /// The Worktrees dialog to go back to.
-    pub back: Box<WorktreeForm>,
+    /// The Worktrees dialog to go back to, when it was asked from there.
+    pub back: Option<Box<WorktreeForm>>,
+    /// The session it was asked from.
+    pub tab: TabId,
+    /// The repository the worktree is of.
+    pub repo: Repo,
     pub path: PathBuf,
     pub head: Option<Head>,
     /// The sessions working in it, which get closed.
@@ -147,6 +151,20 @@ impl RemoveForm {
             .then(|| (Branch { remote: None, name: name.to_owned() }, standing.commit.clone()))
     }
 
+    /// What removing it does, as the form stands.
+    fn plan(&self) -> RemovalPlan {
+        let end = if self.end_others { self.others.clone().unwrap_or_default() } else { Vec::new() };
+        RemovalPlan {
+            repo: self.repo.clone(),
+            path: self.path.clone(),
+            head: self.head.clone(),
+            end,
+            force: self.discard,
+            leftover: self.leftover,
+            branch: self.branch_to_delete(),
+        }
+    }
+
     fn can_remove(&self) -> bool {
         // Whether the branch goes too is known before anything goes.
         let branch = self.branch_name().is_none() || self.branch.is_some();
@@ -239,15 +257,39 @@ impl App {
     /// Swaps the Worktrees dialog for the question whether to remove `path`.
     fn ask_remove(&mut self, path: PathBuf) -> Task<Message> {
         let Some(Dialog::Worktree(back)) = self.dialog.take() else { return Task::none() };
-        let earlier = self.removal(&path).cloned();
-        if earlier.as_ref().is_some_and(|r| r.failed.is_none()) {
+        if self.removal(&path).is_some_and(|r| r.failed.is_none()) {
             // git is at it already.
             self.dialog = Some(Dialog::Worktree(back));
             return Task::none();
         }
+        let head = back
+            .branches
+            .as_ref()
+            .and_then(|b| b.as_ref().ok())
+            .and_then(|b| b.worktrees.iter().find(|w| w.path == path))
+            .and_then(|w| w.head.clone());
+        let (repo, tab) = (back.repo.clone(), back.tab);
+        let form = self.remove_form_for(repo, tab, path, head, Some(back));
+        self.dialog = Some(Dialog::RemoveWorktree(Box::new(form)));
+        self.look_over_removal()
+    }
+
+    /// The question whether to remove the worktree at `path` of `repo`,
+    /// asked from the session `tab`, with what is known of it at once:
+    /// the sessions that close, the terminals that stop, and how an earlier
+    /// attempt went. `head`: what it has checked out, as listed.
+    pub(crate) fn remove_form_for(
+        &self,
+        repo: Repo,
+        tab: TabId,
+        path: PathBuf,
+        head: Option<Head>,
+        back: Option<Box<WorktreeForm>>,
+    ) -> RemoveForm {
+        let earlier = self.removal(&path).cloned();
         let leftover = earlier.as_ref().is_some_and(|r| r.leftover);
         let s = self.core.state();
-        let host = back.repo.machine.host();
+        let host = repo.machine.host();
         // Sessions of the computer the worktree is on.
         let here =
             |tab: TabId| s.tab(tab).and_then(|t| s.project(t.project)).is_some_and(|p| p.host.as_deref() == host);
@@ -268,16 +310,12 @@ impl App {
             .into_iter()
             .filter(|t| s.pane(t.pane).is_some_and(|p| sessions.contains(&p.tab)) || in_folder(t.pane))
             .partition(|t| s.pane(t.pane).is_some_and(|p| sessions.contains(&p.tab)));
-        let head = back
-            .branches
-            .as_ref()
-            .and_then(|b| b.as_ref().ok())
-            .and_then(|b| b.worktrees.iter().find(|w| w.path == path))
-            .and_then(|w| w.head.clone())
-            .or_else(|| earlier.as_ref().and_then(|r| r.head.clone()));
-        self.dialog = Some(Dialog::RemoveWorktree(Box::new(RemoveForm {
+        let head = head.or_else(|| earlier.as_ref().and_then(|r| r.head.clone()));
+        RemoveForm {
             back,
-            path: path.clone(),
+            tab,
+            repo,
+            path,
             head,
             sessions,
             running,
@@ -290,7 +328,16 @@ impl App {
             delete_branch: false,
             leftover,
             error: earlier.and_then(|r| r.failed),
-        })));
+        }
+    }
+
+    /// Looks the worktree of the question shown over in the background:
+    /// programs working in it, its uncommitted changes, and how its branch
+    /// stands.
+    pub(crate) fn look_over_removal(&mut self) -> Task<Message> {
+        let Some((path, leftover)) = self.remove_form_ref().map(|f| (f.path.clone(), f.leftover)) else {
+            return Task::none();
+        };
         let others = self.look_for_others(path.clone());
         // What is left of a worktree git forgot has no changes to count, and
         // no branch checked out.
@@ -299,7 +346,7 @@ impl App {
         }
         let (tx, rx) = async_channel::bounded(1);
         let dir = path.clone();
-        let repo = self.remove_form().map(|f| f.back.repo.clone());
+        let repo = self.remove_form().map(|f| f.repo.clone());
         std::thread::spawn(move || {
             let _ = tx.send_blocking(repo.ok_or_else(|| "no repository".to_owned()).and_then(|r| r.changes(&dir)));
         });
@@ -307,7 +354,7 @@ impl App {
         let changes = Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, move |c| {
             msg(RemoveMsg::Changes(at.clone(), c))
         });
-        let branch = match self.remove_form().and_then(|f| Some((f.branch_name()?.to_owned(), f.back.repo.clone()))) {
+        let branch = match self.remove_form().and_then(|f| Some((f.branch_name()?.to_owned(), f.repo.clone()))) {
             Some((name, repo)) => {
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
@@ -326,7 +373,7 @@ impl App {
     fn look_for_others(&self, path: PathBuf) -> Task<Message> {
         // Only Windows keeps a folder that programs work in from being
         // deleted, and remote hosts don't run it.
-        if self.remove_form_ref().is_some_and(|f| f.back.repo.machine.is_remote()) {
+        if self.remove_form_ref().is_some_and(|f| f.repo.machine.is_remote()) {
             return Task::done(msg(RemoveMsg::Others(path, Vec::new())));
         }
         let shells = self.core.shell_pids();
@@ -340,28 +387,28 @@ impl App {
         })
     }
 
-    /// Back to the Worktrees dialog, unless its session was closed meanwhile.
+    /// Back to the Worktrees dialog it was asked from, unless its session
+    /// was closed meanwhile; else just closed.
     pub(crate) fn cancel_remove(&mut self) {
         if let Some(Dialog::RemoveWorktree(f)) = self.dialog.take()
-            && self.core.state().tab(f.back.tab).is_some()
+            && let Some(back) = f.back
+            && self.core.state().tab(back.tab).is_some()
         {
-            self.dialog = Some(Dialog::Worktree(f.back));
+            self.dialog = Some(Dialog::Worktree(back));
         }
     }
 
     /// Removes the worktree as the dialog says. Meanwhile the Worktrees
-    /// dialog is back, unless its own session closed.
+    /// dialog it was asked from is back, unless its own session closed.
     fn confirm_remove(&mut self) -> Task<Message> {
         if !self.remove_form().is_some_and(|f| f.can_remove()) {
             return Task::none();
         }
         let Some(Dialog::RemoveWorktree(f)) = self.dialog.take() else { return Task::none() };
-        let branch = f.branch_to_delete();
-        let RemoveForm { back, path, head, others, end_others, discard: force, leftover, .. } = *f;
-        let end = if end_others { others.unwrap_or_default() } else { Vec::new() };
-        let plan = RemovalPlan { repo: back.repo.clone(), path, head, end, force, leftover, branch };
-        let removed = self.start_removal(plan, None);
-        if self.core.state().tab(back.tab).is_some() {
+        let removed = self.start_removal(f.plan(), None);
+        if let Some(back) = f.back
+            && self.core.state().tab(back.tab).is_some()
+        {
             self.dialog = Some(Dialog::Worktree(back));
         }
         Task::batch([removed, self.after_select()])
@@ -522,7 +569,7 @@ impl App {
 
     pub(crate) fn view_remove<'a>(&'a self, f: &'a RemoveForm) -> DialogParts<'a> {
         let s = self.core.state();
-        let project = s.tab(f.back.tab).map(|t| t.project);
+        let project = s.tab(f.tab).map(|t| t.project);
         let mut col = column![].spacing(12);
 
         let mut what = row![].spacing(8).align_y(Alignment::Center);
@@ -554,7 +601,9 @@ impl App {
                 _ => t.title.clone(),
             })
             .collect();
-        let this_one = if f.sessions.contains(&f.back.tab) { ", this one included" } else { "" };
+        // Said when it was asked from another worktree's list.
+        let from_list = f.back.as_ref().is_some_and(|b| f.sessions.contains(&b.tab));
+        let this_one = if from_list { ", this one included" } else { "" };
         col = col.push(
             text(match names.len() {
                 0 => "No session works there.".to_owned(),
@@ -630,8 +679,9 @@ impl App {
         }
 
         let label = if f.leftover { "Delete the rest" } else { "Remove worktree" };
+        let back = if f.back.is_some() { "Back" } else { "Cancel" };
         DialogParts::new("Remove worktree?", col)
-            .button(ui::secondary("Back").on_press(Message::DialogCancel))
+            .button(ui::secondary(back).on_press(Message::DialogCancel))
             .button(ui::danger(label).on_press_maybe(f.can_remove().then(|| msg(RemoveMsg::Confirm))))
     }
 }
@@ -711,7 +761,9 @@ mod tests {
             error: None,
         };
         RemoveForm {
-            back: Box::new(back),
+            repo: back.repo.clone(),
+            tab: back.tab,
+            back: Some(Box::new(back)),
             path: "/app-feature".into(),
             head,
             sessions: Vec::new(),

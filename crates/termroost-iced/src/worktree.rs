@@ -335,7 +335,7 @@ impl App {
     fn worktrees_behind(&mut self) -> Option<&mut WorktreeForm> {
         match &mut self.dialog {
             Some(Dialog::Worktree(f)) => Some(f),
-            Some(Dialog::RemoveWorktree(f)) => Some(&mut f.back),
+            Some(Dialog::RemoveWorktree(f)) => f.back.as_deref_mut(),
             _ => None,
         }
     }

@@ -1569,7 +1569,7 @@ impl App {
             Some(Dialog::Worktree(f)) => gone(f.tab),
             // The session it was opened from isn't needed.
             Some(Dialog::Mythos(f)) => s.project(f.project).is_none(),
-            Some(Dialog::RemoveWorktree(f)) => gone(f.back.tab),
+            Some(Dialog::RemoveWorktree(f)) => gone(f.tab),
             Some(Dialog::Branches(f)) => gone(f.tab),
             Some(Dialog::ConfirmRevert(q)) => removing(&q.repo),
             Some(Dialog::ConfirmDropStash(q)) => removing(&q.repo),
