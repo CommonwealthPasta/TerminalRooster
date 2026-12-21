@@ -709,7 +709,14 @@ pub fn processes_in(dir: &Path, shells: &[u32]) -> Vec<FolderProcess> {
     let children = children_of(&sys);
     let skip: HashSet<Pid> = shells.iter().flat_map(|s| tree(&children, *s)).collect();
     let me = Pid::from_u32(std::process::id());
-    let within = |path: Option<&Path>| path.is_some_and(|p| crate::git::is_within(p, dir));
+    // The system gives a process's folders with links resolved (macOS's
+    // `/var` and `/tmp` are links into `/private`); `dir` may go through one.
+    let real = std::fs::canonicalize(dir).ok().filter(|real| real != dir);
+    let within = |path: Option<&Path>| {
+        path.is_some_and(|p| {
+            crate::git::is_within(p, dir) || real.as_deref().is_some_and(|r| crate::git::is_within(p, r))
+        })
+    };
     let mut found: Vec<FolderProcess> = sys
         .processes()
         .iter()
@@ -1255,13 +1262,26 @@ fn stem(s: &std::ffi::OsStr) -> String {
 
 /// Whether the process runs `program`, directly or through a script runtime.
 fn runs(p: &Process, program: &str) -> bool {
-    let name = stem(p.name());
-    let cmd = p.cmd();
-    if name == program || cmd.first().is_some_and(|a| stem(a) == program) {
+    runs_as(p.name(), p.cmd(), program)
+}
+
+/// [`runs`] for a process of this name and command line.
+fn runs_as(name: &std::ffi::OsStr, cmd: &[std::ffi::OsString], program: &str) -> bool {
+    let name = stem(name);
+    let first = cmd.first().map(|a| stem(a)).unwrap_or_default();
+    if name == program || first == program {
+        return true;
+    }
+    let script = cmd.get(1);
+    // A script started by its `#!` line: Linux names the process after the
+    // script, macOS after its shell (`bash` for `/bin/sh`), which has the
+    // script as its first argument.
+    let shell = [&name, &first].into_iter().any(|n| ["sh", "bash", "zsh", "dash", "ksh"].contains(&n.as_str()));
+    if shell && script.is_some_and(|a| stem(a) == program) {
         return true;
     }
     let runtime = ["node", "bun", "deno"].contains(&name.as_str());
-    runtime && cmd.get(1).is_some_and(|a| stem(a) == program || a.to_string_lossy().to_lowercase().contains(program))
+    runtime && script.is_some_and(|a| stem(a) == program || a.to_string_lossy().to_lowercase().contains(program))
 }
 
 /// A Codex terminal whose thread is resolved after all panes are scanned.
@@ -2125,6 +2145,26 @@ mod tests {
         let empty = tmp.path().join("no-codex");
         let r = CodexProcess { cmd: vec!["codex".into(), "resume".into(), "--yolo".into(), old.clone()], ..c };
         assert_eq!(codex_thread(&empty, &r, &HashSet::new()), Some(old.clone()));
+    }
+
+    #[test]
+    fn agents_are_known_by_their_program_or_script() {
+        let runs = |name: &str, cmd: &[&str], program| {
+            let cmd: Vec<std::ffi::OsString> = cmd.iter().map(Into::into).collect();
+            runs_as(name.as_ref(), &cmd, program)
+        };
+        // The native build, named after its version file (macOS).
+        assert!(runs("2.1.322", &["claude", "--resume", "x"], "claude"));
+        assert!(runs("codex.exe", &[r"C:\bin\codex.exe"], "codex"));
+        assert!(runs("node", &["node", "/opt/homebrew/bin/claude"], "claude"));
+        // A `#!/bin/sh` script, as Linux and macOS each show it.
+        assert!(runs("claude", &["/bin/sh", "/home/me/bin/claude", "x"], "claude"));
+        assert!(runs("bash", &["/bin/sh", "/Users/me/bin/claude", "x"], "claude"));
+        assert!(runs("zsh", &["zsh", "/Users/me/bin/agy"], "agy"));
+        // A shell running something else, or a command line naming it.
+        assert!(!runs("bash", &["/bin/sh", "/Users/me/bin/claude-helper"], "claude"));
+        assert!(!runs("bash", &["bash", "-c", "claude --resume x"], "claude"));
+        assert!(!runs("bash", &["-bash"], "claude"));
     }
 
     #[test]
