@@ -34,7 +34,7 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
     # bash read at startup; an existing one is read instead of it, and written
     # back to trim it to HISTFILESIZE. Each command is added as soon as it ran
     # (see the prompt hook), so a shell that is ended loses none. Comes before
-    # HISTCMD is noted below, as reading the file changes it.
+    # the history number is noted below, as reading the file changes it.
     __terminalrooster_history=
     if [[ -n "${TERMINALROOSTER_HISTFILE-}" && -n "${HISTFILE-}" && -o history ]]; then
         if [[ -f "$TERMINALROOSTER_HISTFILE" ]]; then
@@ -52,7 +52,8 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
     __terminalrooster_running=
     __terminalrooster_command=
     __terminalrooster_escaped=
-    __terminalrooster_histcmd="${HISTCMD-}"
+    __terminalrooster_histcmd=
+    __terminalrooster_histnow=
     __terminalrooster_pwd=
     __terminalrooster_cwd=
 
@@ -67,6 +68,21 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
         s="${s//$'\a'/}"
         s="${s//$'\e'/}"
         __terminalrooster_escaped="$s"
+    }
+
+    # The history number of the last command into __terminalrooster_histnow.
+    # Bash before 4 (macOS's own is 3.2) keeps HISTCMD at 1 while
+    # PROMPT_COMMAND runs; there `history` says it, in a subshell (which
+    # costs little on macOS, unlike in Git Bash).
+    __terminalrooster_histnum() {
+        if (( BASH_VERSINFO[0] >= 4 )); then
+            __terminalrooster_histnow="${HISTCMD-}"
+        else
+            local last
+            last="$(HISTTIMEFORMAT='' builtin history 1 2>/dev/null)"
+            __terminalrooster_histnow=
+            [[ "$last" =~ ^[[:space:]]*([0-9]+) ]] && __terminalrooster_histnow="${BASH_REMATCH[1]}"
+        fi
     }
 
     __terminalrooster_preexec() {
@@ -87,11 +103,17 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
     __terminalrooster_prompt_command() {
         local status=$?
         __terminalrooster_at_prompt=
-        # Adds the command just typed to the terminal's history file.
-        [[ -n "$__terminalrooster_history" ]] && builtin history -a
+        # Adds the command just typed to the terminal's history file. Bash
+        # before 4 appends nothing while all of its history is from this
+        # session (a new terminal's, whose file was empty), so it writes the
+        # whole history there: the file is this terminal's alone.
+        if [[ -n "$__terminalrooster_history" ]]; then
+            if (( BASH_VERSINFO[0] >= 4 )); then builtin history -a; else builtin history -w; fi
+        fi
         # A command ran if the DEBUG trap saw it, or if it went into the
         # history: a lone subshell like `(make)` runs no simple command here.
-        if [[ -n "$__terminalrooster_running" || "${HISTCMD-}" != "$__terminalrooster_histcmd" ]]; then
+        __terminalrooster_histnum
+        if [[ -n "$__terminalrooster_running" || "$__terminalrooster_histnow" != "$__terminalrooster_histcmd" ]]; then
             __terminalrooster_running=
             local line=
             if [[ $status -ne 0 ]]; then
@@ -103,7 +125,7 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
             __terminalrooster_escape "$line"
             builtin printf '\e]633;E;%s\a\e]133;D;%s\a' "$__terminalrooster_escaped" "$status"
         fi
-        __terminalrooster_histcmd="${HISTCMD-}"
+        __terminalrooster_histcmd="$__terminalrooster_histnow"
         # Where the shell is, so the terminal starts there after a restart.
         # Said at every prompt: what ran may have said otherwise (the shell of
         # another computer, over ssh).
@@ -142,6 +164,9 @@ if [[ -z "${__terminalrooster_loaded-}" && $- == *i* ]]; then
     else
         builtin trap '__terminalrooster_preexec' DEBUG
     fi
+    # Noted after the history file was read, which changes it.
+    __terminalrooster_histnum
+    __terminalrooster_histcmd="$__terminalrooster_histnow"
     PROMPT_COMMAND=(__terminalrooster_prompt_command)
     # The first prompt is up now.
     __terminalrooster_at_prompt=1
