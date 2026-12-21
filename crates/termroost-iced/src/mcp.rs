@@ -558,7 +558,7 @@ impl App {
             ids[at..].iter().take_while(opened_here).last().copied().unwrap_or(own)
         });
         let agent = terminal.and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()));
-        let added = Command::AddTab { project, title, working_dir: Some(path.clone()), after };
+        let added = Command::AddTab { project, title, working_dir: Some(path.clone()), after, follow: None };
         let Some(Outcome::Tab(tab)) = self.dispatch(added) else {
             let why = self.error.clone().unwrap_or_default();
             return refused(format!("Could not open a session in {}: {why}", path.display()));

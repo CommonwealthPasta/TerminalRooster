@@ -243,13 +243,14 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
             let agent = p.agent.as_ref();
             c.execute(
                 "INSERT INTO panes (id, tab_id, resume_command, agent_kind, agent_session, agent_args, cwd, created_at, keep_running, run,
-                   agent_asks_key, agent_key_session)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   agent_asks_key, agent_key_session, follow)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET tab_id = excluded.tab_id,
                    resume_command = excluded.resume_command, agent_kind = excluded.agent_kind,
                    agent_session = excluded.agent_session, agent_args = excluded.agent_args,
                    cwd = excluded.cwd, keep_running = excluded.keep_running, run = excluded.run,
-                   agent_asks_key = excluded.agent_asks_key, agent_key_session = excluded.agent_key_session",
+                   agent_asks_key = excluded.agent_asks_key, agent_key_session = excluded.agent_key_session,
+                   follow = excluded.follow",
                 params![
                     p.id.0,
                     p.tab.0,
@@ -262,7 +263,8 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
                     p.keep_running,
                     p.run.as_ref().map(|r| serde_json::to_string(r).expect("a run serializes")),
                     agent.is_some_and(|a| a.asks_key),
-                    agent.filter(|a| a.asks_key).and_then(|a| a.session_id.clone())
+                    agent.filter(|a| a.asks_key).and_then(|a| a.session_id.clone()),
+                    p.follow.as_ref().map(|f| serde_json::to_string(f).expect("what it follows serializes"))
                 ],
             )?;
         }
@@ -423,7 +425,7 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
 
     let mut stmt = c.prepare(
         "SELECT id, tab_id, resume_command, agent_kind, agent_session, agent_args, created_at, cwd, keep_running, run, \
-         agent_asks_key, agent_key_session FROM panes",
+         agent_asks_key, agent_key_session, follow FROM panes",
     )?;
     state.panes = stmt
         .query_map([], |r| {
@@ -445,6 +447,7 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 keep_running: r.get(8)?,
                 // One a later version wrote, that this one can't read, runs a shell.
                 run: r.get::<_, Option<String>>(9)?.and_then(|json| serde_json::from_str(&json).ok()).map(Box::new),
+                follow: r.get::<_, Option<String>>(12)?.and_then(|json| serde_json::from_str(&json).ok()).map(Box::new),
                 created_at: r.get(6)?,
             })
         })?
@@ -564,6 +567,7 @@ mod tests {
             cwd: Some("/tmp/api/src".into()),
             keep_running: true,
             run: None,
+            follow: None,
             created_at: 1,
         };
         let task = Task {

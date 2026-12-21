@@ -8,6 +8,7 @@ use crate::agent::AgentKind;
 use crate::agent::key::Permission;
 use crate::alert::Alert;
 use crate::detect::ObservedAgent;
+use crate::follow::Follow;
 use crate::layout::{Axis, Layout};
 use crate::model::{GroupId, NoteId, PaneId, ProjectId, RunCommandId, TabId, TaskId};
 use crate::run::RunSpec;
@@ -103,12 +104,14 @@ pub enum Command {
     /// Creates a tab as [`Command::CreateTab`] does, but leaves the user
     /// where they are: it is not selected, and its terminals start when it
     /// is. It goes right after `after` (a tab of the same project), else
-    /// last.
+    /// last. With `follow`, its terminal shows what those sub-agents do, from
+    /// now on, instead of starting a shell.
     AddTab {
         project: ProjectId,
         title: Option<String>,
         working_dir: Option<PathBuf>,
         after: Option<TabId>,
+        follow: Option<Box<Follow>>,
     },
     RenameTab {
         tab: TabId,

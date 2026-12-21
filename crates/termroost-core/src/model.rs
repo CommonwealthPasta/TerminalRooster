@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentSession;
+use crate::follow::Follow;
 use crate::layout::Layout;
 use crate::run::RunSpec;
 
@@ -127,6 +128,10 @@ pub struct Pane {
     /// after a restart.
     #[serde(default)]
     pub run: Option<Box<RunSpec>>,
+    /// The sub-agents the terminal shows instead of running a shell, until
+    /// one is started in it ([`crate::Command::AddTab`]).
+    #[serde(default)]
+    pub follow: Option<Box<Follow>>,
     pub created_at: i64,
 }
 
@@ -465,6 +470,7 @@ mod tests {
             cwd: None,
             keep_running: false,
             run: None,
+            follow: None,
             created_at: 0,
         };
         let mut s = AppState::default();

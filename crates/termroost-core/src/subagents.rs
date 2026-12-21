@@ -129,16 +129,16 @@ impl Watch {
     }
 }
 
-fn millis(t: SystemTime) -> i64 {
+pub(crate) fn millis(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn parse_time_ms(s: &str) -> Option<i64> {
+pub(crate) fn parse_time_ms(s: &str) -> Option<i64> {
     Some(chrono::DateTime::parse_from_rfc3339(s).ok()?.timestamp_millis())
 }
 
 /// When process `pid` started (to the second), in milliseconds since the epoch.
-fn process_started_ms(pid: u32) -> Option<i64> {
+pub(crate) fn process_started_ms(pid: u32) -> Option<i64> {
     let mut sys = System::new().ok()?;
     let pid = Pid::from_u32(pid);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing());
@@ -147,7 +147,7 @@ fn process_started_ms(pid: u32) -> Option<i64> {
 }
 
 /// `<claude home>/projects/<folder>/<session>.jsonl`.
-fn find_claude_transcript(claude_home: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn find_claude_transcript(claude_home: &Path, session_id: &str) -> Option<PathBuf> {
     let name = format!("{session_id}.jsonl");
     std::fs::read_dir(claude_home.join("projects")).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
 }
@@ -173,7 +173,7 @@ fn grok_running(subagents: &Path, since: i64) -> usize {
 /// Gives `line` each whole line added to the file at `path` since `offset`,
 /// which moves past them. `false`, with `offset` at the start and nothing
 /// read, when the file got shorter: it was written anew.
-fn read_added(path: &Path, offset: &mut u64, mut line: impl FnMut(&str)) -> std::io::Result<bool> {
+pub(crate) fn read_added(path: &Path, offset: &mut u64, mut line: impl FnMut(&str)) -> std::io::Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len < *offset {

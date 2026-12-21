@@ -4958,6 +4958,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-width",
  "uuid",
  "whisper-rs",
  "windows-sys 0.101.0",

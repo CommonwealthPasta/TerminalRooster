@@ -24,6 +24,8 @@ toml = "1"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # The Files tab dims what .gitignore leaves out (listed here, so remote hosts do it too).
 ignore = "0.4"
+# How wide text is in a terminal that shows what sub-agents do.
+unicode-width = "0.2"
 # File contents in the remote protocol's JSON.
 base64 = "0.22"
 # Searching a folder's files (run where the folder is).

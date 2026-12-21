@@ -25,6 +25,7 @@ pub mod detect;
 pub mod dictation;
 pub mod error;
 pub mod files;
+pub mod follow;
 pub mod git;
 pub mod host;
 pub mod layout;
@@ -53,6 +54,7 @@ pub use codex_hook::CodexHookStatus;
 pub use command::{Command, Event, Outcome};
 pub use detect::{AgentHomes, ObservedAgent, Program};
 pub use error::{Error, Result};
+pub use follow::{Follow, Followed};
 pub use host::HostCommand;
 pub use layout::{Axis, Layout};
 pub use model::*;
@@ -858,9 +860,17 @@ impl Core {
                 let tab = self.create_tab(project, title, working_dir, None, ops)?;
                 Ok(Outcome::Tab(tab))
             }
-            C::AddTab { project, title, working_dir, after } => {
+            C::AddTab { project, title, working_dir, after, follow } => {
                 self.state.project(project).ok_or(Error::NotFound("project"))?;
                 let tab = self.insert_tab(project, title, working_dir, None, ops)?;
+                if let Some(follow) = follow {
+                    let pane = self.state.tab(tab).expect("just added").layout.first_pane();
+                    let p = self.state.panes.get_mut(&pane).expect("just added");
+                    p.follow = Some(follow);
+                    ops.push(StoreOp::UpsertPane(p.clone()));
+                    // The sessions list says that they work before anyone looks.
+                    self.ensure_session(pane, GridSize::default());
+                }
                 let mut ids: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
                 if let Some(at) = after.and_then(|a| ids.iter().position(|t| *t == a)) {
                     reorder(&mut ids, tab, at + 1).expect("just added");
@@ -1039,6 +1049,7 @@ impl Core {
                     cwd: None,
                     keep_running: false,
                     run: None,
+                    follow: None,
                     created_at: model::now(),
                 };
                 ops.push(StoreOp::UpsertPane(record.clone()));
@@ -1130,6 +1141,10 @@ impl Core {
                 p.keep_running = on;
                 ops.push(StoreOp::UpsertPane(p.clone()));
                 tracing::info!(%pane, on, "keep running changed");
+                if p.follow.is_some() {
+                    // Nothing runs in it: this is for the shell to come.
+                    return Ok(Outcome::None);
+                }
                 if let Some(handle) = self.terminal(pane).filter(|h| h.remote().is_some()) {
                     // It runs under a helper there either way; quitting ends it or not.
                     handle.print_notice(if on {
@@ -1164,9 +1179,11 @@ impl Core {
             }
             C::RestartPane(pane) => {
                 self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
+                let followed = self.stop_following(pane, ops);
                 match self.terminal(pane) {
                     Some(handle) => {
-                        self.start_process(pane, &handle, true, Some("─── restarted ───"));
+                        let notice = (!followed).then_some("─── restarted ───");
+                        self.start_process(pane, &handle, true, notice);
                     }
                     None => {
                         self.ensure_session(pane, GridSize::default());
@@ -1469,6 +1486,7 @@ impl Core {
             cwd: None,
             keep_running: false,
             run,
+            follow: None,
             created_at: model::now(),
         };
         ops.push(StoreOp::UpsertTab(tab.clone()));
@@ -1662,6 +1680,12 @@ impl Core {
             self.bg.ptys.clone(),
         );
         let restored = self.restored.remove(&pane);
+        // All of what they did so far shows again, too.
+        if let Some(follow) = self.state.pane(pane).and_then(|p| p.follow.as_deref()) {
+            follow::start(follow.clone(), self.homes.claude.clone(), &handle);
+            self.bg.sessions.lock().unwrap().insert(pane, handle.clone());
+            return handle;
+        }
         // A coding agent shows its conversation again when it resumes, so its
         // terminal starts clean instead of under a copy of its old screen.
         let had_agent = self.state.pane(pane).is_some_and(|p| p.agent.is_some());
@@ -1740,6 +1764,27 @@ impl Core {
         handle.set_resume(self.remote_resume(pane));
         let open = OpenTerminal { pane, mode, size: handle.size(), start };
         handle.attach_remote(RemotePlan { host, open, preload_lines: settings.saved_scrollback_lines });
+    }
+
+    /// What a terminal is to follow to show the work that the sub-agents of
+    /// the agent in `pane` do in `folder`. `None` when there is no telling:
+    /// for other agents than Claude Code, and on a remote host.
+    pub fn sub_agents_of(&self, pane: PaneId, folder: &std::path::Path) -> Option<Follow> {
+        let agent = self.state.pane(pane)?.agent.as_ref().filter(|a| a.kind == AgentKind::Claude)?;
+        let session = agent.session_id.clone()?;
+        self.remote_of(pane).is_none().then(|| Follow { folder: folder.to_path_buf(), session })
+    }
+
+    /// Has the pane run a shell again, once one is started, instead of
+    /// showing sub-agents. Returns whether it showed them.
+    fn stop_following(&mut self, pane: PaneId, ops: &mut Vec<StoreOp>) -> bool {
+        let Some(p) = self.state.panes.get_mut(&pane).filter(|p| p.follow.is_some()) else { return false };
+        p.follow = None;
+        ops.push(StoreOp::UpsertPane(p.clone()));
+        if let Some(handle) = self.terminal(pane) {
+            handle.stop_following();
+        }
+        true
     }
 
     /// Whether the pane's program runs under a helper of its own (see [`host`]).
@@ -1872,6 +1917,7 @@ impl Core {
         ops: &mut Vec<StoreOp>,
     ) -> Result<Outcome> {
         self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
+        self.stop_following(pane, ops);
         let handle = self.ensure_session(pane, GridSize::default());
         // A shell that asks for an API key would take the line for that.
         let asks = handle.asks_for_key();
@@ -1920,6 +1966,7 @@ impl Core {
         let file = session.session_id.as_deref().map(|id| agent::key::keep_task(&self.data_dir, id, task));
         let file = file.transpose()?.flatten();
         let line = self.ask_line(pane, &session.launch_command(), file.as_deref())?;
+        self.stop_following(pane, ops);
         let handle = self.ensure_session(pane, GridSize::default());
         if !handle.is_running() {
             self.start_process(pane, &handle, false, None);
@@ -2504,6 +2551,7 @@ fn repair(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
                 cwd: None,
                 keep_running: false,
                 run: None,
+                follow: None,
                 created_at: model::now(),
             };
             state.panes.insert(id, pane.clone());

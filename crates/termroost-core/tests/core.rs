@@ -412,7 +412,7 @@ fn added_sessions_leave_the_user_where_they_are() {
     let shown = core.state().active_tab().unwrap().id;
     let tabs = |core: &Core| core.state().tabs_of(a).map(|t| t.id).collect::<Vec<_>>();
     let add = |core: &mut Core, title: &str, after| {
-        let added = Command::AddTab { project: a, title: Some(title.into()), working_dir: None, after };
+        let added = Command::AddTab { project: a, title: Some(title.into()), working_dir: None, after, follow: None };
         match core.dispatch(added).unwrap() {
             Outcome::Tab(tab) => tab,
             other => panic!("{other:?}"),
@@ -438,6 +438,95 @@ fn added_sessions_leave_the_user_where_they_are() {
     drop(core);
     let core = open(dir.path());
     assert_eq!(tabs(&core), [first, worker, second, last, other]);
+}
+
+/// Writes what Claude Code keeps of a sub-agent of `session` that ran
+/// `command`, and whether it is done.
+fn write_sub_agent(dir: &Path, session: &str, name: &str, command: &str, finished: bool) {
+    let project = test_homes(dir).claude.join("projects").join("p");
+    let folder = project.join(session).join("subagents");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(project.join(format!("{session}.jsonl")), "{}\n").unwrap();
+    let meta = if finished { r#", "finished": true"# } else { "" };
+    std::fs::write(folder.join("agent-1.meta.json"), format!(r#"{{"description": "{name}"{meta}}}"#)).unwrap();
+    let command = command.replace('\\', "/");
+    let entry = format!(
+        r#"{{"parentUuid": null, "type":"assistant", "timestamp": "2026-12-21T20:03:08.000Z", "message": {{"content":
+        [{{"type": "tool_use", "id": "1", "name": "Bash", "input": {{"command": "{command}"}}}}]}}}}"#
+    );
+    std::fs::write(folder.join("agent-1.jsonl"), entry.replace('\n', "") + "\n").unwrap();
+}
+
+#[test]
+fn a_session_shows_what_sub_agents_do() {
+    const SESSION: &str = "0b7e0c4e-1d8f-4a43-9a43-1f0c3f9b2a11";
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("app-fix");
+    std::fs::create_dir(&worktree).unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("a-shell", None)))).unwrap();
+    let project = create_project(&mut core, "app", dir.path());
+    let own = only_pane(&core);
+    assert_eq!(core.sub_agents_of(own, &worktree), None, "no agent there");
+    let args = format!("--resume {SESSION}");
+    core.dispatch(Command::StartAgent { pane: own, kind: AgentKind::Codex, args: args.clone() }).unwrap();
+    assert_eq!(core.sub_agents_of(own, &worktree), None, "Codex keeps no such record");
+    core.dispatch(Command::StartAgent { pane: own, kind: AgentKind::Claude, args }).unwrap();
+    let follow = core.sub_agents_of(own, &worktree).expect("Claude Code");
+    let session = follow.session.clone();
+    assert_eq!(follow.folder, worktree);
+
+    let added = Command::AddTab {
+        project,
+        title: Some("fix".into()),
+        working_dir: Some(worktree.clone()),
+        after: None,
+        follow: Some(Box::new(follow)),
+    };
+    let Outcome::Tab(tab) = core.dispatch(added).unwrap() else { panic!() };
+    let pane = core.state().tab(tab).unwrap().layout.first_pane();
+    assert_eq!(only_pane(&core), own, "not gone to");
+    let handle = core.terminal(pane).expect("shows them though nobody looks");
+    assert_eq!((handle.following(), handle.is_running()), (Some(vec![]), false));
+    assert!(handle.activity().is_idle());
+
+    // One comes, and works.
+    write_sub_agent(dir.path(), &session, "Fix the login", &format!("cd {} && make it", worktree.display()), false);
+    wait_for_text(&mut core, pane, "make it");
+    let shown = screen_text(&core, pane);
+    assert!(shown.contains("Fix the login") && !shown.contains("&&"), "that it goes there says nothing: {shown}");
+    assert_eq!(handle.title().as_deref(), Some("Fix the login"));
+    assert!(handle.activity().agent_working);
+    write_sub_agent(dir.path(), &session, "Fix the login", &format!("cd {} && make it", worktree.display()), true);
+    wait_for(&mut core, Duration::from_secs(10), |_, _| handle.activity().is_idle());
+    // Typing does nothing to it, and it draws itself anew for its width.
+    handle.text("x");
+    handle.resize(GridSize { cols: 60, rows: 12, cell_width: 8, cell_height: 16 });
+    wait_for(&mut core, Duration::from_secs(10), |c, _| screen_text(c, pane).matches("Fix the login").count() == 1);
+
+    // It shows them again after a restart, once it is gone to.
+    drop(handle);
+    drop(core);
+    let mut core = open(dir.path());
+    assert!(core.terminal(pane).is_none());
+    core.dispatch(Command::SelectTab(tab)).unwrap();
+    wait_for_text(&mut core, pane, "make it");
+
+    // A shell beside it leaves it; one started in it takes its place, for good.
+    let Outcome::Pane(shell) = core.dispatch(Command::SplitPane { pane, axis: Axis::Horizontal }).unwrap() else {
+        panic!()
+    };
+    wait_for_text(&mut core, shell, "a-shell");
+    let handle = core.terminal(pane).unwrap();
+    assert!(handle.following().is_some_and(|shown| shown.len() == 1));
+    core.dispatch(Command::RestartPane(pane)).unwrap();
+    wait_for_text(&mut core, pane, "a-shell");
+    assert!(handle.following().is_none() && handle.is_running());
+    assert_eq!(core.state().pane(pane).unwrap().follow, None);
+    drop(handle);
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(core.state().pane(pane).unwrap().follow, None);
 }
 
 #[test]

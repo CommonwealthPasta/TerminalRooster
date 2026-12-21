@@ -1360,6 +1360,18 @@ fn read_claude_registry(claude_home: &Path, pid: u32) -> Option<(String, Option<
     Some((reg.session_id, start))
 }
 
+/// When the Claude Code that has the session `id` now started, in
+/// milliseconds since the epoch; `None` if none does.
+pub(crate) fn claude_session_started(claude_home: &Path, id: &str) -> Option<i64> {
+    let entries = std::fs::read_dir(claude_home.join("sessions")).ok()?;
+    entries.flatten().find_map(|e| {
+        let pid = e.file_name().to_str()?.strip_suffix(".json")?.parse().ok()?;
+        let (session, start) = read_claude_registry(claude_home, pid)?;
+        // One left by a crash names a process that is gone.
+        (session == id && start_matches(pid, start)).then(|| crate::subagents::process_started_ms(pid)).flatten()
+    })
+}
+
 #[derive(Deserialize)]
 struct GrokEntry {
     session_id: String,

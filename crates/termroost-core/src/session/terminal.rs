@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use alacritty_terminal::event::{Event as AEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -21,6 +21,7 @@ use crate::agent::AgentKind;
 use crate::alert::{AgentEvent, Alert, Tracker};
 use crate::command::Event;
 use crate::detect::{AgentHomes, ObservedAgent, Program};
+use crate::follow::{Followed, Stage};
 use crate::host::client::{self, Connected, Connection, Duplex, HostCommand, HostLink, LinkQueue};
 use crate::host::proto::{self, ConnInfo, Exited, FrameReader, Refusal, Spec, Welcome};
 use crate::model::PaneId;
@@ -256,6 +257,15 @@ pub(crate) struct Shared {
     output_hook: Mutex<Option<OutputHook>>,
     /// Holds back what the user types until the shell asks for an API key.
     key_question: Mutex<KeyQuestion>,
+    /// The sub-agents it shows, while it does that instead of running a
+    /// program. Locked before the term, never after.
+    following: Mutex<Option<Following>>,
+}
+
+/// See [`TerminalHandle::start_following`].
+struct Following {
+    run: u64,
+    shown: Vec<Followed>,
 }
 
 impl Shared {
@@ -574,6 +584,7 @@ impl TerminalHandle {
             resume: Mutex::new(Resume::default()),
             output_hook: Mutex::new(None),
             key_question: Mutex::new(KeyQuestion::default()),
+            following: Mutex::new(None),
         });
         let config = term::Config { scrolling_history: scrollback_lines, ..Default::default() };
         let term = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
@@ -601,8 +612,67 @@ impl TerminalHandle {
         self.0.shared.wake();
     }
 
+    /// Has the terminal show sub-agents, which another thread draws with
+    /// [`Self::show_followed`] (see [`crate::follow`]). It runs nothing, and
+    /// stops this when something is started in it. Returns what the other
+    /// thread names it by.
+    pub(crate) fn start_following(&self) -> u64 {
+        let shared = &self.0.shared;
+        let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        *shared.following.lock().unwrap() = Some(Following { run, shown: Vec::new() });
+        self.set_ended();
+        // There is nothing to type into.
+        self.replay(b"\x1b[?25l");
+        shared.wake();
+        run
+    }
+
+    /// Prints `drawn`, and says how the sub-agents it shows stand. `false`
+    /// once it doesn't show them any more.
+    pub(crate) fn show_followed(&self, run: u64, drawn: &str, shown: Vec<Followed>) -> bool {
+        let shared = &self.0.shared;
+        // Held until it is printed, so nothing is once this has stopped.
+        let mut following = shared.following.lock().unwrap();
+        let Some(now) = following.as_mut().filter(|f| f.run == run) else { return false };
+        let changed = now.shown != shown;
+        now.shown = shown;
+        if !drawn.is_empty() {
+            self.replay(drawn.as_bytes());
+        }
+        drop(following);
+        if changed {
+            shared.send(Event::ActivityChanged(shared.pane));
+        }
+        if changed || !drawn.is_empty() {
+            shared.wake();
+        }
+        true
+    }
+
+    /// The sub-agents the terminal shows, while it does that instead of
+    /// running a program ([`crate::Command::AddTab`]): none until one works
+    /// in the folder.
+    pub fn following(&self) -> Option<Vec<Followed>> {
+        self.0.shared.following.lock().unwrap().as_ref().map(|f| f.shown.clone())
+    }
+
+    /// What it showed stays, above what comes.
+    pub(crate) fn stop_following(&self) {
+        if self.0.shared.following.lock().unwrap().take().is_some() {
+            self.replay(b"\x1b[?25h");
+            self.0.shared.send(Event::ActivityChanged(self.pane()));
+            self.0.shared.wake();
+        }
+    }
+
+    /// The terminal, for as long as something else keeps it.
+    pub(crate) fn downgrade(&self) -> WeakTerminal {
+        WeakTerminal(Arc::downgrade(&self.0))
+    }
+
     /// Starts (or restarts) the shell process.
     pub(crate) fn spawn(&self, spec: &SpawnSpec) -> std::io::Result<()> {
+        self.stop_following();
         let shared = &self.0.shared;
         if let Some(old) = shared.link.lock().unwrap().take() {
             old.end();
@@ -699,6 +769,7 @@ impl TerminalHandle {
 
     /// Runs `connect` on a thread of its own as the terminal's link to a helper.
     fn attach_with(&self, connect: impl FnOnce(&Arc<Session>, u64, &HostLink, LinkQueue) + Send + 'static) {
+        self.stop_following();
         let shared = &self.0.shared;
         if let Some(old) = shared.link.lock().unwrap().take() {
             old.detach();
@@ -759,6 +830,7 @@ impl TerminalHandle {
 
     /// Stops the shell process (the content is kept), a helper's too.
     pub(crate) fn shutdown(&self) {
+        self.stop_following();
         self.0.shared.shell_pid.store(0, Ordering::Release);
         if let Some(link) = self.0.shared.link.lock().unwrap().take() {
             link.end();
@@ -883,6 +955,13 @@ impl TerminalHandle {
     /// What runs in the terminal now. [`Event::ActivityChanged`] tells when
     /// this changes.
     pub fn activity(&self) -> Activity {
+        if let Some(shown) = self.following() {
+            let working = shown.iter().filter(|f| f.stage == Stage::Working);
+            let agent = Some(AgentKind::Claude);
+            let programs = working.map(|f| Program { name: f.name.clone(), agent, started_by: agent });
+            let programs: Vec<Program> = programs.collect();
+            return Activity { agent_working: !programs.is_empty(), programs };
+        }
         if !self.is_running() {
             return Activity::default();
         }
@@ -903,8 +982,13 @@ impl TerminalHandle {
         self.0.shared.set_programs(programs);
     }
 
-    /// Title set by the running program (OSC 0/2), if any.
+    /// Title set by the running program (OSC 0/2), if any, or the name of
+    /// the sub-agent shown: one that works, else the last.
     pub fn title(&self) -> Option<String> {
+        if let Some(shown) = self.following() {
+            let working = shown.iter().rev().find(|f| f.stage == Stage::Working);
+            return working.or(shown.last()).map(|f| f.name.clone());
+        }
         self.0.shared.title.lock().unwrap().clone().filter(|t| !t.is_empty())
     }
 
@@ -1026,9 +1110,15 @@ impl TerminalHandle {
             }
             *cur = size;
         }
+        let follows = self.following().is_some();
         {
             let mut term = self.0.term.lock();
-            resize_grid(&mut term, size);
+            if follows {
+                // No ConPTY draws over the lines that come down from the history.
+                term.resize(size);
+            } else {
+                resize_grid(&mut term, size);
+            }
             let mut pin = self.0.shared.pin.lock().unwrap();
             pin.resized();
             apply_pin(&mut term, &mut pin, false);
@@ -1171,6 +1261,15 @@ impl TerminalHandle {
             self.0.shared.bump();
         }
         snapshot::serialize(&*term, max_lines)
+    }
+}
+
+/// A terminal that may be gone (see [`TerminalHandle::downgrade`]).
+pub(crate) struct WeakTerminal(Weak<Session>);
+
+impl WeakTerminal {
+    pub fn upgrade(&self) -> Option<TerminalHandle> {
+        self.0.upgrade().map(TerminalHandle)
     }
 }
 

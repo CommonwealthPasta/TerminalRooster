@@ -119,6 +119,9 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE panes ADD COLUMN agent_key_session TEXT;
     UPDATE panes SET agent_key_session = agent_session WHERE agent_asks_key <> 0;
     "#,
+    // 13: terminals that show what sub-agents do (JSON of `follow::Follow`).
+    // NULL for the others; older versions start a shell in them.
+    "ALTER TABLE panes ADD COLUMN follow TEXT;",
 ];
 
 /// Gives notes of no project to the selected project, else the first. They
