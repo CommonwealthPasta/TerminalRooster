@@ -3,7 +3,7 @@
 //! files that changed and the folders they are in.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -123,20 +123,49 @@ fn status_of(entry: &StatusEntry<'_>) -> FileStatus {
 
 impl Repo {
     /// What is not committed in this working tree, file by file, counted as
-    /// [`Repo::changes`] counts it, and which of it the user ignored. Like
+    /// [`Repo::changes`] counts it but for files that only look changed (see
+    /// `unchanged_among`), and which of it the user ignored. Like
     /// it, it never takes the index lock.
     pub fn changed(&self) -> Result<Changed, String> {
         if let Some(out) = self.on_host(GitOp::Changed, Err) {
             return out;
         }
         let out = git(&self.worktree, &["--no-optional-locks", "status", "--porcelain", "-z"])?;
-        let entries = status_entries(&out);
+        let mut entries = status_entries(&out);
+        let unchanged = self.unchanged_among(&entries);
+        entries.retain(|e| !unchanged.contains(e.path));
         let ignored = self.ignored_among(&entries);
         let changes = entries.iter().map(|e| {
             let ignored = ignored.contains(e.path);
             (e.path, Change { status: status_of(e), ignored })
         });
         Ok(Changed::of(&self.worktree, changes))
+    }
+
+    /// The paths of git's status `entries` that it calls changed, and not
+    /// staged, though they hold just what the index does. Such a file was
+    /// written again with the line endings git turns back into its own
+    /// (with `core.autocrlf`), as a generator does over a checkout: `status`
+    /// takes its new size for a change without reading it, `diff` reads it.
+    /// The Changes page shows what `diff` does (see [`Repo::working_changes`]).
+    /// Nothing when git fails: the count is then status's.
+    fn unchanged_among<'a>(&self, entries: &[StatusEntry<'a>]) -> HashSet<&'a str> {
+        let listed: Vec<&str> =
+            entries.iter().filter(|e| e.staged == ' ' && e.unstaged == 'M').map(|e| e.path).collect();
+        if listed.is_empty() {
+            return HashSet::new();
+        }
+        let specs: Vec<String> = listed.iter().map(|p| format!(":(literal){p}")).collect();
+        let mut args = vec!["--no-optional-locks", "diff", "--name-only", "-z", "--no-renames", "--no-relative"];
+        // A Windows command line holds some 32,000 characters: past half of
+        // that, the whole working tree.
+        if specs.iter().map(|s| s.len() + 3).sum::<usize>() < 16_000 {
+            args.extend(["--end-of-options", "--"]);
+            args.extend(specs.iter().map(String::as_str));
+        }
+        let Ok(out) = git(&self.worktree, &args) else { return HashSet::new() };
+        let changed: HashSet<&str> = out.split('\0').collect();
+        listed.into_iter().filter(|p| !changed.contains(p)).collect()
     }
 }
 
@@ -291,5 +320,28 @@ mod tests {
         for path in ["Cargo.toml", "vendor", "vendor/x/lib.rs"] {
             assert_eq!(changed.at(&top.join(path)), Some(change(FileStatus::Untracked)), "{path}");
         }
+    }
+
+    #[test]
+    fn a_file_written_again_with_other_line_endings_is_no_change() {
+        let Some((_dir, repo)) = repo() else { return eprintln!("git not available; skipping") };
+        run(&repo, &["config", "core.autocrlf", "true"]);
+        run(&repo, &["config", "core.safecrlf", "false"]);
+        write(&repo, "generated.cc", "one\ntwo\n");
+        write(&repo, "main.rs", "one\n");
+        run(&repo, &["add", "-A"]);
+        repo.commit("first", false).unwrap();
+        // The same text with other line endings: a new size.
+        write(&repo, "generated.cc", "one\r\ntwo\r\n");
+        write(&repo, "main.rs", "two\n");
+        let status = run(&repo, &["--no-optional-locks", "status", "--porcelain"]);
+        assert_eq!(status, " M generated.cc\n M main.rs\n", "git status calls both changed");
+        let page = repo.working_changes().unwrap();
+        assert_eq!(page.unstaged.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["main.rs"], "the Changes page");
+
+        let changed = repo.changed().unwrap();
+        assert_eq!(changed.count(), Uncommitted { changes: 1, ignored: 0 });
+        assert_eq!(changed.at(&repo.worktree.join("generated.cc")), None);
+        assert_eq!(changed.at(&repo.worktree.join("main.rs")), Some(change(FileStatus::Modified)));
     }
 }
