@@ -21,6 +21,7 @@ The server is **off by default**. While it is off, agents can't reach the app.
 | --- | --- |
 | `list_sessions` | Lists the sessions: id, title, project, folder, the agents running in them, and whether the folder was deleted. The session the calling agent runs in is marked `"yours": true`. |
 | `close_session` | Closes a session by id. Its terminals stop, along with the programs and agents running in them. |
+| `open_worktree_session` | Opens a session in a linked git worktree that shows you what the agent's sub-agents do there (see [below](#watching-sub-agents)). |
 | `remove_worktree` | Removes a linked git worktree the way **Worktrees → Remove** does (see [Worktrees](features.md#worktrees)). |
 | `open_file` | Shows you a file, at a line if the agent gives one, in the editor files open in (see [Files](features.md#files)). |
 | `list_projects` | Lists the projects: id, name, folder, and group. The project of the session the calling agent runs in is marked `"yours": true`. Archived projects aren't listed. |
@@ -52,6 +53,17 @@ The server is **off by default**. While it is off, agents can't reach the app.
 - **Project:** Without `project`, the task goes to the project of the session the agent runs in, whichever project is on screen. With `project`, an id from `list_projects`, it goes to that project.
 - **Notification:** You are told as of other things agents do, as loudly as **Settings → Notifications** has it for agents (see [Notifications](notifications.md#tasks-added-by-agents)): the task goes in the list under the bell, and pops up in the window, or as a desktop notification while Terminal Rooster is in the background. **Show** on the pop-up, its entry under the bell, or a click on the desktop notification goes to the project and opens its **Tasks** tab.
 - **Refusals:** It refuses an archived project, and an id no project has. An agent that doesn't run in one of Terminal Rooster's terminals has to give `project`: the task doesn't go to the project on screen in its place.
+
+### Watching sub-agents
+
+An agent can have sub-agents work in git worktrees of their own. A sub-agent has no terminal: it runs inside the agent's process. `open_worktree_session` opens a session for you to follow one in. It takes the worktree's folder as an absolute `path`, and optionally a `title` and a `project` (an id from `list_projects`). The session goes right after the agent's own, you stay where you are, and a pop-up tells you.
+
+- **What you see:** What the sub-agent was told, what it says, the commands it runs with the start and end of their output, the edits it makes, and its report. It is a view: you can scroll and copy, but not type to the sub-agent. The bar at the bottom says whether it works, finished, or was stopped, and the sessions list shows a spinner while it works.
+- **Which sub-agents:** Those that do something in that folder. Each shows from its start as soon as it runs a command there or opens a file, so there may be a short wait. Several in one folder are shown together, each under its name.
+- **A shell:** Press **Enter** to open one in the worktree, below the view.
+- **After a restart:** The view shows again, for as long as Claude Code keeps the conversation (30 days, unless you changed its `cleanupPeriodDays`).
+- **Only Claude Code, on this computer:** The view reads the conversations Claude Code saves as it works. Their format is Claude Code's own and may change with a version, and then things may be missing from the view until Terminal Rooster is updated. For other agents, and for agents on another computer, the session has a shell.
+- **Refusals:** It refuses the repository's main working tree, and a folder that isn't a worktree of the project's repository. If a session works in the folder already, nothing is opened, and the agent is told which one it is.
 
 ### The code map
 
