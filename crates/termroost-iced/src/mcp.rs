@@ -558,7 +558,10 @@ impl App {
             ids[at..].iter().take_while(opened_here).last().copied().unwrap_or(own)
         });
         let agent = terminal.and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()));
-        let added = Command::AddTab { project, title, working_dir: Some(path.clone()), after, follow: None };
+        // What its sub-agents do there shows, rather than a shell.
+        let follow = terminal.and_then(|pane| self.core.sub_agents_of(pane, &path)).map(Box::new);
+        let follows = follow.is_some();
+        let added = Command::AddTab { project, title, working_dir: Some(path.clone()), after, follow };
         let Some(Outcome::Tab(tab)) = self.dispatch(added) else {
             let why = self.error.clone().unwrap_or_default();
             return refused(format!("Could not open a session in {}: {why}", path.display()));
@@ -571,10 +574,16 @@ impl App {
         }
         let named = s.tab(tab).map(|t| session_name(s, t)).unwrap_or_default();
         let where_ = if own.is_some() { ", after yours" } else { "" };
+        let shows = if follows {
+            " Its terminal shows what your sub-agents do there: each one once it runs a command or opens a file in \
+             that folder."
+        } else {
+            ""
+        };
         call.answer(ToolResult::ok(format!(
-            "Opened the session {named} (id {}) in {}{where_}. The user sees it in the sessions list, and was told. \
-             When the work there is merged or dropped, remove the worktree with remove_worktree: that closes the \
-             session too.",
+            "Opened the session {named} (id {}) in {}{where_}. The user sees it in the sessions list, and was \
+             told.{shows} When the work there is merged or dropped, remove the worktree with remove_worktree: that \
+             closes the session too.",
             tab.0,
             path.display()
         )));
@@ -1688,6 +1697,39 @@ mod tests {
         let shown = app.toasts.iter().find(|t| t.place == "feature · app").expect("a pop-up").about;
         let _ = app.update(Message::ShowNotified(shown));
         assert_eq!(app.active_tab_id(), Some(feature));
+    }
+
+    #[test]
+    fn a_session_claude_code_opens_shows_its_sub_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, from) = session_of(&app, projects[0]);
+        let pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        let started = Command::StartAgent { pane, kind: termroost_core::AgentKind::Claude, args: String::new() };
+        assert!(app.dispatch(started).is_some());
+        let worktree = dir.path().join("app-feature");
+        let opened = opens_session(&mut app, &worktree, None, None, &from);
+        assert!(!opened.is_error && opened.text.contains("shows what your sub-agents do there"), "{opened:?}");
+
+        let tab = tab_called(&app, "feature");
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        let follow = app.core.state().pane(pane).unwrap().follow.clone().expect("shows them");
+        assert_eq!(follow.folder, worktree);
+        let handle = app.core.terminal(pane).expect("at once");
+        assert_eq!(handle.following(), Some(vec![]));
+
+        // The bar says how they stand, and there is no agent to start in it.
+        let _ = app.update(Message::SelectTab(tab));
+        let mut ui = iced_test::simulator(app.view());
+        assert!(ui.find("Start agent").is_err());
+        drop(ui);
+        // Enter: a shell below, and it still shows them.
+        let _ = app.update(Message::Split(pane, termroost_core::Axis::Horizontal));
+        assert_eq!(app.core.state().tab(tab).unwrap().layout.panes().len(), 2);
+        assert_eq!(handle.following(), Some(vec![]));
     }
 
     #[test]
