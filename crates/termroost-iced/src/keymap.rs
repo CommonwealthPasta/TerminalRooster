@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
+use iced::widget::text_editor;
 use termroost_core as core;
 
 /// Where a shortcut applies. The same keys can do one thing in each.
@@ -197,8 +198,8 @@ impl Action {
             Action::FocusRight => ("focus_right", "Go to the terminal on the right", TERMINALS, &["Alt+Right"]),
             Action::FocusUp => ("focus_up", "Go to the terminal above", TERMINALS, &["Alt+Up"]),
             Action::FocusDown => ("focus_down", "Go to the terminal below", TERMINALS, &["Alt+Down"]),
-            Action::Copy => ("copy", "Copy", TERMINALS, &["Ctrl+Shift+C", "Ctrl+Insert"]),
-            Action::Paste => ("paste", "Paste", TERMINALS, &["Ctrl+Shift+V", "Shift+Insert"]),
+            Action::Copy => ("copy", "Copy", TERMINALS, COPY),
+            Action::Paste => ("paste", "Paste", TERMINALS, PASTE),
             Action::ScrollPageUp => ("scroll_page_up", "Scroll up a page", TERMINALS, &["Shift+PageUp"]),
             Action::ScrollPageDown => ("scroll_page_down", "Scroll down a page", TERMINALS, &["Shift+PageDown"]),
             Action::ScrollTop => ("scroll_top", "Scroll to the top", TERMINALS, &["Shift+Home"]),
@@ -270,6 +271,19 @@ impl Action {
 
 /// The heading the built-in editor's shortcuts are listed under.
 pub const EDITOR_GROUP: &str = "Editor";
+
+/// Copy and paste in terminals. On macOS also Cmd+C and Cmd+V, as in the
+/// system's own terminals: no program in a terminal gets Cmd keys there.
+const COPY: &[&str] = if cfg!(target_os = "macos") {
+    &["Cmd+C", "Ctrl+Shift+C", "Ctrl+Insert"]
+} else {
+    &["Ctrl+Shift+C", "Ctrl+Insert"]
+};
+const PASTE: &[&str] = if cfg!(target_os = "macos") {
+    &["Cmd+V", "Ctrl+Shift+V", "Shift+Insert"]
+} else {
+    &["Ctrl+Shift+V", "Shift+Insert"]
+};
 
 /// The key of a shortcut, without modifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -583,6 +597,9 @@ pub fn modifiers(m: Modifiers) -> core::Modifiers {
 
 /// Converts a key press into the core's GUI-neutral key input.
 pub fn key_input(key: &Key, physical: Physical, mods: Modifiers, text: Option<&str>) -> Option<core::KeyInput> {
+    if cmd_typed(key, mods) {
+        return None;
+    }
     let named = |k| Some(core::Key::Named(k));
     let k = match key {
         Key::Named(n) => match n {
@@ -627,6 +644,23 @@ pub fn key_input(key: &Key, physical: Physical, mods: Modifiers, text: Option<&s
         Key::Unidentified => None,
     }?;
     Some(core::KeyInput { key: k, mods: modifiers(mods), text: text.map(str::to_owned) })
+}
+
+/// Whether this is Cmd with a character on macOS, which types nothing there.
+/// It comes with that character as its text (Ctrl's elsewhere is a control
+/// character), so where no shortcut takes it, it would be typed.
+fn cmd_typed(key: &Key, mods: Modifiers) -> bool {
+    cfg!(target_os = "macos") && mods.logo() && matches!(key, Key::Character(_))
+}
+
+/// iced's own keys for a text editor, but for Cmd with a character on
+/// macOS: no shortcut took it, and it types nothing (see [`cmd_typed`]).
+pub fn text_keys<M>(press: text_editor::KeyPress) -> Option<text_editor::Binding<M>> {
+    let typed = cmd_typed(&press.key, press.modifiers);
+    match text_editor::Binding::from_key_press(press)? {
+        text_editor::Binding::Insert(_) if typed => None,
+        binding => Some(binding),
+    }
 }
 
 #[cfg(test)]
@@ -753,7 +787,7 @@ mod tests {
         assert_eq!(map.owner(Scope::App, &combo("Ctrl+Shift+N")), None, "the old default is gone");
         assert!(map.combos(Action::NewSession).is_empty(), "its default was taken");
         assert!(map.combos(Action::ToggleTasks).is_empty(), "explicitly no shortcut");
-        assert_eq!(map.combos(Action::Copy).len(), 2, "untouched actions keep their defaults");
+        assert_eq!(map.combos(Action::Copy), Action::Copy.defaults(), "untouched actions keep their defaults");
         assert_eq!(map.hint("Tasks", Action::ToggleTasks), "Tasks");
         assert_eq!(map.hint("New project", Action::NewProject), "New project (Ctrl+Shift+T)");
     }
@@ -765,7 +799,9 @@ mod tests {
         let copy = combo(&format!("{held}+C"));
         assert_eq!(combo("Mod+C"), copy, "the key editing shortcuts are held with");
         assert_eq!(map.owner(Scope::Editor, &copy), Some(Action::EditorCopy));
-        assert_eq!(map.owner(Scope::App, &copy), None, "terminals keep Ctrl+C");
+        // Terminals keep Ctrl+C; on macOS they copy with Cmd+C, as the editor does.
+        let outside = if cfg!(target_os = "macos") { Some(Action::Copy) } else { None };
+        assert_eq!(map.owner(Scope::App, &copy), outside);
         assert_eq!(map.owner(Scope::Editor, &combo("Ctrl+Shift+C")), None, "the app's, as it is in terminals");
         assert_eq!(Action::EditorCopy.scope(), Scope::Editor);
         assert_eq!(Action::Copy.scope(), Scope::App);
@@ -773,7 +809,25 @@ mod tests {
         let key = Key::Character("c".into());
         let mods = if cfg!(target_os = "macos") { Modifiers::LOGO } else { Modifiers::CTRL };
         assert_eq!(map.editor_action(&key, Physical::Code(ctrl_c), mods), Some(Action::EditorCopy));
-        assert_eq!(map.action(&key, Physical::Code(ctrl_c), mods), None);
+        assert_eq!(map.action(&key, Physical::Code(ctrl_c), mods), outside);
+    }
+
+    #[test]
+    fn cmd_with_a_character_types_nothing_on_macos() {
+        let physical = |code| Physical::Code(code);
+        let s = Key::Character("s".into());
+        let typed = key_input(&s, physical(iced::keyboard::key::Code::KeyS), Modifiers::LOGO, Some("s"));
+        assert_eq!(typed.is_none(), cfg!(target_os = "macos"), "Cmd+S in a terminal");
+        let plain = key_input(&s, physical(iced::keyboard::key::Code::KeyS), Modifiers::empty(), Some("s"));
+        assert!(plain.is_some_and(|k| k.text.as_deref() == Some("s")));
+        // Cmd with a key that isn't a character still goes to the program.
+        let left = key_input(
+            &Key::Named(Named::ArrowLeft),
+            physical(iced::keyboard::key::Code::ArrowLeft),
+            Modifiers::LOGO,
+            None,
+        );
+        assert!(left.is_some());
     }
 
     #[test]

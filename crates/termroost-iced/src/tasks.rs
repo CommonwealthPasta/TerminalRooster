@@ -248,7 +248,7 @@ fn task_keys(keymap: &Keymap, press: KeyPress) -> Option<Binding<Message>> {
         Key::Named(Named::Enter) => Some(Binding::Custom(Message::TaskEditCommit)),
         // The app stops changing the task; iced would only let go of the keyboard.
         Key::Named(Named::Escape) => None,
-        _ => Binding::from_key_press(press),
+        _ => crate::keymap::text_keys(press),
     }
 }
 
@@ -304,7 +304,10 @@ mod tests {
             press(Key::Character(c.into()), code, mods, (!mods.control()).then_some(c))
         };
         assert_eq!(b(letter("a", Code::KeyA, none)), "insert 'a'");
-        assert_eq!(b(letter("v", Code::KeyV, ctrl)), "paste");
+        // Held with what the editing shortcuts are.
+        let held = if cfg!(target_os = "macos") { Modifiers::LOGO } else { Modifiers::CTRL };
+        assert_eq!(b(letter("v", Code::KeyV, held)), "paste");
+        assert_eq!(b(letter("s", Code::KeyS, held)), "none", "types nothing");
         assert_eq!(b(letter("k", Code::KeyK, ctrl_shift)), "none", "Show / hide tasks reaches the app");
     }
 

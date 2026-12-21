@@ -285,7 +285,7 @@ fn message_keys(keymap: &Keymap, doc: DocId, press: KeyPress) -> Option<Binding<
     if keymap.action(&press.key, press.physical_key, press.modifiers).is_some_and(|a| !a.in_terminal()) {
         return None;
     }
-    Binding::from_key_press(press)
+    crate::keymap::text_keys(press)
 }
 
 /// The items of a line's menu that copy, among the changes: the lines

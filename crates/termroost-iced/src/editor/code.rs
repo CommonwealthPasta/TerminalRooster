@@ -1076,7 +1076,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for CodeEditor<'_, M
                 };
                 let binding = match &self.key_binding {
                     Some(key_binding) => key_binding(press),
-                    None => Binding::from_key_press(press),
+                    None => crate::keymap::text_keys(press),
                 };
                 if let Some(binding) = binding {
                     if !matches!(binding, Binding::Unfocus) {

@@ -574,7 +574,7 @@ fn binding(keymap: &Keymap, note: Option<NoteId>, press: KeyPress) -> Option<Bin
         // iced lets go of the keyboard on Escape, then typing goes nowhere.
         Key::Named(Named::Escape) => None,
         Key::Named(Named::Tab) if mods.is_empty() => Some(Binding::Insert('\t')),
-        _ => Binding::from_key_press(press),
+        _ => crate::keymap::text_keys(press),
     }
 }
 
@@ -619,17 +619,19 @@ mod tests {
         let b = |p| describe(binding(&keymap, Some(NoteId(1)), p));
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        // What the editing shortcuts are held with.
+        let held = if cfg!(target_os = "macos") { Modifiers::LOGO } else { Modifiers::CTRL };
         let letter = |c: &str, code, mods: Modifiers| {
             // With Ctrl held the text is a control character, as on Windows.
             press(Key::Character(c.into()), code, mods, (!mods.control()).then_some(c))
         };
-        assert_eq!(b(letter("z", Code::KeyZ, ctrl)), "undo");
-        assert_eq!(b(letter("y", Code::KeyY, ctrl)), "redo");
-        assert_eq!(b(letter("z", Code::KeyZ, ctrl_shift)), "redo");
-        assert_eq!(b(letter("v", Code::KeyV, ctrl)), "paste");
+        assert_eq!(b(letter("z", Code::KeyZ, held)), "undo");
+        assert_eq!(b(letter("y", Code::KeyY, held)), "redo");
+        assert_eq!(b(letter("z", Code::KeyZ, held | Modifiers::SHIFT)), "redo");
+        assert_eq!(b(letter("v", Code::KeyV, held)), "paste");
         assert_eq!(b(letter("v", Code::KeyV, ctrl_shift)), "paste");
         assert_eq!(b(letter("a", Code::KeyA, Modifiers::empty())), "insert 'a'");
-        assert_eq!(b(letter("s", Code::KeyS, ctrl)), "none", "nothing to save: notes keep themselves");
+        assert_eq!(b(letter("s", Code::KeyS, held)), "none", "nothing to save: notes keep themselves");
         assert_eq!(b(letter("k", Code::KeyK, ctrl_shift)), "none", "Show / hide tasks reaches the app");
         let named = |key, code, mods| press(Key::Named(key), code, mods, None);
         assert_eq!(b(named(Named::Tab, Code::Tab, Modifiers::empty())), "insert '\\t'");

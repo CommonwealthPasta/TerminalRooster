@@ -88,7 +88,7 @@ pub fn binding(keymap: &Keymap, doc: DocId, ways: Ways, press: KeyPress) -> Opti
         // iced's own Ctrl+C, X, V and A: the shortcuts above stand in for
         // them, so one that was changed or removed is gone from its old keys.
         _ if mods.command() && matches!(press.key.to_latin(press.physical_key), Some('c' | 'x' | 'v' | 'a')) => None,
-        _ => Binding::from_key_press(press),
+        _ => crate::keymap::text_keys(press),
     }
 }
 
@@ -178,6 +178,8 @@ mod tests {
         let custom = BTreeMap::from([
             ("editor_copy".to_owned(), vec!["F9".to_owned()]),
             ("editor_save".to_owned(), vec!["Ctrl+Shift+F".to_owned()]),
+            // Not macOS's Cmd+C, which terminals copy with and so the editor too.
+            ("copy".to_owned(), vec!["Ctrl+Shift+C".to_owned()]),
         ]);
         let keymap = Keymap::new(&custom);
         let b = |p| describe(binding(&keymap, DocId(1), Ways::default(), p));

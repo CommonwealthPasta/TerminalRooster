@@ -784,13 +784,15 @@ mod tests {
         let key = |c: &str, code| (Key::Character(c.into()), Physical::Code(code));
         let (copy, all) = (key("c", Code::KeyC), key("a", Code::KeyA));
 
-        assert!(app.commit_key(&copy.0, copy.1, Modifiers::CTRL).is_none(), "nothing selected: Ctrl+C is left alone");
+        // Cmd on macOS.
+        let command = Modifiers::COMMAND;
+        assert!(app.commit_key(&copy.0, copy.1, command).is_none(), "nothing selected: Ctrl+C is left alone");
         send(&mut app, GitViewMsg::SelectFrom(id, at(0, 0, 4), Grab::Caret));
         send(&mut app, GitViewMsg::SelectTo(id, at(0, 0, 9)));
         send(&mut app, GitViewMsg::SelectDone(id));
         send(&mut app, GitViewMsg::SelectTo(id, at(0, 0, 12)));
         assert_eq!(selected(&mut app).as_deref(), Some("total"), "let go, it stays");
-        assert!(app.commit_key(&copy.0, copy.1, Modifiers::CTRL).is_some(), "Ctrl+C copies it");
+        assert!(app.commit_key(&copy.0, copy.1, command).is_some(), "Ctrl+C copies it");
         assert!(app.commit_key(&copy.0, copy.1, Modifiers::empty()).is_none());
 
         // Its menu copies it too, or the line; a deleted file's lines have
@@ -812,7 +814,7 @@ mod tests {
         assert_eq!(app.line_menu, None, "copying closes the menu");
 
         // Ctrl+A selects all, over the files.
-        assert!(app.commit_key(&all.0, all.1, Modifiers::CTRL).is_some());
+        assert!(app.commit_key(&all.0, all.1, command).is_some());
         assert_eq!(selected(&mut app).as_deref(), Some("let total = a + b;\ntotal\nfn gone() {}"));
 
         // Selecting in the message instead unselects; so does folding.

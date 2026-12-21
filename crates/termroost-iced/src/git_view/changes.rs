@@ -838,7 +838,8 @@ mod tests {
     #[test]
     fn lines_are_chosen_one_by_one_or_as_a_range() {
         let none = keyboard::Modifiers::empty();
-        let (shift, ctrl) = (keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL);
+        // Lines are added and taken out with Cmd on macOS.
+        let (shift, ctrl) = (keyboard::Modifiers::SHIFT, keyboard::Modifiers::COMMAND);
         let mut d = doc();
         let press = |d: &mut ChangesDoc, line, mods| d.choose(Section::Unstaged, "f.txt".into(), 0, line, mods);
 

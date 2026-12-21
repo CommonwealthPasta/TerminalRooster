@@ -453,10 +453,12 @@ mod tests {
         let keymap = Keymap::new(&BTreeMap::new());
         let b = |p| format!("{:?}", read_only_keys(&keymap, p));
         let (ctrl, shift) = (Modifiers::CTRL, Modifiers::SHIFT);
-        assert_eq!(b(letter("c", Code::KeyC, ctrl)), "Some(Copy)");
+        // Cmd on macOS.
+        let command = Modifiers::COMMAND;
+        assert_eq!(b(letter("c", Code::KeyC, command)), "Some(Copy)");
         assert_eq!(b(letter("c", Code::KeyC, ctrl | shift)), "Some(Copy)", "the terminals' copy");
         assert_eq!(b(named(Named::Insert, Code::Insert, ctrl)), "Some(Copy)", "Ctrl+Insert");
-        assert_eq!(b(letter("a", Code::KeyA, ctrl)), "Some(SelectAll)");
+        assert_eq!(b(letter("a", Code::KeyA, command)), "Some(SelectAll)");
         assert_eq!(
             b(named(Named::ArrowRight, Code::ArrowRight, shift)),
             format!("{:?}", Some(Binding::<Message>::Select(Motion::Right)))
@@ -464,8 +466,8 @@ mod tests {
         assert_eq!(b(named(Named::Escape, Code::Escape, Modifiers::empty())), "Some(Unfocus)");
         for (what, p) in [
             ("typing", letter("a", Code::KeyA, Modifiers::empty())),
-            ("pasting", letter("v", Code::KeyV, ctrl)),
-            ("cutting", letter("x", Code::KeyX, ctrl)),
+            ("pasting", letter("v", Code::KeyV, command)),
+            ("cutting", letter("x", Code::KeyX, command)),
             ("Backspace", named(Named::Backspace, Code::Backspace, Modifiers::empty())),
             ("Enter", named(Named::Enter, Code::Enter, Modifiers::empty())),
             ("an app shortcut", letter("f", Code::KeyF, ctrl | shift)),
