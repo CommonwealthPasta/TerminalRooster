@@ -20,6 +20,9 @@ const MAX_STOPS: usize = 30;
 const MAX_TITLE_CHARS: usize = 120;
 /// The most characters said of one of them.
 const MAX_NOTE_CHARS: usize = 600;
+/// The most characters a session opened with [`Tool::OpenWorktreeSession`]
+/// is called: the sessions list is narrow.
+const MAX_SESSION_TITLE_CHARS: usize = 80;
 
 /// A place that [`Tool::ShowOnCodeMap`] shows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,17 @@ pub enum Tool {
     ListSessions,
     /// Close a session; its terminals stop.
     CloseSession { session: TabId },
+    /// Open a session of a project in a linked git worktree, for the user
+    /// to follow the work done there.
+    OpenWorktreeSession {
+        /// The folder the session works in, in the worktree.
+        path: PathBuf,
+        /// What the session is called; `None`: after the worktree's branch.
+        title: Option<String>,
+        /// The project it is a session of; `None`: the project of the
+        /// session the agent runs in.
+        project: Option<ProjectId>,
+    },
     /// Remove a linked git worktree, closing the sessions working in it.
     RemoveWorktree {
         /// The worktree's top folder.
@@ -120,6 +134,13 @@ impl std::fmt::Debug for Logged<'_> {
             Tool::AddTask { title, project } => {
                 f.debug_struct("AddTask").field("chars", &title.chars().count()).field("project", project).finish()
             }
+            // A session may be called after the work it is for.
+            Tool::OpenWorktreeSession { path, title, project } => f
+                .debug_struct("OpenWorktreeSession")
+                .field("path", path)
+                .field("chars", &title.as_ref().map(|t| t.chars().count()))
+                .field("project", project)
+                .finish(),
             Tool::SearchCodeMap { path, query } => {
                 f.debug_struct("SearchCodeMap").field("path", path).field("chars", &query.chars().count()).finish()
             }
@@ -163,6 +184,7 @@ impl BranchChoice {
 
 const LIST_SESSIONS: &str = "list_sessions";
 const CLOSE_SESSION: &str = "close_session";
+const OPEN_WORKTREE_SESSION: &str = "open_worktree_session";
 const REMOVE_WORKTREE: &str = "remove_worktree";
 const OPEN_FILE: &str = "open_file";
 const LIST_PROJECTS: &str = "list_projects";
@@ -201,6 +223,47 @@ pub(crate) fn list() -> Value {
                 "additionalProperties": false,
             },
             "annotations": { "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+        },
+        {
+            "name": OPEN_WORKTREE_SESSION,
+            "title": "Open worktree session",
+            "description": "Opens a Terminal Rooster session in a linked git worktree, for the user to follow the \
+                work done there: the sessions list shows its branch, its uncommitted changes and its commits that \
+                no main branch has, and its files and Git tab are a click away. Call it when you start a \
+                sub-agent that works in a worktree of its own, or when you are such a sub-agent, once the \
+                worktree is there; once per worktree. The session goes right after the one you run in, without \
+                taking the user away from what they look at, and a pop-up tells them; its terminal starts when \
+                they open it. When the work there is merged or dropped, remove the worktree with \
+                remove_worktree, which closes its sessions too. If a session of the project works in that \
+                folder already, nothing is opened and the answer names that one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "The worktree's folder, as an absolute path.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "maxLength": MAX_SESSION_TITLE_CHARS,
+                        "description": "What the session is called in the list, in a few words, such as what \
+                            the sub-agent works on. Without it, the worktree's branch.",
+                    },
+                    "project": {
+                        "type": "integer",
+                        "description": "The project's id, from list_projects. Without it, the project of the \
+                            session you run in.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
         },
         {
             "name": REMOVE_WORKTREE,
@@ -509,6 +572,7 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
     let known: &[&str] = match name {
         LIST_SESSIONS => &[],
         CLOSE_SESSION => &["session"],
+        OPEN_WORKTREE_SESSION => &["path", "title", "project"],
         REMOVE_WORKTREE => &["path", "discard_changes", "branch"],
         OPEN_FILE => &["path", "line"],
         LIST_PROJECTS => &[],
@@ -551,6 +615,13 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
         }
     };
     let place = |arg: &str| absolute(arg, required(arg)?);
+    let project = || match args.get("project") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let id = v.as_i64().ok_or_else(|| wrong("project", "a project id from list_projects"))?;
+            Ok(Some(ProjectId(id)))
+        }
+    };
     match name {
         LIST_SESSIONS => Ok(Tool::ListSessions),
         CLOSE_SESSION => {
@@ -580,14 +651,17 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             if title.chars().count() > MAX_TASK_CHARS {
                 return Err(wrong("title", &format!("at most {MAX_TASK_CHARS} characters")));
             }
-            let project = match args.get("project") {
-                None | Some(Value::Null) => None,
-                Some(v) => {
-                    let id = v.as_i64().ok_or_else(|| wrong("project", "a project id from list_projects"))?;
-                    Some(ProjectId(id))
-                }
-            };
-            Ok(Tool::AddTask { title, project })
+            Ok(Tool::AddTask { title, project: project()? })
+        }
+        OPEN_WORKTREE_SESSION => {
+            // As the system writes it: `\` all through on Windows.
+            let path: PathBuf = path("a folder")?.components().collect();
+            // On one line, as the list shows it.
+            let title = optional("title")?.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
+            if title.as_ref().is_some_and(|t| t.chars().count() > MAX_SESSION_TITLE_CHARS) {
+                return Err(wrong("title", &format!("at most {MAX_SESSION_TITLE_CHARS} characters")));
+            }
+            Ok(Tool::OpenWorktreeSession { path, title, project: project()? })
         }
         READ_CODE_MAP => Ok(Tool::ReadCodeMap { place: place("place")? }),
         SEARCH_CODE_MAP => Ok(Tool::SearchCodeMap { path: path("a file or folder")?, query: required("query")? }),
@@ -667,7 +741,8 @@ mod tests {
     fn every_listed_tool_parses() {
         let tools = list();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        let sessions = [LIST_SESSIONS, CLOSE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK];
+        let sessions =
+            [LIST_SESSIONS, CLOSE_SESSION, OPEN_WORKTREE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK];
         let code = [READ_CODE_MAP, SEARCH_CODE_MAP, SHOW_ON_CODE_MAP, LINK_CODE, UNLINK_CODE, LIST_CODE_LINKS];
         assert_eq!(names, [&sessions[..], &code].concat());
         for t in tools.as_array().unwrap() {
@@ -747,6 +822,50 @@ mod tests {
             );
         }
         assert_eq!(refused(json!({"title": "Fix the build", "session": 3})), "add_task takes no argument session.");
+    }
+
+    #[test]
+    fn worktree_session_calls() {
+        let dir = std::env::temp_dir().join("app-feature");
+        let path = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            parse("open_worktree_session", &args(json!({"path": path}))),
+            Ok(Tool::OpenWorktreeSession { path: dir.clone(), title: None, project: None })
+        );
+        // On one line, and as the system writes the path.
+        let dotted = format!("{}/./src/..//", dir.display());
+        let Ok(Tool::OpenWorktreeSession { path: read, title, project }) = parse(
+            "open_worktree_session",
+            &args(json!({"path": dotted, "title": " Fix the\n login  page ", "project": 4})),
+        ) else {
+            panic!("not read")
+        };
+        assert_eq!(read.as_os_str(), dir.join("src").join("..").as_os_str());
+        assert_eq!((title.as_deref(), project), (Some("Fix the login page"), Some(ProjectId(4))));
+        // Called with as much as a session's name takes.
+        let longest = "é".repeat(MAX_SESSION_TITLE_CHARS);
+        assert!(parse("open_worktree_session", &args(json!({"path": path, "title": longest}))).is_ok());
+
+        let refused = |a: Value| match parse("open_worktree_session", &args(a)) {
+            Err(ParseError::Arguments(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({})), "path must be given.");
+        assert_eq!(refused(json!({"path": "app-feature"})), "path must be an absolute path.");
+        assert_eq!(refused(json!({"path": path, "title": 7})), "title must be a text.");
+        assert_eq!(
+            refused(json!({"path": path, "title": format!("{longest}é")})),
+            "title must be at most 80 characters."
+        );
+        assert_eq!(
+            refused(json!({"path": path, "project": "app"})),
+            "project must be a project id from list_projects."
+        );
+        assert_eq!(refused(json!({"path": path, "branch": "x"})), "open_worktree_session takes no argument branch.");
+        // A log gets where, not what it is called.
+        let tool = Tool::OpenWorktreeSession { path: dir, title: Some("secret".into()), project: None };
+        assert!(!format!("{:?}", tool.logged()).contains("secret"));
+        assert_eq!(serde_json::from_str::<Tool>(&serde_json::to_string(&tool).unwrap()).unwrap(), tool);
     }
 
     #[test]

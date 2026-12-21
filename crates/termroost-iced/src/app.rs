@@ -998,6 +998,9 @@ pub struct App {
     pub(crate) mcp_runs: u64,
     /// The files agents asked to open that are still being read.
     pub(crate) mcp_opening: Vec<McpOpening>,
+    /// Sessions agents opened in worktrees, each with the session of the
+    /// agent that opened it, which the next one it opens follows too.
+    pub(crate) opened_from: HashMap<TabId, TabId>,
     closing: bool,
 }
 
@@ -1153,6 +1156,7 @@ impl App {
             mcp_exe: None,
             mcp_runs: 0,
             mcp_opening: Vec::new(),
+            opened_from: HashMap::new(),
             closing: false,
         };
         notify::init(app.core.data_dir());
@@ -3171,6 +3175,24 @@ impl App {
         let Some(place) = self.place(about).filter(|_| level != Level::Off) else { return Task::none() };
         let notice = Notice::task_added(agent, text);
         tracing::debug!(%project, headline = %notice.headline, "notification");
+        let entry = self.inbox.push(about, notice.clone(), chrono::Local::now().timestamp());
+        if level != Level::Prominent {
+            return Task::none();
+        }
+        self.pop_up(Toast { about, entry, notice, place, shown: Instant::now() }, false)
+    }
+
+    /// A session an agent (`agent`: its name, when known) opened in the
+    /// worktree folder `folder`: says so as loudly as the user chose for
+    /// what agents do, as of a task added (see `task_added`). It was
+    /// opened out of view, so the pop-up's Show goes there.
+    pub(crate) fn session_opened(&mut self, tab: TabId, agent: Option<&str>, folder: &str) -> Task<Message> {
+        let level = self.prefs.level(Category::Agent);
+        let Some(pane) = self.core.state().tab(tab).map(|t| t.layout.first_pane()) else { return Task::none() };
+        let about = About::Pane(pane);
+        let Some(place) = self.place(about).filter(|_| level != Level::Off) else { return Task::none() };
+        let notice = Notice::session_opened(agent, folder);
+        tracing::debug!(%tab, headline = %notice.headline, "notification");
         let entry = self.inbox.push(about, notice.clone(), chrono::Local::now().timestamp());
         if level != Level::Prominent {
             return Task::none();
