@@ -53,7 +53,15 @@ sudo apt install musl-tools        # or have clang: xtask then uses it with this
 cargo xtask remote
 ```
 
-Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
+On macOS, which has no Linux headers for SQLite, it builds the helpers for both processors (`x86_64` and `aarch64`, as servers have either) with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+
+```sh
+brew install zig cargo-zigbuild
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+cargo xtask remote
+```
+
+Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. A build on macOS can only be copied to Macs, so Linux hosts need the helper built as above. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
 
 For a Windows host the helper is `terminalrooster-remote.exe`: a build on Windows puts it next to the app (`cargo build` builds both), where the app finds it, and the installer brings it. `cargo xtask package windows` builds the installer's by itself, with the C runtime linked in (into `target/remote-static/`), so a host needs nothing installed for it; the one a plain `cargo build` makes needs the Visual C++ runtime there. The app itself is not copied there (a release build has no console). A helper built for another system is found by its name next to the app, `terminalrooster-remote-<linux|windows>-<processor>` (`.exe` for Windows), or in that target's folder under `target/`.
 

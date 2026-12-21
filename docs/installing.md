@@ -52,12 +52,29 @@ If no Bash is installed, click **Terminal Rooster bash → Install and use** to 
 - Verified by SHA-256 and extracted using Windows' built-in `curl.exe` and `tar.exe` into `%LOCALAPPDATA%\TerminalRooster\data\bash`.
 - Leaves the rest of the system untouched—delete that folder to uninstall it.
 
+## macOS
+
+Build and run from source (there is no app bundle or installer yet):
+
+1. Install Rust via [rustup](https://rustup.rs), the Xcode Command Line Tools (`xcode-select --install`: the C/C++ compiler and libclang), and CMake (`brew install cmake`). Dictation's whisper.cpp needs all three to build; `cargo xtask setup` doesn't install them on macOS.
+2. From the repository root:
+
+   ```sh
+   cargo build --release
+   ./target/release/terminalrooster
+   ```
+
+Terminals default to your login shell, zsh unless you changed it. The [shell integration](notifications.md#shell-integration) (failed commands, the folder a restored terminal starts in, each terminal's own history) is for bash, including the bash 3.2 that comes with macOS; zsh starts unchanged. Pick bash under **Settings → Terminal** to have it.
+
+To work on projects on Linux servers, build the helper Terminal Rooster copies there once with `cargo xtask remote` (see [The helper for remote hosts](development.md#the-helper-for-remote-hosts)). Hosts that are Macs get a copy of the build itself.
+
 ## Data directory
 
 | Platform | Database path |
 | --- | --- |
 | Linux | `~/.local/share/terminalrooster/terminalrooster.db` |
 | Windows | `%APPDATA%\TerminalRooster\data\terminalrooster.db` |
+| macOS | `~/Library/Application Support/TerminalRooster/terminalrooster.db` |
 
 Override the directory with `TERMINALROOSTER_DATA_DIR`. Only one instance can run per data directory at a time.
 
@@ -69,6 +86,7 @@ Logs are written to `stderr` and to daily rotating files (kept for 7 days) using
 | --- | --- |
 | Linux | `~/.local/share/terminalrooster/logs/` |
 | Windows | `%APPDATA%\TerminalRooster\data\logs\` |
+| macOS | `~/Library/Application Support/TerminalRooster/logs/` |
 
 - Panics include a full backtrace.
 - Set verbosity via `TERMINALROOSTER_LOG` (falling back to `RUST_LOG`; default is `info`). For example, `TERMINALROOSTER_LOG=debug` logs every command and `TERMINALROOSTER_LOG=terminalrooster=trace` logs every UI message.

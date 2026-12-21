@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-Plain `Ctrl+<letter>` combinations always pass straight through to the active terminal. Default app shortcuts use `Ctrl+Shift`, `Alt`, or `Shift` with navigation keys.
+Plain `Ctrl+<letter>` combinations always pass straight through to the active terminal. Default app shortcuts use `Ctrl+Shift`, `Alt`, or `Shift` with navigation keys. On macOS, `Cmd+<letter>` never types into a terminal or text, as in the system's own apps: it only does what a shortcut gives it.
 
 ## Customizing shortcuts
 
@@ -26,7 +26,7 @@ Open **Settings → Keyboard shortcuts** to customize any binding below:
 | `Ctrl+Alt+PgDn` / `Ctrl+Alt+PgUp` | Move session down / up |
 | `Ctrl+Shift+Alt+PgDn` / `Ctrl+Shift+Alt+PgUp` | Move project down / up |
 | `Alt+Arrows` | Move focus between terminals |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V`, `Ctrl+Insert` / `Shift+Insert` | Copy / paste |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V`, `Ctrl+Insert` / `Shift+Insert` (and `Cmd+C` / `Cmd+V` on macOS) | Copy / paste |
 | `Shift+PgUp` / `Shift+PgDn`, `Shift+Home` / `Shift+End` | Scroll back/forward a page, or to top/bottom |
 | `Ctrl+Shift+K` | Toggle Tasks panel |
 | `Ctrl+Shift+F` | Toggle Files panel |

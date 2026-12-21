@@ -34,6 +34,14 @@ cargo run --release -p termroost-iced
 
 Run `TerminalRooster-<version>-x64-setup.exe`, or build from source with `cargo xtask setup` (first time only) and `cargo build --release`.
 
+**macOS:**
+
+With the Xcode Command Line Tools and CMake (`brew install cmake`) installed:
+
+```sh
+cargo run --release -p termroost-iced
+```
+
 See [Installing and running](docs/installing.md) for build prerequisites, Bash on Windows, data locations, and logs.
 
 ## Documentation
