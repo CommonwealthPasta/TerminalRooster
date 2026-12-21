@@ -59,14 +59,11 @@ impl Names {
     /// `command` without the `cd` (or PowerShell `Set-Location`) to the folder
     /// it starts with: a sub-agent whose agent works elsewhere starts each one so.
     pub fn run_there<'a>(&self, command: &'a str) -> &'a str {
-        let trimmed = command.trim_start();
-        let after_cmd = if let Some(rest) = trimmed.strip_prefix("cd ").or_else(|| trimmed.strip_prefix("CD ")) {
+        let Some((word, rest)) = command.trim_start().split_once(char::is_whitespace) else { return command };
+        let after_cmd = if word.eq_ignore_ascii_case("cd") {
             rest.trim_start().strip_prefix("/d ").or_else(|| rest.trim_start().strip_prefix("/D ")).unwrap_or(rest)
-        } else if trimmed.len() > 13
-            && trimmed[..12].eq_ignore_ascii_case("set-location")
-            && trimmed.as_bytes()[12].is_ascii_whitespace()
-        {
-            &trimmed[13..]
+        } else if word.eq_ignore_ascii_case("set-location") {
+            rest
         } else {
             return command;
         };
@@ -203,6 +200,7 @@ mod tests {
             &format!("cd {folder}-2 && make"),
             &format!("cd {folder}"),
             &format!("Set-Location {folder}-2; make"),
+            "echo 'fixéé'; make",
         ] {
             assert_eq!(names.run_there(command), command);
         }
