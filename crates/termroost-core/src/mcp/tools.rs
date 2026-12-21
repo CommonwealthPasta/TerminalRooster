@@ -1,7 +1,7 @@
 //! The tools agents can call, as MCP lists them, and their arguments read
 //! into a [`Tool`].
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -558,6 +558,24 @@ pub(crate) fn list() -> Value {
     ])
 }
 
+/// `path` without the `\\?\` some programs write before a Windows path,
+/// as the rest of the system writes it: the same folder is then the same
+/// path wherever it is compared.
+fn plain(path: PathBuf) -> PathBuf {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else { return path };
+    let start = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => format!("{}:", drive as char),
+        Prefix::VerbatimUNC(server, share) => {
+            format!(r"\\{}\{}", server.to_string_lossy(), share.to_string_lossy())
+        }
+        _ => return path,
+    };
+    let mut plain = PathBuf::from(start);
+    plain.extend(parts.map(|c| c.as_os_str().to_owned()));
+    plain
+}
+
 /// Why a call can't be made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ParseError {
@@ -593,7 +611,7 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
     let path = |what: &str| match args.get("path") {
         Some(Value::String(p)) if !p.trim().is_empty() => {
             let path = PathBuf::from(p.trim());
-            if path.is_absolute() { Ok(path) } else { Err(wrong("path", "an absolute path")) }
+            if path.is_absolute() { Ok(plain(path)) } else { Err(wrong("path", "an absolute path")) }
         }
         Some(_) => Err(wrong("path", what)),
         None => Err(wrong("path", "given")),
@@ -866,6 +884,24 @@ mod tests {
         let tool = Tool::OpenWorktreeSession { path: dir, title: Some("secret".into()), project: None };
         assert!(!format!("{:?}", tool.logged()).contains("secret"));
         assert_eq!(serde_json::from_str::<Tool>(&serde_json::to_string(&tool).unwrap()).unwrap(), tool);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_are_read_as_the_system_writes_them() {
+        let read = |p: &str| match parse("remove_worktree", &args(json!({"path": p}))) {
+            Ok(Tool::RemoveWorktree { path, .. }) => path,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read(r"\\?\D:\projects\app-feature").as_os_str(), r"D:\projects\app-feature");
+        assert_eq!(read(r"\\?\UNC\server\share\app-feature").as_os_str(), r"\\server\share\app-feature");
+        assert_eq!(read(r"D:\projects\app-feature").as_os_str(), r"D:\projects\app-feature");
+        let Ok(Tool::OpenWorktreeSession { path, .. }) =
+            parse("open_worktree_session", &args(json!({"path": r"\\?\D:\projects\app-feature\"})))
+        else {
+            panic!("not read")
+        };
+        assert_eq!(path.as_os_str(), r"D:\projects\app-feature");
     }
 
     #[test]
