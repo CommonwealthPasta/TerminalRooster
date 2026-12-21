@@ -107,6 +107,42 @@ fn bash_says_where_it_is_at_every_prompt() {
     check_folder(bash("bash --norc --noprofile".into()));
 }
 
+/// zsh as TerminalRooster starts it, with the startup files of a home in
+/// `dir` instead of the user's: a stand-in named `zsh`, so it gets zsh's
+/// integration, starts the real one with that `HOME`. Its `.zshrc` sets a
+/// prompt and a hook of its own, as a user's does. `None` without zsh.
+#[cfg(not(windows))]
+fn zsh(dir: &Path) -> Option<Shell> {
+    use std::os::unix::fs::PermissionsExt;
+    let real = ["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh"].into_iter().find(|p| Path::new(p).is_file())?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let rc = "PS1='$ '\nHISTFILE=~/.zsh_history SAVEHIST=100 HISTSIZE=100\nmine() { true }\nprecmd_functions+=(mine)\n";
+    std::fs::write(home.join(".zshrc"), rc).unwrap();
+    let zsh = dir.join("bin").join("zsh");
+    std::fs::create_dir_all(zsh.parent().unwrap()).unwrap();
+    std::fs::write(&zsh, format!("#!/bin/sh\nHOME='{}' exec '{real}' \"$@\"\n", home.display())).unwrap();
+    std::fs::set_permissions(&zsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Typed into as bash is.
+    Some(bash(zsh.display().to_string()))
+}
+
+#[cfg(not(windows))]
+#[test]
+fn zsh_with_startup_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(shell) = zsh(dir.path()) else { return eprintln!("zsh is not installed; skipped") };
+    check(shell);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn zsh_says_where_it_is_at_every_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(shell) = zsh(dir.path()) else { return eprintln!("zsh is not installed; skipped") };
+    check_folder(shell);
+}
+
 fn next_alert(core: &mut Core, pane: PaneId, timeout: Duration) -> Alert {
     let events = core.events();
     let deadline = Instant::now() + timeout;

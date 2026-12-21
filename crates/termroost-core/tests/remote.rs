@@ -441,6 +441,27 @@ fn bash_on_the_host_keeps_its_history_there() {
     a_hosts_shell_keeps_its_history_there(&shell, "bash_history", "echo there-$((6*7))");
 }
 
+/// The same for zsh, with the startup files of a home of the test's own: a
+/// stand-in named `zsh` (so it gets zsh's integration) starts the real one
+/// with that `HOME`, whose `.zshrc` keeps history as users' do.
+#[cfg(unix)]
+#[test]
+fn zsh_on_the_host_keeps_its_history_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(real) = ["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh"].into_iter().find(|p| Path::new(p).is_file())
+    else {
+        return eprintln!("no zsh installed; skipping");
+    };
+    let own = tempfile::tempdir().unwrap();
+    let home = own.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".zshrc"), "HISTFILE=~/.zsh_history SAVEHIST=100 HISTSIZE=100\n").unwrap();
+    let zsh = own.path().join("zsh");
+    std::fs::write(&zsh, format!("#!/bin/sh\nHOME='{}' exec '{real}' \"$@\"\n", home.display())).unwrap();
+    std::fs::set_permissions(&zsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    a_hosts_shell_keeps_its_history_there(&zsh.display().to_string(), "zsh_history", "echo there-$((6*7))");
+}
+
 /// The same for Windows PowerShell, and PowerShell 7 where installed: what
 /// a Windows host's terminals start when their project names no shell.
 #[cfg(windows)]
