@@ -398,6 +398,49 @@ fn reordering_survives_restart() {
 }
 
 #[test]
+fn added_sessions_leave_the_user_where_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("x", None)))).unwrap();
+    let a = create_project(&mut core, "a", dir.path());
+    let first = core.state().active_tab().unwrap().id;
+    let Outcome::Tab(last) = core.dispatch(Command::CreateTab { project: a, title: None, working_dir: None }).unwrap()
+    else {
+        panic!()
+    };
+    let b = create_project(&mut core, "b", dir.path());
+    let shown = core.state().active_tab().unwrap().id;
+    let tabs = |core: &Core| core.state().tabs_of(a).map(|t| t.id).collect::<Vec<_>>();
+    let add = |core: &mut Core, title: &str, after| {
+        let added = Command::AddTab { project: a, title: Some(title.into()), working_dir: None, after };
+        match core.dispatch(added).unwrap() {
+            Outcome::Tab(tab) => tab,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Right after the one named, the others moving down; else last.
+    let worker = add(&mut core, "worker", Some(first));
+    let second = add(&mut core, "second worker", Some(worker));
+    let other = add(&mut core, "other", None);
+    assert_eq!(tabs(&core), [first, worker, second, last, other]);
+    // Neither shown nor started.
+    let s = core.state();
+    assert_eq!((s.selected_project, s.active_tab().map(|t| t.id)), (Some(b), Some(shown)));
+    assert_eq!(s.project(a).unwrap().active_tab, Some(last));
+    let pane = s.tab(worker).unwrap().layout.first_pane();
+    assert!(core.terminal(pane).is_none());
+    assert_eq!(s.tab(worker).unwrap().title, "worker");
+    // It starts once the user goes there.
+    core.dispatch(Command::SelectTab(worker)).unwrap();
+    assert!(core.terminal(pane).is_some());
+
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(tabs(&core), [first, worker, second, last, other]);
+}
+
+#[test]
 fn groups_keep_their_projects_together() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path());
