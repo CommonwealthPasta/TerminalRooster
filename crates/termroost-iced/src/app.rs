@@ -1699,6 +1699,8 @@ impl App {
             }
             Message::WindowFound(id) => {
                 self.window_id = self.window_id.or(id);
+                // macOS has started up by now: the icon in the Dock.
+                crate::dock_icon::show();
                 // For where files from other apps are dropped (see `drag_pointer`),
                 // and the count on its taskbar button (see `badge`).
                 if let Some(id) = self.window_id {

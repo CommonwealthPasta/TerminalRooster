@@ -19,6 +19,7 @@ mod desktop_entry;
 mod dialogs;
 mod dictation;
 mod diff_lines;
+mod dock_icon;
 mod drag_pointer;
 mod editor;
 mod file_delete;
