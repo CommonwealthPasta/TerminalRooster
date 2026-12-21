@@ -53,14 +53,15 @@ No agent configuration is required.
 
 ## Shell integration
 
-Because Bash and PowerShell (`pwsh`, `powershell`) do not emit exit codes or working directories by default, Terminal Rooster injects a lightweight script from `<data dir>/shell-integration/` on startup without modifying your dotfiles:
+Because Bash, zsh, and PowerShell (`pwsh`, `powershell`) do not emit exit codes or working directories by default, Terminal Rooster injects a lightweight script from `<data dir>/shell-integration/` on startup without modifying your dotfiles:
 
 - **Bash:** Sets `PROMPT_COMMAND` in the environment to source the script at the first prompt after `~/.bashrc`. (If your `~/.bashrc` overwrites `PROMPT_COMMAND` instead of appending to it, integration is skipped.)
+- **zsh:** Sets `ZDOTDIR` to a folder whose `.zshenv` puts your own `ZDOTDIR` back, runs your `.zshenv`, and loads the script. zsh then reads your `.zprofile`, `.zshrc`, and `.zlogin` as usual, and the script adds its hooks at the first prompt, once your `.zshrc` has set up its own (a prompt theme's, say). (Skipped for `zsh -f`, which reads no startup files, and on Windows. If your `.zshrc` sets `precmd_functions` afresh instead of adding to it, integration is skipped too.)
 - **PowerShell:** Loads the script after your profile via `-NoExit -Command` (skipped if the shell is launched with an explicit command or script file).
 
-Integration also gives each terminal its own command history so `Up` in a restored terminal recalls what you ran there. New terminals seed their history from `~/.bash_history` or PSReadLine's history file without writing new entries back to it.
+Integration also gives each terminal its own command history so `Up` in a restored terminal recalls what you ran there. New terminals seed their history from `~/.bash_history`, zsh's `$HISTFILE`, or PSReadLine's history file without writing new entries back to it. In zsh this needs history to be saved at all (`HISTFILE` and `SAVEHIST` set, as macOS does).
 
-Other shells (`zsh`, `fish`, `cmd`, WSL) launch unmodified and work automatically if they emit `OSC 133;D;<status>` for exit codes and `OSC 7` or `OSC 9;9` for directories (as `fish` and many prompt themes do). You can disable shell integration in **Settings → Notifications**.
+Other shells (`fish`, `cmd`, WSL) launch unmodified and work automatically if they emit `OSC 133;D;<status>` for exit codes and `OSC 7` or `OSC 9;9` for directories (as `fish` and many prompt themes do). You can disable shell integration in **Settings → Notifications**.
 
 Anything printed in a terminal can report a directory, even a file you show with `cat`. On Windows, looking at a network share logs in to its server, so a share is only followed (by the folder button, the Files tab, and restored terminals) when the session's own folder is on it.
 

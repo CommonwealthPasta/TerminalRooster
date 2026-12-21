@@ -64,7 +64,7 @@ Build and run from source (there is no app bundle or installer yet):
    ./target/release/terminalrooster
    ```
 
-Terminals default to your login shell, zsh unless you changed it. The [shell integration](notifications.md#shell-integration) (failed commands, the folder a restored terminal starts in, each terminal's own history) is for bash, including the bash 3.2 that comes with macOS; zsh starts unchanged. Pick bash under **Settings → Terminal** to have it.
+Terminals default to your login shell, zsh unless you changed it. The [shell integration](notifications.md#shell-integration) (failed commands, the folder a restored terminal starts in, each terminal's own history) works with zsh, and with the bash 3.2 that comes with macOS.
 
 To work on projects on Linux servers, build the helper Terminal Rooster copies there once with `cargo xtask remote` (see [The helper for remote hosts](development.md#the-helper-for-remote-hosts)). Hosts that are Macs get a copy of the build itself.
 
