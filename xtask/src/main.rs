@@ -12,6 +12,9 @@
 //! Rooster finds it to copy to hosts). It needs the Rust target
 //! (`rustup target add x86_64-unknown-linux-musl`) and a C compiler for the
 //! bundled SQLite: `musl-gcc` (Debian/Ubuntu `musl-tools`), else `clang`.
+//! On macOS it builds the helpers for both processors (x86_64 and aarch64)
+//! with `cargo zigbuild` (`brew install zig cargo-zigbuild`), as Linux hosts
+//! may have either.
 //!
 //! `setup` is in `setup.rs`. With no format, `package` builds the installer on
 //! Windows and the `.deb` and `.rpm` (`all`) elsewhere.
@@ -222,12 +225,12 @@ fn version_quad(version: &str) -> Result<String> {
 /// Builds the helper for remote hosts statically for Linux with musl (see the
 /// module docs) and returns where it is.
 fn build_remote() -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return build_remote_on_macos();
+    }
     let arch = std::env::consts::ARCH;
     let triple = format!("{arch}-unknown-linux-musl");
-    let installed = Command::new("rustup").args(["target", "list", "--installed"]).output();
-    if installed.is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == triple)) {
-        return Err(format!("the Rust target {triple} is missing; run: rustup target add {triple}"));
-    }
+    require_target(&triple)?;
     let on_path = |tool: &str| Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
     let env_key = triple.replace('-', "_");
     let mut build = cargo();
@@ -249,6 +252,40 @@ fn build_remote() -> Result<PathBuf> {
     let built = root().join("target").join(&triple).join("release/terminalrooster-remote");
     eprintln!("static helper for remote hosts: {}", built.display());
     Ok(built)
+}
+
+/// The Linux helpers, built on macOS: for both processors, as Linux hosts
+/// may have either, whatever this Mac has. macOS has no Linux C headers for
+/// the bundled SQLite, so zig compiles it (through cargo-zigbuild), with
+/// musl's. Returns the one for this Mac's processor.
+fn build_remote_on_macos() -> Result<PathBuf> {
+    let runs = |tool: &str, arg: &str| Command::new(tool).arg(arg).output().is_ok_and(|o| o.status.success());
+    if !runs("zig", "version") || !runs("cargo-zigbuild", "--version") {
+        return Err("building the helper for Linux hosts on macOS needs zig and cargo-zigbuild; \
+                    run: brew install zig cargo-zigbuild"
+            .into());
+    }
+    let mut mine = None;
+    for arch in ["x86_64", "aarch64"] {
+        let triple = format!("{arch}-unknown-linux-musl");
+        require_target(&triple)?;
+        run(cargo().args(["zigbuild", "--release", "--locked", "-p", "termroost-remote", "--target", &triple]))?;
+        let built = root().join("target").join(&triple).join("release/terminalrooster-remote");
+        eprintln!("static helper for {arch} Linux hosts: {}", built.display());
+        if arch == std::env::consts::ARCH {
+            mine = Some(built);
+        }
+    }
+    mine.ok_or_else(|| format!("no Linux helper for this processor ({})", std::env::consts::ARCH))
+}
+
+/// Fails early, saying how to add it, when the Rust target isn't installed.
+fn require_target(triple: &str) -> Result<()> {
+    let installed = Command::new("rustup").args(["target", "list", "--installed"]).output();
+    if installed.is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == triple)) {
+        return Err(format!("the Rust target {triple} is missing; run: rustup target add {triple}"));
+    }
+    Ok(())
 }
 
 /// Lays out every installed file under `target/release/packaging-root`.
