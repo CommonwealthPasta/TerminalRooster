@@ -290,21 +290,8 @@ impl App {
         let leftover = earlier.as_ref().is_some_and(|r| r.leftover);
         let s = self.core.state();
         let host = repo.machine.host();
-        // Sessions of the computer the worktree is on.
-        let here =
-            |tab: TabId| s.tab(tab).and_then(|t| s.project(t.project)).is_some_and(|p| p.host.as_deref() == host);
-        let sessions: Vec<TabId> = s
-            .tabs
-            .iter()
-            .filter(|t| here(t.id) && git::is_within(&s.tab_working_dir(t), &path))
-            .map(|t| t.id)
-            .collect();
-        let in_folder = |pane| {
-            s.pane(pane)
-                .filter(|p| here(p.tab))
-                .and_then(|p| p.cwd.as_deref())
-                .is_some_and(|cwd| git::is_within(cwd, &path))
-        };
+        let sessions = self.sessions_working_in(host, &path);
+        let in_folder = |pane| self.stays_in(pane, host, &path);
         let (running, blocking) = self
             .running_terminals()
             .into_iter()
@@ -329,6 +316,39 @@ impl App {
             leftover,
             error: earlier.and_then(|r| r.failed),
         }
+    }
+
+    /// The sessions working in `path` (or below it) on the computer `host`
+    /// (`None`: this one), which close with it.
+    fn sessions_working_in(&self, host: Option<&str>, path: &Path) -> Vec<TabId> {
+        let s = self.core.state();
+        let here = |t: &termroost_core::Tab| s.project(t.project).is_some_and(|p| p.host.as_deref() == host);
+        s.tabs.iter().filter(|t| here(t) && git::is_within(&s.tab_working_dir(t), path)).map(|t| t.id).collect()
+    }
+
+    /// Whether terminal `pane` has its shell in `path` on `host`: one of
+    /// another session stays, moved out when idle (see `Core::leave_dir`).
+    fn stays_in(&self, pane: termroost_core::PaneId, host: Option<&str>, path: &Path) -> bool {
+        let s = self.core.state();
+        s.pane(pane)
+            .filter(|p| s.tab(p.tab).and_then(|t| s.project(t.project)).is_some_and(|p| p.host.as_deref() == host))
+            .and_then(|p| p.cwd.as_deref())
+            .is_some_and(|cwd| git::is_within(cwd, path))
+    }
+
+    /// The shells whose processes leave `path` another way when it goes:
+    /// those of the sessions working there, which stop, and of terminals
+    /// whose shell is there (see `Core::leave_dir`). What other terminals
+    /// run there, such as a sub-agent's build started from its agent's
+    /// terminal elsewhere, counts as another program working there.
+    fn shells_leaving(&self, host: Option<&str>, path: &Path) -> Vec<u32> {
+        let sessions = self.sessions_working_in(host, path);
+        let s = self.core.state();
+        s.panes
+            .values()
+            .filter(|p| sessions.contains(&p.tab) || self.stays_in(p.id, host, path))
+            .filter_map(|p| self.core.terminal(p.id)?.shell_pid())
+            .collect()
     }
 
     /// Looks the worktree of the question shown over in the background:
@@ -376,7 +396,7 @@ impl App {
         if self.remove_form_ref().is_some_and(|f| f.repo.machine.is_remote()) {
             return Task::done(msg(RemoveMsg::Others(path, Vec::new())));
         }
-        let shells = self.core.shell_pids();
+        let shells = self.shells_leaving(None, &path);
         let (tx, rx) = async_channel::bounded(1);
         let dir = path.clone();
         std::thread::spawn(move || {
@@ -819,5 +839,69 @@ mod tests {
         let mut left = form(Some(Head::Branch("feature".into())));
         left.leftover = true;
         assert!(left.can_remove() && left.branch_name().is_none());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]);
+        git.arg("-C").arg(dir).args(args).output().is_ok_and(|o| o.status.success())
+    }
+
+    /// An app whose project is a repository with a worktree beside it on
+    /// the branch `feature`, with a session there, its git read. `None`
+    /// without git.
+    fn app_with_worktree(dir: &Path) -> Option<(App, TabId, PathBuf)> {
+        use termroost_core::{Command, Config, Core, Outcome};
+
+        let root = dir.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let made = git(&root, &["init", "-q", "-b", "main"])
+            && git(&root, &["commit", "-q", "--allow-empty", "-m", "first"])
+            && git(&root, &["worktree", "add", "-q", "-b", "feature", "../app-feature"]);
+        if !made {
+            return None;
+        }
+        let agents = dir.join("agent-homes");
+        let config = Config {
+            data_dir: Some(dir.join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+            },
+            ..Default::default()
+        };
+        let mut core = Core::open(config).unwrap();
+        // A shell at its prompt, with nothing of the user's running in it.
+        let waits = if cfg!(windows) { "cmd /q" } else { "sh" };
+        core.dispatch(Command::SetDefaultShell(Some(waits.into()))).unwrap();
+        let created = Command::CreateProject { name: "app".into(), working_dir: root.clone(), shell: None, host: None };
+        let Ok(Outcome::Project(project)) = core.dispatch(created) else { panic!("no project") };
+        let worktree = dir.join("app-feature");
+        let created =
+            Command::CreateTab { project, title: Some("feature".into()), working_dir: Some(worktree.clone()) };
+        let Ok(Outcome::Tab(tab)) = core.dispatch(created) else { panic!("no session") };
+        let mut app = App::new(core, None).0;
+        let statuses = [&root, &worktree].map(|d| ((None, d.clone()), git::Status::of(d))).to_vec();
+        let _ = app.update(Message::GitStatus { statuses, gone: Vec::new() });
+        Some((app, tab, worktree))
+    }
+
+    #[test]
+    fn only_the_shells_that_leave_the_worktree_are_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let shell = |tab: TabId| {
+            let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+            app.core.terminal(pane).and_then(|t| t.shell_pid()).expect("a shell")
+        };
+        // Its session's shell stops with it. What runs below another
+        // terminal's, working elsewhere, is another program if it works there.
+        let main = app.core.state().tabs.iter().find(|t| t.id != tab).unwrap().id;
+        assert_eq!(app.shells_leaving(None, &worktree), [shell(tab)]);
+        assert_ne!(shell(main), shell(tab));
     }
 }
