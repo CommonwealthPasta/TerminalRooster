@@ -170,6 +170,36 @@ fn grok_running(subagents: &Path, since: i64) -> usize {
         .count()
 }
 
+/// Gives `line` each whole line added to the file at `path` since `offset`,
+/// which moves past them. `false`, with `offset` at the start and nothing
+/// read, when the file got shorter: it was written anew.
+fn read_added(path: &Path, offset: &mut u64, mut line: impl FnMut(&str)) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < *offset {
+        *offset = 0;
+        return Ok(false);
+    }
+    if len == *offset {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let n = reader.read_until(b'\n', &mut bytes)?;
+        // A line still being written is read again next time.
+        if n == 0 || bytes.last() != Some(&b'\n') {
+            return Ok(true);
+        }
+        *offset += n as u64;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            line(text);
+        }
+    }
+}
+
 /// What a Claude Code transcript says about the session's background
 /// sub-agents, read so far.
 #[derive(Debug, Default)]
@@ -188,26 +218,14 @@ struct ClaudeLog {
 impl ClaudeLog {
     /// Reads what was added to the transcript since the last call.
     fn read(&mut self, path: &Path) -> std::io::Result<()> {
-        let mut file = std::fs::File::open(path)?;
-        if file.metadata()?.len() < self.offset {
+        let mut offset = self.offset;
+        if !read_added(path, &mut offset, |line| self.line(line))? {
             // Rewritten: start over.
             *self = ClaudeLog { path: self.path.take(), ..ClaudeLog::default() };
+            read_added(path, &mut offset, |line| self.line(line))?;
         }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            // A line still being written is read again next time.
-            if n == 0 || line.last() != Some(&b'\n') {
-                return Ok(());
-            }
-            self.offset += n as u64;
-            if let Ok(text) = std::str::from_utf8(&line) {
-                self.line(text);
-            }
-        }
+        self.offset = offset;
+        Ok(())
     }
 
     fn line(&mut self, line: &str) {
