@@ -402,7 +402,7 @@ mod platform {
 mod platform {
     use std::path::Path;
 
-    use notify_rust::{Hint, Notification};
+    use notify_rust::Notification;
 
     use super::About;
 
@@ -416,14 +416,18 @@ mod platform {
         about: About,
         clicked: async_channel::Sender<About>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let handle = Notification::new()
+        let mut notification = Notification::new();
+        notification
             .appname(crate::DISPLAY_NAME)
             .summary(title)
             .body(body)
             .icon(crate::app_id())
-            .hint(Hint::DesktopEntry(crate::app_id().to_owned()))
-            .action("default", "Show")
-            .show()?;
+            .action("default", "Show");
+        // The .desktop file, for its icon; macOS notifications take no hints
+        // (they show the icon of the app that sends them).
+        #[cfg(not(target_os = "macos"))]
+        notification.hint(notify_rust::Hint::DesktopEntry(crate::app_id().to_owned()));
+        let handle = notification.show()?;
         // Blocks this notification's thread until it is clicked or closed.
         handle.wait_for_action(|action| {
             if action == "default" {
