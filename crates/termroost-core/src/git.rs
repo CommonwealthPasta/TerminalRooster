@@ -1280,7 +1280,9 @@ mod tests {
     #[test]
     fn adds_worktrees_with_git() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("app");
+        // git names folders with links resolved: macOS's temporary folder is
+        // under one (`/var` is `/private/var`).
+        let root = dir.path().canonicalize().unwrap().join("app");
         std::fs::create_dir(&root).unwrap();
         let run = |args: &[&str]| git(&root, args);
         if run(&["init", "-q", "-b", "main"]).is_err() {

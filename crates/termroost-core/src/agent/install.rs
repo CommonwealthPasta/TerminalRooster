@@ -325,9 +325,11 @@ mod tests {
         assert_eq!(
             dirs_for(true, home, Some(local)),
             [
-                home.join(r".local\bin"),
+                // Joined as the code joins them: only Windows reads `\` in
+                // `.local\bin` as a separator.
+                home.join(".local").join("bin"),
                 local.join(r"Programs\OpenAI\Codex\bin"),
-                home.join(r".grok\bin"),
+                home.join(".grok").join("bin"),
                 local.join(r"agy\bin"),
             ]
         );

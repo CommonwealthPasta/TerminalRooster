@@ -859,7 +859,8 @@ mod tests {
         commit("wip 1");
         commit("wip 2");
         run(&repo, &["switch", "-q", "main"]);
-        let other = dir.path().join("app-wip");
+        // As git names it, with links resolved (macOS's `/var` is `/private/var`).
+        let other = dir.path().canonicalize().unwrap().join("app-wip");
         run(&repo, &["worktree", "add", "-q", &other.to_string_lossy(), "wip"]);
         std::fs::write(other.join("new.txt"), "x").unwrap();
 

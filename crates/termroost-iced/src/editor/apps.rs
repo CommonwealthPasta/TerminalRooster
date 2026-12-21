@@ -389,8 +389,8 @@ mod tests {
         let places = Places { path: bin.as_os_str(), var: &none, registered: &nowhere, app_folders: &app_folders };
         assert_eq!(EditorApp::VsCode.find_in(&places), None);
         // As macOS has them, with nothing on PATH.
-        let in_app = app_folders[0].join("Visual Studio Code.app/Contents/Resources/app/bin/code");
-        assert_eq!(EditorApp::VsCode.find_in(&places), Some(program(&in_app)));
+        let in_app = program(&app_folders[0].join("Visual Studio Code.app/Contents/Resources/app/bin/code"));
+        assert_eq!(EditorApp::VsCode.find_in(&places), Some(in_app));
         let code = program(&bin.join("code"));
         let subl = program(&bin.join("subl"));
         assert_eq!(EditorApp::VsCode.find_in(&places), Some(code), "the one on PATH first");
