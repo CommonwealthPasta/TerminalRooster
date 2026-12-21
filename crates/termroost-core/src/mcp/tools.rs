@@ -273,7 +273,8 @@ pub(crate) fn list() -> Value {
                 checked out once that branch is merged into a main branch. Answers when git is done. If your \
                 own session works in the worktree, it closes too and ends you before the answer comes, so say \
                 what you did first. Refuses when the worktree has uncommitted changes (unless discard_changes), \
-                or while programs outside Terminal Rooster's terminals work in it.",
+                or while programs outside Terminal Rooster's terminals work in it. When its folder was deleted \
+                already, it closes the sessions that worked there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

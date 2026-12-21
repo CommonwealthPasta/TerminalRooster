@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length, Task};
-use termroost_core::TabId;
 use termroost_core::detect::{self, FolderProcess};
 use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
+use termroost_core::{LeftDir, TabId};
 
 use crate::app::{App, Dialog, Message, RunningTerminal};
 use crate::branches::unmerged_label;
@@ -374,14 +374,7 @@ impl App {
     /// [`App::after_select`].
     pub(crate) fn start_removal(&mut self, plan: RemovalPlan, asked: Option<McpRemoval>) -> Task<Message> {
         let RemovalPlan { repo, path, head, end: others, force, leftover: was_leftover, branch } = plan;
-        let mut left = self.core.leave_dir(repo.machine.host(), &path);
-        for tab in left.closed.clone() {
-            self.grids.remove(&tab);
-            self.activity.remove(&tab);
-            // A file open in Neovim keeps it running in the folder.
-            let editors = self.drop_session_files(tab);
-            left.pids.extend(editors);
-        }
+        let mut left = self.leave_folder(repo.machine.host(), &path);
         // Nor do language servers let go of it, started for a file or a map,
         // nor a map that another session has open of it.
         if repo.machine.host().is_none() {
@@ -428,6 +421,22 @@ impl App {
             async move { rx.recv().await.unwrap_or_else(|e| (Err(e.to_string()), false, None)) },
             move |(result, leftover, branch)| msg(RemoveMsg::Removed { path: path.clone(), result, leftover, branch }),
         )
+    }
+
+    /// Closes the sessions working in `path` on the computer `host` (`None`:
+    /// this one), as [`termroost_core::Core::leave_dir`] does, and what the
+    /// app keeps of them. The processes to wait for include the editors of
+    /// their open files.
+    pub(crate) fn leave_folder(&mut self, host: Option<&str>, path: &Path) -> LeftDir {
+        let mut left = self.core.leave_dir(host, path);
+        for tab in left.closed.clone() {
+            self.grids.remove(&tab);
+            self.activity.remove(&tab);
+            // A file open in Neovim keeps it running in the folder.
+            let editors = self.drop_session_files(tab);
+            left.pids.extend(editors);
+        }
+        left
     }
 
     /// git is done with the worktree at `path`: it is gone, or the Worktrees
