@@ -479,7 +479,22 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
             renderer.with_layer(bounds, |r| draw_cells(r, c, &m, bounds, focused));
         });
 
-        if let Some(code) = exited {
+        let bar = |msg: String, back: Color, ink: Color, renderer: &mut iced::Renderer| {
+            let h = m.cell_h + 8.0;
+            let bar = Rectangle { x: bounds.x, y: bounds.y + bounds.height - h, width: bounds.width, height: h };
+            renderer.fill_quad(Quad { bounds: bar, ..Quad::default() }, back);
+            renderer.fill_text(
+                text_run(msg, &m, bar.width, Font { weight: Weight::Bold, ..MONO }),
+                Point::new(bar.x + 8.0, bar.y + 4.0),
+                ink,
+                bar,
+            );
+        };
+        if let Some(shown) = self.handle.following() {
+            let msg = format!("{} · press Enter for a shell", core::follow::summary(&shown));
+            let (back, ink) = self.handle.with_content(|c| (color(c.selection_bg), color(c.default_fg)));
+            bar(msg, back, ink, renderer);
+        } else if let Some(code) = exited {
             let msg = match (code, self.runs_command) {
                 (Some(0), true) => "done · press Enter to run it again".to_owned(),
                 (Some(code), true) => format!("exited with code {code} · press Enter to run it again"),
@@ -487,15 +502,7 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
                 (Some(code), false) => format!("process exited with code {code} · press Enter to restart"),
                 (None, false) => "process exited · press Enter to restart".to_owned(),
             };
-            let h = m.cell_h + 8.0;
-            let bar = Rectangle { x: bounds.x, y: bounds.y + bounds.height - h, width: bounds.width, height: h };
-            renderer.fill_quad(Quad { bounds: bar, ..Quad::default() }, Color::from_rgba8(224, 175, 104, 0.92));
-            renderer.fill_text(
-                text_run(msg, &m, bar.width, Font { weight: Weight::Bold, ..MONO }),
-                Point::new(bar.x + 8.0, bar.y + 4.0),
-                Color::from_rgb8(26, 27, 38),
-                bar,
-            );
+            bar(msg, Color::from_rgba8(224, 175, 104, 0.92), Color::from_rgb8(26, 27, 38), renderer);
         }
     }
 }

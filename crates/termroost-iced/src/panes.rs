@@ -176,6 +176,8 @@ impl App {
 
         let keeps_running = s.pane(pane).is_some_and(|p| p.keep_running);
         let elsewhere = handle.as_ref().is_some_and(|h| h.is_shown_elsewhere());
+        // It shows what sub-agents do: a shell starts below, and leaves that.
+        let follows = handle.as_ref().is_some_and(|h| h.following().is_some());
         let body: Element<'_, Message> = match handle.clone() {
             Some(_) if elsewhere => center(
                 column![
@@ -193,7 +195,7 @@ impl App {
                 active && self.terminals_take_keys(),
                 self.prefs.font_size,
                 Message::FocusPane(pane),
-                Message::RestartPane(pane),
+                if follows { Message::Split(pane, Axis::Horizontal) } else { Message::RestartPane(pane) },
             )
             .on_typed(self.last_typed.clone(), Message::Recent(RecentMsg::Typed(pane)))
             .runs_command(s.pane(pane).is_some_and(|p| p.run.is_some()))
@@ -276,17 +278,22 @@ impl App {
                 icon_button(Icon::Folder, Message::OpenFolder(dir.clone()), label)
             });
             // A terminal that runs a command stops it or runs it again instead.
-            let first: Element<'_, Message> = match self.run_control(pane) {
-                Some(control) => control,
-                None => pick_list(&AgentKind::ALL[..], None::<AgentKind>, move |k| Message::StartAgent(pane, k))
-                    .placeholder("Start agent")
-                    .text_size(12)
-                    .padding([2, 8])
-                    .style(theme::dropdown)
-                    .menu_style(theme::dropdown_menu)
-                    .into(),
+            // One that shows sub-agents does neither.
+            let first: Option<Element<'_, Message>> = match self.run_control(pane) {
+                Some(control) => Some(control),
+                None if follows => None,
+                None => Some(
+                    pick_list(&AgentKind::ALL[..], None::<AgentKind>, move |k| Message::StartAgent(pane, k))
+                        .placeholder("Start agent")
+                        .text_size(12)
+                        .padding([2, 8])
+                        .style(theme::dropdown)
+                        .menu_style(theme::dropdown_menu)
+                        .into(),
+                ),
             };
-            row![first]
+            row![]
+                .push(first)
                 .push(pop_out)
                 .push(folder)
                 .push(icon_button(
