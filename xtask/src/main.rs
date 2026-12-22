@@ -3,27 +3,32 @@
 //! ```text
 //! cargo xtask setup [--check]                 find or install what building needs
 //! cargo xtask package [deb|rpm|all|windows]   build release packages into dist/
-//! cargo xtask remote                           build the static helper for remote hosts
+//! cargo xtask remote                           build the helpers for remote hosts
 //! ```
 //!
-//! `remote` builds `terminalrooster-remote` for Linux with musl, linked
-//! statically, so it runs on any Linux host of this processor whatever its C
-//! library (`target/<processor>-unknown-linux-musl/release/`, where Terminal
-//! Rooster finds it to copy to hosts). It needs the Rust target
-//! (`rustup target add x86_64-unknown-linux-musl`) and a C compiler for the
-//! bundled SQLite: `musl-gcc` (Debian/Ubuntu `musl-tools`), else `clang`.
-//! On macOS it builds the helpers for both processors (x86_64 and aarch64)
-//! with `cargo zigbuild` (`brew install zig cargo-zigbuild`), as Linux hosts
-//! may have either.
+//! `remote` builds `terminalrooster-remote`, which Terminal Rooster copies to
+//! the computers it reaches over SSH, for every system and processor in
+//! [`HELPERS`], and gathers them in `target/helpers/`, where a build of the app
+//! finds them. The Linux ones are linked statically with musl, so they run on
+//! any Linux. Building for another system takes `zig` and `cargo-zigbuild`
+//! (they bring the C compiler and libraries of each system, for the bundled
+//! SQLite); the ones for macOS need Apple's SDK, so only a Mac builds them.
+//! Without zig, Linux still builds its own, with `musl-gcc` (Debian/Ubuntu
+//! `musl-tools`), else `clang`. Rust targets that are missing are added.
 //!
 //! `setup` is in `setup.rs`. With no format, `package` builds the installer on
 //! Windows and the `.deb` and `.rpm` (`all`) elsewhere.
 //!
-//! Linux packaging builds the release binary and the static helper for remote
-//! hosts, stages every installed file under `target/release/packaging-root/`
-//! (binary, helper, desktop entry, AppStream metadata and the hicolor icons
-//! from `packaging/icons/`), then runs `cargo deb`
-//! and `cargo generate-rpm`, whose file lists live in
+//! Packages bring the helpers for every system: the one for their own is built
+//! along with them, by the system's own tools, and the others are taken from
+//! the folder in `TERMINALROOSTER_HELPERS` (all of them have to be there: the
+//! release workflow builds them on a Mac first), or else built here as far as
+//! this computer can.
+//!
+//! Linux packaging builds the release binary, stages every installed file
+//! under `target/release/packaging-root/` (binary, helpers, desktop entry,
+//! AppStream metadata and the hicolor icons from `packaging/icons/`), then
+//! runs `cargo deb` and `cargo generate-rpm`, whose file lists live in
 //! `crates/termroost-iced/Cargo.toml`.
 //!
 //! The Windows installer is built by NSIS from `packaging/windows/terminalrooster.nsi`.
@@ -37,6 +42,48 @@ const APP_ID: &str = "io.github.Davenport_Physics.TerminalRooster";
 /// hicolor sizes shipped; each comes from `packaging/icons/terminalrooster-<size>.png`.
 const ICON_SIZES: [u32; 10] = [16, 24, 32, 48, 64, 96, 128, 192, 256, 512];
 
+/// A folder with the helpers for every system, for packages to bring.
+const HELPERS_ENV: &str = "TERMINALROOSTER_HELPERS";
+
+/// The helper for one system and processor.
+#[derive(Clone, Copy, PartialEq)]
+struct Helper {
+    /// As `std::env::consts` names them.
+    os: &'static str,
+    arch: &'static str,
+    /// The Rust target it is built for.
+    triple: &'static str,
+}
+
+const HELPERS: [Helper; 6] = [
+    Helper { os: "linux", arch: "x86_64", triple: "x86_64-unknown-linux-musl" },
+    Helper { os: "linux", arch: "aarch64", triple: "aarch64-unknown-linux-musl" },
+    Helper { os: "windows", arch: "x86_64", triple: "x86_64-pc-windows-gnu" },
+    Helper { os: "windows", arch: "aarch64", triple: "aarch64-pc-windows-gnullvm" },
+    Helper { os: "macos", arch: "x86_64", triple: "x86_64-apple-darwin" },
+    Helper { os: "macos", arch: "aarch64", triple: "aarch64-apple-darwin" },
+];
+
+impl Helper {
+    /// Its name among those for other systems, which the app looks for (see
+    /// `termroost_core::remote::bootstrap`).
+    fn file(&self) -> String {
+        let exe = if self.os == "windows" { ".exe" } else { "" };
+        format!("terminalrooster-remote-{}-{}{exe}", self.os, self.arch)
+    }
+
+    /// Whether it is for a computer like this one.
+    fn is_for_here(&self) -> bool {
+        (self.os, self.arch) == (std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Where cargo puts it.
+    fn built(&self) -> PathBuf {
+        let exe = if self.os == "windows" { ".exe" } else { "" };
+        root().join("target").join(self.triple).join(format!("release/terminalrooster-remote{exe}"))
+    }
+}
+
 type Result<T> = std::result::Result<T, String>;
 
 fn main() -> ExitCode {
@@ -49,7 +96,7 @@ fn main() -> ExitCode {
         ["package", "deb"] => package(true, false),
         ["package", "rpm"] => package(false, true),
         ["package", "windows"] => package_windows(),
-        ["remote"] => build_remote().map(drop),
+        ["remote"] => remote(),
         _ => {
             eprintln!("usage: cargo xtask setup [--check]");
             eprintln!("       cargo xtask package [deb|rpm|all|windows]");
@@ -104,6 +151,9 @@ fn version() -> Result<String> {
 }
 
 fn package(deb: bool, rpm: bool) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Err("the .deb and .rpm package the native Linux terminalrooster; build them on Linux".into());
+    }
     if deb {
         require_tool("deb", "cargo-deb")?;
     }
@@ -122,8 +172,10 @@ fn package(deb: bool, rpm: bool) -> Result<()> {
     }
 
     run(cargo().args(["build", "--release", "--locked", "-p", "termroost-iced"]))?;
-    let helper = build_remote()?;
-    stage(&root, &helper)?;
+    let own = build_own_linux_helper()?;
+    let mut helpers = other_helpers()?;
+    helpers.push(own);
+    stage(&root, &helpers)?;
 
     let dist = root.join("dist");
     std::fs::create_dir_all(&dist).map_err(|e| e.to_string())?;
@@ -160,6 +212,12 @@ fn package_windows() -> Result<()> {
 
     run(cargo().args(["build", "--release", "--locked", "-p", "termroost-iced"]))?;
     let helper = build_windows_remote()?;
+    // Next to the app, under their own names.
+    let others = root.join("target/release/packaging-helpers");
+    fresh_folder(&others)?;
+    for (helper, from) in other_helpers()? {
+        copy_file(&from, &others.join(helper.file()))?;
+    }
 
     let dist = root.join("dist");
     std::fs::create_dir_all(&dist).map_err(|e| e.to_string())?;
@@ -170,6 +228,7 @@ fn package_windows() -> Result<()> {
         .arg(format!("/DVERSION_QUAD={quad}"))
         .arg(format!("/DROOT={}", root.display()))
         .arg(format!("/DREMOTE_EXE={}", helper.display()))
+        .arg(format!("/DHELPERS={}", others.display()))
         .arg(format!("/DOUTFILE={}", out.display()))
         .arg(root.join("packaging/windows/terminalrooster.nsi")))?;
     eprintln!("\ninstaller: {}", out.display());
@@ -222,21 +281,126 @@ fn version_quad(version: &str) -> Result<String> {
     Ok(format!("{core}.0"))
 }
 
-/// Builds the helper for remote hosts statically for Linux with musl (see the
-/// module docs) and returns where it is.
-fn build_remote() -> Result<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return build_remote_on_macos();
+/// Builds every helper this computer can, into `target/helpers/`.
+fn remote() -> Result<()> {
+    let folder = root().join("target/helpers");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let built = if has_zig() {
+        build_helpers(|_| true)?
+    } else if cfg!(target_os = "linux") {
+        vec![build_own_linux_helper()?]
+    } else {
+        return Err(format!("building the helpers for other systems needs zig and cargo-zigbuild; run: {}", get_zig()));
+    };
+    for (helper, from) in &built {
+        copy_file(from, &folder.join(helper.file()))?;
     }
-    let arch = std::env::consts::ARCH;
-    let triple = format!("{arch}-unknown-linux-musl");
-    require_target(&triple)?;
-    let on_path = |tool: &str| Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    eprintln!("\nhelpers for remote hosts in {}:", folder.display());
+    for helper in HELPERS {
+        let made = built.iter().any(|(b, _)| *b == helper);
+        let there = folder.join(helper.file()).is_file();
+        let note = match (made, there) {
+            (true, _) => "",
+            (false, true) => "  (not built now: the one that was there)",
+            (false, false) => "  MISSING: hosts like this can't be used",
+        };
+        eprintln!("  {}{note}", helper.file());
+    }
+    if built.len() < HELPERS.len() {
+        if !has_zig() {
+            eprintln!("\nfor those of other systems, run this again after: {}", get_zig());
+        }
+        if !cfg!(target_os = "macos") {
+            eprintln!("\nonly a Mac builds those for macOS: run this there, and copy its target/helpers here");
+        }
+    }
+    Ok(())
+}
+
+/// The helpers a package brings beside the one for its own system.
+fn other_helpers() -> Result<Vec<(Helper, PathBuf)>> {
+    if let Some(folder) = std::env::var_os(HELPERS_ENV).filter(|f| !f.is_empty()) {
+        // (Relative to where cargo was started, as this is.)
+        let folder = std::path::absolute(PathBuf::from(folder)).map_err(|e| e.to_string())?;
+        return helpers_in(&folder);
+    }
+    if !has_zig() {
+        eprintln!("note: this package won't reach hosts of other systems: it has no helper for them.");
+        eprintln!("      Set {HELPERS_ENV} to a folder that has them (cargo xtask remote on a Mac), or run:");
+        eprintln!("      {}", get_zig());
+        return Ok(Vec::new());
+    }
+    if !cfg!(target_os = "macos") {
+        eprintln!("note: this package won't reach Macs: only a Mac builds the helpers for them (see {HELPERS_ENV})");
+    }
+    build_helpers(|helper| !helper.is_for_here())
+}
+
+/// Those in `folder`, less the one for this system. All have to be there:
+/// a package that can't reach some hosts isn't noticed until someone tries.
+fn helpers_in(folder: &Path) -> Result<Vec<(Helper, PathBuf)>> {
+    let others: Vec<_> = HELPERS.iter().filter(|h| !h.is_for_here()).map(|h| (*h, folder.join(h.file()))).collect();
+    let missing: Vec<String> = others.iter().filter(|(_, path)| !path.is_file()).map(|(h, _)| h.file()).collect();
+    if missing.is_empty() { Ok(others) } else { Err(format!("{} lacks {}", folder.display(), missing.join(", "))) }
+}
+
+/// Builds those helpers of the `wanted` that this computer can, with zig
+/// (Macs' with Apple's tools, on a Mac).
+fn build_helpers(wanted: impl Fn(&Helper) -> bool) -> Result<Vec<(Helper, PathBuf)>> {
+    let can = |helper: &Helper| helper.os != "macos" || cfg!(target_os = "macos");
+    let mut built = Vec::new();
+    for helper in HELPERS.into_iter().filter(|h| can(h) && wanted(h)) {
+        if cfg!(target_os = "linux") && helper.is_for_here() && has_musl_compiler() {
+            built.push(build_own_linux_helper()?);
+            continue;
+        }
+        add_target(helper.triple)?;
+        let build = if helper.os == "macos" { "build" } else { "zigbuild" };
+        run(cargo().args([build, "--release", "--locked", "-p", "termroost-remote", "--target", helper.triple]))?;
+        built.push((helper, helper.built()));
+    }
+    Ok(built)
+}
+
+fn runs(tool: &str, arg: &str) -> bool {
+    Command::new(tool).arg(arg).output().is_ok_and(|o| o.status.success())
+}
+
+/// Whether zig and cargo-zigbuild are here, to build for other systems.
+fn has_zig() -> bool {
+    runs("zig", "version") && runs("cargo-zigbuild", "--version")
+}
+
+/// How to get them.
+fn get_zig() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "brew install zig cargo-zigbuild"
+    } else if cfg!(windows) {
+        "winget install zig.zig; cargo install --locked cargo-zigbuild"
+    } else {
+        "cargo install --locked cargo-zigbuild (and install zig, from your system or ziglang.org/download)"
+    }
+}
+
+/// Whether Linux's own tools can build a helper with musl.
+fn has_musl_compiler() -> bool {
+    runs("musl-gcc", "--version") || runs("clang", "--version")
+}
+
+/// The helper for Linux computers with this one's processor, built on Linux
+/// with musl by its own tools (see the module docs), and where it is.
+fn build_own_linux_helper() -> Result<(Helper, PathBuf)> {
+    let helper = HELPERS
+        .into_iter()
+        .find(|h| h.os == "linux" && h.arch == std::env::consts::ARCH)
+        .ok_or_else(|| format!("no Linux helper for this processor ({})", std::env::consts::ARCH))?;
+    let triple = helper.triple;
+    add_target(triple)?;
     let env_key = triple.replace('-', "_");
     let mut build = cargo();
-    build.args(["build", "--release", "--locked", "-p", "termroost-remote", "--target", &triple]);
-    if !on_path("musl-gcc") {
-        if !on_path("clang") {
+    build.args(["build", "--release", "--locked", "-p", "termroost-remote", "--target", triple]);
+    if !runs("musl-gcc", "--version") {
+        if !has_musl_compiler() {
             return Err("no C compiler for musl: install musl-gcc (musl-tools) or clang".into());
         }
         // clang builds SQLite against this system's headers: without asking
@@ -244,68 +408,52 @@ fn build_remote() -> Result<PathBuf> {
         // Linux doesn't need).
         build.env(format!("CC_{env_key}"), "clang");
         build.env(format!("CFLAGS_{env_key}"), "-DSQLITE_DISABLE_LFS");
-        if on_path("llvm-ar") {
+        if runs("llvm-ar", "--version") {
             build.env(format!("AR_{env_key}"), "llvm-ar");
         }
     }
     run(&mut build)?;
-    let built = root().join("target").join(&triple).join("release/terminalrooster-remote");
-    eprintln!("static helper for remote hosts: {}", built.display());
-    Ok(built)
+    eprintln!("static helper for remote hosts: {}", helper.built().display());
+    Ok((helper, helper.built()))
 }
 
-/// The Linux helpers, built on macOS: for both processors, as Linux hosts
-/// may have either, whatever this Mac has. macOS has no Linux C headers for
-/// the bundled SQLite, so zig compiles it (through cargo-zigbuild), with
-/// musl's. Returns the one for this Mac's processor.
-fn build_remote_on_macos() -> Result<PathBuf> {
-    let runs = |tool: &str, arg: &str| Command::new(tool).arg(arg).output().is_ok_and(|o| o.status.success());
-    if !runs("zig", "version") || !runs("cargo-zigbuild", "--version") {
-        return Err("building the helper for Linux hosts on macOS needs zig and cargo-zigbuild; \
-                    run: brew install zig cargo-zigbuild"
-            .into());
-    }
-    let mut mine = None;
-    for arch in ["x86_64", "aarch64"] {
-        let triple = format!("{arch}-unknown-linux-musl");
-        require_target(&triple)?;
-        run(cargo().args(["zigbuild", "--release", "--locked", "-p", "termroost-remote", "--target", &triple]))?;
-        let built = root().join("target").join(&triple).join("release/terminalrooster-remote");
-        eprintln!("static helper for {arch} Linux hosts: {}", built.display());
-        if arch == std::env::consts::ARCH {
-            mine = Some(built);
-        }
-    }
-    mine.ok_or_else(|| format!("no Linux helper for this processor ({})", std::env::consts::ARCH))
-}
-
-/// Fails early, saying how to add it, when the Rust target isn't installed.
-fn require_target(triple: &str) -> Result<()> {
-    let installed = Command::new("rustup").args(["target", "list", "--installed"]).output();
+/// Adds the Rust target when it isn't installed. (Without rustup there is no
+/// telling: the build says so then.)
+fn add_target(triple: &str) -> Result<()> {
+    let installed = Command::new("rustup").args(["target", "list", "--installed"]).current_dir(root()).output();
     if installed.is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == triple)) {
-        return Err(format!("the Rust target {triple} is missing; run: rustup target add {triple}"));
+        run(Command::new("rustup").args(["target", "add", triple]).current_dir(root()))?;
     }
     Ok(())
 }
 
-/// Lays out every installed file under `target/release/packaging-root`.
-/// `helper`: the static helper for remote hosts.
-fn stage(root: &Path, helper: &Path) -> Result<()> {
-    let stage = root.join("target/release/packaging-root");
-    if stage.exists() {
-        std::fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
+fn fresh_folder(folder: &Path) -> Result<()> {
+    if folder.exists() {
+        std::fs::remove_dir_all(folder).map_err(|e| e.to_string())?;
     }
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    std::fs::copy(from, to).map(drop).map_err(|e| format!("copying {}: {e}", from.display()))
+}
+
+/// Lays out every installed file under `target/release/packaging-root`.
+/// `helpers`: those for remote hosts, and where each is.
+fn stage(root: &Path, helpers: &[(Helper, PathBuf)]) -> Result<()> {
+    let stage = root.join("target/release/packaging-root");
+    fresh_folder(&stage)?;
     let copy = |from: PathBuf, to: &str| -> Result<()> {
         let to = stage.join(to);
         std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::copy(&from, &to).map_err(|e| format!("copying {}: {e}", from.display()))?;
-        Ok(())
+        copy_file(&from, &to)
     };
     let exe = if cfg!(windows) { "terminalrooster.exe" } else { "terminalrooster" };
     copy(root.join("target/release").join(exe), "usr/bin/terminalrooster")?;
-    // Where Terminal Rooster looks for it (see termroost_core::remote::bootstrap).
-    let arch = std::env::consts::ARCH;
-    copy(helper.to_path_buf(), &format!("usr/lib/terminalrooster/terminalrooster-remote-linux-{arch}"))?;
+    // Where Terminal Rooster looks for them (see termroost_core::remote::bootstrap).
+    for (helper, from) in helpers {
+        copy(from.clone(), &format!("usr/lib/terminalrooster/{}", helper.file()))?;
+    }
     copy(root.join(format!("packaging/linux/{APP_ID}.desktop")), &format!("usr/share/applications/{APP_ID}.desktop"))?;
     copy(
         root.join(format!("packaging/linux/{APP_ID}.metainfo.xml")),

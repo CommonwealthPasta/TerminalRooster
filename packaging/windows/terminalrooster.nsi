@@ -34,6 +34,8 @@ ManifestDPIAware true
 !ifndef REMOTE_EXE
   !define REMOTE_EXE "${ROOT}\target\release\terminalrooster-remote.exe"
 !endif
+; The folder with the helpers it copies to computers with other systems, named
+; after those (terminalrooster-remote-linux-x86_64). It may be left out.
 !ifndef OUTFILE
   !define OUTFILE "${ROOT}\dist\TerminalRooster-${VERSION}-x64-setup.exe"
 !endif
@@ -102,6 +104,11 @@ Section "${DISPLAY_NAME}" SecApp
   ; Overwriting a running exe fails; NSIS then offers Retry once the app is closed.
   File "/oname=${EXE_NAME}" "${EXE}"
   File "/oname=${REMOTE_EXE_NAME}" "${REMOTE_EXE}"
+  ; Those of an earlier version go, should this one come without some.
+  Delete "$INSTDIR\terminalrooster-remote-*"
+  !ifdef HELPERS
+    File /nonfatal "${HELPERS}\terminalrooster-remote-*"
+  !endif
   File "/oname=LICENSE.txt" "${ROOT}\LICENSE"
   SetOutPath "$INSTDIR\licenses"
   File "${ROOT}\crates\termroost-iced\fonts\OFL-JetBrainsMono.txt"
@@ -142,6 +149,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\${EXE_NAME}"
   Delete "$INSTDIR\${REMOTE_EXE_NAME}"
+  Delete "$INSTDIR\terminalrooster-remote-*"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\licenses\OFL-JetBrainsMono.txt"
   Delete "$INSTDIR\licenses\OFL-NotoSansSymbols2.txt"
