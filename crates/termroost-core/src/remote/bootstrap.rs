@@ -4,11 +4,10 @@
 //! The helper lives in `~/.terminalrooster/bin` on the host, named after
 //! its version and contents, so each build gets a copy of its own (the few
 //! used last are kept: computers on different versions don't copy theirs
-//! over each other's every time). It is copied from this computer: a static
-//! build for Linux when there is one (see [`local_binaries`]), else the
-//! `terminalrooster-remote` program next to this one, else this program
-//! itself, which can be the helper too. A host gets the one built for its
-//! system and processor.
+//! over each other's every time). It is copied from this computer, which has
+//! one for each system and processor (see [`candidates`]): a host gets the
+//! one built for its own, whatever this computer is. For a host like this
+//! computer, this program itself will do, as it can be the helper too.
 //!
 //! What `ssh` is given to run there is run by the user's login shell,
 //! whichever it is. Two ways of asking cover them (see [`Dialect`]): through
@@ -18,7 +17,7 @@
 //! runs, only the way that fits.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -290,8 +289,9 @@ fn launch_in(
             )
         } else {
             format!(
-                "{host} is {system}, and this computer has no Terminal Rooster helper for it. Put a \
-                 terminalrooster-remote built for it on PATH there."
+                "{host} is {system}, and this Terminal Rooster came without a helper for it. If you built it \
+                 yourself, run cargo xtask remote and start it again; or put a terminalrooster-remote built for \
+                 {system} on PATH there."
             )
         });
     };
@@ -612,13 +612,9 @@ impl Binary {
 }
 
 /// The helpers this computer has to copy to hosts, one per system and
-/// processor, found once: a static Linux build next to this program (as
-/// `terminalrooster-remote-linux-<processor>`) or in `../lib/terminalrooster`
-/// (where packages put it), or in this build's target folder (`cargo xtask
-/// remote`), and one for Windows named and looked for likewise
-/// (`terminalrooster-remote-windows-<processor>.exe`); else
-/// `terminalrooster-remote` next to this program, else this program itself,
-/// for a host like this computer.
+/// processor, found once (see [`candidates`]): those that come with it for
+/// every system, and for a host like this computer also
+/// `terminalrooster-remote` next to this program, or this program itself.
 pub(crate) fn local_binaries() -> &'static [Binary] {
     static FOUND: OnceLock<Vec<Binary>> = OnceLock::new();
     FOUND.get_or_init(|| {
@@ -634,58 +630,72 @@ pub(crate) fn local_binaries() -> &'static [Binary] {
 }
 
 fn find_binaries() -> Vec<Binary> {
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     if let Some(path) = std::env::var_os(BINARY_ENV).filter(|p| !p.is_empty()) {
-        return Binary::new(PathBuf::from(path), os, arch).into_iter().collect();
+        return Binary::new(PathBuf::from(path), std::env::consts::OS, std::env::consts::ARCH).into_iter().collect();
     }
     let Some(exe) = std::env::current_exe().ok() else { return Vec::new() };
-    let Some(dir) = exe.parent() else { return Vec::new() };
-    let mut candidates: Vec<(PathBuf, &str, &str)> = Vec::new();
-    let beside = dir.join(format!("{NAME}{}", std::env::consts::EXE_SUFFIX));
-    // On Windows the helper next to this program is this build's: it comes
-    // before one left in a target's folder. (For Linux a static build comes
-    // first wherever it is: it runs on any Linux.)
-    if cfg!(windows) {
-        candidates.push((beside.clone(), os, arch));
-    }
-    for other_arch in ["x86_64", "aarch64"] {
-        // Built for another system: as packages name them, or where cargo
-        // puts what is built for that target.
-        let others = [
-            ("linux", String::new(), vec![format!("{other_arch}-unknown-linux-musl")]),
-            (
-                "windows",
-                ".exe".to_owned(),
-                vec![format!("{other_arch}-pc-windows-msvc"), format!("{other_arch}-pc-windows-gnu")],
-            ),
-        ];
-        for (other_os, suffix, triples) in others {
-            let file = format!("{NAME}-{other_os}-{other_arch}{suffix}");
-            candidates.push((dir.join(&file), other_os, other_arch));
-            candidates.push((dir.join("../lib/terminalrooster").join(&file), other_os, other_arch));
-            let Some(target) = dir.parent() else { continue };
-            for triple in &triples {
-                for profile in ["release", "debug"] {
-                    let built = target.join(triple).join(profile).join(format!("{NAME}{suffix}"));
-                    candidates.push((built, other_os, other_arch));
-                }
-            }
-        }
-    }
-    candidates.push((beside, os, arch));
-    // Not on Windows, where the app is built without a console: only the
-    // helper's own program is copied from there.
-    if cfg!(unix) {
-        candidates.push((exe.clone(), os, arch));
-    }
     let mut found: Vec<Binary> = Vec::new();
-    for (path, os, arch) in candidates {
+    for (path, os, arch) in candidates(&exe) {
         // The first for each system and processor.
         if path.is_file() && !found.iter().any(|b| b.os == os && b.arch == arch) {
             found.extend(Binary::new(path, os, arch));
         }
     }
     found
+}
+
+/// Where a helper to copy may be, for the program `exe`, with the system
+/// and processor each is for; the first there is for a system and processor
+/// is the one used.
+///
+/// One for another system is named after it,
+/// `terminalrooster-remote-<system>-<processor>` (`.exe` for Windows): next
+/// to the program (the Windows installer), in `../lib/terminalrooster` (the
+/// Linux packages), or in `helpers` in a build's target folder, where `cargo
+/// xtask remote` gathers them. Or it is where cargo puts what it builds for
+/// that target.
+fn candidates(exe: &Path) -> Vec<(PathBuf, &'static str, &'static str)> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let Some(dir) = exe.parent() else { return Vec::new() };
+    let mut candidates = Vec::new();
+    let beside = dir.join(format!("{NAME}{}", std::env::consts::EXE_SUFFIX));
+    // On Windows and macOS the helper next to this program is this build's:
+    // it comes before one left in a target's folder. (For Linux a static
+    // build comes first wherever it is: it runs on any Linux.)
+    let beside_first = cfg!(any(windows, target_os = "macos"));
+    if beside_first {
+        candidates.push((beside.clone(), os, arch));
+    }
+    // Each system, how its programs end, and its Rust targets, less the processor.
+    let systems: [(&str, &str, &[&str]); 3] = [
+        ("linux", "", &["unknown-linux-musl"]),
+        ("windows", ".exe", &["pc-windows-msvc", "pc-windows-gnu", "pc-windows-gnullvm"]),
+        ("macos", "", &["apple-darwin"]),
+    ];
+    for other_arch in ["x86_64", "aarch64"] {
+        for (other_os, suffix, targets) in systems {
+            let file = format!("{NAME}-{other_os}-{other_arch}{suffix}");
+            candidates.push((dir.join(&file), other_os, other_arch));
+            candidates.push((dir.join("../lib/terminalrooster").join(&file), other_os, other_arch));
+            let Some(target) = dir.parent() else { continue };
+            for rust_target in targets {
+                for profile in ["release", "debug"] {
+                    let folder = target.join(format!("{other_arch}-{rust_target}")).join(profile);
+                    candidates.push((folder.join(format!("{NAME}{suffix}")), other_os, other_arch));
+                }
+            }
+            candidates.push((target.join("helpers").join(&file), other_os, other_arch));
+        }
+    }
+    if !beside_first {
+        candidates.push((beside, os, arch));
+    }
+    // Not on Windows, where the app is built without a console: only the
+    // helper's own program is copied from there.
+    if cfg!(unix) {
+        candidates.push((exe.to_owned(), os, arch));
+    }
+    candidates
 }
 
 /// Keeps a console program from opening a window of its own on Windows.
@@ -740,6 +750,81 @@ mod tests {
         assert!(win.runs_on("MSYS_NT-10.0-19045 x86_64"));
         assert!(!win.runs_on("Windows ARM64"));
         assert!(!win.runs_on("Linux x86_64") && !b.runs_on("Windows AMD64"));
+    }
+
+    /// Lays out empty helpers under a folder, and says which of them the
+    /// program there would copy to each kind of host.
+    fn chosen(exe: &str, files: &[&str]) -> std::collections::BTreeMap<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        for file in files.iter().chain([&exe]) {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
+        let mut chosen = std::collections::BTreeMap::new();
+        for (path, os, arch) in candidates(&dir.path().join(exe)) {
+            if let Ok(file) = std::fs::read_to_string(path) {
+                chosen.entry(format!("{os} {arch}")).or_insert(file);
+            }
+        }
+        chosen
+    }
+
+    #[test]
+    fn a_helper_for_every_system_is_found() {
+        let named = [
+            ("linux x86_64", "terminalrooster-remote-linux-x86_64"),
+            ("linux aarch64", "terminalrooster-remote-linux-aarch64"),
+            ("macos x86_64", "terminalrooster-remote-macos-x86_64"),
+            ("macos aarch64", "terminalrooster-remote-macos-aarch64"),
+            ("windows x86_64", "terminalrooster-remote-windows-x86_64.exe"),
+            ("windows aarch64", "terminalrooster-remote-windows-aarch64.exe"),
+        ];
+        // Next to the app, where the Linux packages have them, and where
+        // `cargo xtask remote` puts them.
+        for (exe, folder) in [
+            ("app/terminalrooster", "app"),
+            ("usr/bin/terminalrooster", "usr/lib/terminalrooster"),
+            ("target/release/terminalrooster", "target/helpers"),
+            ("target/debug/terminalrooster", "target/helpers"),
+        ] {
+            let files: Vec<String> = named.iter().map(|(_, file)| format!("{folder}/{file}")).collect();
+            let chosen = chosen(exe, &files.iter().map(String::as_str).collect::<Vec<_>>());
+            for ((system, _), file) in named.iter().zip(&files) {
+                assert_eq!(chosen.get(*system), Some(file), "{exe}: {system}");
+            }
+            assert_eq!(chosen.len(), named.len(), "{chosen:?}");
+        }
+    }
+
+    #[test]
+    fn what_cargo_built_for_a_target_is_found() {
+        for (system, built) in [
+            ("linux aarch64", "target/aarch64-unknown-linux-musl/release/terminalrooster-remote"),
+            ("macos x86_64", "target/x86_64-apple-darwin/release/terminalrooster-remote"),
+            ("windows x86_64", "target/x86_64-pc-windows-msvc/release/terminalrooster-remote.exe"),
+            ("windows x86_64", "target/x86_64-pc-windows-gnu/release/terminalrooster-remote.exe"),
+            ("windows aarch64", "target/aarch64-pc-windows-gnullvm/release/terminalrooster-remote.exe"),
+        ] {
+            let chosen = chosen("target/release/terminalrooster", &[built]);
+            assert_eq!(chosen.get(system).map(String::as_str), Some(built));
+        }
+    }
+
+    #[test]
+    fn a_host_like_this_computer_gets_this_builds_helper() {
+        let like_this = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let beside = format!("target/release/terminalrooster-remote{suffix}");
+        let gathered = format!("target/helpers/terminalrooster-remote-{}{suffix}", like_this.replace(' ', "-"));
+        let both = chosen("target/release/terminalrooster", &[&beside, &gathered]);
+        // On Linux the static one, which runs on any other.
+        let expected = if cfg!(target_os = "linux") { &gathered } else { &beside };
+        assert_eq!(both.get(&like_this), Some(expected));
+        // With none at all, the app itself, where it can be one.
+        let alone = chosen("target/release/terminalrooster", &[]);
+        assert_eq!(alone.contains_key(&like_this), cfg!(unix), "{alone:?}");
+        assert!(alone.len() <= 1, "{alone:?}");
     }
 
     #[test]
