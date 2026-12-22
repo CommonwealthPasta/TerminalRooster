@@ -43,27 +43,22 @@ Front ends reach a project's files and git through `Core::project_machine` / `ta
 
 Three tests do nothing unless asked: `code_map::links::tests::a_real_project` maps the project in `TR_MAP_ROOT` with its real servers and prints how it went (`TR_MAP_OUT=<file>` lists every name and what it refers to); `code_map::commits::tests::a_real_commit` compares the map made of commit `TR_MAP_REV` with what the servers say of a copy of its files in `TR_MAP_THEN`; and the app's `code_map::tests::pictures_of_a_real_project` draws the map into `TR_SHOT_DIR`.
 
-## The helper for remote hosts
+## The helpers for remote hosts
 
-`cargo xtask remote` builds `terminalrooster-remote` for Linux with musl, linked statically, into `target/x86_64-unknown-linux-musl/release/`. A build of the app finds it there and copies it to hosts, so it runs on any 64-bit Linux, whatever its C library. It needs the Rust target and a C compiler for the bundled SQLite:
+`cargo xtask remote` builds `terminalrooster-remote` for every system Terminal Rooster can reach (Linux, Windows, and macOS, each for `x86_64` and `aarch64`) and gathers them in `target/helpers/`, where a build of the app finds them. Run it once, and again when the protocol changes. It needs [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), which bring each system's C compiler and libraries for the bundled SQLite; Rust targets that are missing it adds by itself.
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-sudo apt install musl-tools        # or have clang: xtask then uses it with this system's headers
+brew install zig cargo-zigbuild        # Windows: winget install zig.zig; cargo install --locked cargo-zigbuild
 cargo xtask remote
 ```
 
-On macOS, which has no Linux headers for SQLite, it builds the helpers for both processors (`x86_64` and `aarch64`, as servers have either) with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+Those for macOS need Apple's SDK, so only a Mac builds all six. Elsewhere it builds the other four; copy `target/helpers/` from a Mac to the same place for the rest (`scp -r target/helpers box:TerminalRooster/target/`). On Linux without zig it builds only Linux's own, with `musl-gcc` (`musl-tools`) or clang.
 
-```sh
-brew install zig cargo-zigbuild
-rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-cargo xtask remote
-```
+The Linux ones are linked statically with musl, so they run on any 64-bit Linux, whatever its C library. The Windows ones are built with MinGW's libraries and need only what comes with Windows 10. For a host like this computer, the app can also copy the `terminalrooster-remote` next to it, or (not on Windows, where a release build has no console) itself; on Linux that needs a C library on the host at least as new as this computer's, so the static one is used where there is one. On Windows, the one a plain `cargo build` puts next to the app needs the Visual C++ runtime on the host.
 
-Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. A build on macOS can only be copied to Macs, so Linux hosts need the helper built as above. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
+A helper for another system is found by its name, `terminalrooster-remote-<linux|windows|macos>-<x86_64|aarch64>` (`.exe` for Windows), next to the app, in `../lib/terminalrooster` (the Linux packages), or in `target/helpers/`; or in that target's folder under `target/`. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, whatever the host, and `TERMINALROOSTER_SSH` the `ssh` to run.
 
-For a Windows host the helper is `terminalrooster-remote.exe`: a build on Windows puts it next to the app (`cargo build` builds both), where the app finds it, and the installer brings it. `cargo xtask package windows` builds the installer's by itself, with the C runtime linked in (into `target/remote-static/`), so a host needs nothing installed for it; the one a plain `cargo build` makes needs the Visual C++ runtime there. The app itself is not copied there (a release build has no console). A helper built for another system is found by its name next to the app, `terminalrooster-remote-<linux|windows>-<processor>` (`.exe` for Windows), or in that target's folder under `target/`.
+**In packages:** `cargo xtask package` builds the helper for its own system with that system's tools (on Windows with the C runtime linked in, into `target/remote-static/`). The others it takes from the folder `TERMINALROOSTER_HELPERS` names, where all of them have to be, or else builds as far as it can. The release workflow builds them on a Mac first.
 
 What `ssh` is given to run on a host is run by the login shell there, whichever it is, so it is asked in one of two ways (`remote::bootstrap`): through `sh`, which every POSIX shell can start, or as `powershell -EncodedCommand …`, which cmd and PowerShell both take as it is. A host is asked the first way, and the second if its shell failed on that; once connected it has said which system it runs, and is asked the way that fits.
 
@@ -73,19 +68,18 @@ What a host does for the app lives in the core, where its helper has it too: `fi
 
 ## Packaging (Linux)
 
-`.deb` and `.rpm` packages install the `terminalrooster` binary, the static helper for remote hosts, desktop entry, icons, and AppStream metadata.
+`.deb` and `.rpm` packages install the `terminalrooster` binary, the helpers for remote hosts (in `/usr/lib/terminalrooster`), desktop entry, icons, and AppStream metadata.
 
 **Local builds:**
 
 ```sh
 cargo install --locked cargo-deb cargo-generate-rpm   # first time only
-rustup target add x86_64-unknown-linux-musl          # once, for the helper for remote hosts (see above)
 cargo xtask package                                   # or: cargo xtask package deb / rpm
 ```
 
 Packages are written to `dist/`. Locally built binaries require a glibc version at least as new as the build host—use CI builds for distribution.
 
-**GitHub Releases:** Push a version tag matching `Cargo.toml` (e.g., `git tag v0.2.0 && git push origin v0.2.0`). The *Release packages* workflow builds on Ubuntu 22.04 for broad compatibility and attaches packages to the release (also runnable manually from the Actions tab).
+**GitHub Releases:** Push a version tag matching `Cargo.toml` (e.g., `git tag v0.2.0 && git push origin v0.2.0`). The *Release packages* workflow builds the helpers for remote hosts on a Mac, then the packages on Ubuntu 22.04 (for broad compatibility) and the Windows installer, and attaches them to the release (also runnable manually from the Actions tab). Its `helpers-start` job starts each helper once on its own system.
 
 **Cutting a new release:**
 
@@ -96,7 +90,7 @@ Packages are written to `dist/`. Locally built binaries require a glibc version 
 
 ## Packaging (Windows)
 
-The Windows installer is built with [NSIS](https://nsis.sourceforge.io) from `packaging/windows/terminalrooster.nsi`. It installs `terminalrooster.exe`, license files, Start menu and desktop shortcuts, and an **Apps** uninstaller entry.
+The Windows installer is built with [NSIS](https://nsis.sourceforge.io) from `packaging/windows/terminalrooster.nsi`. It installs `terminalrooster.exe`, the helpers for remote hosts, license files, Start menu and desktop shortcuts, and an **Apps** uninstaller entry.
 
 ```powershell
 winget install NSIS.NSIS    # first time only (or point MAKENSIS to makensis.exe)

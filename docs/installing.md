@@ -66,7 +66,12 @@ Build and run from source (there is no app bundle or installer yet):
 
 Terminals default to your login shell, zsh unless you changed it. The [shell integration](notifications.md#shell-integration) (failed commands, the folder a restored terminal starts in, each terminal's own history) works with zsh, and with the bash 3.2 that comes with macOS.
 
-To work on projects on Linux servers, build the helper Terminal Rooster copies there once with `cargo xtask remote` (see [The helper for remote hosts](development.md#the-helper-for-remote-hosts)). Hosts that are Macs get a copy of the build itself.
+To work on projects on Linux and Windows computers, and on Macs with the other processor, build the helpers Terminal Rooster copies there once (see [The helpers for remote hosts](development.md#the-helpers-for-remote-hosts)):
+
+```sh
+brew install zig cargo-zigbuild
+cargo xtask remote
+```
 
 ## Data directory
 

@@ -13,8 +13,26 @@ In **New project**, type the host in **Computer** the way `ssh` takes it: a name
 ## What it needs
 
 - **SSH to that computer.** Terminal Rooster runs your own `ssh` with your `~/.ssh/config`, so the users, ports, keys, and jump hosts set there apply.
-- **A Linux or Windows computer.** Terminal Rooster copies a small helper program to `~/.terminalrooster/bin` there the first time; the sidebar says *copying Terminal Rooster's helper there…* while it does. Nothing needs installing, and no port needs opening: everything goes through the one SSH connection, encrypted as SSH does it.
-- **On Windows, its OpenSSH server.** The shell SSH starts there may be cmd (as it comes), PowerShell, or Git Bash. Terminals there start PowerShell unless the project names another shell.
+- **A Linux, Windows, or macOS computer**, with an Intel, AMD, or 64-bit ARM processor. It needn't be like yours: any of them reaches any other. Terminal Rooster copies a small helper program to `~/.terminalrooster/bin` there the first time; the sidebar says *copying Terminal Rooster's helper there…* while it does. Nothing needs installing, and no port needs opening: everything goes through the one SSH connection, encrypted as SSH does it.
+- **SSH turned on there**, which Linux servers have as they come, and Macs and Windows don't (see [below](#turning-on-ssh)).
+- **On Windows,** the shell SSH starts there may be cmd (as it comes), PowerShell, or Git Bash. Terminals there start PowerShell unless the project names another shell.
+
+### Turning on SSH
+
+Once per computer, on that computer:
+
+- **macOS:** **System Settings → General → Sharing → Remote Login**.
+- **Windows** (10 1809 or newer), in PowerShell as administrator:
+
+  ```powershell
+  Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+  Set-Service sshd -StartupType Automatic
+  Start-Service sshd
+  ```
+
+- **Linux**, where it is missing (a desktop, say): `sudo apt install openssh-server`, or `sudo dnf install openssh-server && sudo systemctl enable --now sshd`.
+
+If `ssh <host>` works in a terminal, so does Terminal Rooster.
 
 ### Logging in
 
@@ -27,12 +45,12 @@ When SSH needs something from you to log in, Terminal Rooster asks in the same s
 
 ### The helper
 
-The helper Terminal Rooster copies comes with it, one per system:
+The helper Terminal Rooster copies comes with it: one for each of Linux, Windows, and macOS, on Intel/AMD and on ARM. The computer says what it is when Terminal Rooster connects, and gets the one built for it.
 
-- **For Linux:** The Linux packages bring one built for any 64-bit Intel or AMD Linux. A build of your own uses the one `cargo xtask remote` makes (see [Development](development.md#the-helper-for-remote-hosts)); without it, Terminal Rooster on Linux copies itself, which only runs on a Linux like the one it was built on.
-- **For Windows:** The Windows installer brings `terminalrooster-remote.exe`, next to the app.
+- **The packages and the Windows installer** of a release bring all six.
+- **A build of your own** has them after `cargo xtask remote` (see [Development](development.md#the-helpers-for-remote-hosts)). Without it, it reaches only computers like the one it was built on.
 
-Neither brings the other's yet: Terminal Rooster on Windows has no helper for a Linux computer, and on Linux none for a Windows one. Put `terminalrooster-remote` on that computer's `PATH` then (from a package for its system, or built there with `cargo build --release -p termroost-remote`), and it is started from there. If a computer can't run what it gets, the sidebar says so.
+On a computer of another kind (a 32-bit Raspberry Pi, say), put a `terminalrooster-remote` built there (`cargo build --release -p termroost-remote`) on its `PATH`, and it is started from there. If a computer can't run what it gets, the sidebar says so.
 
 ## While you work
 
@@ -87,5 +105,8 @@ Deleting the folder removes it all; the next connection copies the helper again.
 
 - **Logs:** What the helper says ends up in Terminal Rooster's own log (see [Logs](installing.md#logs)), marked with the host.
 - **"Permission denied (publickey)"**, **"Could not resolve hostname"**, and other SSH errors show as SSH reported them. Click **can't connect** to try again, or check with `ssh <host>` in a terminal.
+- **"Connection refused":** SSH isn't on there. See [Turning on SSH](#turning-on-ssh).
+- **"came without a helper for it":** A build of your own needs `cargo xtask remote` once, then a restart.
+- **"a different version of Terminal Rooster's helper":** In a build of your own, the helpers are older than the app: run `cargo xtask remote` again.
 - **"built for a newer Linux":** The helper copied there needs a newer C library than that computer has. Build the static one with `cargo xtask remote`, or use a release package.
 - **A different SSH program:** Set `TERMINALROOSTER_SSH` to its path.
