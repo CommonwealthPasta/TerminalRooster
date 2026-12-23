@@ -43,6 +43,7 @@ use crate::notes::{Notes, NotesMsg};
 use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
 use crate::project_form::{ProjectForm, ProjectMsg};
 use crate::recent::{self, RecentMenu, RecentMsg};
+use crate::remote_helpers::{Helpers, HelpersMsg};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
 use crate::side_panel::SideTab;
@@ -677,6 +678,7 @@ pub enum Message {
     AskCloseSessions(ProjectId),
     Project(ProjectMsg),
     Connections(ConnectionsMsg),
+    Helpers(HelpersMsg),
     DialogResume(String),
     DialogArgs(String),
     DialogKeepRunning(bool),
@@ -947,6 +949,8 @@ pub struct App {
     pub(crate) settings: Option<SettingsState>,
     /// Shells installed on this machine, for the shell pickers.
     pub(crate) shells: Vec<ShellOption>,
+    /// The helpers for SSH hosts, and building them.
+    pub(crate) helpers: Helpers,
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
     pub(crate) nvim_themes_install: InstallState,
@@ -1123,6 +1127,7 @@ impl App {
             themes_dirty: false,
             settings: None,
             shells: Vec::new(),
+            helpers: Helpers::default(),
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
             nvim_themes_install: InstallState::Idle,
@@ -1607,6 +1612,7 @@ impl App {
             Message::Search(msg) => !msg.loggable(),
             Message::Mythos(msg) => !msg.loggable(),
             Message::Project(msg) => !msg.loggable(),
+            Message::Helpers(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -2023,6 +2029,7 @@ impl App {
             Message::EditProject(id) => return self.edit_project(id),
             Message::Project(m) => return self.update_project_form(m),
             Message::Connections(m) => return self.update_connections(m),
+            Message::Helpers(m) => return self.update_helpers(m),
             Message::OpenSettings => {
                 self.rename = None;
                 self.task_edit = None;
@@ -2045,6 +2052,7 @@ impl App {
                 return Task::batch([
                     detect_shells(),
                     detect_editor_apps(),
+                    self.update_helpers(HelpersMsg::Look),
                     self.detect_languages(),
                     crate::dictation::find_microphones(),
                 ]);
