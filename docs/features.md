@@ -6,6 +6,7 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
 
 - **Projects:** Listed on the left, each bound to a working directory: on this computer, or on another one you reach with SSH: add it under **SSH connections** (left of **+**), then pick a folder there (see [Projects on other computers](remote.md)). Hover a project to copy its path.
 - **Sessions:** Vertical per-project list; double-click to rename. Each session holds terminals arranged in horizontal or vertical splits.
+  - Hover over any session for its buttons, without switching to it: new [worktree](#worktrees) (in a Git repository), rename, remove its worktree, and delete.
   - **Close all**, beside the **Sessions** heading, closes every session of the project after asking, and lists the programs still running in them. The project stays, with its tasks and notes.
 - **Quick search (`Ctrl+Shift+P`):** Filters projects matching every word you type against project name or folder (case-insensitive).
   - `Enter` opens the top match and restores the full list.
@@ -26,6 +27,7 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
   - Only Claude Code gets the key, and with it the commands Claude runs. Other programs you start in that terminal later don't.
   - Needs bash, zsh, or PowerShell (not WSL), and a project on this computer.
 - **CPU and memory use:** Turn on **Settings → Appearance → Show CPU and memory use** to see, in the bar above the terminals, how busy the computer of the session on screen is: this one, or the one its project is on. The figures turn red from 90%; hover them for the computer's name, its processors, and its memory in GB.
+- **Column widths:** Drag the line at the right edge of the projects or the sessions to make room for long names; double-click it to go back to the usual width. Widths are remembered; a small window shows the columns narrower.
 - **Reordering:** Drag projects or sessions up or down (a drop line previews the target; drop outside to cancel), or use the [move shortcuts](shortcuts.md).
 - **Groups:** Drop a project onto another to group them. Click a group to fold it; its **⋯** menu (or a right-click) renames, archives, or deletes it. Deleting a group deletes the projects it lists, after asking.
 - **Archiving:** Right-click a project and choose **Archive** (also offered when deleting it) to take it out of the list with its sessions, tasks, notes, and scrollback. Its terminals stop; archiving asks first only if that stops running programs or closes unsaved files. The archive button beside the bell (shown, with how many projects are in it, while something is archived) opens what is archived:
@@ -250,7 +252,7 @@ The marks follow the files and the repository on their own: within ~2 seconds fo
 
 ### Worktrees
 
-Open **Worktrees** from the session bar or the branch icon in the sessions header to manage repository worktrees:
+Open **Worktrees** from the session bar, the branch icon in the sessions header, or the one a session in the list shows on hover, to manage repository worktrees:
 
 - **Create:** **New worktree** runs `git worktree add` beside the repo on the same drive (`app` → `app-feature-x`) and opens it in a new session named after the branch—or moves the current session if **Move … into it** is checked. When moving a session, idle shells restart in the new worktree with scrollback intact while running programs/agents are left untouched.
 - **Switch / New session:** Move the current session to an existing worktree or open a new session there.

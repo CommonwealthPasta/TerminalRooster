@@ -9,7 +9,8 @@ use std::path::Path;
 use iced::advanced::text::{Paragraph as _, Renderer};
 use iced::alignment::Vertical;
 use iced::widget::{
-    Column, MouseArea, button, column, container, hover, mouse_area, responsive, row, space, stack, text, tooltip,
+    Column, MouseArea, button, column, container, hover, mouse_area, opaque, responsive, row, space, stack, text,
+    tooltip,
 };
 use iced::{Alignment, Element, Length, Padding, Size};
 use termroost_core::git::{self, Head};
@@ -29,9 +30,10 @@ use crate::mythos::MythosMsg;
 use crate::notify::{Category, Notice};
 use crate::on_escape::on_escape;
 use crate::reorder::reorder;
+use crate::resizable::{DIVIDER, Resize, Widths, resizable};
 use crate::standing::{count_text, uncommitted_label};
 use crate::theme::{self, BOLD, SEMIBOLD, Tone};
-use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, icon_button_maybe, tip};
+use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 use crate::worktree::WorktreeMsg;
 use crate::worktree_remove::RemoveMsg;
 
@@ -49,23 +51,76 @@ const HEADER_PADDING: Padding = Padding { top: 10.0, right: COLUMN_PADDING, bott
 const HEADING_WIDTH: f32 = 46.0;
 const HEADING_HEIGHT: f32 = 18.0;
 
+/// The most either column can be made to take.
+const MOST_WIDTH: f32 = 480.0;
+/// What the terminals keep of the window's width, however wide the columns
+/// were made: enough for some forty characters a line.
+pub const TERMINALS_ROOM: f32 = 340.0;
+
+/// A column at the left, as wide as the user makes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideColumn {
+    Projects,
+    Sessions,
+}
+
+impl SideColumn {
+    pub const fn default_width(self) -> f32 {
+        match self {
+            Self::Projects => 190.0,
+            Self::Sessions => 210.0,
+        }
+    }
+
+    /// The least its buttons fit in. The projects header has nothing to spare
+    /// once all of its show, with their counts; a session's leave room for
+    /// how many terminals it has.
+    const fn least_width(self) -> f32 {
+        match self {
+            Self::Projects => 190.0,
+            Self::Sessions => 176.0,
+        }
+    }
+}
+
+const NEW_WORKTREE_TIP: &str = "New worktree\nIn a session of its own, or open an existing one";
+
 /// Powerline's branch symbol, which the bundled JetBrains Mono has.
 const BRANCH_SYMBOL: &str = "\u{E0A0}";
 
 /// A git branch (or detached commit) with the branch symbol, cut to `max` characters.
 pub fn branch_label<'a>(head: &Head, size: f32, max: usize) -> Element<'a, Message> {
+    let name = cut_end(&head.to_string(), |s| s.chars().count() <= max);
+    with_branch_symbol(text(name).size(size).wrapping(text::Wrapping::None), size)
+}
+
+/// [`branch_label`] in the size of [`muted_text`], as much of it as the width
+/// it is given has room for.
+fn fitted_branch<'a>(head: &Head) -> Element<'a, Message> {
     let name = head.to_string();
-    let name = if name.chars().count() > max {
-        format!("{}…", name.chars().take(max.saturating_sub(1)).collect::<String>())
-    } else {
-        name
-    };
+    let name = responsive(move |room| {
+        let name = cut_end(&name, |s| muted_width(s) <= room.width);
+        text(name).size(MUTED_SIZE).wrapping(text::Wrapping::None).into()
+    });
+    with_branch_symbol(name.height(text::LineHeight::default().to_absolute(MUTED_SIZE.into())), MUTED_SIZE)
+}
+
+/// As much of the start of `name` as `fits`, with "…" for the rest.
+fn cut_end(name: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(name) {
+        return name.to_owned();
+    }
+    let mut starts = name.char_indices().rev().map(|(end, _)| format!("{}…", &name[..end]));
+    starts.find(|s| fits(s)).unwrap_or_else(|| "…".to_owned())
+}
+
+fn with_branch_symbol<'a>(name: impl Into<Element<'a, Message>>, size: f32) -> Element<'a, Message> {
     row![
         text(BRANCH_SYMBOL)
             .font(theme::MONO)
             .size(size)
             .style(|t: &iced::Theme| text::Style { color: Some(theme::accent(t)) }),
-        text(name).size(size).wrapping(text::Wrapping::None),
+        name.into(),
     ]
     .spacing(4)
     .align_y(Alignment::Center)
@@ -246,22 +301,26 @@ fn on_first_line<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Me
 }
 
 /// A list item: the bar that marks the selected one, `body` (which takes the
-/// clicks) and `actions`. The widgets are the same whether it's selected or
-/// not, so the mouse area keeps its click state and a double click on an
-/// unselected item still registers. `drop_target` outlines it while a task is
-/// held over it.
+/// clicks) and room for `actions`, in a list that has them. The widgets are
+/// the same whether it's selected or not, so the mouse area keeps its click
+/// state and a double click on an unselected item still registers.
+/// `drop_target` outlines it while a task is held over it.
 pub(crate) fn list_item<'a>(
     body: MouseArea<'a, Message>,
-    actions: Element<'a, Message>,
+    actions: Option<Element<'a, Message>>,
     selected: bool,
     drop_target: bool,
 ) -> Element<'a, Message> {
     let bar = container(space()).width(3).height(Length::Fill).style(theme::selection_bar(selected));
-    let bar = container(bar).padding([9, 0]).height(Length::Fill);
-    // As tall as the body, which the bar then fills. Without the explicit
-    // height the bar would make the whole item fill, and a project in a group
-    // (beside the group's rail, which fills too) would have no height at all.
-    let line = row![bar, body, container(actions).width(ACTIONS_WIDTH)].height(Length::Shrink);
+    // The bar gets its height from the actions, being laid out before the
+    // body: without them, that of the two buttons other items have there.
+    let height = if actions.is_some() { Length::Fill } else { (2.0 * ICON_BUTTON_WIDTH).into() };
+    let bar = container(bar).padding([9, 0]).height(height);
+    // As tall as the body. Without the explicit height the bar would make the
+    // whole item fill, and a project in a group (beside the group's rail,
+    // which fills too) would have no height at all.
+    let line =
+        row![bar, body].push(actions.map(|actions| container(actions).width(ACTIONS_WIDTH))).height(Length::Shrink);
     container(line.align_y(Alignment::Center)).width(Length::Fill).style(theme::list_item(selected, drop_target)).into()
 }
 
@@ -275,15 +334,21 @@ fn item_actions<'a>(selected: bool, edit: (Message, &'a str), delete: (Message, 
 }
 
 /// A button that copies `dir`, for over the end of the folder line that ends a
-/// list item. It sits on the item's own fill, which hides the end of a long
-/// folder rather than letting it run under the button.
+/// list item.
 fn copy_dir_button<'a>(dir: String, selected: bool) -> Element<'a, Message> {
-    let copy = icon_button(Icon::Copy, Message::CopyText(dir), "Copy path");
-    let copy = container(copy).padding(Padding { left: 4.0, ..Padding::ZERO }).style(theme::list_item_cover(selected));
-    // Centered on the folder's line.
+    over_last_line(icon_button(Icon::Copy, Message::CopyText(dir), "Copy path"), ICON_BUTTON_WIDTH, selected)
+}
+
+/// `buttons`, that tall, over the end of the small text that ends a list item.
+/// They sit on the item's own fill, which hides the end of a long line rather
+/// than letting it run under them.
+fn over_last_line<'a>(buttons: Element<'a, Message>, height: f32, selected: bool) -> Element<'a, Message> {
+    let buttons =
+        container(buttons).padding(Padding { left: 4.0, ..Padding::ZERO }).style(theme::list_item_cover(selected));
+    // Centered on the line.
     let line = text::LineHeight::default().to_absolute(MUTED_SIZE.into()).0;
-    let bottom = ITEM_PADDING.bottom + (line - ICON_BUTTON_WIDTH) / 2.0;
-    container(copy)
+    let bottom = ITEM_PADDING.bottom + (line - height) / 2.0;
+    container(buttons)
         .padding(Padding { right: ITEM_PADDING.right, bottom, ..Padding::ZERO })
         .align_right(Length::Fill)
         .align_bottom(Length::Fill)
@@ -336,10 +401,6 @@ pub fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> El
     let mark = row![icon(glyph, 12.0, color), count].spacing(2).align_y(Alignment::Center);
     tip(mark, label, tooltip::Position::Bottom)
 }
-
-/// How many characters of a branch's name show beside one of those marks,
-/// and beside two.
-const BRANCH_BESIDE_MARKS: [usize; 2] = [19, 14];
 
 impl App {
     /// For a remote project whose host isn't connected: a line saying so,
@@ -408,6 +469,44 @@ impl App {
         )
     }
 
+    /// The two columns at the left, with `beside` right of them, which keeps
+    /// `room` of the window's width.
+    pub(crate) fn view_columns<'a>(&'a self, beside: Element<'a, Message>, room: f32) -> Element<'a, Message> {
+        let column = |column: SideColumn, content, rest, beside| {
+            let widths =
+                Widths { width: self.column_width(column), least: column.least_width(), most: MOST_WIDTH, beside };
+            resizable(content, rest, widths, move |resize| Message::ResizeColumn(column, resize)).into()
+        };
+        // In a small window the sessions give way first, down to their least.
+        let sessions = column(SideColumn::Sessions, self.view_tabs(), beside, room);
+        let room = room + DIVIDER + SideColumn::Sessions.least_width();
+        column(SideColumn::Projects, self.view_projects(), sessions, room)
+    }
+
+    fn column_width(&self, column: SideColumn) -> f32 {
+        match column {
+            SideColumn::Projects => self.prefs.projects_width,
+            SideColumn::Sessions => self.prefs.sessions_width,
+        }
+    }
+
+    pub(crate) fn resize_column(&mut self, column: SideColumn, resize: Resize) {
+        let width = match column {
+            SideColumn::Projects => &mut self.prefs.projects_width,
+            SideColumn::Sessions => &mut self.prefs.sessions_width,
+        };
+        match resize {
+            Resize::To(to) => {
+                *width = to;
+                return;
+            }
+            Resize::Done => {}
+            Resize::Reset => *width = column.default_width(),
+        }
+        // Not at every step of a drag.
+        self.mark_prefs();
+    }
+
     pub(crate) fn view_projects(&self) -> Element<'_, Message> {
         let s = self.core.state();
         // The heading takes what the buttons leave, and goes if that's too
@@ -471,7 +570,7 @@ impl App {
             Some(recent) => (recent, list.into()),
         };
         container(column![header, self.project_search_box(), recent, list, self.all_tasks_button()])
-            .width(190)
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::side_column)
             .into()
@@ -558,7 +657,7 @@ impl App {
         let more = context_menu(more, menu_at(false), Message::ListMenu(None))
             .indent(ICON_BUTTON_WIDTH - MENU_WIDTH)
             .content_toggles();
-        context_menu(list_item(body, more.into(), selected, false), menu_at(true), Message::ListMenu(None))
+        context_menu(list_item(body, Some(more.into()), selected, false), menu_at(true), Message::ListMenu(None))
             .at_pointer()
             .into()
     }
@@ -608,13 +707,17 @@ impl App {
                 ("Delete…", Message::AskDeleteProject(p.id)),
             ])
         });
-        context_menu(list_item(body, actions, selected, false), menu, Message::ListMenu(None)).at_pointer().into()
+        context_menu(list_item(body, Some(actions), selected, false), menu, Message::ListMenu(None)).at_pointer().into()
     }
 
     pub(crate) fn view_tabs(&self) -> Element<'_, Message> {
         let s = self.core.state();
         let Some(project) = s.selected_project.and_then(|p| s.project(p)) else {
-            return container(space::horizontal()).width(210).height(Length::Fill).style(theme::side_column).into();
+            return container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::side_column)
+                .into();
         };
         let mut header = row![
             column![
@@ -627,12 +730,9 @@ impl App {
         ];
         // In a repository, the Worktrees dialog too: a new worktree gets a
         // session of its own.
-        if self.in_repo() {
-            header = header.push(icon_button(
-                Icon::Branch,
-                Message::Worktree(WorktreeMsg::Open),
-                "New worktree\nIn a session of its own, or open an existing one",
-            ));
+        if let Some(tab) = self.active_tab_id().filter(|_| self.in_repo()) {
+            header =
+                header.push(icon_button(Icon::Branch, Message::Worktree(WorktreeMsg::Open(tab)), NEW_WORKTREE_TIP));
         }
         if project.host.is_none() {
             header = header.push(icon_button(Icon::Shield, Message::Mythos(MythosMsg::Open), "New Mythos session"));
@@ -650,7 +750,7 @@ impl App {
         }
         let heading = heading.padding(Padding { left: HEADER_PADDING.left, right: COLUMN_PADDING, ..Padding::ZERO });
         container(column![header, heading, ui::scroll(items).height(Length::Fill)].spacing(6))
-            .width(210)
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::side_column)
             .into()
@@ -670,12 +770,9 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        let Some(max) = marks.len().checked_sub(1).map(|i| BRANCH_BESIDE_MARKS[i]) else {
-            return branch_label(head, 11.0, 24);
-        };
-        // The branch gives up the room, and is cut at the marks if still too long.
-        let branch = container(branch_label(head, 11.0, max)).width(Length::Fill).clip(true);
-        row![branch, row(marks).spacing(6)].spacing(6).align_y(Alignment::Center).into()
+        // The branch gives up the room for them.
+        let line = row![fitted_branch(head)].spacing(6).align_y(Alignment::Center);
+        if marks.is_empty() { line.into() } else { line.push(row(marks).spacing(6)).into() }
     }
 
     fn tab_item<'a>(&'a self, project: &'a Project, tab: &'a Tab) -> Element<'a, Message> {
@@ -738,28 +835,13 @@ impl App {
         }
         let label = label.push(muted_text(subtitle));
         let target = DropTarget::Session(tab.id);
-        let body = mouse_area(container(label).padding(ITEM_PADDING).width(Length::Fill))
+        // While a task is held, the session is where it can be dropped.
+        let buttons = if self.task_drag.is_some() { space().into() } else { self.tab_buttons(tab, selected) };
+        let body = mouse_area(hover(container(label).padding(ITEM_PADDING).width(Length::Fill), buttons))
             .on_press(Message::SelectTab(tab.id))
             .on_double_click(Message::StartRename(RenameTarget::Tab(tab.id)));
-        let rename = (Message::StartRename(RenameTarget::Tab(tab.id)), "Rename session");
-        let delete = (Message::AskDeleteTab(tab.id), "Delete session");
-        // In a linked worktree, removing that too, without the Worktrees dialog.
-        let actions = match self.worktree_of(tab).filter(|_| selected) {
-            Some(status) => {
-                let looking = self.looking_over.iter().any(|p| git::same_path(p, &status.repo.worktree));
-                let remove = icon_button_maybe(
-                    Icon::RemoveWorktree,
-                    (!looking).then_some(Message::RemoveWorktree(RemoveMsg::Quick(tab.id))),
-                    "Remove worktree\nWith its sessions; asks first if work would be lost",
-                );
-                let (edit, trash) =
-                    (icon_button(Icon::Edit, rename.0, rename.1), icon_button(Icon::Trash, delete.0, delete.1));
-                column![edit, trash, remove].into()
-            }
-            None => item_actions(selected, rename, delete),
-        };
         // A task dragged from the task panel can be dropped here to link it to this session.
-        let mut item = mouse_area(list_item(body, actions, selected, self.is_drop_target(target)));
+        let mut item = mouse_area(list_item(body, None, selected, self.is_drop_target(target)));
         if self.task_drag.is_some() {
             item = item
                 .on_enter(Message::TaskDragOver(target, true))
@@ -768,16 +850,45 @@ impl App {
         }
         item.into()
     }
+
+    /// The buttons of a session, over the end of its last line while the
+    /// pointer is over it. They act on it whether it is on screen or not.
+    fn tab_buttons<'a>(&self, tab: &Tab, selected: bool) -> Element<'a, Message> {
+        let gone = self.gone.contains(&self.tab_place(tab));
+        let new_worktree = self.git_of(tab).filter(|_| !gone).map(|_| {
+            ui::line_button(Icon::Branch, Some(Message::Worktree(WorktreeMsg::Open(tab.id))), NEW_WORKTREE_TIP)
+        });
+        let rename = Message::StartRename(RenameTarget::Tab(tab.id));
+        let rename = ui::line_button(Icon::Edit, Some(rename), "Rename session");
+        // In a linked worktree, removing that too, without the Worktrees dialog.
+        let remove = self.worktree_of(tab).map(|status| {
+            let looking = self.looking_over.iter().any(|p| git::same_path(p, &status.repo.worktree));
+            ui::line_button(
+                Icon::RemoveWorktree,
+                (!looking).then_some(Message::RemoveWorktree(RemoveMsg::Quick(tab.id))),
+                "Remove worktree\nWith its sessions; asks first if work would be lost",
+            )
+        });
+        let delete = ui::line_button(Icon::Trash, Some(Message::AskDeleteTab(tab.id)), "Delete session");
+        let buttons = [new_worktree, Some(rename), remove, Some(delete)].into_iter().flatten();
+        // One that is disabled doesn't let the click through to the session.
+        over_last_line(opaque(row(buttons)), ui::LINE_BUTTON_HEIGHT, selected)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use iced::Event;
     use termroost_core::Command;
 
     use super::*;
-    use crate::connections::tests::{app_in, shot};
+    use crate::app::Dialog;
+    use crate::connections::tests::{app_in, shot, shot_at, shows};
+    use crate::resizable::tests::{PRESS, RELEASE, Window};
+    use crate::standing::tests::stand;
+    use crate::worktree_remove::tests::app_with_worktree;
 
     fn dir(parts: &[&str]) -> PathBuf {
         parts.iter().collect()
@@ -805,6 +916,222 @@ mod tests {
             let _ = app.update(Message::SelectProject(project));
             shot(&app, name);
         }
+        // As narrow as they get, and wide enough for all of it. The right
+        // panel leaves them less in this window.
+        let _ = app.update(Message::ClosePanel);
+        for (name, projects, sessions) in [("columns-narrow", 0.0, 0.0), ("columns-wide", 400.0, 380.0)] {
+            (app.prefs.projects_width, app.prefs.sessions_width) = (projects, sessions);
+            shot(&app, name);
+        }
+        shot_at(&app, iced::Point::new(400.0, 500.0), "columns-edge-pointed-at");
+    }
+
+    #[test]
+    fn a_wider_column_shows_more_of_a_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let working_dir = dir.path().to_path_buf();
+        app.dispatch(Command::CreateProject { name: "app".into(), working_dir, shell: None, host: None }).unwrap();
+        let branch = "feature/a-branch-named-after-all-that-it-is-for";
+        let repo = git::Repo {
+            machine: Default::default(),
+            worktree: dir.path().into(),
+            git_dir: dir.path().join(".git"),
+            common_dir: dir.path().join(".git"),
+        };
+        let status = git::Status { repo, head: Some(Head::Branch(branch.into())) };
+        let place = app.tab_place(app.core.state().active_tab().unwrap());
+        app.git.insert(place, Some(status));
+        // (The bar over the terminals has it too, but cut.)
+        assert!(!shows(&app, branch));
+        app.prefs.sessions_width = 400.0;
+        assert!(shows(&app, branch));
+    }
+
+    /// The app with a session in a repository, "Session 1", and one in a
+    /// worktree of it, "feature", which is on screen. `None` without git.
+    fn sessions(dir: &Path) -> Option<(Window, [TabId; 2], PathBuf)> {
+        let (app, feature, worktree) = app_with_worktree(dir)?;
+        let main = app.core.state().tabs.iter().find(|t| t.id != feature).unwrap().id;
+        Some((Window::new(app), [main, feature], worktree))
+    }
+
+    /// Where the buttons of the `row`th session are, from the right.
+    fn buttons(w: &mut Window, row: usize) -> [iced::Point; 4] {
+        let line = w.places("1 terminal")[row];
+        let right = w.app.prefs.projects_width + DIVIDER + w.app.prefs.sessions_width;
+        let right = right - COLUMN_PADDING - ITEM_PADDING.right;
+        [0.5, 1.5, 2.5, 3.5].map(|i| iced::Point::new(right - i * ICON_BUTTON_WIDTH, line.center_y()))
+    }
+
+    #[test]
+    fn a_session_s_buttons_act_on_it_and_leave_the_one_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut w, [main, feature], worktree)) = sessions(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let on_screen = |w: &Window| w.app.active_tab_id();
+        assert_eq!(on_screen(&w), Some(feature));
+        let pointer = iced::mouse::Interaction::Pointer;
+
+        // In the main checkout there is no worktree to remove.
+        let [delete, rename, new_worktree, none] = buttons(&mut w, 0);
+        w.moves(none.x, none.y);
+        assert_ne!(w.looks(), pointer);
+
+        let messages = w.clicks(delete.x, delete.y);
+        assert!(matches!(messages[..], [Message::AskDeleteTab(t)] if t == main), "{messages:?}");
+        assert!(matches!(w.app.dialog, Some(Dialog::ConfirmDeleteTab(t)) if t == main), "it asks");
+        let _ = w.app.update(Message::DialogCancel);
+
+        let messages = w.clicks(new_worktree.x, new_worktree.y);
+        assert!(matches!(messages[..], [Message::Worktree(WorktreeMsg::Open(t))] if t == main), "{messages:?}");
+        let root = dir.path().join("app");
+        assert!(matches!(&w.app.dialog, Some(Dialog::Worktree(f)) if f.tab == main && f.from == root));
+        let _ = w.app.update(Message::DialogCancel);
+
+        let messages = w.clicks(rename.x, rename.y);
+        assert!(matches!(messages[..], [Message::StartRename(RenameTarget::Tab(t))] if t == main), "{messages:?}");
+        assert_eq!(on_screen(&w), Some(feature));
+        // Renamed, it has a box, and no buttons.
+        w.moves(delete.x, delete.y);
+        assert_ne!(w.looks(), pointer);
+        let _ = w.app.update(Message::RenameCancel);
+
+        // One in a worktree, not on screen either.
+        let _ = w.app.update(Message::SelectTab(main));
+        let [_, remove, rename, new_worktree] = buttons(&mut w, 1);
+        for button in [rename, new_worktree] {
+            w.moves(button.x, button.y);
+            assert_eq!(w.looks(), pointer);
+        }
+        let messages = w.clicks(remove.x, remove.y);
+        assert!(matches!(messages[..], [Message::RemoveWorktree(RemoveMsg::Quick(t))] if t == feature), "{messages:?}");
+        assert_eq!(w.app.looking_over, [worktree]);
+        // Clicked again meanwhile, nothing happens: not to the session either.
+        assert!(w.clicks(remove.x, remove.y).is_empty());
+        assert!(w.clicks(remove.x, remove.y).is_empty());
+        assert_eq!(on_screen(&w), Some(main));
+        assert!(w.app.rename.is_none());
+
+        // Beside them, it is selected as ever.
+        let name = w.places("feature")[0];
+        w.clicks(name.x, name.center_y());
+        assert_eq!(on_screen(&w), Some(feature));
+
+        // Deleted once that is confirmed, it leaves the one on screen there.
+        w.clicks(delete.x, delete.y);
+        let _ = w.app.update(Message::DialogSubmit);
+        assert!(w.app.core.state().tab(main).is_none());
+        assert_eq!(on_screen(&w), Some(feature));
+    }
+
+    /// Pictures of them, beside long names and the counts of what is not
+    /// committed and not merged.
+    #[test]
+    fn a_session_s_buttons_leave_the_rest_of_it_to_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut w, [main, feature], worktree)) = sessions(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let _ = w.app.update(Message::ClosePanel);
+        stand(&mut w.app, &worktree, 12, 3);
+        for (tab, title) in [(main, "Look into the flaky upload test"), (feature, "Uploads go on where they stopped")] {
+            w.app.dispatch(Command::RenameTab { tab, title: title.into() }).unwrap();
+        }
+        for (width, narrow) in [("default", None), ("narrowest", Some(0.0))] {
+            if let Some(narrow) = narrow {
+                (w.app.prefs.projects_width, w.app.prefs.sessions_width) = (narrow, narrow);
+            }
+            for (row, session) in ["other", "worktree"].into_iter().enumerate() {
+                let line = w.places("1 terminal")[row];
+                let at = iced::Point::new(line.x + 4.0, line.center_y());
+                shot_at(&w.app, at, &format!("buttons-{width}-{session}"));
+            }
+            let _ = w.app.update(Message::SelectTab(main));
+            let line = w.places("1 terminal")[1];
+            let at = iced::Point::new(line.x + 4.0, line.center_y());
+            shot_at(&w.app, at, &format!("buttons-{width}-worktree-not-on-screen"));
+            shot(&w.app, &format!("buttons-{width}-not-pointed-at"));
+            let _ = w.app.update(Message::SelectTab(feature));
+        }
+    }
+
+    #[test]
+    fn a_session_outside_a_repository_makes_no_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let working_dir = dir.path().to_path_buf();
+        app.dispatch(Command::CreateProject { name: "app".into(), working_dir, shell: None, host: None }).unwrap();
+        let mut w = Window::new(app);
+        let looks = buttons(&mut w, 0).map(|at| {
+            w.moves(at.x, at.y);
+            w.looks() == iced::mouse::Interaction::Pointer
+        });
+        assert_eq!(looks, [true, true, false, false], "to delete and to rename it");
+    }
+
+    #[test]
+    fn a_session_shows_its_buttons_only_while_pointed_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut w, [main, _], _)) = sessions(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        w.size = Size::new(900.0, 400.0);
+        w.app.prefs.panel_open = false;
+        // Whether something is drawn where the buttons of each session are.
+        let shown = |w: &mut Window| {
+            [0, 1].map(|row| {
+                let [last, .., first] = buttons(w, row);
+                let picture = w.picture();
+                let mut pixels = (first.x as u32..last.x as u32 + 8)
+                    .flat_map(|x| (last.y as u32 - 6..last.y as u32 + 6).map(move |y| (x, y)))
+                    .map(|(x, y)| *picture.get_pixel(x, y));
+                let fill = pixels.next().unwrap();
+                pixels.any(|p| p != fill)
+            })
+        };
+        let lines = |w: &mut Window| ["1 terminal", "Session 1", "feature"].map(|text| w.places(text));
+        let still = lines(&mut w);
+        assert_eq!(shown(&mut w), [false, false], "nor those of the one on screen");
+        for row in [0, 1] {
+            // Anywhere over it.
+            let line = w.places("1 terminal")[row];
+            w.moves(line.x + 2.0, line.y - 20.0);
+            assert_eq!(shown(&mut w), [row == 0, row == 1]);
+            assert_eq!(lines(&mut w), still, "nothing moves for them");
+        }
+
+        // Not while a session is dragged, over whichever it is.
+        let [above, below] = w.places("1 terminal")[..] else { unreachable!() };
+        w.moves(above.x + 2.0, above.center_y());
+        w.happens(&[PRESS]);
+        for y in [above.center_y() + 12.0, below.center_y()] {
+            w.moves(above.x + 2.0, y);
+            assert_eq!(w.looks(), iced::mouse::Interaction::Grabbing);
+            assert_eq!(shown(&mut w), [false, false], "at {y}");
+        }
+        w.happens(&[Event::Window(iced::window::Event::Unfocused), RELEASE]);
+
+        // Nor while a task is.
+        let project = w.app.core.state().tab(main).unwrap().project;
+        let task = w.app.dispatch(Command::CreateTask { project, tab: None, title: "x".into() });
+        let Some(termroost_core::Outcome::Task(task)) = task else { panic!("{task:?}") };
+        w.moves(above.x + 2.0, above.center_y());
+        assert_eq!(shown(&mut w), [true, false]);
+        let _ = w.app.update(Message::TaskGrab(task));
+        assert_eq!(shown(&mut w), [false, false]);
+        let _ = w.app.update(Message::TaskDragEnd);
+        assert_eq!(shown(&mut w), [true, false]);
+    }
+
+    #[test]
+    fn a_branch_is_cut_at_its_end_to_what_fits() {
+        let to = |max| cut_end("bugfix/größe", |s| s.chars().count() <= max);
+        assert_eq!(to(12), "bugfix/größe");
+        assert_eq!(to(11), "bugfix/grö…");
+        assert_eq!(to(2), "b…");
+        assert_eq!((to(1), to(0)), ("…".to_owned(), "…".to_owned()), "there is always something to show");
     }
 
     #[test]
