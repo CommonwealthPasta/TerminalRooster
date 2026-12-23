@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use iced::widget::{Column, MouseArea, button, column, container, hover, mouse_area, row, space, stack, text, tooltip};
+use iced::widget::{
+    Column, MouseArea, button, column, container, hover, mouse_area, responsive, row, space, stack, text, tooltip,
+};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::git::{self, Head};
 use termroost_core::{AgentKind, Machine, PaneId, Project, ProjectGroup, RemoteStatus, Tab, TabId};
@@ -14,6 +16,7 @@ use crate::app::{App, DropTarget, Message, PROJECT_SEARCH, RENAME_INPUT, RenameT
 use crate::archive::ArchiveMsg;
 use crate::branches::unmerged_label;
 use crate::busy::busy_mark;
+use crate::connections::ConnectionsMsg;
 use crate::context_menu::context_menu;
 use crate::groups::{self, Row};
 use crate::icons::{Icon, icon};
@@ -38,6 +41,9 @@ const GROUP_INDENT: f32 = 12.0;
 pub const COLUMN_PADDING: f32 = 8.0;
 /// The padding of a column's header, which lines its text up with the list's.
 const HEADER_PADDING: Padding = Padding { top: 10.0, right: COLUMN_PADDING, bottom: 6.0, left: 16.0 };
+/// The room "Projects" needs over the list of them.
+const HEADING_WIDTH: f32 = 46.0;
+const HEADING_HEIGHT: f32 = 18.0;
 
 /// Powerline's branch symbol, which the bundled JetBrains Mono has.
 const BRANCH_SYMBOL: &str = "\u{E0A0}";
@@ -289,6 +295,16 @@ impl App {
             RemoteStatus::Copying => ("copying Terminal Rooster's helper there…", Tone::Warning, None),
             RemoteStatus::Lost => ("connection lost", Tone::Warning, None),
             RemoteStatus::Failed(e) => ("can't connect", Tone::Danger, Some(e)),
+            RemoteStatus::NoHelper { system, .. } if termroost_core::remote::helpers::can_build(&system) => {
+                // The connections say what it takes, and do it.
+                let note = text("needs a helper").size(MUTED_SIZE).style(theme::tone_text_style(Tone::Warning));
+                let open = mouse_area(note)
+                    .on_press(Message::Connections(ConnectionsMsg::Open))
+                    .interaction(iced::mouse::Interaction::Pointer);
+                let why = format!("There is no Terminal Rooster helper for {system} here yet\nClick to build it");
+                return Some(tip(open, why, tooltip::Position::Bottom));
+            }
+            RemoteStatus::NoHelper { why, .. } => ("can't connect", Tone::Danger, Some(why)),
             RemoteStatus::Idle | RemoteStatus::Connected => return None,
         };
         let note = text(line).size(MUTED_SIZE).wrapping(text::Wrapping::None).style(theme::tone_text_style(tone));
@@ -338,9 +354,13 @@ impl App {
 
     pub(crate) fn view_projects(&self) -> Element<'_, Message> {
         let s = self.core.state();
-        // The heading takes what the buttons leave, and is cut if that's too
-        // little: a row squeezes its last children when it runs out of room.
-        let heading = container(ui::heading("Projects").wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
+        // The heading takes what the buttons leave, and goes if that's too
+        // little for it: archived projects and many notifications need it.
+        let heading = responsive(|room| match room.width >= HEADING_WIDTH {
+            true => ui::heading("Projects").wrapping(text::Wrapping::None).into(),
+            false => space::horizontal().into(),
+        })
+        .height(HEADING_HEIGHT);
         let mut header = row![heading];
         // The archive, while something is in it. Its button leaves the others
         // no room to spare, so they lose the space between them: their own
@@ -352,6 +372,7 @@ impl App {
         let header = header
             .push(self.view_bell())
             .push(icon_button(Icon::Settings, Message::OpenSettings, "Settings"))
+            .push(icon_button(Icon::Connections, Message::Connections(ConnectionsMsg::Open), "SSH connections"))
             .push(icon_button(Icon::Plus, Message::NewProject, self.keymap.tip("New project", Action::NewProject)))
             .spacing(if archived { 0 } else { 2 })
             .align_y(Alignment::Center)

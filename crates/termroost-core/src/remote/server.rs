@@ -89,6 +89,8 @@ struct Server {
 /// `helper` starts a terminal's helper (this program, as `host`). Returns
 /// the process exit code.
 pub fn serve(helper: HostCommand) -> i32 {
+    // Kept in this program, where the computer that copies it looks for it.
+    std::hint::black_box(&wire::SPEAKS);
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(std::env::temp_dir);
     {
         let mut out = io::stdout();
@@ -469,6 +471,7 @@ impl Server {
                     .and_then(|matcher| replace::replace_in_file(&path, &matcher, &with, &replace, &keep)),
             ),
             Request::ResolveDir(path) => to_value(crate::files::resolve_dir(&path)),
+            Request::Browse(path) => to_value(crate::files::browse(&path)),
             Request::CompleteDir { partial, limit } => to_value(crate::files::complete_dir(&partial, limit)),
             Request::AreDirs(paths) => to_value(crate::files::are_dirs(&paths)),
             Request::AgentInstalled(kind) => {

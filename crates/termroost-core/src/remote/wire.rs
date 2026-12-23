@@ -26,8 +26,42 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 
 /// Changes whenever a message changes. Both ends are the same build (the
 /// remote helper is copied from this one), so this only guards against an
-/// old helper found on the host.
-pub(crate) const VERSION: u32 = 7;
+/// old helper found on the host, or left here by an earlier build (see
+/// [`SPEAKS`]).
+pub(crate) const VERSION: u32 = 8;
+
+/// Says in the helper's file which [`VERSION`] it speaks, so that one built
+/// from other sources than this program is known without running it (it may
+/// be for another system): [`SPEAKS_START`], the version in five digits, `;`.
+pub(crate) static SPEAKS: [u8; 29] = speaks(VERSION);
+const SPEAKS_START: &[u8] = b"TERMINALROOSTER-SPEAKS-";
+
+const fn speaks(version: u32) -> [u8; 29] {
+    let mut mark = *b"TERMINALROOSTER-SPEAKS-?????;";
+    let (mut at, mut left) = (SPEAKS_START.len() + 5, version);
+    while at > SPEAKS_START.len() {
+        at -= 1;
+        mark[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    mark
+}
+
+/// Whether the helper with these contents speaks [`VERSION`].
+pub(crate) fn speaks_this(program: &[u8]) -> bool {
+    // By its rarest byte first: a program is some megabytes long, and a
+    // debug build looks at each.
+    let (at, rare) = (SPEAKS.len() - 1, SPEAKS[SPEAKS.len() - 1]);
+    let mut from = at;
+    while let Some(found) = program.get(from..).and_then(|rest| rest.iter().position(|b| *b == rare)) {
+        let end = from + found;
+        if program[end - at..=end] == SPEAKS {
+            return true;
+        }
+        from = end + 1;
+    }
+    false
+}
 
 /// The line the remote helper prints before its first frame. What a login
 /// script prints before it is skipped.
@@ -181,6 +215,8 @@ pub(crate) enum Request {
     },
     /// Answers `Result<PathBuf, String>`.
     ResolveDir(PathBuf),
+    /// See [`crate::files::browse`]. Answers `Result<FolderList, String>`.
+    Browse(PathBuf),
     /// Answers `Vec<String>`.
     CompleteDir { partial: String, limit: usize },
     /// Answers `Vec<bool>`.
@@ -195,6 +231,62 @@ pub(crate) enum Request {
     GitStatus(PathBuf),
     /// Runs a [`Repo`] method there; answers what it returns.
     Git { repo: Repo, op: GitOp },
+}
+
+impl Request {
+    /// Writes its paths with `/`, for a host that takes nothing else: this
+    /// computer, if it runs Windows, puts `\` between the folders of a path
+    /// it makes from one of the host's.
+    pub fn with_slashes(&mut self) {
+        for path in self.paths_mut() {
+            *path = super::with_slashes(std::mem::take(path));
+        }
+    }
+
+    /// Every path of the host in it.
+    fn paths_mut(&mut self) -> Vec<&mut PathBuf> {
+        match self {
+            Request::OpenTerminal { open, .. } => open.start.cwd.iter_mut().collect(),
+            Request::ListDirs(paths) | Request::AreDirs(paths) => paths.iter_mut().collect(),
+            Request::Metadata(path)
+            | Request::ReadFile { path, .. }
+            | Request::WriteFile { path, .. }
+            | Request::CreateFile(path)
+            | Request::CreateFolder(path)
+            | Request::Rename { path, .. }
+            | Request::Delete(path)
+            | Request::Search { root: path, .. }
+            | Request::SearchContext { path, .. }
+            | Request::ReplaceInFile { path, .. }
+            | Request::ResolveDir(path)
+            | Request::Browse(path)
+            | Request::GitStatus(path) => vec![path],
+            Request::MoveAll { paths, into } | Request::CopyAll { paths, into } => {
+                paths.iter_mut().chain([into]).collect()
+            }
+            Request::Git { repo, op } => {
+                let mut paths = vec![&mut repo.worktree, &mut repo.git_dir, &mut repo.common_dir];
+                match op {
+                    GitOp::SamePlaceIn { dir, other } => paths.extend([dir, other]),
+                    GitOp::AddWorktree { path, .. }
+                    | GitOp::Changes(path)
+                    | GitOp::RemoveWorktree { path, .. }
+                    | GitOp::HasWorktree(path)
+                    | GitOp::RemoveLeftover(path)
+                    | GitOp::Committed(path) => paths.push(path),
+                    // The others have none, or git's own, in its repository.
+                    _ => {}
+                }
+                paths
+            }
+            // What a path is completed from is as the user typed it.
+            Request::CompleteDir { .. }
+            | Request::EndTerminals(_)
+            | Request::Scan(_)
+            | Request::AgentInstalled(_)
+            | Request::Utilization => Vec::new(),
+        }
+    }
 }
 
 /// A [`Repo`] method, with its arguments.
@@ -433,6 +525,43 @@ mod tests {
         let json = serde_json::to_string(&Bytes(b"hi\0".to_vec())).unwrap();
         assert_eq!(json, "\"aGkA\"");
         assert_eq!(serde_json::from_str::<Bytes>(&json).unwrap().0, b"hi\0");
+    }
+
+    #[test]
+    fn a_program_says_which_version_it_speaks() {
+        let mark = String::from_utf8(speaks(12).to_vec()).unwrap();
+        assert_eq!(mark, "TERMINALROOSTER-SPEAKS-00012;");
+        let program = |mark: &[u8]| [b"\x7fELF;;".as_slice(), mark, b"; more;"].concat();
+        assert!(speaks_this(&program(&SPEAKS)));
+        assert!(speaks_this(&SPEAKS), "nothing around it");
+        assert!(!speaks_this(&program(&speaks(VERSION - 1))));
+        assert!(!speaks_this(&program(SPEAKS_START)) && !speaks_this(b";") && !speaks_this(b""));
+    }
+
+    #[test]
+    fn paths_go_with_the_hosts_slashes() {
+        let mut copy =
+            Request::CopyAll { paths: vec![r"/srv/app\a.txt".into(), "/srv/b".into()], into: r"/srv\to".into() };
+        copy.with_slashes();
+        let Request::CopyAll { paths, into } = &copy else { unreachable!() };
+        // As text: Windows takes paths with either slash for the same.
+        let shown = |path: &PathBuf| path.to_string_lossy().into_owned();
+        assert_eq!(paths.iter().map(shown).collect::<Vec<_>>(), ["/srv/app/a.txt", "/srv/b"]);
+        assert_eq!(shown(into), "/srv/to");
+        let repo = Repo {
+            machine: Default::default(),
+            worktree: "/srv/app".into(),
+            git_dir: "/srv/app/.git".into(),
+            common_dir: "/srv/app/.git".into(),
+        };
+        let mut git = Request::Git { repo, op: GitOp::RemoveWorktree { path: r"/srv\app-x".into(), force: false } };
+        git.with_slashes();
+        let Request::Git { op: GitOp::RemoveWorktree { path, .. }, .. } = &git else { unreachable!() };
+        assert_eq!(shown(path), "/srv/app-x");
+        // What isn't a path stays as it is.
+        let mut write = Request::Rename { path: "/a".into(), name: r"b\c".into() };
+        write.with_slashes();
+        assert!(matches!(&write, Request::Rename { name, .. } if name == r"b\c"));
     }
 
     #[test]

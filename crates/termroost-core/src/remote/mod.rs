@@ -15,6 +15,7 @@
 
 pub(crate) mod bootstrap;
 pub(crate) mod client;
+pub mod helpers;
 pub(crate) mod server;
 pub(crate) mod wire;
 
@@ -40,7 +41,7 @@ use std::io::BufRead;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::files::{FileMeta, FolderRead, FsError};
+use crate::files::{FileMeta, FolderList, FolderRead, FsError};
 use crate::git::Status;
 use crate::host::client::Duplex;
 use crate::search::engine::{self, Context, Event, Filters, Hit, Matcher, Query};
@@ -103,6 +104,14 @@ pub enum Machine {
     Remote(RemoteHost),
 }
 
+/// `path` with `/` between its folders.
+fn with_slashes(path: PathBuf) -> PathBuf {
+    match path.to_string_lossy() {
+        text if text.contains('\\') => text.replace('\\', "/").into(),
+        _ => path,
+    }
+}
+
 impl Machine {
     /// The host's name, for a remote one.
     pub fn host(&self) -> Option<&str> {
@@ -120,6 +129,15 @@ impl Machine {
         match self {
             Machine::Local => None,
             Machine::Remote(h) => Some(h),
+        }
+    }
+
+    /// `path`, made here from one of this computer's, as it writes it: with
+    /// `/` for a host that runs no Windows, where Windows here put `\`.
+    pub fn native(&self, path: PathBuf) -> PathBuf {
+        match self {
+            Machine::Remote(host) if cfg!(windows) && !host.is_windows() => with_slashes(path),
+            _ => path,
         }
     }
 
@@ -259,7 +277,7 @@ impl Machine {
     fn send_over(&self, from: &Path, into: &Path) -> Result<PathBuf, String> {
         let name = from.file_name().ok_or_else(|| format!("{} can't go into a folder", from.display()))?;
         let shown = name.to_string_lossy().into_owned();
-        let to = into.join(name);
+        let to = self.native(into.join(name));
         match self.metadata(&to) {
             Err(FsError::NotFound) => {}
             Ok(_) => return Err(format!("{shown} is already in {}", into.display())),
@@ -396,6 +414,19 @@ impl Machine {
                 h.let_ask_again();
                 h.conn(true)?;
                 h.call(Request::ResolveDir(path.into()), FILES_TIMEOUT).and_then(|r| r)
+            }
+        }
+    }
+
+    /// See [`crate::files::browse`]. Connects first, as
+    /// [`Machine::resolve_dir`] does.
+    pub fn browse(&self, path: &Path) -> Result<FolderList, String> {
+        match self {
+            Machine::Local => crate::files::browse(path),
+            Machine::Remote(h) => {
+                h.let_ask_again();
+                h.conn(true)?;
+                h.call(Request::Browse(path.into()), FILES_TIMEOUT).and_then(|r| r)
             }
         }
     }
