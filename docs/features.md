@@ -220,7 +220,11 @@ The right panel's **Run** tab (`Ctrl+Shift+R`) lists the commands of the session
   - Go (`go`)
   - Programs built beforehand (`cppvsdbg`, `cppdbg`, `lldb`, `codelldb`, and `coreclr`)
 
-  A configuration that can't run says why, for example one that attaches, needs a `preLaunchTask`, or uses `${file}`. `${input:…}` choices from `inputs` (`pickString` and `promptString`) show at the top of the tab, as does the **Device** a Flutter app runs on, listed by `flutter devices`. Choices are kept per project.
+  A configuration's `preLaunchTask` runs first, from `.vscode/tasks.json`, in the same terminal under its name. The program starts once the task has ended well; if it fails, the terminal and a notification say so, and the program isn't started. **Stop**, or Ctrl+C in the terminal, during the task stops both.
+
+  Tasks of type `process` and `shell` run, with their `args` (and how they are quoted), `options` (`cwd` and `env`), `windows`/`osx`/`linux` settings, what `tasks.json` sets for all tasks, and the tasks they name in `dependsOn`, one after the other; `${defaultBuildTask}` works too. Tasks that keep running (`isBackground`), those of extensions (`npm`, `flutter`), those with a `shell` of their own, and files of version 0.1.0 don't.
+
+  A configuration that can't run says why, for example one that attaches, needs a task that can't run, or uses `${file}`. `${input:…}` choices from `inputs` (`pickString` and `promptString`) show at the top of the tab, as does the **Device** a Flutter app runs on, listed by `flutter devices`. Choices are kept per project.
 - **Run** again in the same folder, and the command runs in its session again; whatever ran there before stops.
 - **Stop** (in the tab, or in the terminal's bar) asks the command to end: Flutter gets `q`, which also stops the app on the device, and other commands get `Ctrl+C`. A command still running a few seconds later is ended, with everything it started. Click **Stop** again to end it at once. Once it has ended, click **Run again** or press `Enter` in its terminal.
 - **Hot reload:** While a Flutter app runs in debug mode, saving a `.dart` file of the project, from any editor, hot reloads it. The session and the tab say **Reloading…** while it reloads, and **Reload failed** when the code doesn't compile. Reloads you ask for in the terminal (`r`, `R`) show too.
