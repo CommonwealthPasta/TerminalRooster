@@ -22,6 +22,8 @@ pub(crate) struct TapPty {
     scanner: OscScanner,
     signals: Vec<Signal>,
     shared: Arc<Shared>,
+    /// The terminal's run of the program in it.
+    run: u64,
     #[cfg(windows)]
     exit: ExitHold,
     /// Declared after `inner`, so it drops once the PTY is closed.
@@ -29,7 +31,7 @@ pub(crate) struct TapPty {
 }
 
 impl TapPty {
-    pub fn new(inner: Pty, shared: Arc<Shared>) -> Self {
+    pub fn new(inner: Pty, shared: Arc<Shared>, run: u64) -> Self {
         shared.ptys.fetch_add(1, Ordering::AcqRel);
         let end = EndShell {
             ptys: shared.ptys.clone(),
@@ -41,6 +43,7 @@ impl TapPty {
             scanner: OscScanner::default(),
             signals: Vec::new(),
             shared,
+            run,
             #[cfg(windows)]
             exit: ExitHold::default(),
             end,
@@ -268,13 +271,13 @@ impl EventedReadWrite for TapPty {
 impl EventedPty for TapPty {
     fn next_child_event(&mut self) -> Option<ChildEvent> {
         #[cfg(windows)]
-        {
-            self.exit.next(&mut self.inner)
-        }
+        let event = self.exit.next(&mut self.inner);
         #[cfg(not(windows))]
-        {
-            self.inner.next_child_event()
+        let event = self.inner.next_child_event();
+        if let Some(ChildEvent::Exited(status)) = &event {
+            self.shared.exiting(self.run, status.and_then(|s| s.code()));
         }
+        event
     }
 }
 

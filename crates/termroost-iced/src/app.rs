@@ -1715,11 +1715,14 @@ impl App {
                         if !self.prefs.notify_subagent_waits => {}
                     Event::Alert { pane, alert } => return self.on_notice(pane, Notice::from_alert(&alert)),
                     // A command's run says it failed, by the command's name.
-                    Event::ProcessExited { pane, code: Some(code) } if code != 0 => {
-                        return match self.run_failed(pane, code) {
-                            Some(Some(headline)) => self.on_notice(pane, Notice::run_failed(headline, code)),
-                            Some(None) => Task::none(),
-                            None => self.on_notice(pane, Notice::shell_exited(code)),
+                    Event::ProcessExited { pane, code } if code != Some(0) => {
+                        return match (self.run_failed(pane, code), code) {
+                            (Some(Some(headline)), _) => {
+                                let why = self.core.terminal(pane).and_then(|h| h.start_error());
+                                self.on_notice(pane, Notice::run_failed(headline, code, why))
+                            }
+                            (None, Some(code)) => self.on_notice(pane, Notice::shell_exited(code)),
+                            _ => Task::none(),
                         };
                     }
                     _ => {}

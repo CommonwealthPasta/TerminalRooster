@@ -12,6 +12,7 @@ mod live;
 mod output;
 pub mod plan;
 pub mod vscode;
+mod words;
 
 use std::path::PathBuf;
 
@@ -23,6 +24,7 @@ use crate::session::shell::ShellCommand;
 pub(crate) use live::{Live, Runs};
 pub use live::{ReloadState, RunStatus};
 pub use plan::{Choice, ChoiceOption, Fill, Lister, Options, Plan, Runnable, Source, list, own};
+pub use words::{Quoting, Word};
 
 /// A command to run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,16 +35,66 @@ pub struct RunSpec {
     /// What it is called, as its session is.
     pub name: String,
     pub invocation: Invocation,
+    /// Programs to run instead of the invocation's: the first of these that
+    /// is there when it starts, which what runs before it may have made (a
+    /// virtual environment's Python).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer: Vec<PathBuf>,
     /// Where it runs.
     pub cwd: PathBuf,
     /// Added to the terminal's environment.
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// What runs first, one after the other in the same terminal: it runs
+    /// only once each of them has ended well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<RunStep>,
     /// Typed to end it gently, before Ctrl+C is (Flutter quits on `q`).
     #[serde(default)]
     pub stop_input: Option<String>,
     #[serde(default)]
     pub reload: Option<Reload>,
+}
+
+/// What a [`RunSpec`] has run before it: a build, say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStep {
+    /// What it is called: its heading in the terminal.
+    pub name: String,
+    pub invocation: Invocation,
+    pub cwd: PathBuf,
+    /// Added to the terminal's environment, for this step only.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+}
+
+impl RunSpec {
+    /// What runs after `done` of the steps before it, on its own: the next
+    /// of them (stopped with Ctrl+C, and not reloading), else the command.
+    pub(crate) fn after(&self, done: usize) -> RunSpec {
+        let Some(step) = self.before.get(done) else { return RunSpec { before: Vec::new(), ..self.clone() } };
+        RunSpec {
+            key: self.key.clone(),
+            name: step.name.clone(),
+            invocation: step.invocation.clone(),
+            prefer: Vec::new(),
+            cwd: step.cwd.clone(),
+            env: step.env.clone(),
+            before: Vec::new(),
+            stop_input: None,
+            reload: None,
+        }
+    }
+
+    /// What it runs, as things are now. Waits for the disk.
+    pub(crate) fn invocation_now(&self) -> Invocation {
+        match (&self.invocation, self.prefer.iter().find(|p| p.is_file())) {
+            (Invocation::Program { args, .. }, Some(there)) => {
+                Invocation::Program { program: there.display().to_string(), args: args.clone() }
+            }
+            (as_given, _) => as_given.clone(),
+        }
+    }
 }
 
 /// What a [`RunSpec`] runs.
@@ -52,6 +104,9 @@ pub enum Invocation {
     Line(String),
     /// A program and its arguments, quoted for whatever shell runs them.
     Program { program: String, args: Vec<String> },
+    /// Words of a command line, which the shell reads but for what each is
+    /// quoted for. The first names what runs.
+    Words(Vec<Word>),
 }
 
 impl Invocation {
@@ -65,6 +120,7 @@ impl Invocation {
                     std::iter::once(program.as_str()).chain(args.iter().map(String::as_str)).collect();
                 crate::session::shell::join_command_line(&parts)
             }
+            Invocation::Words(words) => words::line(usual_syntax(), words),
         }
     }
 }
@@ -115,6 +171,7 @@ pub(crate) fn launch(invocation: &Invocation, shell: &ShellCommand) -> Launch {
     let line = match invocation {
         Invocation::Line(line) => line.clone(),
         Invocation::Program { program, args } => program_line(syntax, program, args),
+        Invocation::Words(words) => words::line(syntax, words),
     };
     let program = shell.program.clone();
     match syntax {
@@ -157,6 +214,11 @@ pub(crate) fn launch(invocation: &Invocation, shell: &ShellCommand) -> Launch {
 /// `-il` and the like: short flags together.
 fn is_short_flags(arg: &str) -> bool {
     arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// The language of this platform's usual shell.
+fn usual_syntax() -> Syntax {
+    if cfg!(windows) { Syntax::PowerShell } else { Syntax::Posix }
 }
 
 /// The shell a command runs in when the project's language isn't known.

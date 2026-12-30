@@ -4,12 +4,16 @@
 //! `python`...). Terminal Rooster runs the program without one, as VS
 //! Code's "Run Without Debugging" would: each type has a translator here
 //! that makes a command line of the fields its debugger documents. Another
-//! language is another translator and a line in [`translate`].
+//! language is another translator and a line in [`translate`]. The task a
+//! configuration has run first is one of tasks.json's (see [`tasks`]).
+
+mod tasks;
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use self::tasks::Tasks;
 use super::jsonc;
 use super::plan::{Choice, ChoiceOption, Fill, Lister, Options, Plan, Reader, Runnable, Source, choice_ref};
 use super::{Invocation, Reload, RunSpec};
@@ -34,35 +38,61 @@ pub fn parse(text: &str, folder: &Path) -> Result<Vec<Runnable>, String> {
     let configs = value.get("configurations").and_then(Value::as_array).ok_or("launch.json lists no configurations")?;
     let inputs: Vec<&Map<String, Value>> =
         value.get("inputs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).collect();
-    let ctx = Ctx { root: folder.to_path_buf() };
+    let ctx = Ctx { root: folder.to_path_buf(), apart: Vec::new() };
+    let tasks = Tasks::read(folder);
+    // An input that both files define alike is chosen once.
+    let differs = |i: &&Map<String, Value>| inputs.iter().any(|own| own.get("id") == i.get("id") && own != i);
+    let task_inputs = tasks.iter().flatten().flat_map(|t| &t.inputs);
+    let apart = task_inputs.filter(differs).filter_map(|i| Some(i.get("id")?.as_str()?.to_owned())).collect();
+    let tasks = (tasks, Ctx { root: folder.to_path_buf(), apart });
     Ok(configs
         .iter()
         .filter_map(Value::as_object)
         .map(|config| {
             let name = config.get("name").and_then(Value::as_str).unwrap_or("Unnamed").to_owned();
-            let plan = plan(config, &name, &ctx, &inputs);
+            let plan = plan(config, &name, &ctx, &inputs, &tasks);
             Runnable { source: Source::LaunchJson, name, plan }
         })
         .collect())
 }
 
-/// The workspace folder: where `.vscode` is.
+/// What a file of `.vscode` is read for.
 struct Ctx {
+    /// The workspace folder: where `.vscode` is.
     root: PathBuf,
+    /// The inputs of tasks.json that launch.json defines as something else:
+    /// each file has its own.
+    apart: Vec<String>,
 }
 
-fn plan(config: &Map<String, Value>, name: &str, ctx: &Ctx, inputs: &[&Map<String, Value>]) -> Result<Plan, String> {
+impl Ctx {
+    /// The key of the choice that input `id` asks for.
+    fn input_key(&self, id: &str) -> String {
+        if self.apart.iter().any(|a| a == id) { format!("tasks.input.{id}") } else { format!("input.{id}") }
+    }
+}
+
+/// The folder's tasks, if its tasks.json can be read, and what they are read for.
+type TasksOf = (Result<Option<Tasks>, String>, Ctx);
+
+fn plan(
+    config: &Map<String, Value>,
+    name: &str,
+    ctx: &Ctx,
+    inputs: &[&Map<String, Value>],
+    tasks: &TasksOf,
+) -> Result<Plan, String> {
     let mut used = Vec::new();
-    let config = match substitute(&Value::Object(config.clone()), ctx, &mut used)? {
+    let mut config = config.clone();
+    // It may name a task by a variable of its own.
+    let first = config.remove("preLaunchTask");
+    let config = match substitute(&Value::Object(config), ctx, &mut used)? {
         Value::Object(c) => c,
         _ => unreachable!("an object stays one"),
     };
     let c = Config(&config);
     if c.str("request") == Some("attach") {
         return Err("attaches to a program running already".into());
-    }
-    if c.str("preLaunchTask").is_some() {
-        return Err("needs its preLaunchTask, from tasks.json, which isn't supported".into());
     }
     let kind = c.str("type").ok_or("has no type")?;
     let mut out = translate(kind, &c, ctx)?;
@@ -72,14 +102,51 @@ fn plan(config: &Map<String, Value>, name: &str, ctx: &Ctx, inputs: &[&Map<Strin
         out.spec.env = c.env();
     }
     // What `${input:x}` asked for.
-    for id in used {
-        let input = inputs
-            .iter()
-            .find(|i| i.get("id").and_then(Value::as_str) == Some(id.as_str()))
-            .ok_or_else(|| format!("uses input {id}, which launch.json doesn't define"))?;
-        out.choices.push(input_choice(&id, input)?);
+    add_inputs(&mut out, used, inputs.iter().copied(), ctx, "launch.json")?;
+    match first {
+        None | Some(Value::Null) => {}
+        Some(Value::String(task)) if task.is_empty() => {}
+        Some(Value::String(task)) => {
+            before(&mut out, &task, tasks).map_err(|why| format!("needs its preLaunchTask {task}, {why}"))?
+        }
+        Some(_) => return Err("needs an extension's task as its preLaunchTask, which isn't supported".into()),
     }
     Ok(out)
+}
+
+/// Has `plan` run the task `task` first.
+fn before(plan: &mut Plan, task: &str, (tasks, ctx): &TasksOf) -> Result<(), String> {
+    let tasks = tasks.as_ref().map_err(|e| format!("but {e}"))?.as_ref().ok_or("but there is no tasks.json")?;
+    let mut used = Vec::new();
+    plan.spec.before = tasks.steps(task, ctx, &mut used).map_err(|why| format!("which {why}"))?;
+    add_inputs(plan, used, tasks.inputs.iter(), ctx, "tasks.json").map_err(|why| format!("which {why}"))
+}
+
+/// Adds the choices that the inputs `used` ask for, defined in `inputs` of
+/// `file`.
+fn add_inputs<'a>(
+    plan: &mut Plan,
+    used: Vec<String>,
+    inputs: impl Iterator<Item = &'a Map<String, Value>> + Clone,
+    ctx: &Ctx,
+    file: &str,
+) -> Result<(), String> {
+    for id in used {
+        let input = inputs
+            .clone()
+            .find(|i| i.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            .ok_or_else(|| format!("uses input {id}, which {file} doesn't define"))?;
+        let mut choice = input_choice(&id, input)?;
+        choice.key = ctx.input_key(&id);
+        if ctx.apart.contains(&id) {
+            // The other may be called the same.
+            choice.label = format!("{} ({file})", choice.label);
+        }
+        if !plan.choices.iter().any(|c| c.key == choice.key) {
+            plan.choices.push(choice);
+        }
+    }
+    Ok(())
 }
 
 /// The translator of configurations of type `kind`.
@@ -100,8 +167,10 @@ fn spec(invocation: Invocation, cwd: PathBuf) -> RunSpec {
         key: String::new(),
         name: String::new(),
         invocation,
+        prefer: Vec::new(),
         cwd,
         env: Vec::new(),
+        before: Vec::new(),
         stop_input: None,
         reload: None,
     }
@@ -229,10 +298,17 @@ fn node(c: &Config, ctx: &Ctx) -> Result<Plan, String> {
 /// (code.visualstudio.com/docs/python/debugging): `program` or `module`
 /// (as with `-m`), with `args`, run by `python` with `pythonArgs`. Without
 /// `python` VS Code takes the interpreter picked for the workspace; here a
-/// `.venv` or `venv` of the folder's, else the one on PATH.
+/// `.venv` or `venv` of the folder's, else the one on PATH, as it is when the
+/// program starts: a task before it may make the environment.
 fn python(c: &Config, ctx: &Ctx) -> Result<Plan, String> {
     let cwd = c.cwd(ctx);
-    let interpreter = c.str("python").map(str::to_owned).unwrap_or_else(|| venv_python(&ctx.root));
+    let venvs = if c.str("python").is_some() { Vec::new() } else { venv_pythons(&ctx.root) };
+    let on_path = if cfg!(windows) { "python" } else { "python3" };
+    let interpreter = match (c.str("python"), venvs.iter().find(|p| p.is_file())) {
+        (Some(named), _) => named.to_owned(),
+        (None, Some(venv)) => venv.display().to_string(),
+        (None, None) => on_path.to_owned(),
+    };
     let mut all = c.args("pythonArgs");
     match (c.str("module"), c.str("program")) {
         (Some(module), _) => all.extend(["-m".to_owned(), module.to_owned()]),
@@ -240,18 +316,15 @@ fn python(c: &Config, ctx: &Ctx) -> Result<Plan, String> {
         (None, None) => return Err("has no program or module".into()),
     }
     all.extend(c.args("args"));
-    Ok(Plan { spec: spec(program(interpreter, all), cwd), choices: Vec::new() })
+    let mut spec = spec(program(interpreter, all), cwd);
+    spec.prefer = venvs;
+    Ok(Plan { spec, choices: Vec::new() })
 }
 
-/// The Python of the folder's virtual environment, if it has one.
-fn venv_python(root: &Path) -> String {
+/// Where the Python of the folder's virtual environment is, if it has one.
+fn venv_pythons(root: &Path) -> Vec<PathBuf> {
     let inside = if cfg!(windows) { Path::new("Scripts").join("python.exe") } else { Path::new("bin").join("python") };
-    [".venv", "venv"]
-        .iter()
-        .map(|v| root.join(v).join(&inside))
-        .find(|p| p.is_file())
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.to_owned())
+    [".venv", "venv"].iter().map(|v| root.join(v).join(&inside)).collect()
 }
 
 /// Go, as the Go extension documents its configurations
@@ -404,7 +477,7 @@ fn expand(s: &str, ctx: &Ctx, inputs: &mut Vec<String>) -> Result<String, String
             n if n.starts_with("env:") => out.push_str(&std::env::var(&n[4..]).unwrap_or_default()),
             n if n.starts_with("input:") => {
                 let id = n[6..].to_owned();
-                out.push_str(&choice_ref(&format!("input.{id}")));
+                out.push_str(&choice_ref(&ctx.input_key(&id)));
                 if !inputs.contains(&id) {
                     inputs.push(id);
                 }
@@ -417,7 +490,7 @@ fn expand(s: &str, ctx: &Ctx, inputs: &mut Vec<String>) -> Result<String, String
     Ok(out)
 }
 
-/// The choice an input of launch.json's `inputs` asks for.
+/// The choice an input of a file's `inputs` asks for.
 fn input_choice(id: &str, input: &Map<String, Value>) -> Result<Choice, String> {
     let label = input.get("description").and_then(Value::as_str).unwrap_or(id).to_owned();
     let default = input.get("default").and_then(value_text);
@@ -544,6 +617,26 @@ mod tests {
     }
 
     #[test]
+    fn python_is_looked_for_when_the_program_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let found = configs(
+            dir.path(),
+            r#"{ "name": "app", "type": "debugpy", "request": "launch", "program": "main.py" },
+               { "name": "named", "type": "debugpy", "request": "launch", "program": "main.py", "python": "pypy" }"#,
+        );
+        let [app, named] = [&found[0], &found[1]].map(|r| resolved(r, None));
+        let on_path = if cfg!(windows) { "python main.py" } else { "python3 main.py" };
+        assert_eq!(app.invocation_now().display(), on_path);
+        // A task made it meanwhile.
+        let venv = &venv_pythons(dir.path())[0];
+        std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
+        std::fs::write(venv, "").unwrap();
+        let Invocation::Program { program, args } = app.invocation_now() else { panic!("a program") };
+        assert_eq!((Path::new(&program), args), (venv.as_path(), vec!["main.py".to_owned()]));
+        assert_eq!(named.invocation_now().display(), "pypy main.py");
+    }
+
+    #[test]
     fn other_languages_have_translators_too() {
         let dir = tempfile::tempdir().unwrap();
         let venv = if cfg!(windows) { dir.path().join(".venv").join("Scripts") } else { dir.path().join(".venv/bin") };
@@ -611,7 +704,7 @@ mod tests {
             [
                 "uses ${file}, which Terminal Rooster can't fill in",
                 "attaches to a program running already",
-                "needs its preLaunchTask, from tasks.json, which isn't supported",
+                "needs its preLaunchTask build, but there is no tasks.json",
                 "can't run rdbg configurations",
                 "builds with cargo first, which isn't supported",
                 "runs a Dart web app, which isn't supported",

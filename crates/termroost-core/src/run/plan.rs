@@ -124,14 +124,23 @@ impl Plan {
             }
         }
         let fill = |s: &str| chosen.iter().fold(s.to_owned(), |s, (r, v)| s.replace(r, v));
-        spec.invocation = match spec.invocation {
-            Invocation::Line(line) => Invocation::Line(fill(&line)),
-            Invocation::Program { program, args } => {
-                Invocation::Program { program: fill(&program), args: args.iter().map(|a| fill(a)).collect() }
+        let fill_in = |invocation: &mut Invocation, env: &mut Vec<(String, String)>, cwd: &mut PathBuf| {
+            match invocation {
+                Invocation::Line(line) => *line = fill(line),
+                Invocation::Program { program, args } => {
+                    *program = fill(program);
+                    args.iter_mut().for_each(|a| *a = fill(a));
+                }
+                // Quoted later, for what is in them by then.
+                Invocation::Words(words) => words.iter_mut().for_each(|w| w.text = fill(&w.text)),
             }
+            env.iter_mut().for_each(|(_, v)| *v = fill(v));
+            *cwd = PathBuf::from(fill(&cwd.to_string_lossy()));
         };
-        spec.env = spec.env.iter().map(|(k, v)| (k.clone(), fill(v))).collect();
-        spec.cwd = PathBuf::from(fill(&spec.cwd.to_string_lossy()));
+        fill_in(&mut spec.invocation, &mut spec.env, &mut spec.cwd);
+        for step in &mut spec.before {
+            fill_in(&mut step.invocation, &mut step.env, &mut step.cwd);
+        }
         Ok(spec)
     }
 }
@@ -151,8 +160,10 @@ pub fn own(command: &RunCommand, folder: &Path) -> Runnable {
         key: format!("own:{}", command.id),
         name: command.name.clone(),
         invocation: Invocation::Line(command.line.clone()),
+        prefer: Vec::new(),
         cwd,
         env: Vec::new(),
+        before: Vec::new(),
         stop_input: None,
         reload: None,
     };
@@ -259,8 +270,10 @@ mod tests {
                 program: "flutter".into(),
                 args: args.iter().map(|a| a.to_string()).collect(),
             },
+            prefer: Vec::new(),
             cwd: PathBuf::from("/p/${choice:input.dir}"),
             env: vec![("MODE".into(), "${choice:input.mode}".into())],
+            before: Vec::new(),
             stop_input: None,
             reload: None,
         };
@@ -290,7 +303,7 @@ mod tests {
     fn args(spec: &RunSpec) -> Vec<String> {
         match &spec.invocation {
             Invocation::Program { args, .. } => args.clone(),
-            Invocation::Line(l) => vec![l.clone()],
+            other => vec![other.display()],
         }
     }
 

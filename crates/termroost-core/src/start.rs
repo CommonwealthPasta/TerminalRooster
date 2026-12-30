@@ -183,7 +183,7 @@ impl Starter {
         env.insert(resources::INSTANCE_ENV.to_owned(), self.instance.clone());
         env.insert("TERMINALROOSTER_PROJECT".to_owned(), self.project.name.clone());
         if let Some(run) = &self.pane.run {
-            let launch = run::launch(&run.invocation, &shell);
+            let launch = run::launch(&run.invocation_now(), &shell);
             env.extend(run.env.iter().cloned());
             return SpawnSpec { shell: launch.command, cwd: run.cwd.clone(), env, raw_args: launch.raw_args };
         }

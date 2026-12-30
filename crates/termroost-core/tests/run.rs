@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use termroost_core::run::{Quoting, Word};
 use termroost_core::session::shell::{self, join_command_line};
 use termroost_core::*;
 
@@ -128,8 +129,10 @@ fn spec(key: &str, invocation: Invocation, cwd: &Path) -> Box<RunSpec> {
         key: key.into(),
         name: format!("{key} command"),
         invocation,
+        prefer: Vec::new(),
         cwd: cwd.into(),
         env: vec![("TR_RUN_TEST".into(), "from-env".into())],
+        before: Vec::new(),
         stop_input: None,
         reload: None,
     })
@@ -274,6 +277,258 @@ fn stopping_asks_gently_then_ends_the_processes() {
     core.dispatch(Command::StopRun(pane)).unwrap();
     assert_eq!(wait_for_exit(&mut core, pane), None);
     assert!(asked.elapsed() < Duration::from_secs(3), "at once: {:?}", asked.elapsed());
+}
+
+fn step(name: &str, invocation: Invocation, cwd: &Path) -> RunStep {
+    let env = vec![("TR_STEP_TEST".into(), "step-env".into())];
+    RunStep { name: name.into(), invocation, cwd: cwd.into(), env }
+}
+
+#[test]
+fn steps_run_before_the_command_each_in_its_own_folder() {
+    for shell in shells() {
+        eprintln!("with {}", shell.name);
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut core = open(dir.path());
+        let p = project(&mut core, dir.path(), &shell);
+        // Each leaves a file where it runs, and prints what is in its environment.
+        let line = |said: &str, file: &str| {
+            Invocation::Line(match shell.name {
+                "powershell" => {
+                    format!(
+                        "New-Item {file} -Force | Out-Null; Write-Output \"{said}[$env:TR_STEP_TEST$env:TR_RUN_TEST]\""
+                    )
+                }
+                "bash" => format!("touch {file}; echo \"{said}[$TR_STEP_TEST$TR_RUN_TEST]\""),
+                _ => format!("echo x> {file}& set TR_ & echo {said}"),
+            })
+        };
+        let mut spec = spec("app", line("command", "by-command"), dir.path());
+        spec.before =
+            vec![step("Fetch", line("one", "by-one"), &sub), step("Build", line("two", "by-two"), dir.path())];
+        let again = spec.clone();
+        let (_, pane) = run(&mut core, p, spec);
+        wait_for(&mut core, Duration::from_secs(30), |_, _| dir.path().join("by-command").is_file());
+        assert_eq!(wait_for_exit_of_command(&mut core, pane), Some(0), "{}", shell.name);
+        assert!(sub.join("by-one").is_file() && dir.path().join("by-two").is_file());
+        let text = screen_text(&core, pane);
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{}: no {what:?} in\n{text}", shell.name));
+        let order = ["─── Fetch ───", "one", "─── Build ───", "two", "─── app command ───", "command["];
+        if shell.name != "cmd" {
+            assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}:\n{text}", shell.name);
+            at("one[step-env]");
+            at("two[step-env]");
+            at("command[from-env]");
+        }
+
+        // Again: from the first step on.
+        std::fs::remove_file(sub.join("by-one")).unwrap();
+        run(&mut core, p, again);
+        assert_eq!(wait_for_exit_of_command(&mut core, pane), Some(0));
+        assert!(sub.join("by-one").is_file());
+        wait_for_count(&mut core, pane, "─── Fetch ───", 2);
+    }
+}
+
+/// Lets events in until the pane's command itself has ended, not a step
+/// before it.
+fn wait_for_exit_of_command(core: &mut Core, pane: PaneId) -> Option<i32> {
+    wait_for(core, Duration::from_secs(30), |c, _| {
+        c.run_step(pane).is_none() && c.terminal(pane).is_some_and(|h| !h.is_running())
+    });
+    core.terminal(pane).unwrap().exit_status().unwrap()
+}
+
+#[test]
+fn a_step_that_fails_keeps_the_command_from_running() {
+    for shell in shells() {
+        eprintln!("with {}", shell.name);
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path());
+        let p = project(&mut core, dir.path(), &shell);
+        let mut spec = spec("app", Invocation::Line("echo it-ran> ran".into()), dir.path());
+        spec.before = vec![step("Build", prints_and_fails(shell.name), dir.path())];
+        let (_, pane) = run(&mut core, p, spec);
+        assert_eq!(wait_for_exit(&mut core, pane), Some(3));
+        wait_for_count(&mut core, pane, "─── Build failed, so app command wasn't started ───", 1);
+        pass(&mut core, Duration::from_millis(700));
+        assert!(!core.terminal(pane).unwrap().is_running() && !dir.path().join("ran").exists());
+        assert_eq!(core.run_step(pane).map(|s| s.name.as_str()), Some("Build"), "that is what failed");
+    }
+
+    // One whose folder is gone can't start.
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    let Some(shell) = shells().into_iter().next() else { return };
+    let p = project(&mut core, dir.path(), &shell);
+    let mut spec = spec("app", Invocation::Line("echo it-ran> ran".into()), dir.path());
+    spec.before = vec![step("Build", Invocation::Line("echo".into()), &dir.path().join("gone"))];
+    let (_, pane) = run(&mut core, p, spec);
+    wait_for_count(&mut core, pane, "wasn't started", 1);
+    assert!(!dir.path().join("ran").exists());
+}
+
+#[test]
+fn stopping_during_a_step_stops_it_all() {
+    let Some(shell) = shells().into_iter().find(|s| s.name == if cfg!(windows) { "powershell" } else { "bash" }) else {
+        eprintln!("no shell to test with; skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    let p = project(&mut core, dir.path(), &shell);
+    let build = Invocation::Line(match shell.name {
+        "powershell" => "Write-Output waiting; ping -n 600 127.0.0.1 | Out-Null".into(),
+        // It ends as if all went well.
+        _ => "trap 'exit 0' INT; echo waiting; sleep 600".into(),
+    });
+    let mut spec = spec("app", Invocation::Line("echo it-ran> ran".into()), dir.path());
+    // The command's, which means nothing to the step.
+    spec.stop_input = Some("q".into());
+    spec.before = vec![step("Build", build, dir.path())];
+    let (_, pane) = run(&mut core, p, spec);
+    wait_for_count(&mut core, pane, "waiting", 1);
+    let asked = Instant::now();
+    core.dispatch(Command::StopRun(pane)).unwrap();
+    wait_for_exit(&mut core, pane);
+    assert!(asked.elapsed() < Duration::from_secs(3), "with Ctrl+C at once: {:?}", asked.elapsed());
+    pass(&mut core, Duration::from_millis(700));
+    assert!(!core.terminal(pane).unwrap().is_running() && !dir.path().join("ran").exists());
+    assert_eq!(core.run_status(pane).map(|s| s.stopped), Some(true));
+    assert!(!screen_text(&core, pane).contains("failed"));
+}
+
+/// A run whose step does `build` in bash, and whose command leaves a file `ran`.
+#[cfg(unix)]
+fn run_after(core: &mut Core, dir: &Path, build: &str) -> PaneId {
+    let shell = shells().into_iter().find(|s| s.name == "bash").expect("bash");
+    let p = project(core, dir, &shell);
+    let mut spec = spec("app", Invocation::Line("echo it-ran> ran".into()), dir);
+    spec.before = vec![step("Build", Invocation::Line(build.into()), dir)];
+    run(core, p, spec).1
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_typed_during_a_step_calls_the_command_off() {
+    // One that ends as if all went well, and one that dies of it.
+    for build in ["trap 'exit 0' INT; echo waiting; sleep 600", "echo waiting; exec sleep 600"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path());
+        let pane = run_after(&mut core, dir.path(), build);
+        wait_for_count(&mut core, pane, "waiting", 1);
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        assert!(core.terminal(pane).unwrap().key(&KeyInput { key: Key::Char("c".into()), mods: ctrl, text: None }));
+        wait_for_count(&mut core, pane, "─── stopped, so app command wasn't started ───", 1);
+        pass(&mut core, Duration::from_millis(500));
+        assert!(!core.terminal(pane).unwrap().is_running() && !dir.path().join("ran").exists());
+        assert_eq!(core.run_status(pane).map(|s| s.stopped), Some(true));
+        assert!(!screen_text(&core, pane).contains("failed"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_just_as_a_step_ends_calls_the_command_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    let pane = run_after(&mut core, dir.path(), "echo built");
+    // It has ended, which the front end hasn't told the core yet.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while core.terminal(pane).unwrap().exit_status() != Some(Some(0)) {
+        assert!(Instant::now() < deadline, "the step didn't end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    core.dispatch(Command::StopRun(pane)).unwrap();
+    pass(&mut core, Duration::from_millis(700));
+    assert!(!core.terminal(pane).unwrap().is_running() && !dir.path().join("ran").exists());
+    assert_eq!(core.run_status(pane).map(|s| s.stopped), Some(true));
+
+    // Once a step has failed there is nothing left to stop.
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    let pane = run_after(&mut core, dir.path(), "exit 3");
+    wait_for_count(&mut core, pane, "wasn't started", 1);
+    core.dispatch(Command::StopRun(pane)).unwrap();
+    assert_eq!(core.run_status(pane).map(|s| s.stopped), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_step_may_make_what_the_command_needs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    let shell = shells().into_iter().find(|s| s.name == "bash").expect("bash");
+    let p = project(&mut core, dir.path(), &shell);
+    let tool = dir.path().join("made by step");
+    std::fs::write(&tool, "#!/bin/sh\necho \"made: $1 in $(basename \"$PWD\")\"\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Its folder, and the program it is to run there.
+    let program = Invocation::Program { program: "no-such-program".into(), args: vec!["a b".into()] };
+    let mut spec = spec("app", program, &dir.path().join("build"));
+    spec.prefer = vec![dir.path().join("none"), dir.path().join("build").join("tool")];
+    spec.before =
+        vec![step("Build", Invocation::Line("mkdir build && cp 'made by step' build/tool".into()), dir.path())];
+    let (_, pane) = run(&mut core, p, spec);
+    assert_eq!(wait_for_exit_of_command(&mut core, pane), Some(0), "{}", screen_text(&core, pane));
+    wait_for_count(&mut core, pane, "made: a b in build", 1);
+}
+
+#[test]
+fn words_reach_the_program_as_they_are_quoted() {
+    for shell in shells() {
+        eprintln!("with {}", shell.name);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("My App");
+        std::fs::create_dir(&folder).unwrap();
+        let word = |text: &str, quoting| Word { text: text.into(), quoting };
+        // Says each argument in brackets.
+        let (tool, says) = match cfg!(windows) {
+            true => {
+                ("say.cmd", "@echo off\r\n:next\r\nif \"%~1\"==\"\" exit /b\r\necho [%~1]\r\nshift\r\ngoto next\r\n")
+            }
+            false => ("say", "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\n"),
+        };
+        let tool = folder.join(tool);
+        std::fs::write(&tool, says).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut words = vec![
+            word(&tool.display().to_string(), Quoting::AsNeeded),
+            word("plain", Quoting::AsNeeded),
+            word("two words", Quoting::AsNeeded),
+            word("-DAPP=\"My App\"", Quoting::AsNeeded),
+        ];
+        let mut expected = vec!["[plain]", "[two words]"];
+        if shell.name == "bash" {
+            words.extend([
+                word("$TR_RUN_TEST", Quoting::AsNeeded),
+                word("$TR_RUN_TEST strong", Quoting::Strong),
+                word("$TR_RUN_TEST \"weak\"", Quoting::Weak),
+                word("it's $TR_RUN_TEST escaped", Quoting::Escape),
+                word("built by O'Brien", Quoting::AsNeeded),
+            ]);
+            expected.extend([
+                "[-DAPP=My App]",
+                "[from-env]",
+                "[$TR_RUN_TEST strong]",
+                "[from-env \"weak\"]",
+                "[it's from-env escaped]",
+                "[built by O'Brien]",
+            ]);
+        }
+        let mut core = open(dir.path());
+        let p = project(&mut core, dir.path(), &shell);
+        let (_, pane) = run(&mut core, p, spec("words", Invocation::Words(words), dir.path()));
+        assert_eq!(wait_for_exit(&mut core, pane), Some(0), "{}: {}", shell.name, screen_text(&core, pane));
+        for argument in expected {
+            wait_for_count(&mut core, pane, argument, 1);
+        }
+    }
 }
 
 #[test]

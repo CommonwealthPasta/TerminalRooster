@@ -534,8 +534,10 @@ mod tests {
             key: "own:1".into(),
             name: "build".into(),
             invocation: Invocation::Line("make".into()),
+            prefer: Vec::new(),
             cwd: "/work/app".into(),
             env: Vec::new(),
+            before: Vec::new(),
             stop_input: None,
             reload: None,
         }));

@@ -98,7 +98,8 @@ pub enum RunState {
     Stopping,
     Stopped,
     Done,
-    Failed(i32),
+    /// With its exit code, if it has one.
+    Failed(Option<i32>),
 }
 
 impl RunState {
@@ -110,7 +111,8 @@ impl RunState {
             RunState::Stopping => "Stopping…".into(),
             RunState::Stopped => "Stopped".into(),
             RunState::Done => "Done".into(),
-            RunState::Failed(code) => format!("Exited {code}"),
+            RunState::Failed(Some(code)) => format!("Exited {code}"),
+            RunState::Failed(None) => "Failed".into(),
         }
     }
 
@@ -149,9 +151,18 @@ impl App {
         Some(match handle.exit_status().flatten() {
             _ if status.stopped => RunState::Stopped,
             Some(0) => RunState::Done,
-            Some(code) if !interrupted(code) => RunState::Failed(code),
+            Some(code) if !interrupted(code) => RunState::Failed(Some(code)),
+            None if self.failed_without_code(pane) => RunState::Failed(None),
             _ => RunState::Stopped,
         })
+    }
+
+    /// Whether what `pane` runs failed though it ended with no exit code: it
+    /// couldn't start, or it is a step before the command that was ended by
+    /// something else, so the command wasn't started.
+    fn failed_without_code(&self, pane: PaneId) -> bool {
+        let ended = self.core.terminal(pane).filter(|h| h.exit_status() == Some(None));
+        ended.is_some_and(|h| h.start_error().is_some() || self.core.run_step(pane).is_some())
     }
 
     /// The selected project, its session on screen and that session's
@@ -518,7 +529,11 @@ impl App {
         };
         let runnable = r.plan.is_ok();
         let detail = match &r.plan {
-            Ok(plan) => plan.spec.invocation.display(),
+            // `Build the page, then flutter run`.
+            Ok(plan) => {
+                let before = plan.spec.before.iter().map(|step| format!("{}, then ", step.name));
+                before.chain([plan.spec.invocation.display()]).collect()
+            }
             Err(why) => why.clone(),
         };
         // One that can't run reads as such.
@@ -601,10 +616,15 @@ impl App {
 
     /// The headline of a notice that a command's run failed, if `pane` runs
     /// one: `None` for one that was stopped, or ended well.
-    pub(crate) fn run_failed(&self, pane: PaneId, code: i32) -> Option<Option<String>> {
+    pub(crate) fn run_failed(&self, pane: PaneId, code: Option<i32>) -> Option<Option<String>> {
         let spec: &RunSpec = self.core.state().pane(pane)?.run.as_deref()?;
         let stopped = self.core.run_status(pane).is_some_and(|s| s.stopped);
-        Some((!stopped && code != 0 && !interrupted(code)).then(|| format!("{} failed", spec.name)))
+        let name = self.core.run_step(pane).map_or(&spec.name, |step| &step.name);
+        let failed = match code {
+            Some(code) => code != 0 && !interrupted(code),
+            None => self.failed_without_code(pane),
+        };
+        Some((!stopped && failed).then(|| format!("{name} failed")))
     }
 }
 
@@ -780,11 +800,49 @@ mod tests {
         assert!(!app.prefs.side_run);
     }
 
+    /// A task whose folder is gone, before a command.
+    #[test]
+    fn a_step_that_cant_start_reads_as_failed() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, project) = app_with_a_project(dir.path());
+        let tasks = r#"{ "tasks": [{ "label": "Build", "command": "make", "options": { "cwd": "gone" } }] }"#;
+        std::fs::write(dir.path().join(".vscode").join("tasks.json"), tasks).unwrap();
+        let launch = r#"{ "configurations": [
+            { "name": "App", "type": "node-terminal", "request": "launch", "command": "echo hi", "preLaunchTask": "Build" }
+        ] }"#;
+        std::fs::write(dir.path().join(".vscode").join("launch.json"), launch).unwrap();
+        crate::run_through(&mut app, Message::ShowPanel(SideTab::Run));
+        let _ = app.update(Message::Runs(RunsMsg::Run("launch:App".into())));
+        let tab = app.core.state().active_tab().unwrap();
+        assert_eq!(tab.project, project);
+        let pane = tab.layout.first_pane();
+        let events = app.core.events();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match events.try_recv() {
+                Ok(ev @ termroost_core::Event::ProcessExited { .. }) => {
+                    let _ = app.update(Message::Core(ev));
+                    break;
+                }
+                Ok(ev) => drop(app.update(Message::Core(ev))),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+            assert!(Instant::now() < deadline, "the step didn't end");
+        }
+        assert_eq!(app.run_state(pane), Some(RunState::Failed(None)));
+        assert_eq!(app.run_failed(pane, None), Some(Some("Build failed".into())));
+        let why = app.core.terminal(pane).unwrap().start_error();
+        let notice = crate::notify::Notice::run_failed("Build failed".into(), None, why);
+        assert_eq!(notice.detail, Some(format!("{} doesn't exist", dir.path().join("gone").display())));
+    }
+
     #[test]
     fn interrupted_runs_are_stopped_not_failed() {
         assert!(interrupted(130) && interrupted(0xC000_013A_u32 as i32));
         assert!(!interrupted(1) && !interrupted(0));
-        assert_eq!(RunState::Failed(2).label(), "Exited 2");
+        assert_eq!(RunState::Failed(Some(2)).label(), "Exited 2");
         assert!(RunState::Reloading.running() && !RunState::Done.running());
     }
 }

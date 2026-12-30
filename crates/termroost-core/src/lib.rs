@@ -61,7 +61,7 @@ pub use layout::{Axis, Layout};
 pub use model::*;
 pub use remote::{Machine, RemoteHost, RemoteStatus};
 pub use resources::Utilization;
-pub use run::{Invocation, Reload, ReloadState, RunSpec, RunStatus};
+pub use run::{Invocation, Reload, ReloadState, RunSpec, RunStatus, RunStep};
 pub use session::input::{Key, KeyInput, Modifiers, MouseButton, MouseEventKind, MouseInput, NamedKey};
 pub use session::render::{CellStyle, CursorInfo, CursorShape, Palette, RenderCell, RenderContent, Rgb};
 pub use session::{Activity, GridSize, SelectionKind, TerminalHandle};
@@ -432,6 +432,12 @@ impl Core {
         self.runs.get(pane).map(|l| l.status())
     }
 
+    /// The step before its command that a pane runs, or ran last: `None`
+    /// once it got to the command itself.
+    pub fn run_step(&self, pane: PaneId) -> Option<&RunStep> {
+        self.state.pane(pane)?.run.as_ref()?.before.get(self.runs.get(pane)?.done)
+    }
+
     /// Process ids of the running shells of all terminals.
     pub fn shell_pids(&self) -> Vec<u32> {
         let sessions = self.bg.sessions.lock().unwrap();
@@ -442,7 +448,7 @@ impl Core {
     pub fn apply_event(&mut self, event: &Event) {
         match event {
             Event::AgentObserved { pane, agent } => self.record_agent(*pane, agent.as_ref()),
-            Event::ProcessExited { pane, .. } => self.runs.ended(*pane),
+            Event::ProcessExited { pane, code } => self.run_exited(*pane, *code),
             Event::CwdChanged { pane, dir } => {
                 // A file shown in the terminal can say this too, and looking
                 // at a network share logs in to its server.
@@ -458,6 +464,32 @@ impl Core {
             }
             _ => {}
         }
+    }
+
+    /// A terminal's program ended: if it was a step before the pane's
+    /// command, what comes after it runs, or the terminal says why not.
+    fn run_exited(&mut self, pane: PaneId, code: Option<i32>) {
+        // Something was started in it since: that was the one before.
+        let Some(handle) = self.terminal(pane).filter(|h| !h.is_running()) else { return };
+        self.runs.ended(pane);
+        let (Some(live), Some(step)) = (self.runs.get(pane), self.run_step(pane)) else { return };
+        if live.status().stopped {
+            return;
+        }
+        let command = self.state.pane(pane).and_then(|p| p.run.as_ref()).map(|r| r.name.as_str()).unwrap_or_default();
+        if handle.interrupted() {
+            // Whatever the step made of it: a build may end well on Ctrl+C.
+            live.set_stopped();
+            handle.print_notice(&format!("─── stopped, so {command} wasn't started ───"));
+            return;
+        }
+        if code == Some(0) {
+            let done = live.done + 1;
+            self.launch_after(done, pane, &handle, How { resume: false, existing: false, notice: None });
+            return;
+        }
+        tracing::info!(%pane, ?code, "a step before a command failed");
+        handle.print_notice(&format!("─── {} failed, so {command} wasn't started ───", step.name));
     }
 
     /// Updates a pane's agent from what the detector saw running in it.
@@ -1474,7 +1506,8 @@ impl Core {
         if spec.name.trim().is_empty() {
             return Err(Error::Invalid("a command needs a name".into()));
         }
-        if !spec.cwd.is_dir() {
+        // What runs before it may make its folder: looked for once it starts.
+        if spec.before.is_empty() && !spec.cwd.is_dir() {
             return Err(Error::Invalid(format!("{} doesn't exist", spec.cwd.display())));
         }
         let folder = match from.and_then(|t| self.state.tab(t)) {
@@ -1879,7 +1912,23 @@ impl Core {
     /// Has the pane's program start, in place of what runs in its terminal,
     /// on the terminal's own thread: it waits for the disk.
     fn launch(&mut self, pane: PaneId, handle: &TerminalHandle, how: How) {
-        let Some(starter) = self.starter(pane) else { return };
+        self.launch_after(0, pane, handle, how);
+    }
+
+    /// [`Self::launch`], for a pane that runs a command once `done` of the
+    /// steps before it are done.
+    fn launch_after(&mut self, done: usize, pane: PaneId, handle: &TerminalHandle, mut how: How) {
+        let Some(mut starter) = self.starter(pane) else { return };
+        let is_step = starter.pane.run.as_ref().is_some_and(|run| done < run.before.len());
+        if let Some(run) = &mut starter.pane.run {
+            let now = run.after(done);
+            if !run.before.is_empty() {
+                // Which of them the output below is of.
+                let heading = format!("─── {} ───", now.name);
+                how.notice = Some(how.notice.map_or(heading.clone(), |n| format!("{n}\r\n{heading}")));
+            }
+            **run = now;
+        }
         // What ran stops first: what it still sent would land below the
         // notice, or over it.
         handle.shutdown();
@@ -1891,7 +1940,7 @@ impl Core {
         }
         let live = starter.pane.run.as_ref().map(|run| {
             handle.set_worth_saving();
-            self.runs.start(run, handle, self.bg.events.clone())
+            self.runs.start(run, done, is_step, handle, self.bg.events.clone())
         });
         let follows = live.clone();
         let run = handle.start(start_as, move |start| starter.start_here(start, how, follows));

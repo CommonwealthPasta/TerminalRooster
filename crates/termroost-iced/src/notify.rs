@@ -162,9 +162,15 @@ impl Notice {
     }
 
     /// A command run in a session of its own (`headline`: "… failed") ended
-    /// with `code`.
-    pub fn run_failed(headline: String, code: i32) -> Notice {
-        Notice { category: Category::Error, headline, detail: Some(format!("Exit status {code}")), at: Instant::now() }
+    /// with `code`, or couldn't start, which `why` says.
+    pub fn run_failed(headline: String, code: Option<i32>, why: Option<String>) -> Notice {
+        let detail = match (code, why) {
+            (Some(code), _) => format!("Exit status {code}"),
+            // As the terminal says it, without its rule.
+            (None, Some(why)) => why.trim_matches(['─', ' ']).to_owned(),
+            (None, None) => "It crashed, or something else ended it".into(),
+        };
+        Notice { category: Category::Error, headline, detail: Some(detail), at: Instant::now() }
     }
 
     /// The terminal's shell itself exited with an error.

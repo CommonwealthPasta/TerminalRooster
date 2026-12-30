@@ -293,6 +293,11 @@ pub(crate) struct Shared {
     generation: AtomicU64,
     proc: Mutex<ProcState>,
     run_counter: AtomicU64,
+    /// Runs whose program exited, with its exit code, while the last of its
+    /// output is read.
+    exits: Mutex<Vec<(u64, Option<i32>)>>,
+    /// The last run the user typed Ctrl+C into.
+    interrupted: AtomicU64,
     /// When the user last pressed Enter (newest last), to match Codex hook
     /// reports to the terminal that submitted the prompt.
     submits: Mutex<VecDeque<std::time::SystemTime>>,
@@ -549,17 +554,29 @@ impl Shared {
         self.wake();
     }
 
-    fn mark_exited(&self, run: Option<u64>, code: Option<i32>) {
+    /// The program of run `run` exited, says its PTY; it counts as ended once
+    /// its last output is read (see [`Self::output_read`]).
+    pub(crate) fn exiting(&self, run: u64, code: Option<i32>) {
+        self.exits.lock().unwrap().push((run, code));
+    }
+
+    /// A PTY's event loop read the last output of its program.
+    fn output_read(&self) {
+        // The event doesn't say which: one that isn't the terminal's any
+        // more changes nothing.
+        for (run, code) in std::mem::take(&mut *self.exits.lock().unwrap()) {
+            self.mark_exited(run, code);
+        }
+    }
+
+    /// Run `run` ended, if the terminal still runs it.
+    fn mark_exited(&self, run: u64, code: Option<i32>) {
         {
             let mut proc = self.proc.lock().unwrap();
             // Locked together, so a start in between keeps its link.
             let mut link = self.link.lock().unwrap();
-            match (*proc, run) {
-                (ProcState::Running(cur), Some(r)) if cur == r => {}
-                // That was the one before it: this one hasn't started.
-                (ProcState::Running(_), None) if matches!(*link, Some(Link::Starting(_))) => return,
-                (ProcState::Running(_), None) => {}
-                _ => return,
+            if *proc != ProcState::Running(run) {
+                return;
             }
             *proc = ProcState::Exited(code);
             *link = None;
@@ -575,11 +592,10 @@ impl Shared {
     }
 }
 
-/// Event listener for the term (`run: None`) and for each PTY event loop.
+/// Event listener for the term and for each PTY event loop.
 #[derive(Clone)]
 pub(crate) struct Proxy {
     shared: Arc<Shared>,
-    run: Option<u64>,
 }
 
 impl EventListener for Proxy {
@@ -613,8 +629,10 @@ impl EventListener for Proxy {
                 let size = *s.size.lock().unwrap();
                 s.reply(Cow::Owned(fmt(size.window_size()).into_bytes()));
             }
-            AEvent::ChildExit(status) => s.mark_exited(self.run, status.code()),
-            AEvent::Exit => s.mark_exited(None, None),
+            // Output of it may still come (see `Shared::exiting`): what runs
+            // next would start among it.
+            AEvent::ChildExit(_) => {}
+            AEvent::Exit => s.output_read(),
             // Reading the clipboard from programs is not allowed.
             AEvent::ClipboardLoad(..) | AEvent::MouseCursorDirty | AEvent::CursorBlinkingChange => {}
         }
@@ -684,6 +702,8 @@ impl TerminalHandle {
             generation: AtomicU64::new(1),
             proc: Mutex::new(ProcState::NotStarted),
             run_counter: AtomicU64::new(0),
+            exits: Mutex::new(Vec::new()),
+            interrupted: AtomicU64::new(0),
             shell_pid: std::sync::atomic::AtomicU32::new(0),
             submits: Mutex::new(VecDeque::new()),
             title: Mutex::new(None),
@@ -713,7 +733,7 @@ impl TerminalHandle {
             following: Mutex::new(None),
         });
         let config = term::Config { scrolling_history: scrollback_lines, ..Default::default() };
-        let term = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
+        let term = Term::new(config, &size, Proxy { shared: shared.clone() });
         TerminalHandle(Arc::new(Session {
             shared,
             term: Arc::new(FairMutex::new(term)),
@@ -1097,7 +1117,7 @@ impl TerminalHandle {
     pub(crate) fn end_process(&self, notice: &str) {
         let run = self.run_id();
         self.shutdown();
-        if run.is_some() {
+        if let Some(run) = run {
             self.0.shared.mark_exited(run, None);
             self.print_notice(notice);
         }
@@ -1118,6 +1138,12 @@ impl TerminalHandle {
             ProcState::Running(run) => Some(run),
             _ => None,
         }
+    }
+
+    /// Whether the user typed Ctrl+C into the program that runs, or ran last.
+    pub(crate) fn interrupted(&self) -> bool {
+        let run = self.0.shared.run_counter.load(Ordering::Acquire);
+        run != 0 && self.0.shared.interrupted.load(Ordering::Acquire) == run
     }
 
     /// Has `hook` see what the program prints from now on, in place of the
@@ -1361,6 +1387,11 @@ impl TerminalHandle {
                     }
                     submits.push_back(std::time::SystemTime::now());
                 }
+                // (The second is how the kitty keyboard protocol sends it.)
+                if bytes == b"\x03" || bytes == b"\x1b[99;5u" {
+                    let shared = &self.0.shared;
+                    shared.interrupted.store(shared.run_counter.load(Ordering::Acquire), Ordering::Release);
+                }
                 self.on_user_input();
                 self.write_typed(bytes);
                 true
@@ -1602,7 +1633,7 @@ impl Start {
         if self.is_wanted() {
             *self.shared().start_error.lock().unwrap() = Some(notice.to_owned());
             self.terminal.print_notice(notice);
-            self.shared().mark_exited(Some(self.run), None);
+            self.shared().mark_exited(self.run, None);
         }
     }
 
@@ -1638,9 +1669,9 @@ impl Start {
         }
         let size = *shared.size.lock().unwrap();
         // At once: on Windows the shell gets a job of its own (see `TapPty`).
-        let pty = TapPty::new(tty::new(&options, size.window_size(), shared.pane.0 as u64)?, shared.clone());
+        let pty = TapPty::new(tty::new(&options, size.window_size(), shared.pane.0 as u64)?, shared.clone(), self.run);
         let pid = pty.shell_pid();
-        let proxy = Proxy { shared: shared.clone(), run: Some(self.run) };
+        let proxy = Proxy { shared: shared.clone() };
         let event_loop = EventLoop::new(self.terminal.0.term.clone(), proxy, pty, true, false)?;
         let link = Link::Local(event_loop.channel());
         match self.hand_over(link, Some(pid), Some(size)) {
@@ -1688,7 +1719,7 @@ impl Start {
             .spawn(move || connect(&session, run, &link, queue));
         if let Err(e) = spawned {
             tracing::error!(pane = %shared.pane, error = %e, "could not connect to the terminal's helper");
-            shared.mark_exited(Some(run), None);
+            shared.mark_exited(run, None);
         }
         shared.wake();
         true
@@ -1802,11 +1833,11 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
                 }
                 _ => format!("the terminal's helper refused to show it ({refusal:?})"),
             });
-            shared.mark_exited(Some(run), None);
+            shared.mark_exited(run, None);
             return;
         }
         None => {
-            shared.mark_exited(Some(run), None);
+            shared.mark_exited(run, None);
             return;
         }
     };
@@ -1829,7 +1860,7 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
     }
     TerminalHandle(session.clone()).settle(run, fresh.flatten());
     if read_host(session, run, reader, link, welcome, is_fresh) == HostEnd::Lost {
-        shared.mark_exited(Some(run), None);
+        shared.mark_exited(run, None);
     }
 }
 
@@ -1862,7 +1893,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
             Err(OpenError::Failed(e)) => {
                 tracing::warn!(pane = %shared.pane, host = host.name(), error = %e, "remote terminal refused");
                 notice(&e);
-                shared.mark_exited(Some(run), None);
+                shared.mark_exited(run, None);
                 return;
             }
             // It broke as the channel was opened: a new one can be made at once.
@@ -1901,7 +1932,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
             Ok(Connected::Refused(refusal)) => {
                 tracing::warn!(pane = %shared.pane, ?refusal, "the terminal's helper refused");
                 notice(&format!("the terminal's helper refused to show it ({refusal:?})"));
-                shared.mark_exited(Some(run), None);
+                shared.mark_exited(run, None);
                 return;
             }
             // The connection broke, or is too slow for now: worth trying again.
@@ -1923,7 +1954,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
             Err(e) => {
                 tracing::warn!(pane = %shared.pane, error = %e, "the terminal's helper did not answer");
                 notice(&format!("the terminal's helper on {} did not answer: {e}", host.name()));
-                shared.mark_exited(Some(run), None);
+                shared.mark_exited(run, None);
                 return;
             }
         };
@@ -1938,7 +1969,7 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
         let writing =
             std::thread::Builder::new().name(format!("host-writer-{}", shared.pane)).spawn(move || queue.run(writer));
         let Ok(writing) = writing else {
-            shared.mark_exited(Some(run), None);
+            shared.mark_exited(run, None);
             return;
         };
         tracing::info!(pane = %shared.pane, host = host.name(), fresh = opened.fresh, "remote terminal connected");
@@ -2016,7 +2047,7 @@ fn take_welcome(session: &Arc<Session>, welcome: &Welcome) -> GridSize {
     let size = *shared.size.lock().unwrap();
     {
         let config = term::Config { scrolling_history: shared.scrollback_lines, ..Default::default() };
-        *session.term.lock() = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
+        *session.term.lock() = Term::new(config, &size, Proxy { shared: shared.clone() });
         *shared.pin.lock().unwrap() = Pin::Off;
         *shared.earlier.lock().unwrap() = None;
     }
@@ -2082,7 +2113,7 @@ fn read_host(
             end => {
                 if !link.is_detached() {
                     tracing::warn!(pane = %shared.pane, result = ?end.map(|_| ()), "lost the terminal's helper");
-                    shared.mark_exited(Some(run), None);
+                    shared.mark_exited(run, None);
                 }
                 return HostEnd::Done;
             }
@@ -2135,7 +2166,7 @@ fn read_host(
             }
             proto::EXITED => {
                 let code = proto::parse::<Exited>(&frame.payload).ok().and_then(|e| e.code);
-                shared.mark_exited(Some(run), code);
+                shared.mark_exited(run, code);
                 return HostEnd::Done;
             }
             proto::KICKED => {
@@ -2425,6 +2456,42 @@ mod tests {
             go.send(()).unwrap();
             finished.recv_timeout(Duration::from_secs(15)).unwrap();
             assert_eq!(t.shell_pid(), None, "closed before it ran");
+        }
+
+        #[test]
+        fn a_program_has_ended_once_its_last_output_is_read() {
+            use alacritty_terminal::event::{Event as AEvent, EventListener};
+            use std::os::unix::process::ExitStatusExt;
+
+            let (t, events) = terminal();
+            let run = t.start(StartAs::default(), |start| start.spawn(&sh("echo there; exec cat"), None).unwrap());
+            wait("the program", &t, || text(&t).contains("there"));
+            // As its event loop tells of it: it exited, and then all is read.
+            let exited = std::process::ExitStatus::from_raw(3 << 8);
+            t.0.shared.exiting(run, exited.code());
+            super::super::Proxy { shared: t.0.shared.clone() }.send_event(AEvent::ChildExit(exited));
+            assert!(t.is_running(), "what starts next would start among its output");
+            t.0.term.lock().exit();
+            assert_eq!(t.exit_status(), Some(Some(3)));
+            let ends = std::iter::from_fn(|| events.try_recv().ok());
+            assert_eq!(ends.filter(|e| matches!(e, Event::ProcessExited { code: Some(3), .. })).count(), 1);
+            t.shutdown();
+        }
+
+        #[test]
+        fn a_late_exit_of_the_one_before_changes_nothing() {
+            let (t, _events) = terminal();
+            let first = t.start(StartAs::default(), |start| start.spawn(&sh("exit 0"), None).unwrap());
+            wait("its end", &t, || t.exit_status() == Some(Some(0)));
+            t.start(StartAs::default(), |start| start.spawn(&sh("echo second; exec cat"), None).unwrap());
+            wait("the second one", &t, || text(&t).contains("second"));
+            // What the first one's event loop says when it gets to it only now.
+            t.0.shared.exiting(first, None);
+            t.0.term.lock().exit();
+            assert!(t.is_running());
+            t.write("still-read\r");
+            wait("what it reads", &t, || text(&t).contains("still-read"));
+            t.shutdown();
         }
 
         #[test]

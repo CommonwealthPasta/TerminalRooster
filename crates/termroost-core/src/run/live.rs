@@ -55,18 +55,22 @@ impl Runs {
         self.0.get(&pane)
     }
 
-    /// Records that `handle` runs `spec` now, in place of what ran before.
-    /// Call before it starts: its output is watched from the first byte.
+    /// Records that `handle` runs `spec` now, in place of what ran before:
+    /// what comes after `done` steps of the pane's command (see
+    /// [`RunSpec::after`]), `is_step` if that is another step. Call before it
+    /// starts: its output is watched from the first byte.
     pub fn start(
         &mut self,
         spec: &RunSpec,
+        done: usize,
+        is_step: bool,
         handle: &TerminalHandle,
         events: async_channel::Sender<Event>,
     ) -> Arc<Live> {
         if let Some(old) = self.0.remove(&handle.pane()) {
             old.end();
         }
-        let live = Live::new(spec, handle.clone(), events);
+        let live = Live::new(spec, done, is_step, handle.clone(), events);
         self.0.insert(handle.pane(), live.clone());
         live
     }
@@ -90,6 +94,11 @@ impl Runs {
 pub(crate) struct Live {
     pane: PaneId,
     handle: TerminalHandle,
+    /// How many of the steps before the command are done.
+    pub done: usize,
+    /// It is one of them, and what comes after it hasn't been started or
+    /// called off yet.
+    leads_on: AtomicBool,
     /// The terminal's run of its program (see [`TerminalHandle::run_id`]),
     /// once started.
     run: AtomicU64,
@@ -114,12 +123,20 @@ enum Said {
 }
 
 impl Live {
-    fn new(spec: &RunSpec, handle: TerminalHandle, events: async_channel::Sender<Event>) -> Arc<Live> {
+    fn new(
+        spec: &RunSpec,
+        done: usize,
+        is_step: bool,
+        handle: TerminalHandle,
+        events: async_channel::Sender<Event>,
+    ) -> Arc<Live> {
         let reload = spec.reload.clone().filter(|r| !r.input.is_empty());
         let state = reload.as_ref().map(|r| if r.ready.is_some() { ReloadState::Starting } else { ReloadState::Ready });
         let live = Arc::new(Live {
             pane: handle.pane(),
             handle,
+            done,
+            leads_on: AtomicBool::new(is_step),
             run: AtomicU64::new(0),
             reload,
             stop_input: spec.stop_input.clone().filter(|s| !s.is_empty()),
@@ -158,6 +175,7 @@ impl Live {
 
     /// No more reloading: the run ended or was replaced.
     fn end(&self) {
+        self.leads_on.store(false, Ordering::Release);
         let reloaded = self.status.lock().unwrap().reload.take().is_some();
         // After that, so a watcher only now made isn't kept (see `watch_files`).
         self.watcher.lock().unwrap().take();
@@ -173,11 +191,21 @@ impl Live {
         run != 0 && self.handle.run_id() == Some(run)
     }
 
+    /// It counts as stopped by the user.
+    pub fn set_stopped(&self) {
+        self.status.lock().unwrap().stopped = true;
+        self.changed();
+    }
+
     /// Asks the command to end: gently first (its stop input, else Ctrl+C),
     /// then with Ctrl+C, then by ending its processes. Asked again while it
     /// ends, its processes end at once.
     pub fn stop(self: &Arc<Self>) {
         if !self.is_current() {
+            if self.leads_on.load(Ordering::Acquire) {
+                // It just ended by itself: what comes next is called off.
+                self.set_stopped();
+            }
             return;
         }
         let again = std::mem::replace(&mut self.status.lock().unwrap().stopped, true);
@@ -428,12 +456,14 @@ mod tests {
             key: "own:1".into(),
             name: "slow".into(),
             invocation: crate::run::Invocation::Line("slow".into()),
+            prefer: Vec::new(),
             cwd: std::env::temp_dir(),
             env: Vec::new(),
+            before: Vec::new(),
             stop_input: Some("q".into()),
             reload: None,
         };
-        let live = Live::new(&spec, handle.clone(), events);
+        let live = Live::new(&spec, 0, false, handle.clone(), events);
         let (go, ready) = mpsc::channel::<()>();
         let (told, hears) = mpsc::channel();
         let run = handle.start(Default::default(), move |start| {
